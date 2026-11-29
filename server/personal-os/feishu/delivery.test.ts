@@ -178,4 +178,71 @@ describe('Feishu durable routing and SDK boundary',()=>{
     await reached;allowed=false;release();await rejected;expect(messageRequests).toBe(0);
   });
 
+  it('replies inline by default on group quote-replies, opens a thread on the user message when enabled, and avoids claiming the quoted message',async()=>{
+    const f=fixture();
+    f.channel.claimGroup({appId:'cli_fake',chatId:'group',actorOpenId:'ou_owner'});
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_orig',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      content:JSON.stringify({text:'@_user_1 后面想给nexbot加个休闲模块'}),
+      mentions:[{key:'@_user_1',id:{open_id:'ou_peer'},name:'郭桂林'}],
+    }));
+    await settle();
+    expect(f.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_orig'")?.state).toBe('ignored');
+    expect(f.send).not.toHaveBeenCalled();
+
+    // Default (reply_in_thread = 0): replies inline on the user's quote-reply without opening a Feishu thread.
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_quote',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      parentId:'om_orig',rootId:'om_orig',
+      content:JSON.stringify({text:'@_bot 记一个待办'}),
+      mentions:[{key:'@_bot',id:{open_id:'ou_fake_bot'},name:'开发助手'}],
+    }));
+    await settle();
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send.mock.calls[0][1]).toBe('> 引用消息：@郭桂林 后面想给nexbot加个休闲模块\n\n记一个待办');
+    const posts=f.sent.filter((entry)=>entry.method==='POST');
+    expect(posts[0].path).toBe('/open-apis/im/v1/messages/om_quote/reply');
+    expect(posts[0].body.reply_in_thread).toBeUndefined();
+    expect(f.store.get("SELECT root_id,inline FROM personal_feishu_messages WHERE message_id='om_quote'")).toEqual({root_id:'om_quote',inline:1});
+    expect(f.store.get("SELECT * FROM feishu_topic_aliases WHERE alias='om_orig'")).toBeUndefined();
+
+    // Another unmentioned reply to the original human message must stay ignored.
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_human_reply',chatId:'group',chatType:'group',senderOpenId:'ou_other',
+      parentId:'om_orig',rootId:'om_orig',
+      content:JSON.stringify({text:'我也想要'}),
+    }));
+    await settle();
+    expect(f.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_human_reply'")?.state).toBe('ignored');
+    expect(f.send).toHaveBeenCalledTimes(1);
+
+    // When reply_in_thread = 1 is enabled, open the thread on the user's quote-reply, never on the quoted message.
+    f.store.run("UPDATE feishu_group_settings SET reply_in_thread=1 WHERE app_id='cli_fake' AND chat_id='group'");
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_quote_thread',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      parentId:'om_orig',rootId:'om_orig',
+      content:JSON.stringify({text:'@_bot 开话题记待办'}),
+      mentions:[{key:'@_bot',id:{open_id:'ou_fake_bot'},name:'开发助手'}],
+    }));
+    await settle();
+    const postsThread=f.sent.filter((entry)=>entry.method==='POST');
+    expect(postsThread.at(-1)?.path).toBe('/open-apis/im/v1/messages/om_quote_thread/reply');
+    expect(postsThread.at(-1)?.body).toMatchObject({reply_in_thread:true});
+    expect(f.store.get("SELECT root_id,inline FROM personal_feishu_messages WHERE message_id='om_quote_thread'")).toEqual({root_id:'om_quote_thread',inline:0});
+    expect(f.store.get("SELECT * FROM feishu_topic_aliases WHERE alias='om_orig'")).toBeUndefined();
+
+    // Topic-group root posts carry thread_id without root_id and must reply to message_id, never thread_id.
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_topic_root',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      threadId:'omt_topic_root',
+      content:JSON.stringify({text:'@_bot 话题首帖'}),
+      mentions:[{key:'@_bot',id:{open_id:'ou_fake_bot'},name:'开发助手'}],
+    }));
+    await settle();
+    const postsAfter=f.sent.filter((entry)=>entry.method==='POST');
+    expect(postsAfter.at(-1)?.path).toBe('/open-apis/im/v1/messages/om_topic_root/reply');
+    expect(postsAfter.at(-1)?.body).toMatchObject({reply_in_thread:true});
+    expect(f.store.get("SELECT root_id FROM feishu_topic_aliases WHERE alias='omt_topic_root'")?.root_id).toBe('om_topic_root');
+  });
+
 });

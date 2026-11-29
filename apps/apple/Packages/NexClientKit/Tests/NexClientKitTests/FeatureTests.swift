@@ -367,6 +367,26 @@ final class AttachmentTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/attachments").count, 2)
     }
 
+    func testCustomBotAvatarUploadAndFetch() async throws {
+        let png = Data([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3])
+        let core = StubCore()
+        core.handle { r in
+            if r.path == "/api/bots/avatars", r.method == "POST" { return .json(["id": "avatar_12345678", "mime": "image/png", "size": png.count]) }
+            if r.path == "/api/bots/avatars/avatar_12345678", r.method == "GET" { return .init(status: 200, headers: ["Content-Type": "image/png"], body: png) }
+            return .json(["error": "not found"], status: 404)
+        }
+        let c = core.client()
+        let uploadedID = try await c.uploadBotAvatar(data: png)
+        XCTAssertEqual(uploadedID, "avatar_12345678")
+        XCTAssertEqual(core.recorded("/api/bots/avatars")[0].json["data"] as? String, png.base64EncodedString())
+        do { _ = try await c.uploadBotAvatar(data: Data()); XCTFail() } catch { XCTAssertEqual((error as? CoreError)?.message, "图片内容为空") }
+        do { _ = try await c.uploadBotAvatar(data: Data(count: CoreClient.botAvatarMaxBytes + 1)); XCTFail() } catch { XCTAssertEqual((error as? CoreError)?.message, "图片不能超过 10 MB") }
+        XCTAssertEqual(core.recorded("/api/bots/avatars").count, 1)
+        let fetched = try await c.botAvatar(id: uploadedID)
+        XCTAssertEqual(fetched, png)
+        do { _ = try await c.botAvatar(id: "bad"); XCTFail() } catch { XCTAssertEqual((error as? CoreError)?.status, 404) }
+    }
+
     func testDownloadParsesFilename() async throws {
         let core = StubCore(), fake = Core(); core.handle(fake.handler)
         let (data, name) = try await core.client().downloadAttachment(id: "abc-1")

@@ -91,13 +91,14 @@ public struct FeishuGroup: RowBacked {
     public var id: String { chatID }
     public var chatID: String { row.string("chatId") ?? "" }
     public var name: String { row.string("name").flatMap { $0.isEmpty ? nil : $0 } ?? chatID }
-    /// "topic" for Feishu topic groups: one conversation per topic, no session choice.
+    /// "topic" for Feishu topic groups: replies always stay inside the Feishu topic.
     public var isTopicGroup: Bool { row.string("kind") == "topic" }
     public var members: Int? { row.int("members") }
     /// Unclaimed groups cannot run anything until the owner saves their settings.
     public var claimed: Bool { row.bool("claimed") ?? false }
     public var trigger: String { row.string("trigger") ?? "topic" }
-    public var session: String { row.string("session") ?? "new-topic" }
+    public var replyInThread: Bool { row.bool("replyInThread") ?? false }
+    public var replyMode: String { replyInThread ? "thread" : "inline" }
     public var context: String { row.string("context") ?? "" }
     public var version: Int { row.int("version") ?? 1 }
 
@@ -107,10 +108,9 @@ public struct FeishuGroup: RowBacked {
         ("ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"),
         ("never", "全部回复", "回复群里每条消息"),
     ]
-    public static let sessions: [(id: String, title: String, hint: String)] = [
-        ("chat-topic", "群聊共享，话题独立", "直接发的消息共用一个会话，每个话题各一个"),
-        ("chat", "整群一个会话", "群里所有消息共用一个会话"),
-        ("new-topic", "每次 @ 开新话题", "每次 @ 都新开话题，在话题里继续"),
+    public static let replyModes: [(id: String, title: String, hint: String)] = [
+        ("inline", "直接回复", "直接引用回复，不开话题"),
+        ("thread", "开话题回复", "在消息下开话题并回复"),
     ]
     public static let contextLimit = 2000
 
@@ -122,7 +122,9 @@ public struct FeishuGroup: RowBacked {
         if !claimed && showConnection { parts.append("未开放") }
         if claimed {
             parts.append(Self.triggers.first { $0.id == trigger }?.title ?? trigger)
-            parts.append(isTopicGroup ? "每个话题一个会话" : Self.sessions.first { $0.id == session }?.title ?? session)
+            if !isTopicGroup {
+                parts.append(Self.replyModes.first { $0.id == replyMode }?.title ?? replyMode)
+            }
             if !context.isEmpty { parts.append("已设上下文") }
         }
         return parts.joined(separator: " · ")

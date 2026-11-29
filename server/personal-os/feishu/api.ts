@@ -95,13 +95,16 @@ export class FeishuApi {
     return { openId: str(data.bot?.open_id), name: str(data.bot?.app_name), avatarUrl: str(data.bot?.avatar_url) };
   }
 
-  async updateAppProfile(app: FeishuCredentials, profile: { name: string; avatar?: Uint8Array<ArrayBuffer> }, beforeSend: () => void) {
+  async updateAppProfile(app: FeishuCredentials, profile: { name: string; avatar?: Uint8Array<ArrayBuffer> | { bytes: Uint8Array<ArrayBuffer>; mime: string } }, beforeSend: () => void) {
     let avatarUrl: string | undefined;
     if (profile.avatar) {
       await this.gate(app.appId).wait();
       const token = await this.tenantToken(app);
       const form = new FormData();
-      form.set("avatar", new Blob([profile.avatar], { type: "image/png" }), "avatar.png");
+      const bytes = profile.avatar instanceof Uint8Array ? profile.avatar : profile.avatar.bytes;
+      const mime = profile.avatar instanceof Uint8Array ? "image/png" : profile.avatar.mime;
+      const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : mime === "image/gif" ? "gif" : "png";
+      form.set("avatar", new Blob([bytes], { type: mime }), `avatar.${ext}`);
       beforeSend();
       const response = await this.fetchImpl(`${feishuOrigins(app.brand).open}/open-apis/application/v7/app_avatar/upload`, {
         method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form, signal: AbortSignal.timeout(15_000),

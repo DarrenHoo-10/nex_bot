@@ -243,17 +243,17 @@ private struct FeishuGroupEditor: View {
     let cancel: () -> Void
     let saved: (FeishuGroup) -> Void
     @State private var trigger: String
-    @State private var session: String
+    @State private var replyMode: String
     @State private var context: String
     @State private var busy = false
     @State private var errorText: String?
 
     init(workspace: WorkspaceStore, app: FeishuAppView, group: FeishuGroup, cancel: @escaping () -> Void, saved: @escaping (FeishuGroup) -> Void) {
         self.workspace = workspace; self.app = app; self.group = group; self.cancel = cancel; self.saved = saved
-        _trigger = State(initialValue: group.trigger); _session = State(initialValue: group.session); _context = State(initialValue: group.context)
+        _trigger = State(initialValue: group.trigger); _replyMode = State(initialValue: group.replyMode); _context = State(initialValue: group.context)
     }
 
-    private var dirty: Bool { !group.claimed || trigger != group.trigger || session != group.session || context != group.context }
+    private var dirty: Bool { !group.claimed || trigger != group.trigger || replyMode != group.replyMode || context != group.context }
 
     private var canOpen: Bool { group.claimed || (app.ownerBound && app.enabled) }
 
@@ -263,12 +263,12 @@ private struct FeishuGroupEditor: View {
             Divider().overlay(Theme.border)
             if group.isTopicGroup {
                 HStack {
-                    Text("会话方式").font(.subheadline.weight(.medium))
+                    Text("回复方式").font(.subheadline.weight(.medium))
                     Spacer()
-                    Text("每个话题一个会话").font(.caption).foregroundStyle(Theme.muted)
+                    Text("话题内回复").font(.caption).foregroundStyle(Theme.muted)
                 }.padding(.vertical, 8)
             } else {
-                setting("会话方式", options: FeishuGroup.sessions, selection: $session)
+                setting("回复方式", options: FeishuGroup.replyModes, selection: $replyMode)
             }
             Divider().overlay(Theme.border)
             HStack {
@@ -322,7 +322,7 @@ private struct FeishuGroupEditor: View {
     private func save() async {
         busy = true; errorText = nil
         defer { busy = false }
-        do { saved(try await workspace.saveFeishuGroup(appID: app.id, group: group, trigger: trigger, session: session, context: context.trimmingCharacters(in: .whitespacesAndNewlines))) }
+        do { saved(try await workspace.saveFeishuGroup(appID: app.id, group: group, trigger: trigger, replyInThread: replyMode == "thread", context: context.trimmingCharacters(in: .whitespacesAndNewlines))) }
         catch { errorText = error.localizedDescription }
     }
 }

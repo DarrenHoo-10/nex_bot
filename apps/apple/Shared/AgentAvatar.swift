@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import NexClientKit
 
@@ -7,6 +8,7 @@ enum AgentAppearance: Equatable {
     case portrait(String)
     case graphic(String)
     case q(String)
+    case custom(String)
 
     var isQ: Bool { if case .q = self { true } else { false } }
 
@@ -16,6 +18,7 @@ enum AgentAppearance: Equatable {
         case .portrait(let id): .portrait(id)
         case .graphic(let id): .graphic(id)
         case .q(let id): .q(id)
+        case .custom(let id): .custom(id)
         }
     }
 
@@ -32,6 +35,7 @@ enum AgentAppearance: Equatable {
             if value["kind"] as? String == "portrait", let id = value["id"] as? String, portraits.contains(id) { return .portrait(id) }
             if value["kind"] as? String == "graphic", let id = value["id"] as? String, AvatarCatalog.graphic(id) != nil { return .graphic(id) }
             if value["kind"] as? String == "q", let id = value["id"] as? String, QAvatarCatalog.names[id] != nil { return .q(id) }
+            if value["kind"] as? String == "custom", let id = value["id"] as? String, CoreClient.isValidCustomAvatarID(id) { return .custom(id) }
         }
         if bot.id.isEmpty || bot.id == firstID { return .graphic("secretary-01") }
         var seed: UInt32 = 0
@@ -80,6 +84,7 @@ struct AgentAvatar: View {
     /// Plays the web companion keyframes for the current state (idle blink, thinking glance, working bob, one done hop).
     /// Off by default; also off when the system Reduce Motion setting is on. Callers apply their own preference.
     var animated = false
+    @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @State private var doneExpired = false
     private var displayedState: CompanionState { state == .done && doneExpired ? .idle : state }
 
@@ -98,6 +103,8 @@ struct AgentAvatar: View {
                     GraphicAvatarBody(graphic: graphic, state: displayedState, size: size, animated: animated)
                         .id(id)
                 }
+            case .custom(let id):
+                CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace)
             }
             if displayedState != .idle {
                 Circle().fill(badgeColor)
@@ -133,6 +140,56 @@ struct AgentAvatar: View {
         case "plum": Color(hex: 0x7C608F)
         default: Color(hex: 0x23756D)
         }
+    }
+}
+
+private struct CustomAvatarBody: View {
+    let id: String
+    let state: CompanionState
+    let size: CGFloat
+    let workspace: WorkspaceStore?
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Circle()
+                    .fill(Theme.secondary)
+                    .overlay {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: max(12, size * 0.42)))
+                            .foregroundStyle(Theme.muted)
+                    }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Theme.border.opacity(0.6), lineWidth: 1))
+        .saturation(state == .offline ? 0.35 : 1)
+        .opacity(state == .offline ? 0.6 : state == .paused ? 0.8 : 1)
+        .task(id: id) {
+            image = nil
+            guard let workspace, let data = try? await workspace.botAvatar(id: id) else { return }
+            if !Task.isCancelled {
+                image = Self.decodeImage(data, targetSize: size)
+            }
+        }
+    }
+
+    private static func decodeImage(_ data: Data, targetSize: CGFloat) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let maxPixel = Int(max(ceil(targetSize * 3), 256))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 }
 

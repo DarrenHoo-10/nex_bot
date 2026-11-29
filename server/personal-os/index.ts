@@ -25,6 +25,7 @@ import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
 import { CliImages } from "./cli-agents/images.ts";
 import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
+import { customAvatarId } from "../../shared/personal-appearance.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
@@ -675,6 +676,19 @@ export async function createPersonalApp(options: AppOptions) {
         response.writeHead(200, { "Content-Type": image.mime, "Content-Length": image.bytes.length, "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff", "Vary": "Cookie, Authorization" });
         response.end(image.bytes); return;
       }
+      if (isReadMethod && url.pathname.startsWith("/api/bots/avatars/")) {
+        const avatarId = customAvatarId(url.pathname);
+        const avatar = avatarId ? store.customAvatar(avatarId) : undefined;
+        if (!avatar) { json(response, 404, { error: "头像不存在" }); return; }
+        response.writeHead(200, {
+          "Content-Type": avatar.mime,
+          "Content-Length": avatar.bytes.length,
+          "Cache-Control": "private, max-age=31536000, immutable",
+          "X-Content-Type-Options": "nosniff",
+          "Vary": "Cookie, Authorization",
+        });
+        response.end(request.method === "HEAD" ? undefined : avatar.bytes); return;
+      }
       if(url.pathname === "/api/feishu/groups" && request.method === "GET") {json(response,200,await feishu.groups({id:url.searchParams.get("id")??""}));return;}
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
       if (url.pathname === "/api/state") {
@@ -941,6 +955,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;
       }
+      if (url.pathname === "/api/bots/avatars") { json(response, 200, store.saveCustomAvatar(data)); return; }
       if (url.pathname === "/api/bots/appearance") { agents.updateAppearance(data); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/bots/model") { json(response, 200, { ok: true, selection: agents.updateModel(data) }); return; }
       if (url.pathname === "/api/bots/policy") { agents.updatePolicy(data); json(response, 200, { ok: true }); return; }

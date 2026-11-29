@@ -8,7 +8,7 @@ import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema } from "./appearance-schema.ts";
-import { parseAppearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
@@ -677,6 +677,20 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 63, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=64")) this.transaction(() => {
+      const schema = `CREATE TABLE bot_custom_avatars (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX bot_custom_avatars_created ON bot_custom_avatars(created_at);`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 64, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
@@ -985,10 +999,76 @@ CREATE TABLE personal_connector_deliveries (
     const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
     return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
   }
+  referencedCustomAvatarIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const row of this.all("SELECT appearance_json FROM bot_appearance")) {
+      try {
+        const parsed = parseAppearance(JSON.parse(String(row.appearance_json)));
+        if (parsed.kind === "custom") ids.add(parsed.id);
+      } catch { /* ignore invalid historical rows */ }
+    }
+    return ids;
+  }
+  hasCustomAvatar(avatarId: string): boolean {
+    if (!CUSTOM_AVATAR_ID_PATTERN.test(avatarId)) return false;
+    return !!this.get("SELECT 1 FROM bot_custom_avatars WHERE id=? AND workspace_id=? AND owner_user_id=?", avatarId, this.workspace, this.owner);
+  }
+  customAvatar(avatarId: string): { id: string; mime: string; size: number; bytes: Buffer } | undefined {
+    if (!CUSTOM_AVATAR_ID_PATTERN.test(avatarId)) return undefined;
+    const row = this.get("SELECT id,mime,size,ciphertext FROM bot_custom_avatars WHERE id=? AND workspace_id=? AND owner_user_id=?", avatarId, this.workspace, this.owner);
+    if (!row) return undefined;
+    const bytes = Buffer.from(this.decrypt(String(row.ciphertext)), "base64");
+    return { id: String(row.id), mime: String(row.mime), size: Number(row.size), bytes };
+  }
+  deleteUnusedCustomAvatar(avatarId: string) {
+    if (!CUSTOM_AVATAR_ID_PATTERN.test(avatarId) || this.referencedCustomAvatarIds().has(avatarId)) return;
+    this.run("DELETE FROM bot_custom_avatars WHERE id=? AND workspace_id=? AND owner_user_id=?", avatarId, this.workspace, this.owner);
+  }
+  pruneUnusedCustomAvatars(maxAgeMs = 86_400_000, keepRecent = 10) {
+    const referenced = this.referencedCustomAvatarIds();
+    const cutoff = now() - maxAgeMs;
+    const rows = this.all("SELECT id,created_at FROM bot_custom_avatars WHERE workspace_id=? AND owner_user_id=? ORDER BY created_at DESC", this.workspace, this.owner);
+    let kept = 0;
+    for (const row of rows) {
+      const avatarId = String(row.id);
+      if (referenced.has(avatarId)) continue;
+      if (Number(row.created_at) < cutoff || kept >= keepRecent) {
+        this.run("DELETE FROM bot_custom_avatars WHERE id=? AND workspace_id=? AND owner_user_id=?", avatarId, this.workspace, this.owner);
+      } else {
+        kept++;
+      }
+    }
+  }
+  saveCustomAvatar(data: Record<string, unknown>) {
+    const raw = typeof data.data === "string" ? data.data.trim() : "";
+    if (!raw) throw new Error("图片编码无效");
+    if (raw.length > Math.ceil(CUSTOM_AVATAR_MAX_BYTES / 3) * 4) throw new Error("图片不能超过 10 MB");
+    if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) throw new Error("图片编码无效");
+    const bytes = Buffer.from(raw, "base64");
+    if (!bytes.length) throw new Error("图片内容为空");
+    if (bytes.length > CUSTOM_AVATAR_MAX_BYTES) throw new Error("图片不能超过 10 MB");
+    const mime = customAvatarMime(bytes);
+    if (!mime) throw new Error("仅支持 PNG、JPG、WebP 或 GIF 图片");
+    const avatarId = id();
+    this.transaction(() => {
+      this.pruneUnusedCustomAvatars();
+      this.insert("bot_custom_avatars", {
+        id: avatarId,
+        ...this.scope(),
+        mime,
+        size: bytes.length,
+        ciphertext: this.encrypt(raw),
+        created_at: now(),
+      });
+      this.audit("agent.avatar.upload", "avatar", avatarId, { mime, size: bytes.length });
+    });
+    return { id: avatarId, mime, size: bytes.length, url: customAvatarUrl(avatarId) };
+  }
   createBot(name: string, instructions?: unknown, initialAppearance?: unknown) {
     const botId = id();
     const appearance = initialAppearance === undefined ? undefined : parseAppearance(initialAppearance);
     this.transaction(() => {
+      if (appearance?.kind === "custom" && !this.hasCustomAvatar(appearance.id)) throw new Error("自定义头像不存在或已过期，请重新上传");
       this.insert("bots", { id: botId, ...this.scope(), name: text(name, 80), instructions: optionalText(instructions), model_connection_id: this.defaultConnection()?.id ?? null, status: "active", created_at: now() });
       if (appearance) this.insert("bot_appearance", { bot_id: botId, appearance_json: JSON.stringify(appearance), version: 1 });
       this.insert("bot_policies", { bot_id: botId, ...this.scope(), policy_json: JSON.stringify({ tools: basicActions, inheritDefaults: true }), approval_mode: "allow_scoped" });

@@ -471,58 +471,66 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
     f.fake.setChats([{ chatId: "oc_team", name: "投研群", members: 5 }, { chatId: "oc_topics", name: "盯盘话题", mode: "topic", members: 8 }]);
     const id = (await f.state()).apps[0].id;
-    type Group = { chatId: string; name: string; kind: string; members: number; claimed: boolean; trigger: string; session: string; context: string; version: number };
+    type Group = { chatId: string; name: string; kind: string; members: number; claimed: boolean; trigger: string; replyInThread: boolean; context: string; version: number };
     const listed = (await f.api(`feishu/groups?id=${id}`)).body as { groups: Group[]; error: string | null };
     expect(listed.error).toBeNull();
     expect(listed.groups).toEqual([
-      expect.objectContaining({ chatId: "oc_team", name: "投研群", kind: "group", members: 5, claimed: false, trigger: "topic", session: "new-topic", context: "" }),
+      expect.objectContaining({ chatId: "oc_team", name: "投研群", kind: "group", members: 5, claimed: false, trigger: "topic", replyInThread: false, context: "" }),
       expect.objectContaining({ chatId: "oc_topics", name: "盯盘话题", kind: "topic", members: 8, claimed: false }),
     ]);
-    const stale = await f.api("feishu/groups/save", { id, chatId: "oc_team", trigger: "never", session: "chat", context: "x", version: 9 });
+    const stale = await f.api("feishu/groups/save", { id, chatId: "oc_team", trigger: "never", replyInThread: false, context: "x", version: 9 });
     expect(stale.status).not.toBe(200);
-    const saved = (await f.api("feishu/groups/save", { id, chatId: "oc_team", trigger: "never", session: "chat", context: "回答先给结论", version: 1 })).body as Group;
-    expect(saved).toMatchObject({ claimed: true, trigger: "never", session: "chat", context: "回答先给结论", version: 2 });
+    const saved = (await f.api("feishu/groups/save", { id, chatId: "oc_team", trigger: "never", replyInThread: false, context: "回答先给结论", version: 1 })).body as Group;
+    expect(saved).toMatchObject({ claimed: true, trigger: "never", replyInThread: false, context: "回答先给结论", version: 2 });
 
-    // Whole group, no @ needed: every message joins the group's own topic and is answered inline.
+    // Default replyInThread=false: answered inline without opening a Feishu thread; quoting continues the conversation.
     f.model.scripts.push({ kind: "openai-text", text: "群答一" }, { kind: "openai-text", text: "群答二" });
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_c1", chatId: "oc_team", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "今天大盘怎么样" }) }));
     await until(() => f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("群答一")));
-    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_c2", chatId: "oc_team", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "那成交量呢" }) }));
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_c2", parentId: "om_c1", chatId: "oc_team", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "那成交量呢" }) }));
     await until(() => f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("群答二")));
-    const routed = f.app.store.all("SELECT conversation_id,inline FROM personal_feishu_messages WHERE message_id IN ('om_c1','om_c2')");
+    const routed = f.app.store.all("SELECT message_id,conversation_id,inline FROM personal_feishu_messages WHERE message_id IN ('om_c1','om_c2') ORDER BY message_id");
     expect(new Set(routed.map((row) => row.conversation_id)).size).toBe(1);
     expect(routed.every((row) => row.inline === 1)).toBe(true);
-    expect(f.fake.sent.filter((entry) => entry.path === "reply").every((entry) => entry.body.reply_in_thread === undefined)).toBe(true);
+    const replies = f.fake.sent.filter((entry) => entry.path === "reply");
+    expect(replies.every((entry) => entry.body.reply_in_thread === undefined)).toBe(true);
+    expect(replies.map((entry) => entry.targetId)).toEqual(["om_c1", "om_c2"]);
     const system = JSON.stringify(f.model.requests.at(-1)?.body);
     expect(system).toContain("回答先给结论");
     const topics = (await f.api(`agents/topics?bot=${encodeURIComponent(String(f.bot.id))}`)).body as { topics: Array<{ conversationId: string; title: string; audience: string; sourceContext: Record<string, unknown> }> };
-    expect(topics.topics.find((topic) => topic.conversationId === routed[0].conversation_id)).toMatchObject({ title: "投研群", audience: "public", sourceContext: { chatName: "投研群", scope: "group" } });
+    expect(topics.topics.find((topic) => topic.conversationId === routed[0].conversation_id)).toMatchObject({ audience: "public", sourceContext: { chatName: "投研群" } });
   }, 60_000);
 
-  it("shares one topic for top-level @ messages and gives each Feishu thread its own", async () => {
+  it("applies ambient trigger and toggles group thread replies without altering assistant conversations", async () => {
     const f = await fixture();
     await f.connectFake();
     await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
     f.fake.setChats([{ chatId: "oc_mix", name: "混合群" }]);
     const id = (await f.state()).apps[0].id;
     await f.api(`feishu/groups?id=${id}`);
-    expect((await f.api("feishu/groups/save", { id, chatId: "oc_mix", trigger: "ambient", session: "chat-topic", context: "", version: 1 })).status).toBe(200);
+    expect((await f.api("feishu/groups/save", { id, chatId: "oc_mix", trigger: "ambient", replyInThread: false, context: "", version: 1 })).status).toBe(200);
     const mention = (open_id: string) => [{ key: "@_user_1", id: { open_id }, name: "某人" }];
     const conversation = (messageId: string) => String(f.app.store.get("SELECT conversation_id FROM personal_feishu_messages WHERE message_id=?", messageId)?.conversation_id ?? "");
     f.model.scripts.push({ kind: "openai-text", text: "a" }, { kind: "openai-text", text: "b" }, { kind: "openai-text", text: "c" }, { kind: "openai-text", text: "d" });
     // Ambient: answers without @, stays silent when someone else is @-mentioned.
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "大家好" }) }));
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m2", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "@_user_1 你看下" }), mentions: mention("ou_someone") }));
-    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m3", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "第二条顶层" }) }));
-    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", parentId: "om_m1", content: JSON.stringify({ text: "话题里问" }) }));
-    await until(() => !!conversation("om_m1") && !!conversation("om_m3") && !!conversation("om_t1"));
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", content: JSON.stringify({ text: "话题里问" }) }));
+    await until(() => !!conversation("om_m1") && !!conversation("om_t1"));
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t2", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", parentId: "om_t1", content: JSON.stringify({ text: "话题里继续" }) }));
     await until(() => !!conversation("om_t2"));
     expect(f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_m2'")?.state).toBe("ignored");
-    expect(conversation("om_m1")).toBe(conversation("om_m3"));
+    expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_m1'")?.inline).toBe(1);
     expect(conversation("om_t1")).not.toBe(conversation("om_m1"));
     expect(conversation("om_t2")).toBe(conversation("om_t1"));
     expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_t1'")?.inline).toBe(0);
+
+    // Enabling replyInThread switches top-level group replies to open Feishu threads.
+    expect((await f.api("feishu/groups/save", { id, chatId: "oc_mix", trigger: "ambient", replyInThread: true, context: "", version: 2 })).status).toBe(200);
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m3", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "开启话题回复" }) }));
+    await until(() => f.fake.sent.some((entry) => entry.path === "reply" && entry.targetId === "om_m3"));
+    expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_m3'")?.inline).toBe(0);
+    expect(f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_m3")?.body).toMatchObject({ reply_in_thread: true });
   }, 60_000);
 
   it("requires an @ in every message when the group's trigger is 'always'", async () => {
@@ -532,7 +540,7 @@ describe("feishu connector in disposable Core", () => {
     f.fake.setChats([{ chatId: "oc_strict", name: "严格群" }]);
     const id = (await f.state()).apps[0].id;
     await f.api(`feishu/groups?id=${id}`);
-    expect((await f.api("feishu/groups/save", { id, chatId: "oc_strict", trigger: "always", session: "new-topic", context: "", version: 1 })).status).toBe(200);
+    expect((await f.api("feishu/groups/save", { id, chatId: "oc_strict", trigger: "always", replyInThread: false, context: "", version: 1 })).status).toBe(200);
     f.model.scripts.push({ kind: "openai-text", text: "首答" });
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_s1", chatId: "oc_strict", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "@_user_1 问题" }), mentions: [{ key: "@_user_1", id: { open_id: "ou_fake_bot" }, name: "秘书" }] }));
     await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_s1'")?.task_id);
@@ -601,7 +609,7 @@ describe("feishu connector in disposable Core", () => {
     f.fake.setChats([{ chatId: "oc_err", name: "报错测试群" }]);
     const appId = (await f.state()).apps[0].id;
     await f.api(`feishu/groups?id=${appId}`);
-    expect((await f.api("feishu/groups/save", { id: appId, chatId: "oc_err", trigger: "always", session: "new-topic", context: "", version: 1 })).status).toBe(200);
+    expect((await f.api("feishu/groups/save", { id: appId, chatId: "oc_err", trigger: "always", replyInThread: false, context: "", version: 1 })).status).toBe(200);
 
     f.model.scripts.push({ kind: "openai-error", status: 400, message: "synthetic upstream error" });
     f.fake.deliver("cli_fake", messageEvent({
@@ -648,5 +656,117 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("已完成改名")));
     const patches = f.fake.sent.filter((entry) => entry.path === "patch");
     expect(JSON.stringify(patches.at(-1)?.body)).toContain("已完成改名");
+  }, 60_000);
+
+  it("replies inline by default on a group quote-reply, opens a thread on the user message when enabled, attaches API-fetched quoted context, and injects group history guidance", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
+    f.fake.setChats([{ chatId: "oc_quote", name: "产品讨论群" }]);
+    f.fake.setMessages([{
+      message_id: "om_old_parent",
+      chat_id: "oc_quote",
+      msg_type: "text",
+      deleted: false,
+      body: { content: JSON.stringify({ text: "@_user_1 后面想给nexbot加个休闲模块" }) },
+      mentions: [{ key: "@_user_1", id: "ou_peer", id_type: "open_id", name: "郭桂林" }],
+    }]);
+    f.model.scripts.push(
+      { kind: "openai-text", text: "直接回复：已记录待办" },
+      { kind: "openai-text", text: "话题回复：已记录待办" },
+      { kind: "openai-text", text: "已补充高优先级" },
+    );
+
+    // Default (replyInThread=false): quote-reply answers inline on the user's message with quoted context & group history prompt.
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_inline_quote",
+      chatId: "oc_quote",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      parentId: "om_old_parent",
+      rootId: "om_old_parent",
+      createTime: "1795936200000",
+      content: JSON.stringify({ text: "@_user_1 记一个待办" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_fake_bot" }, name: "秘书" }],
+    }));
+
+    await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_inline_quote'")?.task_id);
+    const inlineRow = f.app.store.get("SELECT task_id,conversation_id,root_id,inline FROM personal_feishu_messages WHERE message_id='om_inline_quote'")!;
+    const inlineTaskId = String(inlineRow.task_id);
+    expect(inlineRow.root_id).toBe("om_inline_quote");
+    expect(inlineRow.inline).toBe(1);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", inlineTaskId)?.status === "succeeded");
+    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("直接回复：已记录待办")));
+
+    const inlineReply = f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_inline_quote");
+    expect(inlineReply?.body.reply_in_thread).toBeUndefined();
+    expect(f.model.requests[0]?.body).toContain("@郭桂林 后面想给nexbot加个休闲模块");
+    expect(f.model.requests[0]?.body).toContain("记一个待办");
+
+    const connectorId = (await f.state()).apps[0].id;
+    const prompt = f.app.runtime.systemPrompt(inlineTaskId);
+    expect(prompt).toContain("群聊上下文获取");
+    expect(prompt).toContain("/open-apis/im/v1/messages");
+    expect(prompt).toContain(`"connectorId":"${connectorId}"`);
+    expect(prompt).toContain('"chatId":"oc_quote"');
+    expect(prompt).toContain('"messageId":"om_inline_quote"');
+    expect(prompt).toContain('"parentId":"om_old_parent"');
+    expect(prompt).toContain('"createTimeSec":1795936200');
+
+    // Enable thread replies for this group: a quote-reply opens the Feishu thread on the user's message, not om_old_parent.
+    const groups = ((await f.api(`feishu/groups?id=${connectorId}`)).body as { groups: Array<{ chatId: string; version: number }> }).groups;
+    const quoteGroup = groups.find((item) => item.chatId === "oc_quote")!;
+    expect((await f.api("feishu/groups/save", { id: connectorId, chatId: "oc_quote", trigger: "topic", replyInThread: true, context: "", version: quoteGroup.version })).status).toBe(200);
+
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_user_quote",
+      chatId: "oc_quote",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      parentId: "om_old_parent",
+      rootId: "om_old_parent",
+      content: JSON.stringify({ text: "@_user_1 开话题记一个待办" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_fake_bot" }, name: "秘书" }],
+    }));
+
+    await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_user_quote'")?.task_id);
+    const firstRow = f.app.store.get("SELECT task_id,conversation_id,root_id,inline FROM personal_feishu_messages WHERE message_id='om_user_quote'")!;
+    const taskId = String(firstRow.task_id);
+    expect(firstRow.root_id).toBe("om_user_quote");
+    expect(firstRow.inline).toBe(0);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
+    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("话题回复：已记录待办")));
+
+    const threadReply = f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_user_quote");
+    expect(threadReply?.body).toMatchObject({ reply_in_thread: true });
+
+    // Follow-up inside the newly opened thread joins the same topic without duplicating the quote.
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_in_thread",
+      chatId: "oc_quote",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      threadId: "omt_om_user_quote",
+      parentId: "om_user_quote",
+      rootId: "om_user_quote",
+      content: JSON.stringify({ text: "标成高优先级" }),
+    }));
+    await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_in_thread'")?.task_id);
+    const followRow = f.app.store.get("SELECT task_id,conversation_id FROM personal_feishu_messages WHERE message_id='om_in_thread'")!;
+    expect(followRow.conversation_id).toBe(firstRow.conversation_id);
+    expect(JSON.parse(String(f.app.store.get("SELECT content_json FROM conversation_inputs WHERE task_id=?", followRow.task_id)!.content_json)).text).toBe("标成高优先级");
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", followRow.task_id)?.status === "succeeded");
+
+    // Unmentioned human reply to the original quoted message must not trigger the bot.
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_human_on_old",
+      chatId: "oc_quote",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      parentId: "om_old_parent",
+      rootId: "om_old_parent",
+      content: JSON.stringify({ text: "哈哈我也想打牌" }),
+    }));
+    await until(() => f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_human_on_old'")?.state === "ignored");
   }, 60_000);
 });

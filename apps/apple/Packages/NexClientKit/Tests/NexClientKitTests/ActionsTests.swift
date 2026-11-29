@@ -210,6 +210,9 @@ final class ActionsTests: XCTestCase {
         try await store.updateAppearance(botID: "b2", .portrait("fox"))
         j = core.recorded("/api/bots/appearance")[1].json
         XCTAssertEqual(j["version"] as? Int, 0); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "portrait", "id": "fox"])
+        try await store.updateAppearance(botID: "b2", .custom("avatar_12345678"))
+        j = core.recorded("/api/bots/appearance")[2].json
+        XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "custom", "id": "avatar_12345678"])
         try await store.updatePolicy(botID: "b1", tools: ["memory.search"])
         j = core.recorded("/api/bots/policy")[0].json; XCTAssertEqual(j["version"] as? Int, 5); XCTAssertEqual(j["tools"] as? [String], ["memory.search"])
         try await store.archiveAgent(botID: "b1")

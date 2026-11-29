@@ -234,8 +234,15 @@ export class AssistantLifecycle {
       s.run("DELETE FROM personal_feishu_outbound WHERE app_id=?",connector.app_id);
       s.run("DELETE FROM personal_connectors WHERE id=?",connector.connector_id);
     }
+    const previousAppearance = s.get("SELECT appearance_json FROM bot_appearance WHERE bot_id=?", bot);
     for(const table of ["bot_policies","agent_model_settings","agent_approval_rules","agent_approval_settings","bot_appearance","bot_public_profiles","user_topic_indexed","resident_shortened"])
       s.run(`DELETE FROM ${table} WHERE bot_id=?`,bot);
+    if (previousAppearance?.appearance_json) {
+      try {
+        const parsed = JSON.parse(String(previousAppearance.appearance_json)) as { kind?: unknown; id?: unknown };
+        if (parsed.kind === "custom" && typeof parsed.id === "string") s.deleteUnusedCustomAvatar(parsed.id);
+      } catch { /* ignore malformed appearance rows */ }
+    }
     s.run("DELETE FROM user_topic_access WHERE principal=?",bot);
     s.run("DELETE FROM topic_delegations WHERE target_bot_id=? OR task_id IN (SELECT id FROM tasks WHERE bot_id=?)",bot,bot);
     s.run("UPDATE memory_bank_bindings SET state='deleted' WHERE scope='bot' AND bot_id=?",bot);

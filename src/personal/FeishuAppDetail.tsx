@@ -11,10 +11,9 @@ export const feishuTriggers: Option<FeishuGroupView["trigger"]>[] = [
   ["ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"],
   ["never", "全部回复", "回复群里每条消息"],
 ];
-export const feishuSessions: Option<FeishuGroupView["session"]>[] = [
-  ["chat-topic", "群聊共享，话题独立", "直接发的消息共用一个会话，每个话题各一个"],
-  ["chat", "整群一个会话", "群里所有消息共用一个会话"],
-  ["new-topic", "每次 @ 开新话题", "每次 @ 都新开话题，在话题里继续"],
+export const feishuReplyModes: Option<"inline" | "thread">[] = [
+  ["inline", "直接回复", "直接引用回复，不开话题"],
+  ["thread", "开话题回复", "在消息下开话题并回复"],
 ];
 const label = <T extends string>(options: Option<T>[], value: T) => options.find(option => option[0] === value)?.[1] ?? value;
 const CONTEXT_LIMIT = 2000;
@@ -24,7 +23,8 @@ export function feishuGroupSummary(group: FeishuGroupView, showConnection = true
   if (group.members != null) parts.push(`${group.members} 人`);
   if (!group.claimed && showConnection) parts.push("未开放");
   if (group.claimed) {
-    parts.push(label(feishuTriggers, group.trigger), group.kind === "topic" ? "每个话题一个会话" : label(feishuSessions, group.session));
+    parts.push(label(feishuTriggers, group.trigger));
+    if (group.kind !== "topic") parts.push(label(feishuReplyModes, group.replyInThread ? "thread" : "inline"));
     if (group.context) parts.push("已设上下文");
   }
   return parts.join(" · ");
@@ -118,9 +118,9 @@ function GroupSettingSelect<T extends string>({ title, options, value, onChange,
 }
 
 function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; group: FeishuGroupView; saved(group: FeishuGroupView): void; cancel(): void }) {
-  const [draft, setDraft] = useState({ trigger: group.trigger, session: group.session, context: group.context });
+  const [draft, setDraft] = useState({ trigger: group.trigger, replyInThread: !!group.replyInThread, context: group.context });
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const dirty = !group.claimed || draft.trigger !== group.trigger || draft.session !== group.session || draft.context !== group.context;
+  const dirty = !group.claimed || draft.trigger !== group.trigger || draft.replyInThread !== !!group.replyInThread || draft.context !== group.context;
   const save = async () => {
     setBusy(true); setError("");
     try { saved(await api<FeishuGroupView>("feishu/groups/save", { id: app.id, chatId: group.chatId, version: group.version, ...draft })); }
@@ -135,9 +135,9 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
     <GroupSettingSelect title="回复时机" options={feishuTriggers} value={draft.trigger} disabled={busy}
       onChange={trigger => setDraft({ ...draft, trigger })}/>
     {group.kind === "topic"
-      ? <div className="feishu-setting-row"><span>会话方式</span><span className="feishu-setting-value">每个话题一个会话</span></div>
-      : <GroupSettingSelect title="会话方式" options={feishuSessions} value={draft.session} disabled={busy}
-        onChange={session => setDraft({ ...draft, session })}/>}
+      ? <div className="feishu-setting-row"><span>回复方式</span><span className="feishu-setting-value">话题内回复</span></div>
+      : <GroupSettingSelect title="回复方式" options={feishuReplyModes} value={draft.replyInThread ? "thread" : "inline"} disabled={busy}
+        onChange={mode => setDraft({ ...draft, replyInThread: mode === "thread" })}/>}
     <div className="feishu-setting-context">
       <label htmlFor={`context-${group.chatId}`}>群聊提示词 {draft.context.length > 0 && <small>{draft.context.length} / {CONTEXT_LIMIT}</small>}</label>
       <textarea id={`context-${group.chatId}`} rows={2} maxLength={CONTEXT_LIMIT} value={draft.context} disabled={busy}

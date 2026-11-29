@@ -82,6 +82,9 @@ public final class WorkspaceStore {
 
     @ObservationIgnored private var assetEpoch = 0
     @ObservationIgnored private var localAssets: [String: (expires: Date, data: Data, filename: String)] = [:]
+    @ObservationIgnored private var botAvatars: [String: Data] = [:]
+    @ObservationIgnored private var botAvatarOrder: [String] = []
+    @ObservationIgnored private var botAvatarInFlight: [String: Task<Data, Error>] = [:]
 
     func cachedAsset(_ key: String, load: () async throws -> (data: Data, filename: String)) async throws -> (data: Data, filename: String) {
         let now = Date()
@@ -99,9 +102,47 @@ public final class WorkspaceStore {
         return result
     }
 
+    func storeBotAvatar(_ id: String, data: Data) {
+        guard !data.isEmpty, data.count <= CoreClient.botAvatarMaxBytes else { return }
+        botAvatars[id] = data
+        botAvatarOrder.removeAll { $0 == id }
+        botAvatarOrder.append(id)
+        while botAvatarOrder.count > 12 {
+            let evicted = botAvatarOrder.removeFirst()
+            botAvatars.removeValue(forKey: evicted)
+        }
+    }
+
+    func cachedBotAvatar(_ id: String, load: @escaping @MainActor () async throws -> Data) async throws -> Data {
+        if let cached = botAvatars[id] {
+            botAvatarOrder.removeAll { $0 == id }
+            botAvatarOrder.append(id)
+            return cached
+        }
+        if let existing = botAvatarInFlight[id] {
+            return try await existing.value
+        }
+        let epoch = assetEpoch
+        let task = Task<Data, Error> { @MainActor in
+            let data = try await load()
+            guard self.assetEpoch == epoch else { throw CancellationError() }
+            self.storeBotAvatar(id, data: data)
+            return data
+        }
+        botAvatarInFlight[id] = task
+        defer {
+            if botAvatarInFlight[id] == task { botAvatarInFlight.removeValue(forKey: id) }
+        }
+        return try await task.value
+    }
+
     func clearLocalAssets() {
         assetEpoch += 1
         localAssets.removeAll()
+        botAvatars.removeAll()
+        botAvatarOrder.removeAll()
+        for task in botAvatarInFlight.values { task.cancel() }
+        botAvatarInFlight.removeAll()
         feishuGroupLists.removeAll()
     }
 

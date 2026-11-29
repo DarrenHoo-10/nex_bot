@@ -10,16 +10,18 @@ struct AvatarPickerSheet: View {
     @State private var previewState = CompanionState.idle
     @State private var error: String?
     @State private var saving = false
+    @State private var uploading = false
     @State private var loaded = false
+    private var busy: Bool { saving || uploading }
     private var bot: Bot? { workspace.bot(botID) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            DialogHeader(title: "属于 \(bot?.name ?? "Agent") 的形象", eyebrow: "NEXBOT COMPANIONS") { if !saving { dismiss() } }
+            DialogHeader(title: "属于 \(bot?.name ?? "Agent") 的形象", eyebrow: "NEXBOT COMPANIONS") { if !busy { dismiss() } }
             HStack(alignment: .top, spacing: 24) {
                 previewPanel.frame(width: 210)
                 ScrollView {
-                    RoleAvatarOptions(choice: $choice, columns: 6).padding(2)
+                    RoleAvatarOptions(choice: $choice, columns: 6, onUploadingChange: { uploading = $0 }).padding(2)
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -29,12 +31,13 @@ struct AvatarPickerSheet: View {
                 Text("应用后同步到此账号的其他设备").font(.system(size: 11)).foregroundStyle(Theme.muted)
                 Spacer()
                 if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).lineLimit(2) }
-                DialogButton(title: "取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                DialogButton(title: saving ? "保存中…" : "应用形象", kind: .primary, disabled: saving, action: save).keyboardShortcut(.defaultAction)
+                DialogButton(title: "取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+                DialogButton(title: saving ? "保存中…" : "应用形象", kind: .primary, disabled: busy, action: save).keyboardShortcut(.defaultAction)
             }
         }
         .padding(26).frame(width: 820)
         .background(Theme.card)
+        .environment(workspace)
         .onAppear {
             guard !loaded, let bot else { return }
             loaded = true; choice = workspace.appearance(bot)
@@ -77,7 +80,7 @@ struct AvatarPickerSheet: View {
     }
 
     private func save() {
-        guard !saving else { return }
+        guard !busy else { return }
         saving = true; error = nil
         let value = choice.request
         Task {

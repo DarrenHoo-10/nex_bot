@@ -84,10 +84,30 @@ class WorkspaceTransportTest {
         }
     }
     @Test fun `long-running cli-agents endpoints use the extended timeout`() {
-        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images")) {
+        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars")) {
             assertTrue(WorkspaceTransport.usesLongTimeout(route, null, "POST"), route)
         }
+        assertTrue(WorkspaceTransport.usesLongTimeout("/api/bots/avatars/12345678-0000-4000-8000-000000000000", null, "GET"))
         assertFalse(WorkspaceTransport.usesLongTimeout("/api/state", null, "GET"))
+    }
+    @Test fun `custom assistant avatars validate path and cache per account`() {
+        val valid = "/api/bots/avatars/12345678-0000-4000-8000-000000000000"
+        assertTrue(WorkspaceTransport.isBotAvatar(valid))
+        assertFalse(WorkspaceTransport.isBotAvatar("/api/bots/avatars/short"))
+        assertFalse(WorkspaceTransport.isBotAvatar("$valid/extra"))
+        val directory = java.nio.file.Files.createTempDirectory("bot-avatars").toFile()
+        try {
+            MockWebServer().use { server ->
+                var token: String? = "fixture"
+                val origin = server.url("/").toString()
+                server.enqueue(MockResponse().setHeader("Content-Type", "image/png").setBody("avatar-bytes"))
+                assertEquals("avatar-bytes", WorkspaceTransport(origin, { token }).botAvatar(valid, directory).body.decodeToString())
+                assertEquals("avatar-bytes", WorkspaceTransport(origin, { token }).botAvatar(valid, directory).body.decodeToString())
+                token = null
+                assertFailsWith<IOException> { WorkspaceTransport(origin, { token }).botAvatar(valid, directory) }
+                assertEquals(1, server.requestCount)
+            }
+        } finally { directory.deleteRecursively() }
     }
     @Test fun `PUT requests forward json bodies for settings endpoints`() {
         MockWebServer().use { server ->

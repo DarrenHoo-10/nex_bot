@@ -9,8 +9,10 @@ struct AvatarPickerSheet: View {
     @State private var choice = AgentAppearance.companion(shape: "soft", color: "teal")
     @State private var previewState = CompanionState.idle
     @State private var saving = false
+    @State private var uploading = false
     @State private var loaded = false
     @State private var error: String?
+    private var busy: Bool { saving || uploading }
     private var bot: Bot? { workspace.bot(botID) }
 
     var body: some View {
@@ -19,7 +21,7 @@ struct AvatarPickerSheet: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("属于 \(bot?.name ?? "") 的形象").font(.title3.weight(.bold))
                     previewPanel
-                    RoleAvatarOptions(choice: $choice, columns: 4)
+                    RoleAvatarOptions(choice: $choice, columns: 4, onUploadingChange: { uploading = $0 })
                     SheetError(text: error)
                 }
                 .padding(16).frame(maxWidth: 620).frame(maxWidth: .infinity).disabled(saving)
@@ -28,9 +30,9 @@ struct AvatarPickerSheet: View {
             .navigationTitle("更换头像")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "保存中…" : "应用形象") { Task { await apply() } }.disabled(saving)
+                    Button(saving ? "保存中…" : "应用形象") { Task { await apply() } }.disabled(busy)
                 }
             }
             .onAppear {
@@ -38,7 +40,7 @@ struct AvatarPickerSheet: View {
                 loaded = true; choice = workspace.appearance(of: bot)
             }
             .debugCommand { command, arg in
-                guard command == "avatar", !saving else { return }
+                guard command == "avatar", !busy else { return }
                 if arg.hasPrefix("state:"), let state = CompanionState(rawValue: String(arg.dropFirst(6))) { previewState = state }
                 else if arg.hasPrefix("graphic:"), let item = AvatarCatalog.graphic(String(arg.dropFirst(8))) { choice = .graphic(item.id) }
                 else if arg.hasPrefix("pick:"), let n = Int(arg.dropFirst(5)), AvatarCatalog.graphics.indices.contains(n) { choice = .graphic(AvatarCatalog.graphics[n].id) }
@@ -47,12 +49,13 @@ struct AvatarPickerSheet: View {
                 else if arg == "cancel" { dismiss() }
             }
         }
+        .environment(workspace)
         .presentationDetents([.large])
-        .interactiveDismissDisabled(saving)
+        .interactiveDismissDisabled(busy)
     }
 
     private func apply() async {
-        guard !saving else { return }
+        guard !busy else { return }
         saving = true; error = nil
         let value = choice.request
         defer { saving = false }

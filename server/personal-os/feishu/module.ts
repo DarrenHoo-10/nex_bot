@@ -41,8 +41,9 @@ function extractText(message: Record<string, unknown>): string {
   try { payload = JSON.parse(String(message.content ?? "{}")); } catch { return ""; }
   const data = record(payload);
   if (pick(message, ["message_type"]) === "text") return typeof data.text === "string" ? data.text : "";
+  const postBody = data.content ? data : record(data.zh_cn ?? data.en_us ?? data.ja_jp ?? Object.values(data).find((value) => value && typeof value === "object" && "content" in (value as Record<string, unknown>)));
   const out: string[] = [];
-  if (typeof data.title === "string" && data.title.trim()) out.push(data.title.trim());
+  if (typeof postBody.title === "string" && postBody.title.trim()) out.push(postBody.title.trim());
   const walk = (value: unknown, depth = 0) => {
     if (depth > 6) return;
     if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
@@ -53,8 +54,89 @@ function extractText(message: Record<string, unknown>): string {
     if (tag === "img" || tag === "media" || tag === "file") { out.push(tag === "img" ? "[图片]" : tag === "media" ? "[视频]" : "[文件]"); return; }
     for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
   };
-  walk(data.content);
+  walk(postBody.content);
   return out.join(" ").replace(/[ \t]+/g, " ");
+}
+
+function resolveMentions(message: Record<string, unknown>, content: string): string {
+  let result = content;
+  for (const entry of Array.isArray(message.mentions) ? message.mentions : []) {
+    const mention = record(entry), key = pick(mention, ["key"]);
+    if (!key) continue;
+    const name = pick(mention, ["name"]);
+    result = result.split(key).join(name ? `@${name}` : "@成员");
+  }
+  return result;
+}
+
+/** 从飞书事件或 GET /im/v1/messages/{id} 响应中提取被引用消息的纯文本摘要。 */
+function extractQuotedText(message: Record<string, unknown>, limit = 1500): string {
+  if (message.deleted === true) return "[原消息已撤回]";
+  const type = pick(message, ["message_type", "msg_type"]) ?? "";
+  const rawContent = typeof message.content === "string"
+    ? message.content
+    : typeof record(message.body).content === "string"
+      ? String(record(message.body).content)
+      : "";
+  const data = record(safeJson(rawContent));
+  let extracted = "";
+  if (type === "text") {
+    extracted = typeof data.text === "string" ? resolveMentions(message, data.text) : "";
+  } else if (type === "post") {
+    extracted = resolveMentions(message, extractText({ message_type: "post", content: rawContent }));
+  } else if (type === "interactive") {
+    const out: string[] = [];
+    const headerTitle = pick(record(record(data.header).title), ["content"]);
+    const topTitle = typeof data.title === "string" ? data.title.trim() : "";
+    if (headerTitle) out.push(headerTitle.trim());
+    else if (topTitle) out.push(topTitle);
+    const walk = (value: unknown, depth = 0) => {
+      if (depth > 8) return;
+      if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
+      const node = record(value);
+      const tag = typeof node.tag === "string" ? node.tag : "";
+      if (tag === "action" || tag === "button") return;
+      if (tag === "text" || tag === "a") { if (typeof node.text === "string" && node.text.trim()) out.push(node.text.trim()); return; }
+      if (tag === "at") { out.push(`@${typeof node.user_name === "string" ? node.user_name : "成员"}`); return; }
+      if (tag === "lark_md" || tag === "plain_text" || tag === "markdown") {
+        if (typeof node.content === "string" && node.content.trim()) out.push(node.content.trim());
+        return;
+      }
+      if (tag === "img") { out.push("[图片]"); return; }
+      for (const [k, child] of Object.entries(node)) {
+        if (k === "value" || k === "config" || k === "header") continue;
+        if (child && typeof child === "object") walk(child, depth + 1);
+      }
+    };
+    walk(data.elements ?? record(data.body).elements);
+    extracted = out.join("\n");
+  } else if (type === "image") {
+    extracted = "[图片]";
+  } else if (type === "file") {
+    extracted = typeof data.file_name === "string" && data.file_name.trim() ? `[文件：${data.file_name.trim()}]` : "[文件]";
+  } else if (type === "media") {
+    extracted = typeof data.file_name === "string" && data.file_name.trim() ? `[视频：${data.file_name.trim()}]` : "[视频]";
+  } else if (type === "audio") {
+    extracted = "[语音]";
+  } else if (type === "sticker") {
+    extracted = "[表情]";
+  } else if (type === "merge_forward") {
+    extracted = "[合并转发消息]";
+  } else if (type === "share_chat") {
+    extracted = "[群名片]";
+  } else if (type === "share_user") {
+    extracted = "[个人名片]";
+  } else if (rawContent) {
+    extracted = resolveMentions(message, extractText({ message_type: type, content: rawContent }));
+  }
+  const normalized = extracted.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return "";
+  return normalized.length > limit ? `${normalized.slice(0, limit).trimEnd()}…` : normalized;
+}
+
+function formatQuotedInput(quotedText: string, userContent: string): string {
+  const quoteLines = quotedText.split("\n").map((line, index) => `> ${index === 0 ? "引用消息：" : ""}${line}`).join("\n");
+  return `${quoteLines}\n\n${userContent}`;
 }
 
 function markdownCard(markdown: string, actions?: Array<{ text: string; value: Record<string, unknown>; style?: string }>) {
@@ -248,11 +330,27 @@ export class FeishuModule {
     if (!bot) return undefined;
     const appearance = bot.appearance_json ? parseAppearance(JSON.parse(String(bot.appearance_json))) :
       defaultAppearance(botId, String(this.agents.contacts()[0]?.id ?? ""));
+    if (appearance.kind === "custom") {
+      const custom = this.store.customAvatar(appearance.id);
+      return {
+        name: String(bot.name),
+        file: undefined as string | undefined,
+        assetPath: undefined as string | undefined,
+        assetKey: `custom-${appearance.id}`,
+        customAvatar: custom ? { bytes: new Uint8Array(custom.bytes), mime: custom.mime } : undefined,
+      };
+    }
     const key = appearance.kind === "companion" ? `companion-${appearance.shape}-${appearance.color}` : `${appearance.kind}-${appearance.id}`;
     const assetPath = `/feishu-avatars/${key}.png`;
     const assets = this.options.profileAssets;
     const file = assets && path.join(assets.uiDir, assetPath);
-    return { name: String(bot.name), file: file && existsSync(file) ? file : undefined, assetPath };
+    return {
+      name: String(bot.name),
+      file: file && existsSync(file) ? file : undefined,
+      assetPath,
+      assetKey: assetPath,
+      customAvatar: undefined as { bytes: Uint8Array<ArrayBuffer>; mime: string } | undefined,
+    };
   }
 
   queueProfile(botId: string) {
@@ -271,7 +369,7 @@ export class FeishuModule {
           if (!isCurrent()) continue;
           const profile = this.assistantProfile(String(app.bot_id));
           if (!profile) continue;
-          const avatar = profile.file ? new Uint8Array(await readFile(profile.file)) : undefined;
+          const avatar = profile.customAvatar ?? (profile.file ? { bytes: new Uint8Array(await readFile(profile.file)), mime: "image/png" } : undefined);
           await this.api.updateAppProfile(this.credentials(app), { name: profile.name, avatar }, () => {
             if (!isCurrent()) throw new Error("飞书资料已变化");
           });
@@ -286,7 +384,7 @@ export class FeishuModule {
 
   private async registerFlow(job: RegisterJob) {
     const profile = this.assistantProfile(job.botId);
-    const avatar = profile?.file && this.options.profileAssets?.publicOrigin
+    const avatar = profile?.file && profile.assetPath && this.options.profileAssets?.publicOrigin
       ? new URL(profile.assetPath, this.options.profileAssets.publicOrigin).href : undefined;
     try {
       const result = await this.options.registerApp({
@@ -307,7 +405,7 @@ export class FeishuModule {
       const currentProfile = this.assistantProfile(job.botId);
       if (!currentProfile) throw new Error("助手不存在");
       const connectorId = this.persistApp({ appId: result.client_id, appSecret: result.client_secret, brand: result.user_info?.tenant_brand === "lark" ? "lark" : "feishu", ownerOpenId: typeof result.user_info?.open_id === "string" ? result.user_info.open_id : null, botId: job.botId });
-      if (currentProfile.name !== profile?.name || currentProfile.assetPath !== profile.assetPath) {
+      if (currentProfile.name !== profile?.name || currentProfile.assetKey !== profile?.assetKey || (!avatar && currentProfile.customAvatar)) {
         this.store.run("UPDATE personal_feishu_apps SET profile_revision=1,profile_status='pending' WHERE connector_id=?", connectorId);
       }
       job.stage = "done";
@@ -556,13 +654,17 @@ export class FeishuModule {
     return !!app?.owner_open_id && destination?.actor_open_id===app.owner_open_id;
   }
 
-  private recordDelivered(part:Row, messageId:string) {
+  private recordDelivered(part:Row, messageId:string, threadId?:string) {
     this.store.transaction(()=>{
       const existing=this.store.get("SELECT conversation_id FROM feishu_topic_aliases WHERE app_id=? AND chat_id=? AND alias=?",part.app_id,part.chat_id,messageId);
       if(existing && existing.conversation_id!==part.conversation_id)throw new DeliveryNeedsReconciliation("provider_alias_conflict");
       this.store.run("UPDATE feishu_delivery_parts SET state='sent',message_id=?,root_id=?,error=NULL WHERE id=?",messageId,part.root_id??null,part.id);
       this.store.run("UPDATE personal_feishu_outbound SET message_id=COALESCE(message_id,?) WHERE source_key=? AND app_id=? AND chat_id=?",messageId,part.source_key,part.app_id,part.chat_id);
-      this.store.run("INSERT OR REPLACE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)",part.app_id,part.chat_id,messageId,part.conversation_id,part.root_id??messageId,part.job_id??null);
+      const aliasRoot = part.inline === 1 ? messageId : (part.root_id ?? messageId);
+      this.store.run("INSERT OR REPLACE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)",part.app_id,part.chat_id,messageId,part.conversation_id,aliasRoot,part.job_id??null);
+      if (threadId && part.inline !== 1) {
+        this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)",part.app_id,part.chat_id,threadId,part.conversation_id,aliasRoot,part.job_id??null);
+      }
     });
   }
 
@@ -804,7 +906,7 @@ export class FeishuModule {
       try {
         if(!await this.channelAvailable(String(row.app_id),"receive") || this.closed)continue;
         if(row.chat_type==="group")await this.ensureGroupInfo(String(row.app_id),String(row.chat_id));
-        if(!this.closed)this.routeMessage(row);
+        if(!this.closed)await this.routeMessage(row);
       }
       catch (error) {
         if(this.closed)break;
@@ -815,7 +917,24 @@ export class FeishuModule {
     } finally {this.recovering=false;for(const resolve of this.recoverWaiters)resolve();this.recoverWaiters.clear();}
   }
 
-  private routeMessage(row: Row) {
+  private async fetchQuotedMessage(appId: string, chatId: string, parentId: string): Promise<string | undefined> {
+    const local = this.store.get("SELECT payload FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND payload IS NOT NULL", appId, chatId, parentId);
+    if (local?.payload) {
+      const extracted = extractQuotedText(record(record(safeJson(local.payload)).message));
+      if (extracted) return extracted;
+    }
+    try {
+      const result = await this.requestForApp(appId, "GET", `/open-apis/im/v1/messages/${encodeURIComponent(parentId)}?card_msg_content_type=user_card_content`);
+      const items = record(result.data).items;
+      const message = Array.isArray(items) && items.length > 0 ? record(items[0]) : undefined;
+      if (!message || (typeof message.chat_id === "string" && message.chat_id !== chatId)) return undefined;
+      return extractQuotedText(message) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async routeMessage(row: Row) {
     const appId = String(row.app_id), chatId = String(row.chat_id), messageId = String(row.message_id), actor = String(row.sender_open_id);
     const app = this.app(appId);
     const ignore = () => this.store.run("UPDATE personal_feishu_messages SET state='ignored' WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId);
@@ -831,21 +950,26 @@ export class FeishuModule {
       }
       ignore(); return;
     }
-    const refs = [pick(envelope, ["parent_id"]), pick(envelope, ["root_id"]), pick(envelope, ["thread_id"] )].filter((v): v is string => !!v);
+    const parentId = pick(envelope, ["parent_id"]);
+    const envelopeRootId = pick(envelope, ["root_id"]);
     const threadId = pick(envelope, ["thread_id"]);
+    const refs = [parentId, envelopeRootId, threadId].filter((v): v is string => !!v);
     const lookup = (ref: string) => this.store.get("SELECT * FROM feishu_topic_aliases WHERE app_id=? AND chat_id=? AND alias=?", appId, chatId, ref);
     const group = row.chat_type === "group" ? this.groupSetting(appId, chatId) : undefined;
-    // p2p and topic groups keep one NexBot topic per Feishu thread; regular groups follow their session mode.
-    const session = group && group.kind !== "topic" ? String(group.session) : "new-topic";
-    // shared: the group's own long-running topic, answered inline instead of in a Feishu thread.
-    const shared = session === "chat" || (session === "chat-topic" && !threadId);
+    // Regular groups default to inline quote replies (reply_in_thread = 0) unless enabled or already inside a Feishu thread.
+    // This only controls Feishu reply presentation and never alters the assistant's own conversation mechanism.
+    const inline = row.chat_type === "group" && group?.kind !== "topic" && !threadId && group?.reply_in_thread !== 1;
+    // Only claim an unseen external root_id when already inside a Feishu thread (thread_id present)
+    // or in p2p (child-before-root delivery). In a group main chat, quoting an unrelated human message
+    // carries root_id/parent_id without thread_id; reply on the user's message itself without claiming the quoted message.
+    const claimExternalRoot = !!threadId || row.chat_type === "p2p";
     let alias: Row | undefined;
-    if (session === "chat-topic" && !shared) {
-      alias = [threadId!, ...refs].map(lookup).find((v): v is Row => !!v && v.conversation_id !== group?.conversation_id);
-    } else if (!shared) {
-      const aliases = [...refs,messageId].map(lookup).filter((v): v is Row => !!v);
+    if (claimExternalRoot) {
+      const aliases = [...refs, messageId].map(lookup).filter((v): v is Row => !!v);
       if (new Set(aliases.map((v) => v.conversation_id)).size > 1) throw new Error("conflicting_topic_aliases");
       alias = aliases[0];
+    } else {
+      alias = lookup(messageId) ?? (parentId ? lookup(parentId) : undefined);
     }
     const existing = alias ? this.store.get("SELECT bot_id,status FROM conversations WHERE id=?", alias.conversation_id) : undefined;
     if (existing?.status === "deleted") { ignore(); return; }
@@ -861,7 +985,7 @@ export class FeishuModule {
       const mentions = Array.isArray(envelope.mentions) ? envelope.mentions : [];
       const mentioned = !!botOpenId && mentions.some((entry) => pick(record(record(entry).id), ["open_id"]) === botOpenId);
       // A reply to a message the bot has already seen or sent counts as joining that conversation.
-      const participated = !!alias || refs.some((ref) => !!lookup(ref));
+      const participated = !!alias;
       const trigger = String(group?.trigger ?? "topic");
       const respond = mentioned || trigger === "never" || (trigger === "topic" && participated) || (trigger === "ambient" && mentions.length === 0);
       if (!respond) { ignore(); return; }
@@ -870,54 +994,53 @@ export class FeishuModule {
     } else {
       this.store.run("INSERT OR IGNORE INTO feishu_destinations(app_id,chat_id,chat_type,actor_open_id) VALUES(?,?,'p2p',?)", appId, chatId, actor);
     }
-    // Child-before-root claims the trusted external root now. Later root events reuse it.
-    const rootId = shared ? messageId : alias ? String(alias.root_id) : pick(envelope, ["root_id", "thread_id"]) ?? messageId;
+    const rootId = inline
+      ? messageId
+      : threadId
+        ? envelopeRootId ?? messageId
+        : alias
+          ? String(alias.root_id)
+          : (row.chat_type === "p2p" ? envelopeRootId : undefined) ?? messageId;
+    const activeJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
+    const targetConversationId = alias ? String(alias.conversation_id) : undefined;
+    const parentInConversation = !!(parentId && targetConversationId && (
+      this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state='routed' AND conversation_id=?", appId, chatId, parentId, targetConversationId)
+      || this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=? AND conversation_id=?", appId, chatId, parentId, targetConversationId)
+    ));
+    const quotedText = parentId && !activeJob && !parentInConversation
+      ? await this.fetchQuotedMessage(appId, chatId, parentId)
+      : undefined;
+    if (this.closed) return;
+    const userContent = content;
+    const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
     this.store.transaction(() => {
-      const directJob = !shared && alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
+      const directJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
       const accepted = directJob && this.agents.jobs && owner
-        ? this.agents.jobs.input(String(directJob.id), content, clientId, "direct", this.store.session)
-        : shared
-          ? this.agents.send(String(app.bot_id), content, clientId, this.store.session, { conversationId: this.groupConversation(app, chatId, chatName, event), audience: "public" })
-          : this.agents.send(receiver, content, clientId, this.store.session, {
-            ...(alias ? { conversationId: String(alias.conversation_id) } : { newConversation: true }),
-            audience: alias ? (this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?",alias.conversation_id)?.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
-            ...(!alias ? { sourceContext: { channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor, tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null, ...(chatName ? { chatName } : {}) } } : {}),
-          });
+        ? this.agents.jobs.input(String(directJob.id), userContent, clientId, "direct", this.store.session)
+        : this.agents.send(receiver, routedContent, clientId, this.store.session, {
+          ...(alias ? { conversationId: String(alias.conversation_id) } : { newConversation: true }),
+          audience: alias ? (this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?",alias.conversation_id)?.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
+          ...(!alias ? { sourceContext: { channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor, tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null, ...(chatName ? { chatName } : {}) } } : {}),
+        });
       const taskId = accepted.taskId;
       const conversationId = directJob && alias ? String(alias.conversation_id) : "conversationId" in accepted ? String(accepted.conversationId) : String(this.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId!)?.conversation_id);
-      // The first input would title the topic after itself; the group's own topic keeps the group's name.
-      if (shared && chatName) this.store.run("UPDATE conversations SET title=? WHERE id=? AND title!=?", chatName, conversationId, chatName);
-      if (session === "new-topic") {
-        for (const ref of new Set([messageId, rootId, ...refs])) {
-          const old = lookup(ref);
-          if (old && old.conversation_id !== conversationId) throw new Error("conflicting_topic_aliases");
-          this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
-        }
-      } else {
-        // The group's shared topic and its threads overlap on root messages; only this message and its thread are claimed.
-        for (const ref of new Set([messageId, ...(shared ? [] : [threadId!, rootId])]))
-          this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
+      if (!alias && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", `${userContent} · ${quotedText}`.replace(/\s+/g, " ").slice(0, 60), conversationId);
+      const aliasRefs = claimExternalRoot ? [messageId, rootId, ...refs] : [messageId, rootId];
+      for (const ref of new Set(aliasRefs)) {
+        const old = lookup(ref);
+        if (old && old.conversation_id !== conversationId) throw new Error("conflicting_topic_aliases");
+        this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
       }
-      this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, pick(envelope,["parent_id"]) ?? null, threadId ?? null, shared ? 1 : 0, appId, chatId, messageId);
-      this.enqueuePart({ source: `placeholder:${appId}:${chatId}:${messageId}`, appId, chatId, conversationId, rootId, content: markdownCard("正在分析…"), actor, audience: row.chat_type === "group" ? "public" : "private", part: 0, inline: shared });
+      this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, appId, chatId, messageId);
+      this.enqueuePart({ source: `placeholder:${appId}:${chatId}:${messageId}`, appId, chatId, conversationId, rootId, content: markdownCard("正在分析…"), actor, audience: row.chat_type === "group" ? "public" : "private", part: 0, inline });
     });
     this.changed();
   }
 
   private groupSetting(appId: string, chatId: string) {
     return this.store.get("SELECT * FROM feishu_group_settings WHERE app_id=? AND chat_id=?", appId, chatId);
-  }
-
-  /** The group's own topic for shared session modes, recreated when deleted or owned by another assistant. */
-  private groupConversation(app: Row, chatId: string, chatName: string | undefined, event: Record<string, unknown>) {
-    const appId = String(app.app_id), current = this.groupSetting(appId, chatId)?.conversation_id;
-    if (current && this.store.get("SELECT p.conversation_id FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.conversation_id=? AND p.bot_id=? AND c.status='open'", current, app.bot_id)) return String(current);
-    const { conversationId } = this.agents.createTopic(String(app.bot_id), { title: chatName ?? "飞书群聊", audience: "public",
-      sourceContext: { channel: "feishu", appId, chatId, chatType: "group", scope: "group", tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null, ...(chatName ? { chatName } : {}) } });
-    this.store.run("INSERT INTO feishu_group_settings(app_id,chat_id,conversation_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(app_id,chat_id) DO UPDATE SET conversation_id=excluded.conversation_id", appId, chatId, conversationId, now());
-    return conversationId;
   }
 
   private readonly groupInfoAttempts = new Map<string, number>();
@@ -952,7 +1075,7 @@ export class FeishuModule {
     return this.store.all("SELECT s.*,d.chat_id AS claimed FROM feishu_group_settings s LEFT JOIN feishu_destinations d ON d.app_id=s.app_id AND d.chat_id=s.chat_id AND d.chat_type='group' AND d.enabled=1 WHERE s.app_id=? AND s.in_group=1 ORDER BY s.name IS NULL,s.name,s.chat_id", appId)
       .map((row) => ({ chatId: String(row.chat_id), name: row.name ? String(row.name) : null, kind: String(row.kind), members: row.members == null ? null : Number(row.members),
         avatarUrl: row.avatar_url ? `/api/feishu/group-avatar?id=${encodeURIComponent(connectorId)}&chat=${encodeURIComponent(String(row.chat_id))}&v=${hash(String(row.avatar_url)).slice(0, 16)}` : null,
-        claimed: !!row.claimed, trigger: String(row.trigger), session: String(row.session), context: String(row.context ?? ""), version: Number(row.version) }));
+        claimed: !!row.claimed, trigger: String(row.trigger), replyInThread: row.reply_in_thread === 1, context: String(row.context ?? ""), version: Number(row.version) }));
   }
   private ownApp(connectorId: unknown) {
     const app = this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.connector_id=?", text(connectorId, 100));
@@ -1058,21 +1181,22 @@ export class FeishuModule {
   /** Saves one group's reply mode and context. Saving an unclaimed group lets the bound owner claim it. */
   saveGroup(data: Record<string, unknown>) {
     const app = this.ownApp(data.id), appId = String(app.app_id), chatId = text(data.chatId, 100);
-    const trigger = String(data.trigger), session = String(data.session);
+    const trigger = String(data.trigger);
     if (!["always", "topic", "ambient", "never"].includes(trigger)) throw new Error("触发方式无效");
-    if (!["chat-topic", "chat", "new-topic"].includes(session)) throw new Error("会话方式无效");
+    if (data.replyInThread !== undefined && typeof data.replyInThread !== "boolean") throw new Error("回复方式无效");
     if (typeof data.context !== "string" || data.context.length > 2000) throw new Error("系统上下文最多 2000 字");
     const context = data.context.trim();
     const row = this.groupSetting(appId, chatId);
     if (!row || row.in_group !== 1) throw new Error("群不存在，请刷新");
     if (Number(data.version) !== Number(row.version)) throw new Error("设置已变化，请刷新后重试");
+    const replyInThread = typeof data.replyInThread === "boolean" ? (data.replyInThread ? 1 : 0) : Number(row.reply_in_thread ?? 0);
     this.store.transaction(() => {
       if (!this.store.get("SELECT 1 AS ok FROM feishu_destinations WHERE app_id=? AND chat_id=? AND chat_type='group' AND enabled=1", appId, chatId)) {
         if (!app.owner_open_id) throw new Error("请先绑定主人");
         this.claimGroup({ appId, chatId, actorOpenId: String(app.owner_open_id) });
       }
-      this.store.run("UPDATE feishu_group_settings SET trigger=?,session=?,context=?,version=version+1,updated_at=? WHERE app_id=? AND chat_id=?", trigger, session, context, now(), appId, chatId);
-      this.store.audit("feishu.group.save", "connector", String(app.connector_id), { chatId, trigger, session, context: !!context });
+      this.store.run("UPDATE feishu_group_settings SET trigger=?,reply_in_thread=?,context=?,version=version+1,updated_at=? WHERE app_id=? AND chat_id=?", trigger, replyInThread, context, now(), appId, chatId);
+      this.store.audit("feishu.group.save", "connector", String(app.connector_id), { chatId, trigger, replyInThread: replyInThread === 1, context: !!context });
     });
     this.changed();
     return this.groupRows(appId, String(app.connector_id)).find((group) => group.chatId === chatId);
@@ -1293,10 +1417,12 @@ export class FeishuModule {
               this.store.run("UPDATE feishu_delivery_parts SET first_post_at=COALESCE(first_post_at,?),post_tracking_version=1 WHERE id=?",now(),part.id);
             }
           });
-          const sent = part.operation === "patch" ? String(part.target_id) : pick(record(result.data), ["message_id"]);
+          const responseData = record(result.data);
+          const sent = part.operation === "patch" ? String(part.target_id) : pick(responseData, ["message_id"]);
+          const sentThreadId = part.operation === "patch" ? undefined : pick(responseData, ["thread_id"]);
           if (!sent) throw new Error("missing_provider_receipt");
           if (this.closed) break;
-          this.recordDelivered(part,sent);
+          this.recordDelivered(part, sent, sentThreadId);
         } catch (error) {
           if (this.closed) break;
           const current=this.store.get("SELECT first_post_at FROM feishu_delivery_parts WHERE id=?",part.id)!;

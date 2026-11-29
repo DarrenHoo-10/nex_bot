@@ -190,6 +190,7 @@ struct RootView: View {
             case .connected:
                 if let workspace = model.workspace {
                     MainView(workspace: workspace)
+                        .environment(workspace)
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
