@@ -3020,14 +3020,14 @@
     margin: 8px 8px 8px 0;
     border: 1px solid var(--na-line);
     border-radius: 16px;
-    background: var(--na-paper);
+    background: var(--na-canvas);
     box-shadow: var(--na-shadow-card);
   }
   .na-stage .cli-app .cli-main > header {
     min-height: 44px;
     height: 44px;
     padding: 0 16px;
-    background: var(--na-paper);
+    background: transparent;
     border-bottom: 1px solid var(--na-line);
   }
   /* the phone directory's NexAgent brand runs straight into its 新建会话 button */
@@ -3232,16 +3232,16 @@
 
   /* NexAgent Session Pane Header */
   .na-stage .cli-app .cli-pane-head {
-    background: var(--na-paper);
+    background: transparent;
     padding: 12px 20px 12px 24px;
-    min-height: 60px;
+    min-height: 58px;
     border-bottom: 1px solid var(--na-line);
     gap: 10px;
   }
   .na-stage .cli-app .cli-pane-title strong {
-    font-size: 16.5px;
-    font-weight: 660;
-    letter-spacing: -0.02em;
+    font-size: 15.5px;
+    font-weight: 640;
+    letter-spacing: -0.015em;
     line-height: 1.35;
     color: var(--na-ink);
   }
@@ -3311,6 +3311,98 @@
   :root[data-dark="1"] .na-stage .cli-app .cli-bubble,
   .na-stage .cli-app[data-dark="1"] .cli-bubble {
     box-shadow: 0 6px 20px color-mix(in srgb, var(--na-bubble-b) 48%, rgba(0, 0, 0, 0.35)), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+  .cli-app .cli-bubble .na-user-parts {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    white-space: normal;
+    text-align: left;
+  }
+  .cli-app .cli-bubble .na-user-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .cli-app .cli-bubble .na-user-quote {
+    position: relative;
+    margin: 0;
+    padding: 6px 10px 6px 13px;
+    border-radius: 9px;
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    color: color-mix(in srgb, currentColor 88%, transparent);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .cli-app .cli-bubble .na-user-quote::before {
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 7px;
+    bottom: 7px;
+    width: 2.5px;
+    border-radius: 99px;
+    background: color-mix(in srgb, currentColor 58%, transparent);
+  }
+  .cli-app .cli-bubble .na-user-text + .na-user-quote {
+    margin-top: 6px;
+  }
+  .cli-app .cli-bubble .na-user-quote + .na-user-quote {
+    margin-top: 2px;
+  }
+  .cli-app .cli-bubble .na-user-quote[data-collapsible="1"] {
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+  .cli-app .cli-bubble .na-user-quote[data-collapsible="1"]:hover {
+    background: color-mix(in srgb, currentColor 16%, transparent);
+  }
+  .cli-app .cli-bubble .na-user-quote-body {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .cli-app .cli-bubble .na-user-quote[data-collapsible="1"]:not([data-expanded="1"]) .na-user-quote-body {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+  }
+  .cli-app .cli-bubble .na-user-quote-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px;
+    margin: 0 4px 0 3px;
+    border-radius: 6px;
+    background: color-mix(in srgb, currentColor 16%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+    color: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1;
+    vertical-align: 1px;
+    white-space: nowrap;
+  }
+  .cli-app .cli-bubble .na-user-quote-chip:first-child {
+    margin-left: 0;
+  }
+  .na-stage .cli-app .cli-bubble .na-user-quote {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.15);
+    color: rgba(255, 255, 255, 0.92);
+  }
+  .na-stage .cli-app .cli-bubble .na-user-quote::before {
+    background: rgba(255, 255, 255, 0.74);
+  }
+  .na-stage .cli-app .cli-bubble .na-user-quote[data-collapsible="1"]:hover {
+    background: rgba(255, 255, 255, 0.2);
+  }
+  .na-stage .cli-app .cli-bubble .na-user-quote-chip {
+    background: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: rgba(255, 255, 255, 0.96);
   }
   .na-stage .cli-app .cli-msg.is-assistant {
     font-size: 14.5px;
@@ -4242,7 +4334,7 @@
     color: var(--na-ink);
   }
 
-  /* Upgraded Context + Liquid Test Tube + Quota Popover */
+  /* Context + Liquid Test Tube + Quota Popover */
   .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
     left: auto;
     right: 8px;
@@ -4264,9 +4356,6 @@
     gap: 16px;
     padding: 0;
     align-items: stretch;
-  }
-  .na-stage .cli-app .na-context-detail.na-ctx-card[data-tube="0"] {
-    grid-template-columns: minmax(236px, 290px);
   }
 
   /* 3D Liquid Test Tube Column */
@@ -4448,60 +4537,26 @@
   }
   .na-stage .cli-app .na-ctx-top {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: 12px;
   }
   .na-stage .cli-app .na-ctx-top b {
     font-size: 12.5px;
-    font-weight: 660;
+    font-weight: 600;
     color: var(--na-ink);
   }
-  .na-stage .cli-app .na-compose-pop button.na-tube-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 9px;
-    min-height: 24px;
-    border-radius: 999px;
-    border: 1px solid var(--na-line-strong);
-    background: var(--na-inset);
-    color: var(--na-muted);
-    font-size: 11px;
-    font-weight: 560;
-  }
-  .na-stage .cli-app .na-compose-pop button.na-tube-toggle[aria-pressed="true"] {
-    border-color: color-mix(in srgb, var(--na-accent) 40%, var(--na-line));
-    background: var(--na-soft);
-    color: var(--na-accent);
-  }
-  .na-stage .cli-app .na-tube-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
-  }
-  .na-stage .cli-app .na-ctx-hero {
-    gap: 4px;
-  }
-  .na-stage .cli-app .na-ctx-hero-line {
+  .na-stage .cli-app .na-ctx-top strong {
     font-size: 13.5px;
-    font-weight: 660;
-    color: var(--na-ink);
+    font-weight: 700;
     font-variant-numeric: tabular-nums;
-  }
-  .na-stage .cli-app .na-ctx-hero-line strong {
-    font-size: 14.5px;
-    font-weight: 720;
     color: var(--na-ink);
-  }
-  .na-stage .cli-app .na-ctx-hero-rest {
-    font-weight: 620;
   }
   .na-stage .cli-app .na-ctx-sub,
   .na-stage .cli-app .na-ctx-empty {
     padding: 0;
     font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-ctx-bar {
@@ -4512,19 +4567,15 @@
   .na-stage .cli-app .na-ctx-bar span {
     background: linear-gradient(90deg, var(--na-accent) 0%, var(--na-accent-2, #38bdf8) 100%);
   }
-  .na-stage .cli-app .na-ctx-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    color: var(--na-muted);
+  .na-stage .cli-app .na-ctx-card[data-level="full"] .na-ctx-bar span {
+    background: linear-gradient(90deg, #f87171 0%, #dc2626 100%);
   }
   .na-stage .cli-app .na-ctx-rows {
     display: grid;
-    gap: 5px;
-    padding-top: 2px;
+    gap: 6px;
+    margin-top: 2px;
+    padding-top: 9px;
+    border-top: 1px solid var(--na-line);
   }
   .na-stage .cli-app .na-ctx-row {
     display: flex;
@@ -4652,20 +4703,6 @@
     color: var(--na-ink);
     font-weight: 580;
     white-space: nowrap;
-  }
-  .na-stage .cli-app .na-ctx-footer {
-    display: flex;
-    justify-content: flex-end;
-    padding-top: 2px;
-  }
-  .na-stage .cli-app .na-compose-pop button.na-ctx-stats-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 8px;
-    font-size: 11.5px;
-    font-weight: 560;
-    color: var(--na-accent);
   }
 
   @media (max-width: 600px) {

@@ -346,6 +346,87 @@ export async function agyWriters(platform: NodeJS.Platform, ownedPids: ReadonlyS
   return { sessions, unknown };
 }
 
+const AGY_QUOTE_MARKER = /@\[Quote\]/gi;
+const AGY_MENTION_INTRO = /^The user has mentioned some items in the form @\[ITEM\]\./;
+const AGY_MENTION_ITEM = /^@\[([^\]]+)\]\s+is\s+(?:a|an)\s+\[([^\]]+)\]:\s*$/;
+const AGY_METADATA_SECTION = /^(?:The user(?:'s)?\s+(?:has\s+|is\s+|current\s+|marked\s+)|Active Document:|Open Documents:|Current |Workspace )/;
+const AGY_METADATA_HARD_SECTION = /^The user has (?:uploaded \d+ image|marked this task with \/)/;
+
+function extractAgyQuotes(metadataBlocks: readonly string[]): string[] {
+  const quotes: string[] = [];
+  for (const raw of metadataBlocks) {
+    const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+    const intro = lines.findIndex((line) => AGY_MENTION_INTRO.test(line));
+    if (intro < 0) continue;
+    let currentKind: string | null = null;
+    let buf: string[] = [];
+    const flush = () => {
+      if (currentKind === "quote") {
+        while (buf.length && buf[buf.length - 1].trim() === "") buf.pop();
+        const text = buf.join("\n").trim();
+        if (text) quotes.push(text);
+      }
+      currentKind = null;
+      buf = [];
+    };
+    for (let i = intro + 1; i < lines.length; i++) {
+      const line = lines[i];
+      const item = AGY_MENTION_ITEM.exec(line);
+      if (item) {
+        flush();
+        currentKind = item[1].trim().toLowerCase();
+        continue;
+      }
+      if (currentKind === null) {
+        if (line.trim() === "") continue;
+        break;
+      }
+      if (
+        AGY_METADATA_HARD_SECTION.test(line) ||
+        (buf.length > 0 && buf[buf.length - 1].trim() === "" && AGY_METADATA_SECTION.test(line))
+      ) {
+        flush();
+        break;
+      }
+      buf.push(line);
+    }
+    flush();
+  }
+  return quotes;
+}
+
+function formatAgyReplyBlock(quote: string): string {
+  const quotedLines = quote.split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n");
+  return `<!-- reply -->\n${quotedLines}`;
+}
+
+/** Resolves AGY's `@[Quote]` placeholders using the ordered `[Text Block]` excerpts from
+ * `<ADDITIONAL_METADATA>`, emitting canonical reply blocks so clients render the quoted text. */
+function inlineAgyQuotes(prompt: string, metadataBlocks: readonly string[]): string {
+  if (!/@\[Quote\]/i.test(prompt) || metadataBlocks.length === 0) return prompt;
+  const quotes = extractAgyQuotes(metadataBlocks);
+  if (quotes.length === 0) return prompt;
+  const normalized = prompt.replace(/\r\n?/g, "\n");
+  const chunks: string[] = [];
+  let cursor = 0;
+  let resolved = 0;
+  for (const match of normalized.matchAll(AGY_QUOTE_MARKER)) {
+    if (resolved >= quotes.length) break;
+    const index = match.index ?? 0;
+    let before = normalized.slice(cursor, index);
+    if (cursor > 0) before = before.replace(/^[ \t]+/, "");
+    before = before.replace(/[ \t]+$/, "").replace(/^\n+|\n+$/g, "");
+    if (before) chunks.push(before);
+    chunks.push(formatAgyReplyBlock(quotes[resolved++]));
+    cursor = index + match[0].length;
+  }
+  let tail = normalized.slice(cursor);
+  if (cursor > 0) tail = tail.replace(/^[ \t]+/, "");
+  tail = tail.replace(/^\n+/, "");
+  if (tail.trim()) chunks.push(tail.replace(/\n+$/, ""));
+  return chunks.length ? chunks.join("\n\n") : prompt;
+}
+
 /** Only AGY's whole input envelope is special. Literal markup inside a normal message stays intact. */
 export function agyUserText(content: string): string {
   const trimmed = content.trim();
@@ -353,16 +434,20 @@ export function agyUserText(content: string): string {
   const close = hasRequest ? trimmed.lastIndexOf("</USER_REQUEST>") : -1;
   if (hasRequest && close < 0) return content;
   let rest = hasRequest ? trimmed.slice(close + "</USER_REQUEST>".length).trimStart() : trimmed;
+  const metadataBlocks: string[] = [];
   while (rest) {
     const tag = /^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/.exec(rest);
     if (!tag) return content;
     const endTag = `</${tag[1]}>`;
     const end = rest.indexOf(endTag, tag[0].length);
     if (end < 0) return content;
+    if (tag[1] === "ADDITIONAL_METADATA") metadataBlocks.push(rest.slice(tag[0].length, end));
     rest = rest.slice(end + endTag.length).trimStart();
   }
+  if (!hasRequest) return "";
   // AGY can put the tags on their own lines. Do not strip indentation inside the prompt.
-  return hasRequest ? trimmed.slice("<USER_REQUEST>".length, close).replace(/^\r?\n|\r?\n$/g, "") : "";
+  const prompt = trimmed.slice("<USER_REQUEST>".length, close).replace(/^\r?\n|\r?\n$/g, "");
+  return inlineAgyQuotes(prompt, metadataBlocks);
 }
 
 /** Capture the export frontier BEFORE submitting to ACP. A timestamp is not

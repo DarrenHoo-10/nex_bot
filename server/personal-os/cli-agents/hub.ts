@@ -53,6 +53,7 @@ import {
   type CliSendVia,
   type CliSessionKey,
   type CliSessionRef,
+  type CliSessionTelemetry,
   type CliWorkbenchSessionView,
   type CliSessionView,
   type CliSessionWire,
@@ -230,6 +231,8 @@ export class CliAgentHub {
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
   private readonly contexts = new Map<string, CliContextUsage>();
+  /** live streaming TPS/TTFT captured by the device's stream observer; volatile, never written to SQLite */
+  private readonly telemetries = new Map<string, CliSessionTelemetry>();
   /** sessions reported as natively archived by their harness; kept across brief disconnects and cleared on revoke/remove */
   private readonly archivedKeys = new Set<string>();
   private readonly pending = new Map<string, Pending>();
@@ -347,6 +350,7 @@ export class CliAgentHub {
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
     for (const key of [...this.contexts.keys()]) if (key.startsWith(deviceId + ":")) this.contexts.delete(key);
+    for (const key of [...this.telemetries.keys()]) if (key.startsWith(deviceId + ":")) this.telemetries.delete(key);
     for (const pending of [...this.pending.values()]) {
       if (pending.deviceId !== deviceId) continue;
       // A write may have reached the device: its outcome is unknown, never "failed".
@@ -516,6 +520,17 @@ export class CliAgentHub {
         const context = this.contexts.get(key);
         const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window;
         if (wire.context) this.contexts.set(key, wire.context); else this.contexts.delete(key);
+        const prevTelemetry = this.telemetries.get(key);
+        const nextTelemetry = wire.telemetry;
+        const telemetryChanged =
+          prevTelemetry?.liveTps !== nextTelemetry?.liveTps ||
+          prevTelemetry?.medianTps !== nextTelemetry?.medianTps ||
+          prevTelemetry?.meanTps !== nextTelemetry?.meanTps ||
+          prevTelemetry?.p99Tps !== nextTelemetry?.p99Tps ||
+          prevTelemetry?.ttftMs !== nextTelemetry?.ttftMs ||
+          prevTelemetry?.streaming !== nextTelemetry?.streaming ||
+          prevTelemetry?.sampleCount !== nextTelemetry?.sampleCount;
+        if (nextTelemetry) this.telemetries.set(key, nextTelemetry); else this.telemetries.delete(key);
         const archived = wire.archived === true;
         const archivedChanged = archived !== this.archivedKeys.has(key);
         if (archived) this.archivedKeys.add(key); else this.archivedKeys.delete(key);
@@ -530,6 +545,8 @@ export class CliAgentHub {
             ...SESSION_COLUMNS.map((column) => values[column]), now(), key,
           );
           upserts.push(key);
+        } else if (telemetryChanged) {
+          upserts.push(key);
         }
       }
       if (message.full) {
@@ -539,7 +556,7 @@ export class CliAgentHub {
         const key = cliKey(deviceId, ref);
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.archivedKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); }
     });
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
@@ -1222,6 +1239,7 @@ export class CliAgentHub {
     this.sendVia.delete(key);
     this.placement.delete(key);
     this.contexts.delete(key);
+    this.telemetries.delete(key);
     this.archivedKeys.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
@@ -1414,6 +1432,8 @@ export class CliAgentHub {
     if (this.archivedKeys.has(key)) view.archived = true;
     const context = this.contexts.get(key);
     if (context) view.context = { ...context };
+    const telemetry = this.telemetries.get(key);
+    if (telemetry) view.telemetry = { ...telemetry };
     return view;
   }
 

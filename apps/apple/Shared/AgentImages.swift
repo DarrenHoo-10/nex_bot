@@ -488,7 +488,7 @@ struct AgentImageMessage: View {
                         }
                     }
                 }
-                Text(caption).font(.system(size: 14.5)).lineSpacing(4).foregroundStyle(Color.white).textSelection(.enabled)
+                AgentUserCaptionView(caption: caption)
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
             .background(
@@ -496,6 +496,158 @@ struct AgentImageMessage: View {
                 in: Bubble.user
             )
         }
+    }
+}
+
+private struct AgentUserCaptionView: View {
+    let caption: String
+
+    var body: some View {
+        let parts = CliTranscript.parseUserMessageParts(caption)
+        if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
+            Text(caption)
+                .font(.system(size: 14.5))
+                .lineSpacing(4)
+                .foregroundStyle(Color.white)
+                .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                    switch part {
+                    case .quote(let text):
+                        AgentUserQuoteCard(text: text)
+                            .padding(.top, Self.quoteTopPadding(at: index, in: parts))
+                    case .text(let segments):
+                        AgentUserInlineText(segments: segments)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func quoteTopPadding(at index: Int, in parts: [CliUserMessagePart]) -> CGFloat {
+        guard index > 0 else { return 0 }
+        switch parts[index - 1] {
+        case .text: return 6
+        case .quote: return 2
+        }
+    }
+}
+
+private struct AgentUserQuoteCard: View {
+    let text: String
+    @State private var expanded = false
+
+    private var isLong: Bool {
+        text.count > 120 || text.components(separatedBy: "\n").count > 3
+    }
+
+    var body: some View {
+        let card = Text(text)
+            .font(.system(size: 13))
+            .lineSpacing(3)
+            .foregroundStyle(Color.white.opacity(0.92))
+            .multilineTextAlignment(.leading)
+            .lineLimit(isLong && !expanded ? 3 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 13)
+            .padding(.trailing, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
+            )
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Color.white.opacity(0.74))
+                    .frame(width: 2.5)
+                    .padding(.leading, 5)
+                    .padding(.vertical, 7)
+            }
+
+        if isLong {
+            card
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        expanded.toggle()
+                    }
+                }
+        } else {
+            card
+        }
+    }
+}
+
+private struct AgentUserInlineText: View {
+    let segments: [CliUserInlineSegment]
+
+    var body: some View {
+        let hasChip = segments.contains { segment in
+            if case .quoteChip = segment { return true }
+            return false
+        }
+        if !hasChip {
+            let plain = segments.compactMap { segment -> String? in
+                if case .text(let s) = segment { return s }
+                return nil
+            }.joined()
+            Text(plain)
+                .font(.system(size: 14.5))
+                .lineSpacing(4)
+                .foregroundStyle(Color.white)
+                .textSelection(.enabled)
+        } else {
+            Text(Self.attributed(segments))
+                .lineSpacing(4)
+                .textSelection(.enabled)
+        }
+    }
+
+    private static func attributed(_ segments: [CliUserInlineSegment]) -> AttributedString {
+        var result = AttributedString()
+        for (index, segment) in segments.enumerated() {
+            switch segment {
+            case .text(let text):
+                var run = AttributedString(text)
+                run.font = .system(size: 14.5)
+                run.foregroundColor = .white
+                result.append(run)
+            case .quoteChip:
+                let needsLeadSpace: Bool
+                if index > 0, case .text(let prev) = segments[index - 1] {
+                    needsLeadSpace = !prev.hasSuffix("\n")
+                } else {
+                    needsLeadSpace = index > 0
+                }
+                if needsLeadSpace {
+                    var lead = AttributedString(" ")
+                    lead.font = .system(size: 14.5)
+                    result.append(lead)
+                }
+                var chip = AttributedString(" ❝ 引用 ")
+                chip.font = .system(size: 12, weight: .medium)
+                chip.foregroundColor = Color.white.opacity(0.96)
+                chip.backgroundColor = Color.white.opacity(0.20)
+                result.append(chip)
+                let needsTrailSpace: Bool
+                if index + 1 < segments.count, case .text(let next) = segments[index + 1] {
+                    needsTrailSpace = !next.hasPrefix("\n")
+                } else {
+                    needsTrailSpace = false
+                }
+                if needsTrailSpace {
+                    var trail = AttributedString(" ")
+                    trail.font = .system(size: 14.5)
+                    result.append(trail)
+                }
+            }
+        }
+        return result
     }
 }
 

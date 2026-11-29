@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type TouchEvent } from "react";
-import { isInterruptRecord, unwrapPastedContent, type CliSessionKey } from "../../../shared/cli-agents";
+import { isInterruptRecord, summarizeUserMessage, unwrapPastedContent, type CliSessionKey } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { parseTeamCard } from "./team";
 import type { Block } from "./transcript";
@@ -37,7 +37,7 @@ export function extractTimelineTurns(blocks: readonly Block[]): TimelineTurn[] {
     if (isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
     const unwrapped = unwrapPastedContent(block.item.text);
     const media = parseMessageMedia(unwrapped, true);
-    const rawQuestion = media.images.length ? media.text : unwrapped;
+    const rawQuestion = summarizeUserMessage(media.images.length ? media.text : unwrapped);
     const question = stripTimelineMarkdown(rawQuestion, 140)
       || (media.images.length || (block.item.images?.length ?? 0) > 0 ? "图片消息" : "消息");
     turns.push({

@@ -105,6 +105,8 @@ export interface ZcodeRuntimeOptions {
   changed: () => void;
   emit: (message: DeviceCliMessage) => void;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
+  onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
+  onStreamDone?: (id: string, info: { model?: string }) => void;
 }
 
 interface ModelMeta {
@@ -1406,6 +1408,7 @@ export class ZcodeRuntime {
         }
         this.trimTail(turn);
         turn.version += 1;
+        this.options.onStreamChunk?.(session.id, { model: session.model, text: delta, turnStartedAt: turn.startedAt });
       }
       return;
     }
@@ -1414,6 +1417,7 @@ export class ZcodeRuntime {
       const kind = asZcodeString(payload.kind);
       const callId = asZcodeString(payload.toolCallId);
       if (!callId || kind === "batch") return;
+      if (turn.lastText) this.options.onStreamDone?.(session.id, { model: session.model });
       turn.lastText = undefined;
       let item = turn.calls.get(callId);
       if (!item) {

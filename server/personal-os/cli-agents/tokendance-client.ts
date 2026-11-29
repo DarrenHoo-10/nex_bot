@@ -658,6 +658,9 @@ type RawIntLike = number | string | { value?: string | number | null; supported?
 
 interface RawMetricDecimal {
   value?: string | number | null;
+  mean?: string | number | null;
+  p50?: string | number | null;
+  p99?: string | number | null;
   supported?: boolean;
   knownCount?: number;
   observedCount?: number;
@@ -919,15 +922,22 @@ function parseIntLike(raw: RawIntLike): number {
   return 0;
 }
 
+function parseOptDecimal(raw: unknown): number | null {
+  const num =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : null;
+  return num !== null && Number.isFinite(num) ? num : null;
+}
+
 function normalizeMetricDecimal(raw?: RawMetricDecimal | null): CliStatsMetric<number> {
   if (!raw) return emptyMetric();
-  const num =
-    typeof raw.value === "number"
-      ? raw.value
-      : typeof raw.value === "string" && raw.value.trim() !== ""
-        ? Number(raw.value)
-        : null;
-  const value = num !== null && Number.isFinite(num) ? num : null;
+  const value = parseOptDecimal(raw.value);
+  const mean = parseOptDecimal(raw.mean);
+  const p50 = parseOptDecimal(raw.p50);
+  const p99 = parseOptDecimal(raw.p99);
   const covRaw = raw.coverage;
   const coverage: CliStatsMetric<number>["coverage"] =
     covRaw === "exact" || covRaw === "complete"
@@ -940,7 +950,10 @@ function normalizeMetricDecimal(raw?: RawMetricDecimal | null): CliStatsMetric<n
             ? "exact"
             : "unavailable";
   return {
-    value,
+    value: value ?? p50 ?? mean,
+    ...(mean !== null ? { mean } : {}),
+    ...(p50 !== null ? { p50 } : {}),
+    ...(p99 !== null ? { p99 } : {}),
     coverage,
     knownCount: raw.knownCount,
     totalCount: raw.totalCount ?? raw.observedCount,

@@ -54,6 +54,8 @@ interface AgyOptions {
   isActiveTeamLead?: (ref: CliSessionRef) => boolean;
   teamEnv?: (sessionId: string) => Promise<Record<string, string>>;
   onTeamBound?: (pendingId: string, realId: string) => void;
+  onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
+  onStreamDone?: (id: string, info: { model?: string }) => void;
 }
 
 interface Session {
@@ -710,9 +712,15 @@ export class AgyRuntime {
         turn.lastText = next;
         turn.items.push(next);
       }
+      if (session.id) {
+        this.options.onStreamChunk?.(session.id, { model: session.model, text, turnStartedAt: turn.startedAt });
+      }
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const callId = agyString(update.toolCallId);
       if (!callId) return;
+      if (session.id && turn.lastText) {
+        this.options.onStreamDone?.(session.id, { model: session.model });
+      }
       turn.lastText = undefined;
       let item = turn.calls.get(callId);
       if (!item) {

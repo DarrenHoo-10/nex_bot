@@ -8,12 +8,26 @@ public struct CliStatsMetricDouble: Decodable, Sendable {
     public let coverage: String
     public let knownCount: Int?
     public let totalCount: Int?
+    public let mean: Double?
+    public let p50: Double?
+    public let p99: Double?
 
-    public init(value: Double? = nil, coverage: String = "unavailable", knownCount: Int? = nil, totalCount: Int? = nil) {
+    public init(
+        value: Double? = nil,
+        coverage: String = "unavailable",
+        knownCount: Int? = nil,
+        totalCount: Int? = nil,
+        mean: Double? = nil,
+        p50: Double? = nil,
+        p99: Double? = nil
+    ) {
         self.value = value
         self.coverage = coverage
         self.knownCount = knownCount
         self.totalCount = totalCount
+        self.mean = mean
+        self.p50 = p50
+        self.p99 = p99
     }
 }
 

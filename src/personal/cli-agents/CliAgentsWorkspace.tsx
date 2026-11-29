@@ -458,7 +458,6 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onTeamStopWorker={teams.stopWorker}
                   workspaceTelemetry={workspaceTelemetry}
                   companionsEnabled={companionsEnabled}
-                  onOpenStats={onOpenStats}
                 />
                 );
               })() : (

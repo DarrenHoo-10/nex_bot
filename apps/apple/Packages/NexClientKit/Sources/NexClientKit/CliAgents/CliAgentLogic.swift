@@ -142,7 +142,7 @@ public enum CliSessions {
     }
 
     public static func title(_ s: CliSession) -> String {
-        let t = CliTranscript.unwrapPastedContent(s.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = CliTranscript.summarizeUserMessage(s.title).trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? "\(s.engine.label) 会话" : t
     }
 
@@ -342,6 +342,16 @@ public enum CliTranscriptRow: Identifiable {
         case .progress(let id, _, _): id
         }
     }
+}
+
+public enum CliUserInlineSegment: Sendable, Hashable {
+    case text(String)
+    case quoteChip
+}
+
+public enum CliUserMessagePart: Sendable, Hashable {
+    case quote(String)
+    case text([CliUserInlineSegment])
 }
 
 public enum CliTranscript {
@@ -697,6 +707,200 @@ public enum CliTranscript {
         guard text.contains("pasted_content") else { return text }
         let unwrapped = text.replacingOccurrences(of: #"</?pasted_content(?:\s+id="[^"<>\n]*")?\s*>"#, with: "", options: .regularExpression)
         return unwrapped == text ? text : unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func hasUserQuoteMarkup(_ text: String) -> Bool {
+        text.range(of: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || text.range(of: #"@\[Quote(?::|\])"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Parses Claude Code `<!-- reply N -->` quote-replies and Antigravity `@[Quote]` markers into structured parts
+    /// (same rule as the web client). Plain messages pass through untouched.
+    public static func parseUserMessageParts(_ text: String) -> [CliUserMessagePart] {
+        guard hasUserQuoteMarkup(text) else {
+            return text.isEmpty ? [] : [.text([.text(text)])]
+        }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalized.range(of: #"(?:^|\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\n|$)"#, options: [.regularExpression, .caseInsensitive]) == nil {
+            var parts: [CliUserMessagePart] = []
+            appendUserTextChunk(normalized, into: &parts)
+            return parts
+        }
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let quoteLineRegex = try? NSRegularExpression(pattern: #"^[ \t]*>[ \t]?(.*)$"#)
+        var parts: [CliUserMessagePart] = []
+        var textLines: [String] = []
+        func flushText() {
+            while let first = textLines.first, first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textLines.removeFirst()
+            }
+            while let last = textLines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textLines.removeLast()
+            }
+            if !textLines.isEmpty {
+                appendUserTextChunk(textLines.joined(separator: "\n"), into: &parts)
+            }
+            textLines.removeAll()
+        }
+        var i = 0
+        while i < lines.count {
+            if lines[i].range(of: #"^[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                flushText()
+                i += 1
+                while i < lines.count, lines[i].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    i += 1
+                }
+                var quoteLines: [String] = []
+                while i < lines.count {
+                    let line = lines[i]
+                    if let regex = quoteLineRegex,
+                       let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                       let range = Range(match.range(at: 1), in: line) {
+                        quoteLines.append(String(line[range]))
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                while let last = quoteLines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    quoteLines.removeLast()
+                }
+                let quoteText = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !quoteText.isEmpty {
+                    parts.append(.quote(quoteText))
+                }
+                while i < lines.count, lines[i].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    i += 1
+                }
+                continue
+            }
+            textLines.append(lines[i])
+            i += 1
+        }
+        flushText()
+        return parts
+    }
+
+    public static func isPlainUserMessageParts(_ parts: [CliUserMessagePart]) -> Bool {
+        guard parts.count == 1,
+              case .text(let segments) = parts[0],
+              segments.count == 1,
+              case .text = segments[0] else {
+            return false
+        }
+        return true
+    }
+
+    /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>` and prefers
+    /// the user's own reply text over quote/reply markup (same rule as the web client).
+    public static func summarizeUserMessage(_ text: String) -> String {
+        let unwrapped = unwrapPastedContent(text)
+        guard hasUserQuoteMarkup(unwrapped) else { return unwrapped }
+        let parts = parseUserMessageParts(unwrapped)
+        var textChunks: [String] = []
+        var firstQuote = ""
+        var sawChip = false
+        for part in parts {
+            switch part {
+            case .quote(let quote):
+                let collapsed = quote.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if firstQuote.isEmpty, !collapsed.isEmpty {
+                    firstQuote = collapsed
+                }
+            case .text(let segments):
+                var pieceParts: [String] = []
+                for segment in segments {
+                    switch segment {
+                    case .quoteChip:
+                        sawChip = true
+                    case .text(let raw):
+                        let cleaned = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            pieceParts.append(cleaned)
+                        }
+                    }
+                }
+                if !pieceParts.isEmpty {
+                    textChunks.append(pieceParts.joined(separator: " "))
+                }
+            }
+        }
+        if !textChunks.isEmpty { return textChunks.joined(separator: " ") }
+        if !firstQuote.isEmpty { return firstQuote }
+        return sawChip ? "引用消息" : ""
+    }
+
+    private static func appendUserTextChunk(_ rawChunk: String, into parts: inout [CliUserMessagePart]) {
+        guard !rawChunk.isEmpty else { return }
+        if rawChunk.range(of: #"@\[Quote(?::|\])"#, options: [.regularExpression, .caseInsensitive]) == nil {
+            if !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parts.append(.text([.text(rawChunk)]))
+            }
+            return
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"@\[Quote(?::\s*([^\]]+))?\]"#, options: .caseInsensitive) else {
+            parts.append(.text([.text(rawChunk)]))
+            return
+        }
+        func trimLeadingHoriz(_ value: String) -> String {
+            var s = value
+            while s.first == " " || s.first == "\t" { s.removeFirst() }
+            return s
+        }
+        func trimTrailingHoriz(_ value: String) -> String {
+            var s = value
+            while s.last == " " || s.last == "\t" { s.removeLast() }
+            return s
+        }
+        func trimTrailingNewlines(_ value: String) -> String {
+            var s = value
+            while s.last == "\n" { s.removeLast() }
+            return s
+        }
+        var segments: [CliUserInlineSegment] = []
+        func flushSegments() {
+            while let first = segments.first, case .text(let s) = first, s.isEmpty { segments.removeFirst() }
+            while let last = segments.last, case .text(let s) = last, s.isEmpty { segments.removeLast() }
+            if !segments.isEmpty {
+                parts.append(.text(segments))
+            }
+            segments.removeAll()
+        }
+        let matches = regex.matches(in: rawChunk, range: NSRange(rawChunk.startIndex..., in: rawChunk))
+        var cursor = rawChunk.startIndex
+        var afterChip = false
+        for match in matches {
+            guard let fullRange = Range(match.range, in: rawChunk) else { continue }
+            var before = String(rawChunk[cursor..<fullRange.lowerBound])
+            if afterChip { before = trimLeadingHoriz(before) }
+            let excerpt: String
+            if match.range(at: 1).location != NSNotFound, let r = Range(match.range(at: 1), in: rawChunk) {
+                excerpt = String(rawChunk[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                excerpt = ""
+            }
+            if !excerpt.isEmpty {
+                before = trimTrailingNewlines(trimTrailingHoriz(before))
+                if !before.isEmpty { segments.append(.text(before)) }
+                flushSegments()
+                parts.append(.quote(excerpt))
+                afterChip = true
+            } else {
+                before = trimTrailingHoriz(before)
+                if !before.isEmpty { segments.append(.text(before)) }
+                segments.append(.quoteChip)
+                afterChip = true
+            }
+            cursor = fullRange.upperBound
+        }
+        var tail = String(rawChunk[cursor...])
+        if afterChip { tail = trimLeadingHoriz(tail) }
+        if !tail.isEmpty { segments.append(.text(tail)) }
+        flushSegments()
     }
 
     /// A user record that is only a CLI command's bookkeeping (same rule as the web client).
