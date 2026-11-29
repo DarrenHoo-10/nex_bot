@@ -1471,7 +1471,7 @@ struct ProjectManagerSheet: View {
     @State private var busy = false
     @State private var error = ""
 
-    private var device: CliDeviceView? { model.devices.first { $0.id == deviceId } }
+    private var device: CliDevice? { model.devices.first { $0.id == deviceId } }
 
     private var managerProjects: [ManagedProject] {
         let group = model.groups.first { $0.device.id == deviceId }
