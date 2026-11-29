@@ -48,6 +48,7 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
+import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
@@ -1550,13 +1551,15 @@ export class CliAgentBridge {
         : await chat?.db.imageSource?.(chat.chat.threadId, itemId, locator);
       if (!source) throw new OpFailure("not_found");
       let bytes: Buffer;
+      let isVideo = false;
       if (source.kind === "inline") {
         if (source.value.length > Math.ceil(maxImageSourceBytes / 3) * 4) throw new OpFailure("too_large");
         bytes = Buffer.from(source.value, "base64");
       } else {
         // Reject UNC/device names before any OS call (including Windows network authentication).
         const name = source.value;
-        if (/^[\\/]{2}/.test(name) || Array.from(name).some(char => char.charCodeAt(0) < 32) || !/\.(?:png|jpe?g|webp)$/i.test(name) || /^[a-z]+:(?![\\/])/i.test(name)) throw new OpFailure("invalid");
+        isVideo = isVideoFileName(name);
+        if (/^[\\/]{2}/.test(name) || Array.from(name).some(char => char.charCodeAt(0) < 32) || !/\.(?:png|jpe?g|webp|mp4|m4v|webm|mov)$/i.test(name) || /^[a-z]+:(?![\\/])/i.test(name)) throw new OpFailure("invalid");
         const target = path.resolve(row.cwd, name);
         if (/^[\\/]{2}/.test(target)) throw new OpFailure("invalid");
         if (source.kind === "marker" || source.kind === "markdown") {
@@ -1573,7 +1576,8 @@ export class CliAgentBridge {
         try {
           const info = await handle.stat();
           if (!info.isFile() || !info.size) throw new OpFailure("not_found");
-          if (info.size > maxImageSourceBytes) throw new OpFailure("too_large");
+          const sizeLimit = isVideo ? CLI_VIDEO_MAX_BYTES : maxImageSourceBytes;
+          if (info.size > sizeLimit) throw new OpFailure("too_large");
           bytes = Buffer.alloc(info.size);
           let pos = 0;
           while (pos < bytes.length) {
@@ -1582,6 +1586,10 @@ export class CliAgentBridge {
             pos += bytesRead;
           }
         } finally { await handle.close(); }
+      }
+      if (isVideo) {
+        if (!cliVideoMime(bytes)) throw new OpFailure("invalid", "视频格式不受支持");
+        return { data: bytes.toString("base64") };
       }
       const preview = await compressImagePreview(bytes).catch(() => { throw new OpFailure("invalid", "图片压缩失败"); });
       return { data: preview.toString("base64") };

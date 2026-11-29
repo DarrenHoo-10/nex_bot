@@ -3,7 +3,7 @@ import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLI_AGENT_MESSAGE_TOOL, completedCliReplies, isInterruptRecord, normalizeCliTaskItem, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
+import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
@@ -14,7 +14,7 @@ import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
-import { cliErrorText, fetchItems, translateReply } from "./api";
+import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
 import type { CliStream } from "./stream";
 import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
 import type { CliQueueEntry } from "./api";
@@ -219,33 +219,75 @@ function Activity({ items }: { items: ActivityItem[] }) {
   );
 }
 
-interface CoreReply { key: CliSessionKey; id: string }
+/** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
+export const CORE_STREAM_STABLE_MS = 1500;
+
+interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean }
 
 export function ReplyText({ source, supplied, local = true, core, actions, onBranch }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void;
 }) {
-  const [original, setOriginal] = useState(false);
+  const [originalSource, setOriginalSource] = useState("");
+  const original = originalSource === source;
   const localReply = useChineseReply(local && !core ? source : "", supplied);
-  const [remoteReply, setRemoteReply] = useState<string>();
-  const [remoteStatus, setRemoteStatus] = useState<"idle" | "working" | "failed">("idle");
-  const [attempt, retry] = useState(0);
-  const key = core?.key, itemId = core?.id;
+  const [remote, setRemote] = useState<{ source: string; text?: string; status: "idle" | "working" | "failed"; manualEmpty?: boolean }>({ source: "", status: "idle" });
+  const [manualReq, setManualReq] = useState<{ source: string; attempt: number }>({ source: "", attempt: 0 });
+  const translatedRef = useRef<{ key?: string; itemId?: string; source?: string }>({});
+  const key = core?.key, itemId = core?.id, auto = core ? core.auto !== false : false;
+  const manualAttempt = manualReq.source === source ? manualReq.attempt : 0;
+  const mode: "none" | "auto" | "debounce" | "manual" = !key || !itemId || supplied
+    ? "none"
+    : manualAttempt > 0 ? "manual"
+    : auto ? "auto"
+    : core?.debounce ? "debounce" : "none";
   useEffect(() => {
-    if (!key || !itemId || supplied || !/[a-z]{3,}/i.test(source)) return;
+    if (!key || !itemId || supplied || mode === "none") return;
+    if (translatedRef.current.key === key && translatedRef.current.itemId === itemId && translatedRef.current.source === source) return;
+    const manual = mode === "manual";
+    const debounced = mode === "debounce";
+    if (!manual && !hasTranslatableEnglishCandidate(source)) return;
+    if (manual && !/[a-z]{3,}/i.test(source)) {
+      setRemote({ source, status: "idle", manualEmpty: true });
+      return;
+    }
     const controller = new AbortController();
-    setRemoteStatus("working");
-    void translateReply(key, itemId, source, controller.signal).then(result => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = () => {
       if (controller.signal.aborted) return;
-      setRemoteReply(result);
-      setRemoteStatus("idle");
-    }, () => {
-      if (!controller.signal.aborted) setRemoteStatus("failed");
-    });
-    return () => controller.abort();
-  }, [key, itemId, source, supplied, attempt]);
+      setRemote({ source, status: "working" });
+      void translateReply(
+        key,
+        itemId,
+        source,
+        controller.signal,
+        manual ? { manual: true } : debounced ? { settled: true } : undefined,
+      ).then(result => {
+        if (controller.signal.aborted) return;
+        if (result) {
+          translatedRef.current = { key, itemId, source };
+          setRemote({ source, text: result, status: "idle" });
+        } else {
+          setRemote({ source, status: "idle", ...(manual ? { manualEmpty: true } : {}) });
+        }
+      }, () => {
+        if (!controller.signal.aborted) setRemote({ source, status: "failed" });
+      });
+    };
+    if (debounced) timer = setTimeout(run, CORE_STREAM_STABLE_MS);
+    else run();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+      controller.abort();
+    };
+  }, [key, itemId, source, supplied, mode, manualAttempt]);
+  const remoteReply = remote.source === source ? remote.text : undefined;
+  const remoteStatus = remote.source === source ? remote.status : "idle";
+  const manualEmpty = remote.source === source && remote.manualEmpty === true;
   const translation = localReply.translation ?? (core ? remoteReply : undefined);
   const status = core ? remoteStatus : localReply.status;
-  const request = core ? () => retry(value => value + 1) : localReply.request;
+  const triggerManual = () => setManualReq(prev => ({ source, attempt: prev.source === source ? prev.attempt + 1 : 1 }));
+  const request = core ? triggerManual : localReply.request;
+  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && canOfferManualCliTranslation(source);
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
@@ -254,11 +296,13 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   return <>
     <MessageImages images={media.images} fitImage/>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text}/></Suspense> : null}
-    {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginal(!original)}>
+    {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginalSource(original ? "" : source)}>
       <Languages size={12}/>{original ? "查看中文" : "查看原文"}
-    </button> : status !== "idle" && <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
+    </button> : status !== "idle" ? <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
       <Languages size={12}/>{status === "working" ? "正在翻译…" : status === "failed" ? "重试翻译" : "翻译成中文"}
-    </button>}
+    </button> : offerManual ? <button type="button" className="text-button na-original" onClick={triggerManual}>
+      <Languages size={12}/>翻译成中文
+    </button> : manualEmpty ? <span className="na-original">无需翻译</span> : null}
     {actions && <div className="na-reply-actions">
       <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
         <CopyIcon size={15} aria-hidden="true" />
@@ -308,7 +352,7 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       );
     }
     case "assistant": {
-      const reply = <ReplyText key={block.item.text} actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}/>;
+      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}/>;
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant">
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
@@ -390,7 +434,7 @@ export function EchoMessage({ text }: { text: string }) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; hidden?:ReadonlySet<string>; echo?:{text:string;at:number}; pending?:readonly {id:string;text:string}[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; hidden?:ReadonlySet<string>; echo?:{text:string;at:number}; pending?:readonly {id:string;text:string}[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const [items, setItems] = useState<CliItem[]>([]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
@@ -460,15 +504,41 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const scope = localCacheScope(), key = `cli-tail:${sessionKey}`;
     localTail.current = undefined;
     let stopped = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    const settingsController = new AbortController();
+    const syncTranslationEnabled = () => {
+      void fetchTranslationEnabled(settingsController.signal).then((enabled) => {
+        if (stopped || settingsController.signal.aborted) return;
+        setTranslationEnabled(enabled);
+        if (localTail.current) {
+          localTail.current = { ...localTail.current, translationEnabled: enabled };
+          saveTail(scope, key, localTail.current);
+        }
+      }, () => { /* keep cached or page-loaded value on transient failure */ });
+    };
+    const onSettingsChanged = (event: Event) => {
+      const enabled = (event as CustomEvent<boolean | null>).detail;
+      if (enabled !== true && enabled !== false && enabled !== null) return;
+      setTranslationEnabled(enabled);
+      if (localTail.current) {
+        localTail.current = { ...localTail.current, translationEnabled: enabled };
+        saveTail(scope, key, localTail.current);
+      }
+      const existing = cache.get(sessionKey);
+      if (existing) cache.set(sessionKey, { ...existing, translationEnabled: enabled });
+    };
+    window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
       if (stopped || release) return;
       clearTimeout(fallback);
       localTail.current = cached;
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks ?? [] : undefined);
       if (!cached && (!memory || Date.now() - fetchedAt.current >= 30_000)) void loadFirst();
-      else if (!cached) setLoading(false);
-      else {
+      else if (!cached) {
+        setLoading(false);
+        syncTranslationEnabled();
+      } else {
         setTranslationEnabled(cached.translationEnabled ?? null);
+        syncTranslationEnabled();
         fallback = setTimeout(() => void loadFirst(), 1200);
       }
     };
@@ -534,6 +604,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       generation.current++;
       stopped = true;
+      settingsController.abort();
+      window.removeEventListener("nex-translation-settings", onSettingsChanged);
       clearTimeout(fallback);
       off();
       release?.();
@@ -611,6 +683,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const completed = useMemo(() => completedCliReplies(items, active), [items, active]);
+  const translatable = useMemo(() => translatableCliReplies(items, running), [items, running]);
   const echoShown = !!echo && !items.some((item) => item.kind === "user");
   // edit-and-resend: only a message nothing answered yet, and only for a short while
   const [now, setNow] = useState(() => Date.now());
@@ -623,10 +696,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   useEffect(() => { setNow(Date.now()); }, [items]);
   function renderBlock(block: Block, folded: boolean, progress?: ReactNode) {
           const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:");
-          const complete = block.kind === "assistant" && completed.has(block.id) &&
-            (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+          const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+          const complete = sameSource && completed.has(block.id);
+          const settled = sameSource && translatable.has(block.id);
 
-          const core = translationEnabled && complete ? { key: sessionKey, id: block.id } : undefined;
+          const core = sameSource && translationEnabled === true && !localOnly
+            ? { key: sessionKey, id: block.id, auto: settled, debounce: !settled && running }
+            : undefined;
           const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
           const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
           const guideStatus = status === "failed" ? "发送失败" : status === "uncertain" || guide?.uncertain ? "待确认" : undefined;
@@ -635,7 +711,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const annotate = onNotes && !localOnly
             ? (node: ReactNode) => <AnnotatedMessage onSide={onSide} key={block.id} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
             : undefined;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && complete} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined}/>;
+          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined}/>;
           // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
           return annotate && block.kind !== "assistant" ? annotate(message) : message;
   }

@@ -1,23 +1,27 @@
-import { CLI_IMAGE_PREFIX, cliImageId, mapCliImageLinks } from "../../shared/cli-images";
+import { CLI_IMAGE_PREFIX, cliImageId, isVideoFileName, mapCliImageLinks, videoExtension } from "../../shared/cli-images";
+
+export { isVideoFileName, videoExtension };
 
 /**
- * Chat messages carry uploads and generated images as Markdown attachment
- * references. The workspace shows image references as thumbnails above the
+ * Chat messages carry uploads and generated images/videos as Markdown attachment
+ * references. The workspace shows media references as thumbnails above the
  * bubble instead of inline filename chips or a separate download link.
  */
 export interface MessageImage {
   id: string;
-  /** Authenticated same-origin attachment URL. */
+  /** Present for video attachments; omitted for images. */
+  kind?: "video";
+  /** Authenticated same-origin attachment URL for download. */
   url: string;
-  /** Inline preview URL; the server only answers this with a bitmap. */
+  /** Inline preview or playback URL. */
   previewUrl: string;
-  /** Name used when the bitmap is saved. */
+  /** Name used when the media is saved. */
   name: string;
   alt: string;
 }
 
 export interface ParsedMessage {
-  /** Message text with inline image references removed. */
+  /** Message text with inline image and video references removed. */
   text: string;
   images: MessageImage[];
 }
@@ -26,7 +30,7 @@ const IMAGE_EXTENSIONS = new Set(["jpeg", "jpg", "png", "webp"]);
 const IMAGE_MARKDOWN = /!\[([^\]\n]*)\]\(\s*(\/api\/(?:attachments|cli-agents\/images)\/)([A-Za-z0-9-]+)(?:\?[^)\s]*)?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
 const STANDALONE_CLI_IMAGE = /^\s*(?:https?:\/\/[^/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f-]+)(?:\?ticket=[^\s)]+)?\s*$/;
 const ATTACHMENT_LINK = /\[([^\]\n]*)\]\(\s*\/api\/attachments\/([A-Za-z0-9-]+)(?:\?[^)\s]*)?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
-const DOWNLOAD_LABEL = /^(?:下载|下载图片|下载原图|保存图片|download(?:\s+image)?|save(?:\s+image)?)$/i;
+const DOWNLOAD_LABEL = /^(?:下载|下载图片|下载视频|下载原图|保存图片|保存视频|download(?:\s+(?:image|video))?|save(?:\s+(?:image|video))?)$/i;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const INDENTED_CODE = /^(?: {4}|\t)/;
 
@@ -59,7 +63,22 @@ export function imageDownloadName(label: string): string {
   return imageExtension(cleaned) ? cleaned : `${cleaned}.png`;
 }
 
-function makeImage(id: string, label: string, cli: boolean): MessageImage {
+export function videoDownloadName(label: string): string {
+  const cleaned = cleanFilename(label) || "视频";
+  return videoExtension(cleaned) ? cleaned : `${cleaned}.mp4`;
+}
+
+function makeMedia(id: string, label: string, cli: boolean, kind: "image" | "video"): MessageImage {
+  if (kind === "video") {
+    const alt = label.trim() || "视频";
+    const name = videoDownloadName(alt);
+    if (cli) {
+      const base = CLI_IMAGE_PREFIX + id;
+      return { id: base, kind: "video", url: `${base}?download=1&name=${encodeURIComponent(name)}`, previewUrl: `${base}?preview=1`, name, alt };
+    }
+    const url = `/api/attachments/${id}`;
+    return { id, kind: "video", url, previewUrl: `${url}?preview=1`, name, alt };
+  }
   const alt = label.trim() || "图片";
   const url = `/api/attachments/${id}`;
   if (cli) return { id: CLI_IMAGE_PREFIX + id, url: "", previewUrl: CLI_IMAGE_PREFIX + id, name: imageDownloadName(alt), alt };
@@ -68,20 +87,24 @@ function makeImage(id: string, label: string, cli: boolean): MessageImage {
 
 /** Markdown may put inline code beside attachment prose; never turn an example
  * in a code span into a live thumbnail. */
-type CollectImage = (id: string, label: string, cli?: boolean) => void;
+type CollectImage = (id: string, label: string, cli?: boolean, kind?: "image" | "video") => void;
 
 function transformProse(segment: string, collect: CollectImage, seen: Set<string>, includeCli: boolean): string {
   const normalized = includeCli ? mapCliImageLinks(segment, id => CLI_IMAGE_PREFIX + id) : segment;
   let output = normalized.replace(IMAGE_MARKDOWN, (match, label: string, prefix: string, id: string) => {
     const cli = prefix === CLI_IMAGE_PREFIX;
     if (cli && (!includeCli || !cliImageId(prefix + id))) return match;
-    collect(id, label, cli);
+    collect(id, label, cli, isVideoFileName(label) ? "video" : "image");
     return "";
   });
   output = output.replace(ATTACHMENT_LINK, (match, label: string, id: string) => {
     if (DOWNLOAD_LABEL.test(label.trim()) || seen.has(`/api/attachments/${id}`)) return "";
     if (isImageFileName(label)) {
-      collect(id, label);
+      collect(id, label, false, "image");
+      return "";
+    }
+    if (isVideoFileName(label)) {
+      collect(id, label, false, "video");
       return "";
     }
     return match;
@@ -117,11 +140,11 @@ function transformLine(line: string, collect: CollectImage, seen: Set<string>, i
 export function parseMessageMedia(value: string, includeCli = false): ParsedMessage {
   const images: MessageImage[] = [];
   const seen = new Set<string>();
-  const collect: CollectImage = (id, label, cli = false) => {
+  const collect: CollectImage = (id, label, cli = false, kind = "image") => {
     const url = cli ? CLI_IMAGE_PREFIX + id : `/api/attachments/${id}`;
     if (!seen.has(url)) {
       seen.add(url);
-      images.push(makeImage(id, label, cli));
+      images.push(makeMedia(id, label, cli, kind));
     }
   };
   const lines: string[] = [];
@@ -182,7 +205,9 @@ function stripMarkdownPreview(value: string): string {
 export function messagePreview(value: string): string {
   const { text, images } = parseMessageMedia(value);
   const preview = stripMarkdownPreview(text);
-  return preview || (images.length ? "图片" : "");
+  if (preview) return preview;
+  if (!images.length) return "";
+  return images.every((item) => item.kind === "video") ? "视频" : "图片";
 }
 
 export function formatFileSize(bytes: number): string {

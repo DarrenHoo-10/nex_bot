@@ -11,7 +11,7 @@ enum FilePanels {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.message = "最多添加 5 个附件，单个不超过 5 MB"
+        panel.message = "最多添加 5 个附件，图片/文件不超过 5 MB，视频不超过 25 MB"
         let finish: (NSApplication.ModalResponse) -> Void = { done($0 == .OK ? panel.urls : []) }
         if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: finish) } else { panel.begin(completionHandler: finish) }
     }
@@ -28,16 +28,17 @@ enum FilePanels {
 }
 
 extension ConversationStore {
-    /// Uploads files from disk one after another. Folders are skipped; at most 5 MiB + 1 byte of a file is read, so an
-    /// oversized file is rejected by the kit ("文件不能超过 5 MB") without loading it.
+    /// Uploads files from disk one after another. Folders are skipped; reads at most maxBytes + 1 so an
+    /// oversized file is rejected by the kit without loading the full payload.
     func addFiles(_ urls: [URL]) async {
         for url in urls {
             let name = url.lastPathComponent
+            let maxRead = ChatAttachment.maxBytes(forFileName: name) + 1
             let data: Data? = await Task.detached {
                 if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return nil }
                 guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
                 defer { try? handle.close() }
-                return (try? handle.read(upToCount: ChatAttachment.maxBytes + 1)) ?? Data()
+                return (try? handle.read(upToCount: maxRead)) ?? Data()
             }.value
             guard let data else { continue }
             await addAttachment(name: name, data: data)
@@ -75,15 +76,22 @@ struct FlowLayout: Layout {
     }
 }
 
-/// Files waiting in the composer, with direct removal on every picture.
+/// Files waiting in the composer, with direct removal on every picture and video.
 struct AttachmentChips: View {
     let conversation: ConversationStore
     let onOpenImage: (ChatImagePreview) -> Void
+    let onOpenVideo: (ChatVideoPreview) -> Void
 
     var body: some View {
         FlowLayout(spacing: 8) {
             ForEach(conversation.attachments) { file in
-                if file.preview != nil { picture(file) } else { chip(file) }
+                if file.isVideo {
+                    MacComposerVideoTile(file: file, conversation: conversation, onOpenVideo: onOpenVideo)
+                } else if file.preview != nil {
+                    picture(file)
+                } else {
+                    chip(file)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,6 +173,75 @@ struct AttachmentChips: View {
         .padding(.horizontal, 10).padding(.vertical, 7).frame(maxWidth: 260, alignment: .leading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(file.errorMessage != nil ? Theme.danger.opacity(0.5) : Theme.border))
+    }
+}
+
+private struct MacComposerVideoTile: View {
+    let file: PendingAttachment
+    let conversation: ConversationStore
+    let onOpenVideo: (ChatVideoPreview) -> Void
+    @State private var info: VideoPreviewInfo?
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                if file.canRetry {
+                    Task { await conversation.retryAttachment(file) }
+                } else if let data = file.preview, let url = try? VideoPreviewInfo.writeTempVideo(data: data, name: file.name) {
+                    onOpenVideo(ChatVideoPreview(url: url, name: file.name, cleanupURL: true, delete: {
+                        conversation.removeAttachment(file)
+                    }))
+                }
+            } label: {
+                ZStack {
+                    if let cgImage = info?.thumbnail {
+                        Image(cgImage, scale: 1, label: Text(file.name))
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.black.opacity(0.85)
+                            .overlay { Image(systemName: "film").font(.system(size: 18)).foregroundStyle(.white.opacity(0.7)) }
+                    }
+                    if !file.isUploading && file.errorMessage == nil {
+                        VideoThumbnailBadge(compact: true)
+                    }
+                }
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
+                .overlay {
+                    if file.isUploading {
+                        ProgressView().controlSize(.small)
+                    } else if file.errorMessage != nil {
+                        VStack(spacing: 3) {
+                            Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
+                                .font(.system(size: 18)).foregroundStyle(.white)
+                            if file.canRetry { Text("重试").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white) }
+                        }
+                        .padding(8)
+                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help(file.canRetry ? "上传失败，点击重试：\(file.errorMessage ?? "")" : (file.errorMessage ?? file.name))
+            .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "预览视频 \(file.name)")
+
+            Button { conversation.removeAttachment(file) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white).frame(width: 26, height: 26)
+                    .background(Color(white: 0.13), in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+            }
+            .buttonStyle(.plain).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .help("移除 \(file.name)").accessibilityLabel("移除 \(file.name)")
+        }
+        .padding(5)
+        .task(id: file.id) {
+            guard let bytes = file.preview else { return }
+            let result = await VideoPreviewInfo.load(data: bytes, name: file.name, maxDimension: 240)
+            if !Task.isCancelled { info = result }
+        }
     }
 }
 
@@ -292,6 +369,74 @@ struct AttachmentThumbnail: View {
             let suggested = original.filename == "attachment" ? fileName : original.filename
             _ = try FilePanels.save(original.data, suggested: suggested)
         }, delete: {
+            try await conversation.deleteImage(link, messageID: messageID)
+        }))
+    }
+}
+
+/// A sent or generated video, loaded through Core with frame thumbnail, playback viewer, save, and delete.
+struct VideoAttachmentThumbnail: View {
+    let link: AttachmentLink
+    let conversation: ConversationStore
+    let messageID: String
+    let onOpen: (ChatVideoPreview) -> Void
+    @State private var fileURL: URL?
+    @State private var contentType: String?
+    @State private var previewInfo: VideoPreviewInfo?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let fileURL {
+                ZStack {
+                    if let cgImage = previewInfo?.thumbnail {
+                        Image(cgImage, scale: 1, label: Text(link.name))
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.black.opacity(0.85)
+                            .overlay { Image(systemName: "film").font(.system(size: 24)).foregroundStyle(.white.opacity(0.75)) }
+                    }
+                    VideoThumbnailBadge(durationText: previewInfo?.durationText)
+                }
+                .frame(width: 240, height: 160)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture { open(fileURL) }
+                .contextMenu { Button("存储视频…") { save(fileURL) } }
+                .help(link.name)
+                .accessibilityLabel("播放视频 \(link.name)")
+                .accessibilityAddTraits(.isButton)
+            } else if failed {
+                AttachmentCard(link: link, conversation: conversation)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
+                    .frame(width: 240, height: 160)
+                    .overlay(ProgressView().controlSize(.small))
+            }
+        }
+        .task(id: link.id) {
+            do {
+                let loaded = try await conversation.video(link)
+                guard !Task.isCancelled else { return }
+                fileURL = loaded.url
+                contentType = loaded.contentType
+                let info = await VideoPreviewInfo.load(url: loaded.url, maxDimension: 480)
+                if !Task.isCancelled { previewInfo = info }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+
+    private func save(_ url: URL) {
+        Task { @MainActor in
+            _ = try? await VideoMediaSave.saveVideoFile(at: url, suggestedName: link.name, contentType: contentType)
+        }
+    }
+
+    private func open(_ url: URL) {
+        onOpen(ChatVideoPreview(url: url, name: link.name, contentType: contentType, delete: {
             try await conversation.deleteImage(link, messageID: messageID)
         }))
     }

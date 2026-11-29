@@ -74,10 +74,11 @@ export function installAndroidBridge() {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     let body = init?.body ?? (input instanceof Request && method !== "GET" ? await input.text() : "");
     if (body instanceof Blob && method === "POST" && (url.pathname === "/api/cli-agents/images" || url.pathname === "/api/cli-agents/attach")) {
-      const isImage = url.pathname === "/api/cli-agents/images";
-      const maxBytes = isImage ? 5 * 1024 * 1024 : 8 * 1024 * 1024;
+      const isMedia = url.pathname === "/api/cli-agents/images";
+      const isImageOnly = isMedia && body.type.startsWith("image/");
+      const maxBytes = isMedia ? (isImageOnly ? 5 * 1024 * 1024 : 25 * 1024 * 1024) : 8 * 1024 * 1024;
       if (body.size <= 0) throw new Error("空文件无法上传");
-      if (body.size > maxBytes) throw new Error(isImage ? "图片不能超过 5 MB" : "附件不能超过 8 MB");
+      if (body.size > maxBytes) throw new Error(isMedia ? (isImageOnly ? "图片不能超过 5 MB" : "视频不能超过 25 MB") : "附件不能超过 8 MB");
       body = toBase64(new Uint8Array(await body.arrayBuffer()));
     }
     if (body && typeof body !== "string") throw new Error("不支持的请求格式");

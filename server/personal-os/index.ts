@@ -24,7 +24,7 @@ import {
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
 import { CliImages } from "./cli-agents/images.ts";
-import { cliImageId } from "../../shared/cli-images.ts";
+import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
@@ -51,7 +51,8 @@ import { GITHUB_CALLBACK, type GithubConfiguration } from "./github-provider.ts"
 import { GithubMonitorModule } from "./github-monitor.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 export { OssAttachmentObjects } from './attachment-objects.ts';
-import { ChatFiles } from "./chat-files.ts";
+import { ChatFiles, videoAttachmentLimit } from "./chat-files.ts";
+import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
@@ -366,7 +367,7 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(410, { "Content-Type": "text/plain; charset=utf-8" });
       response.end("二维码已失效，请回到 NexBot 重新生成。"); return;
     }
-    response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     if (url.pathname === '/html-preview.html' && request.method === 'GET') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': HTML_PREVIEW_CSP + "; sandbox allow-scripts; frame-ancestors 'self'" });
       response.end(htmlPreviewShell()); return;
@@ -376,14 +377,56 @@ export async function createPersonalApp(options: AppOptions) {
     if (mutating && request.headers.origin && request.headers.origin !== requestOrigin) { json(response, 403, { error: "Invalid origin" }); return; }
     const cookieValue = (name: string) => request.headers.cookie?.split(";").map((v) => v.trim()).find((v) => v.startsWith(name + "="))?.slice(name.length + 1) ?? "";
     const token = request.headers.authorization?.replace(/^Bearer /, "") ?? cookieValue("nex");
-    const imageId = request.method === "GET" ? cliImageId(url.pathname) : undefined;
+    const isReadMethod = request.method === "GET" || request.method === "HEAD";
+    const imageId = isReadMethod ? cliImageId(url.pathname) : undefined;
     const imageTicket = url.searchParams.get("ticket");
+    function parseByteRange(header: string | undefined, total: number): { kind: "none" } | { kind: "invalid" } | { kind: "range"; start: number; end: number } {
+      if (!header) return { kind: "none" };
+      const trimmed = header.trim();
+      if (!trimmed.startsWith("bytes=")) return { kind: "none" };
+      const spec = trimmed.slice(6).trim();
+      if (spec.includes(",")) return { kind: "none" };
+      const match = /^(\d*)-(\d*)$/.exec(spec);
+      if (!match || (!match[1] && !match[2]) || total <= 0) return { kind: "invalid" };
+      if (!match[1]) {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: "invalid" };
+        return { kind: "range", start: Math.max(0, total - suffix), end: total - 1 };
+      }
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= total || start > end) return { kind: "invalid" };
+      return { kind: "range", start, end };
+    }
+    function writeMediaBytes(bytes: Buffer, headers: Record<string, string | number>, allowRange: boolean) {
+      if (allowRange) {
+        const parsed = parseByteRange(typeof request.headers.range === "string" ? request.headers.range : undefined, bytes.length);
+        if (parsed.kind === "invalid") {
+          response.writeHead(416, { "Content-Range": `bytes */${bytes.length}`, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+          response.end();
+          return;
+        }
+        if (parsed.kind === "range") {
+          const chunk = bytes.subarray(parsed.start, parsed.end + 1);
+          response.writeHead(206, { ...headers, "Accept-Ranges": "bytes", "Content-Range": `bytes ${parsed.start}-${parsed.end}/${bytes.length}`, "Content-Length": chunk.length });
+          response.end(request.method === "HEAD" ? undefined : chunk);
+          return;
+        }
+        response.writeHead(200, { ...headers, "Accept-Ranges": "bytes", "Content-Length": bytes.length });
+        response.end(request.method === "HEAD" ? undefined : bytes);
+        return;
+      }
+      response.writeHead(200, { ...headers, "Content-Length": bytes.length });
+      response.end(request.method === "HEAD" ? undefined : bytes);
+    }
     async function serveCliImage(fileId: string, authorized: () => Promise<boolean>, ownerSession?: string) {
       response.setHeader("Cache-Control", "private, no-store");
       if (!await authorized()) { json(response, 401, { error: "Unauthorized" }); return; }
+      const previewParam = url.searchParams.get("preview") === "1";
+      const downloadParam = url.searchParams.get("download") === "1";
       let image;
       try {
-        image = ownerSession ? await cliImages.readForOwner(fileId, cliHub, ownerSession, options.publicOrigin ?? requestOrigin, url.searchParams.get("preview") === "1") : await cliImages.read(fileId);
+        image = ownerSession ? await cliImages.readForOwner(fileId, cliHub, ownerSession, options.publicOrigin ?? requestOrigin, previewParam && !downloadParam) : await cliImages.read(fileId);
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;
         const result = cliErrorResult(error.code, error.message);
@@ -391,12 +434,21 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (!await authorized()) { json(response, 401, { error: "Unauthorized" }); return; }
       if (!image) { json(response, 404, { error: "图片不存在" }); return; }
-      if (ownerSession && url.searchParams.get("preview") === "1") {
+      const isVideo = isVideoMime(image.mime);
+      if (ownerSession && previewParam && !downloadParam) {
         response.setHeader("Vary", "Cookie, Authorization");
         response.setHeader("Cache-Control", "private, max-age=31536000, immutable");
       }
-      response.writeHead(200, { "Content-Type": image.mime, "Content-Length": image.bytes.length });
-      response.end(image.bytes);
+      const headers: Record<string, string | number> = { "Content-Type": downloadParam ? "application/octet-stream" : image.mime };
+      if (downloadParam) {
+        const rawName = (url.searchParams.get("name") ?? "").replace(/[\\/\r\n\0]/g, "_").trim().slice(0, 160);
+        const fallbackName = isVideo ? `视频.${videoExtensionForMime(image.mime)}` : `图片.${image.mime === "image/jpeg" ? "jpg" : image.mime.split("/")[1] || "png"}`;
+        headers["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(rawName || fallbackName)}`;
+        headers["Cache-Control"] = "private, no-store";
+      } else if (isVideo) {
+        headers["Content-Disposition"] = `inline; filename*=UTF-8''${encodeURIComponent(`视频.${videoExtensionForMime(image.mime)}`)}`;
+      }
+      writeMediaBytes(image.bytes, headers, isVideo && !downloadParam);
     }
     if (imageId && imageTicket) { await serveCliImage(imageId, async () => cliImages.validTicket(imageId, imageTicket)); return; }
     if (url.pathname === "/api/finance/exchange" && request.method === "POST") {
@@ -554,21 +606,32 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname.startsWith("/api/connectors/") && session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理连接器的权限" }); return; }
       if (url.pathname === "/api/connectors/oauth/status" && request.method === "GET") { json(response, 200, connectors.oauth.status(text(url.searchParams.get("id"), 100), String(session.id))); return; }
-      if (request.method === "GET" && url.pathname.startsWith("/api/attachments/")) {
+      if (isReadMethod && url.pathname.startsWith("/api/attachments/")) {
         const attachmentId = text(url.pathname.slice("/api/attachments/".length), 100);
         const attachment = files.authorize(attachmentId);
-        const isImage = url.searchParams.get("preview") === "1" && ["image/png", "image/jpeg", "image/webp"].includes(String(attachment.mime));
+        const previewRequested = url.searchParams.get("preview") === "1";
+        const isImage = previewRequested && ["image/png", "image/jpeg", "image/webp"].includes(String(attachment.mime));
+        const isVideo = previewRequested && isVideoMime(String(attachment.mime));
+        const isPreviewable = isImage || isVideo;
         // Revalidate against workspace and message authorization before reusing browser-stored bytes.
         const compact = isImage && url.searchParams.get("compact") === "1";
         const etag = compact ? `"compact-v1-${attachment.id}"` : `"${attachment.id}"`;
         const cache = { "Cache-Control": "private, no-cache", "ETag": etag, "Vary": "Cookie, Authorization" };
-        if (isImage && request.headers["if-none-match"] === etag) { response.writeHead(304, cache); response.end(); return; }
+        if (isPreviewable && !request.headers.range && request.headers["if-none-match"] === etag) { response.writeHead(304, cache); response.end(); return; }
         const { row, bytes } = await files.file(attachmentId);
         const payload = compact ? await compressImagePreview(bytes) : bytes;
         if (!await authenticate(token)) { json(response, 401, { error: 'Unauthorized' }); return; }
         files.authorize(String(row.id));
-        const preview = url.searchParams.get('preview') === '1' && ['image/png', 'image/jpeg', 'image/webp'].includes(String(row.mime));
-        response.writeHead(200, { "Content-Type": compact ? "image/webp" : preview ? String(row.mime) : "application/octet-stream", "Content-Disposition": `${preview ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(String(row.name))}`, "X-Content-Type-Options": "nosniff", ...(preview ? cache : { "Cache-Control": "no-store" }), "Content-Length": payload.length }); response.end(payload); return;
+        const previewImage = previewRequested && ['image/png', 'image/jpeg', 'image/webp'].includes(String(row.mime));
+        const previewVideo = previewRequested && isVideoMime(String(row.mime));
+        const preview = previewImage || previewVideo;
+        writeMediaBytes(payload, {
+          "Content-Type": compact ? "image/webp" : preview ? String(row.mime) : "application/octet-stream",
+          "Content-Disposition": `${preview ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(String(row.name))}`,
+          "X-Content-Type-Options": "nosniff",
+          ...(preview ? cache : { "Cache-Control": "no-store" }),
+        }, previewVideo);
+        return;
       }
       if (url.pathname === "/api/events") {
         const scope = url.searchParams.get("incremental") === "1" ? {
@@ -730,8 +793,9 @@ export async function createPersonalApp(options: AppOptions) {
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
         if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
-        const bytes = await readCliAttachment(request, request.headers["content-length"]);
-        if (!bytes) { json(response, 413, { error: "附件不能超过 8 MB", code: "too_large" }); return; }
+        const isMediaRoute = url.pathname === "/api/cli-agents/images";
+        const bytes = await readCliAttachment(request, request.headers["content-length"], isMediaRoute ? videoAttachmentLimit : CLI_ATTACH_MAX_BYTES);
+        if (!bytes) { json(response, 413, { error: isMediaRoute ? "视频不能超过 25 MB" : "附件不能超过 8 MB", code: "too_large" }); return; }
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         const result = await cliRoutes.handle({ method: "POST", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner, bytes, imageOrigin: options.publicOrigin ?? requestOrigin });
         if (result) { json(response, result.status, result.body); return; }

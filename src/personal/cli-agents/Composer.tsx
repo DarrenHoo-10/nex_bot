@@ -2,12 +2,13 @@
 // (and interrupt while running), continue a stopped session, or a plain hint
 // when the session cannot be driven from here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Undo2, Shield, ChevronRight } from "lucide-react";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Undo2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
-import { imageFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
+import { mediaFilesFromClipboard } from "../transcript-session";
+import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
@@ -130,14 +131,18 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   },[panel,review]);
   const key = draft?.id ?? session.key;
   const [extra,setExtra]=useState(()=>getExtras(key));
-  const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
+  const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),videoPicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   function changeExtra(next:ComposerExtras){saveExtras(key,next);setExtra(next);setError("")}
   function addFiles(files:File[]){
     if(!files.length)return;
-    if(files.some(file=>file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return}
+    if(files.some(file=>!file.size)){setError("空文件无法上传");return}
+    if(files.some(file=>isPickedVideo(file) && file.size>CLI_VIDEO_MAX_BYTES)){setError("视频不能超过 25 MB");return}
     if(files.some(file=>isPickedImage(file) && file.size>5*1024*1024)){setError("图片不能超过 5 MB");return}
+    if(files.some(file=>!isPickedMedia(file) && file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return}
     const current=getExtras(key);
-    if([...current.files.map(entry=>entry.file), ...files].filter(isPickedImage).length>5){setError("最多添加 5 张图片");return}
+    const combined=[...current.files.map(entry=>entry.file), ...files];
+    const media=combined.filter(isPickedMedia);
+    if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
   }
   // edit-and-resend: the message's words (and its files, when this page sent it) come back
@@ -327,17 +332,21 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     return <div className="cli-composer is-blocked" role="status">{mode.hint}</div>;
   }
   return (
-    <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+    <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       <input type="file" hidden multiple ref={picker} aria-label="选择文件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
       <input type="file" hidden multiple accept="image/*" ref={imagePicker} aria-label="选择图片" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
+      <input type="file" hidden multiple accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov" ref={videoPicker} aria-label="选择视频" onChange={e=>{
+        const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
+      }}/>
       {!!extra.files.length && <div className="na-file-list">{extra.files.map(entry=>{
         const remove=()=>changeExtra({...extra,files:extra.files.filter(f=>f.id!==entry.id)});
-        // images show only their thumbnail, which opens the picture; other files keep their name
-        return entry.file.type.startsWith("image/")?<ImageDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
+        // images and videos show only their thumbnail, which opens the lightbox; other files keep their name
+        return isPickedVideo(entry.file)?<VideoDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
+          :entry.file.type.startsWith("image/")?<ImageDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
           :<span key={entry.id} className="na-file-chip"><Paperclip size={14}/><span title={entry.file.name}>{entry.file.name}</span><button type="button" disabled={busy} aria-label={"移除 "+entry.file.name} onClick={remove}><X size={12}/></button></span>;
       })}</div>}
       {extra.goal!==null && <div className="na-goal-field"><Target size={15}/><label>目标<input autoFocus ref={goalField} aria-label="会话目标" placeholder="想持续完成什么？" value={extra.goal} disabled={busy} onChange={e=>changeExtra({...extra,goal:e.target.value})}/></label><button type="button" disabled={busy} aria-label="退出目标模式" onClick={()=>changeExtra({...extra,goal:null})}><X size={13}/></button></div>}
@@ -379,11 +388,11 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
         onChange={(event) => {change(event.target.value);const slash = !!canListSkills && /^\/\S*$/.test(event.target.value); setSlashSearch(slash); setPanel(slash ? "skill" : null)}}
         onCompositionEnd={() => { imeEndedAt.current = Date.now(); }}
         onPaste={(event) => {
-          // a pasted screenshot becomes an attachment, as in the assistant's composer
-          const images = imageFilesFromClipboard(event.clipboardData);
-          if (!images.length) return;
+          // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
+          const media = mediaFilesFromClipboard(event.clipboardData);
+          if (!media.length) return;
           event.preventDefault();
-          addFiles(images);
+          addFiles(media);
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;
@@ -399,6 +408,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
         }} aria-label="添加到消息">
           <button type="button" onClick={()=>{setPanel(null);imagePicker.current?.click()}}><ImagePlus size={16}/><span>图片</span></button>
+          <button type="button" onClick={()=>{setPanel(null);videoPicker.current?.click()}}><Film size={16}/><span>视频</span></button>
           <button type="button" onClick={()=>{setPanel(null);picker.current?.click()}}><Paperclip size={16}/><span>文件</span></button>
           {(session.engine === "codex" || session.engine === "claude" || session.engine === "zcode") && <button type="button" onClick={() => { setSlashSearch(false); setPanel("skill"); }}><BookOpen size={16}/><span>技能</span></button>}
           <button type="button" aria-pressed={extra.goal!==null} onClick={()=>{setPanel(null);changeExtra({...extra,goal:extra.goal===null?"":null})}}><Target size={16}/><span>目标模式</span>{extra.goal!==null && <Check size={14}/>}</button>
@@ -493,5 +503,23 @@ function ImageDraft({file,busy,onRemove}:{file:File;busy:boolean;onRemove():void
     <button type="button" className="na-file-view" disabled={!url} aria-label={"查看图片 "+file.name} title={file.name} onClick={()=>setOpen(true)}>{url?<img className="na-file-thumb" src={url} alt=""/>:<ImagePlus size={16}/>}</button>
     <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+file.name} onClick={onRemove}><X size={11}/></button>
     {open&&url?<ImageLightbox src={url} alt={file.name} onClose={()=>setOpen(false)}/>:null}
+  </span>;
+}
+
+/** A video about to be sent: compact thumbnail tile matching ImageDraft, clicking opens playback lightbox. */
+function VideoDraft({file,busy,onRemove}:{file:File;busy:boolean;onRemove():void}) {
+  const [url,setUrl]=useState("");
+  const [open,setOpen]=useState(false);
+  useEffect(()=>{
+    const objectUrl=URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return ()=>{URL.revokeObjectURL(objectUrl)};
+  },[file]);
+  return <span className="na-file-chip" data-image data-video>
+    <button type="button" className="na-file-view" disabled={!url} aria-label={"预览视频 "+file.name} title={file.name} onClick={()=>setOpen(true)}>
+      {url?<><video className="na-file-thumb" src={url} muted playsInline preload="metadata"/><span className="na-file-play" aria-hidden="true"><Play size={12} fill="currentColor"/></span></>:<Film size={16}/>}
+    </button>
+    <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+file.name} onClick={onRemove}><X size={11}/></button>
+    {open&&url?<ImageLightbox kind="video" src={url} alt={file.name} deleteLabel="移除视频" onClose={()=>setOpen(false)} onDelete={onRemove}/>:null}
   </span>;
 }

@@ -73,6 +73,30 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.unwrapPastedContent("what is pasted_content?"), "what is pasted_content?")
     }
 
+    func testTranslatableRepliesAndEnglishDetection() {
+        let streaming = [
+            CliItem(id: "u1", ts: 1, kind: .user, text: "fix"),
+            CliItem(id: "a1", ts: 2, kind: .assistant, text: "Checking files first."),
+            CliItem(id: "t1", ts: 3, kind: .tool, name: "Read", input: "a.swift", status: .running),
+            CliItem(id: "a2", ts: 4, kind: .assistant, text: "Streaming tail..."),
+        ]
+        XCTAssertEqual(CliTranscript.translatableReplies(streaming, running: true), ["a1"])
+        XCTAssertEqual(CliTranscript.translatableReplies(streaming, running: false), ["a1", "a2"])
+
+        var finalItem = CliItem(id: "a1", ts: 2, kind: .assistant, text: "All done.")
+        finalItem.replyPhase = "final"
+        let explicitFinal = [
+            CliItem(id: "u1", ts: 1, kind: .user, text: "fix"),
+            finalItem,
+        ]
+        XCTAssertEqual(CliTranscript.translatableReplies(explicitFinal, running: true), ["a1"])
+
+        XCTAssertTrue(CliTranscript.canOfferManualTranslation("Please restart the server."))
+        XCTAssertTrue(CliTranscript.canOfferManualTranslation("已修复。The streaming handler now translates properly."))
+        XCTAssertFalse(CliTranscript.canOfferManualTranslation("已修复 `src/api.ts` 中的 React 问题。\n```ts\nconst restartServerNow = true;\n```"))
+        XCTAssertFalse(CliTranscript.canOfferManualTranslation("请看下面：\n```ts\nconst unclosedStreamingCode = 1;"))
+    }
+
     func testTaskNotificationsDoNotBecomeChatBubblesOrUserTurns() throws {
         let text = "<task-notification><task-id>task-1</task-id><output-file>/private/task.log</output-file><status>completed</status><summary>private output</summary></task-notification>"
         let runtimeSubagent = "<task-notification>\n<task-id>ab1e65b3c50f512f8</task-id>\n<tool-use-id>toolu_01LySzsZLx2y73GdRpGRSote</tool-use-id>\n<output-file>/tmp/ab1e65b3c50f512f8.output</output-file>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>"

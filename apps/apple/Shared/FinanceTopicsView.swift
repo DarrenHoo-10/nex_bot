@@ -58,6 +58,7 @@ struct FinanceTopicsView: View {
     @State private var pendingTopicReadSeq: Int?
     @State private var unreadMessageAnchor: String?
     @State private var pendingTopicScroll = false
+    @State private var videoPreview: ChatVideoPreview?
     @State private var topicScrollRevision = 0
     @State private var scrolledFocusedID: String?
     @State private var atBottom = true
@@ -214,12 +215,18 @@ struct FinanceTopicsView: View {
         .popover(isPresented: $modelOpen) {
             ChatModelMenu(workspace: workspace, botID: botID, close: { modelOpen = false }, onError: { errorText = $0 })
         }
+        .sheet(item: $videoPreview) { preview in
+            ChatVideoViewer(preview: preview) { videoPreview = nil }
+        }
         #else
         .sheet(isPresented: $modelOpen) {
             ChatModelSheet(workspace: workspace, botID: botID, onError: { errorText = $0 })
         }
         .sheet(item: $previewFile) { file in
             TopicQuickLookSheet(url: file.url).ignoresSafeArea()
+        }
+        .fullScreenCover(item: $videoPreview) { preview in
+            ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
         .toolbar(.visible, for: .navigationBar)
         .toolbar {
@@ -383,8 +390,8 @@ struct FinanceTopicsView: View {
         let parsed = AttachmentLink.parse(message.content)
         let embedded = AttachmentLink.embeddedImages(message.content)
         let body = AttachmentLink.stripped(parsed.body)
-        let images = embedded + parsed.links.filter(\.isImage)
-        let files = parsed.links.filter { !$0.isImage }
+        let media = embedded + parsed.links.filter(\.isMedia)
+        let files = parsed.links.filter { !$0.isMedia }
         let isFocused = message.id == focusedMessageID
 
         VStack(alignment: message.isFromUser ? .trailing : .leading, spacing: 6) {
@@ -409,11 +416,19 @@ struct FinanceTopicsView: View {
                 }
                 .padding(.leading, 34)
             }
-            if !images.isEmpty {
+            if !media.isEmpty {
                 VStack(alignment: message.isFromUser ? .trailing : .leading, spacing: 8) {
-                    ForEach(Array(images.enumerated()), id: \.offset) { _, link in
-                        TopicImageThumbnail(workspace: workspace, link: link) {
-                            Task { await downloadAttachment(link) }
+                    ForEach(Array(media.enumerated()), id: \.offset) { _, link in
+                        if link.isVideo {
+                            TopicVideoThumbnail(workspace: workspace, link: link, onOpen: { url, contentType in
+                                videoPreview = ChatVideoPreview(url: url, name: link.name, contentType: contentType)
+                            }, onSave: {
+                                Task { await downloadAttachment(link) }
+                            })
+                        } else {
+                            TopicImageThumbnail(workspace: workspace, link: link) {
+                                Task { await downloadAttachment(link) }
+                            }
                         }
                     }
                 }
@@ -687,6 +702,69 @@ struct FinanceTopicsView: View {
             #endif
         } catch {
             errorText = (error as? CoreError)?.message ?? error.localizedDescription
+        }
+    }
+}
+
+private struct TopicVideoThumbnail: View {
+    let workspace: WorkspaceStore
+    let link: AttachmentLink
+    let onOpen: (URL, String?) -> Void
+    let onSave: () -> Void
+    @State private var fileURL: URL?
+    @State private var contentType: String?
+    @State private var info: VideoPreviewInfo?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let fileURL {
+                ZStack {
+                    if let cgImage = info?.thumbnail {
+                        Image(cgImage, scale: 1, label: Text(link.name))
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.black.opacity(0.85)
+                            .overlay { Image(systemName: "film").foregroundStyle(.white.opacity(0.75)) }
+                    }
+                    VideoThumbnailBadge(durationText: info?.durationText)
+                }
+                .frame(width: 220, height: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen(fileURL, contentType) }
+                .contextMenu {
+                    #if os(macOS)
+                    Button("存储视频…", action: onSave)
+                    #else
+                    Button("存储视频", action: onSave)
+                    #endif
+                }
+            } else if failed {
+                Button(action: onSave) {
+                    Label(link.name, systemImage: "film").font(.caption).foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
+                    .frame(width: 220, height: 150)
+                    .overlay(ProgressView().controlSize(.small))
+            }
+        }
+        .task(id: link.id) {
+            do {
+                let loaded = try await workspace.attachmentVideo(id: link.id, name: link.name)
+                guard !Task.isCancelled else { return }
+                fileURL = loaded.url
+                contentType = loaded.contentType
+                let previewInfo = await VideoPreviewInfo.load(url: loaded.url, maxDimension: 440)
+                if !Task.isCancelled { info = previewInfo }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
         }
     }
 }

@@ -82,10 +82,10 @@ extension CoreClient {
         return try await get(Self.cliBase + "/items", query: query, timeout: 30)
     }
 
-    public func cliTranslateReply(key: CliSessionKey, itemId: String, source: String) async throws -> String? {
-        struct Body: Encodable { let key: String; let itemId: String; let source: String }
+    public func cliTranslateReply(key: CliSessionKey, itemId: String, source: String, manual: Bool = false, settled: Bool = false) async throws -> String? {
+        struct Body: Encodable { let key: String; let itemId: String; let source: String; let manual: Bool?; let settled: Bool? }
         struct Result: Decodable, Sendable { let translation: String? }
-        let body = try JSONEncoder().encode(Body(key: key, itemId: itemId, source: source))
+        let body = try JSONEncoder().encode(Body(key: key, itemId: itemId, source: source, manual: manual ? true : nil, settled: settled ? true : nil))
         let result = try await send(request(Self.cliBase + "/translate", query: [], body: body, timeout: 60), as: Result.self)
         return result.translation
     }
@@ -222,14 +222,17 @@ extension CoreClient {
     }
 
     public func cliUploadImage(key: CliSessionKey, image: CliImageUpload) async throws -> String {
-        guard !image.data.isEmpty, image.data.count <= ChatAttachment.maxBytes else {
-            throw CoreError(kind: .http, message: "图片不能超过 5 MB", status: 413)
+        let maxBytes = image.isVideo ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
+        guard !image.data.isEmpty, image.data.count <= maxBytes else {
+            throw CoreError(kind: .http, message: image.isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 5 MB", status: 413)
         }
         var upload = try request(Self.cliBase + "/images", query: [("key", key), ("name", String(image.name.suffix(200)))],
                                  body: image.data, timeout: 120)
         upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let result: CliImageResult = try await send(upload, as: CliImageResult.self)
-        guard Self.cliImageID(result.path) != nil else { throw CoreError(kind: .unsupported, message: "Core 版本过旧，升级后可发送图片") }
+        guard Self.cliImageID(result.path) != nil else {
+            throw CoreError(kind: .unsupported, message: image.isVideo ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片")
+        }
         let name = String(image.name.map { "[]\\\r\n".contains($0) ? "_" : $0 })
         return "![\(name)](\(result.path))"
     }
@@ -237,6 +240,12 @@ extension CoreClient {
     public func cliDownloadImage(_ path: String, workspaceID: String? = nil) async throws -> Data {
         guard Self.cliImageID(path) != nil else { throw CoreError(kind: .http, message: "图片不存在", status: 404) }
         return try await cachedImagePreview(path + "?preview=1", workspaceID: workspaceID)
+    }
+
+    /// Downloads a NexAgent video into a scoped local file URL ready for AVPlayer playback and saving.
+    public func cliDownloadVideo(_ path: String, name: String, workspaceID: String? = nil) async throws -> (url: URL, contentType: String?) {
+        guard Self.cliImageID(path) != nil else { throw CoreError(kind: .http, message: "视频不存在", status: 404) }
+        return try await cachedVideoFile(path + "?preview=1", workspaceID: workspaceID, suggestedName: name)
     }
 
     /// Downloads the original full-resolution image (without `?preview=1`) along with its Content-Type for saving.
@@ -269,6 +278,79 @@ extension CoreClient {
             Self.trimImageCache(folder)
         }
         return bytes
+    }
+
+    func cachedVideoFile(_ path: String, workspaceID: String?, suggestedName: String) async throws -> (url: URL, contentType: String?) {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let cacheDir = caches?.appendingPathComponent("message-videos", isDirectory: true)
+        let key: String? = workspaceID.flatMap { scope in
+            guard !scope.isEmpty, token != nil else { return nil }
+            return SHA256.hash(data: Data("\(origin.string)\n\(scope)\n\(path)".utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        if let cacheDir, let key {
+            for ext in ["mp4", "mov", "webm", "m4v"] {
+                let candidate = cacheDir.appendingPathComponent("\(key).\(ext)")
+                if FileManager.default.fileExists(atPath: candidate.path),
+                   let size = (try? candidate.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
+                    let mime = ext == "webm" ? "video/webm" : ext == "mov" ? "video/quicktime" : "video/mp4"
+                    return (candidate, mime)
+                }
+            }
+        }
+        let req = try request(path, query: [], body: nil, timeout: 120)
+        let tempURL: URL, response: URLResponse
+        do { (tempURL, response) = try await session.download(for: req, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let errData = (try? Data(contentsOf: tempURL, options: .mappedIfSafe).prefix(4096)).map(Data.init) ?? Data()
+            throw Self.httpError(status: status, data: errData)
+        }
+        var headers: [String: String] = [:]
+        for (k, v) in http?.allHeaderFields ?? [:] { if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v } }
+        let contentType = headers["content-type"]?.split(separator: ";", maxSplits: 1).first.map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
+        guard contentType?.hasPrefix("video/") == true else {
+            throw CoreError(kind: .http, message: "视频加载失败")
+        }
+        let ext: String
+        switch contentType {
+        case "video/quicktime": ext = "mov"
+        case "video/webm": ext = "webm"
+        default:
+            let nameExt = (suggestedName as NSString).pathExtension.lowercased()
+            ext = ChatAttachment.videoExtensions.contains(nameExt) ? nameExt : "mp4"
+        }
+        let destination: URL
+        if let cacheDir, let key {
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            destination = cacheDir.appendingPathComponent("\(key).\(ext)")
+        } else {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NexBotVideos", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            destination = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        }
+        if FileManager.default.fileExists(atPath: destination.path) { try? FileManager.default.removeItem(at: destination) }
+        try FileManager.default.moveItem(at: tempURL, to: destination)
+        if let cacheDir, key != nil { Self.trimVideoCache(cacheDir) }
+        return (destination, contentType)
+    }
+
+    private static func trimVideoCache(_ folder: URL) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)) else { return }
+        let maxBytes = 150 * 1024 * 1024
+        guard files.count > 20 || files.reduce(0, { $0 + ((try? $1.resourceValues(forKeys: keys).fileSize) ?? 0) }) > maxBytes else { return }
+        let entries = files.compactMap { url -> (URL, Date, Int)? in
+            guard let values = try? url.resourceValues(forKeys: keys), let size = values.fileSize else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast, size)
+        }.sorted { $0.1 > $1.1 }
+        var total = 0
+        for (index, entry) in entries.enumerated() {
+            total += entry.2
+            if index >= 20 || total > maxBytes { try? fm.removeItem(at: entry.0) }
+        }
     }
 
     private static func trimImageCache(_ folder: URL) {

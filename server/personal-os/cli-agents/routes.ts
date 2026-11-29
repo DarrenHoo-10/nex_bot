@@ -76,17 +76,17 @@ export function cliErrorResult(code: CliErrorCode, message?: string): CliRouteRe
   return { status: STATUS[code] ?? 409, body: { error, code } };
 }
 
-/** Reads the raw body of an attachment upload, at most CLI_ATTACH_MAX_BYTES;
+/** Reads the raw body of an attachment upload, at most `maxBytes`;
  * null when it is larger (a declared Content-Length is refused before reading). */
-export async function readCliAttachment(body: AsyncIterable<Uint8Array | string>, contentLength?: string): Promise<Buffer | null> {
+export async function readCliAttachment(body: AsyncIterable<Uint8Array | string>, contentLength?: string, maxBytes: number = CLI_ATTACH_MAX_BYTES): Promise<Buffer | null> {
   const declared = contentLength === undefined ? NaN : Number(contentLength);
-  if (Number.isFinite(declared) && declared > CLI_ATTACH_MAX_BYTES) return null;
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of body) {
     const buffer = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     size += buffer.length;
-    if (size > CLI_ATTACH_MAX_BYTES) return null;
+    if (size > maxBytes) return null;
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);
@@ -515,14 +515,18 @@ export class CliAgentRoutes {
 
   private async translate(data: Record<string, unknown>): Promise<CliRouteResult> {
     const key = this.key(data.key);
-    const { itemId, source } = data;
+    const { itemId, source, manual, settled } = data;
     if (!key || typeof itemId !== "string" || !itemId || itemId.length > 200 ||
         typeof source !== "string" || !source) return cliErrorResult("invalid");
+    if (manual !== undefined && typeof manual !== "boolean") return cliErrorResult("invalid");
+    if (settled !== undefined && typeof settled !== "boolean") return cliErrorResult("invalid");
     if (source.length > MAX_TRANSLATION_SOURCE) return { status: 200, body: { translation: null } };
-    const text = this.hub.translationSource(key, itemId, source);
+    const isManual = manual === true;
+    const isSettled = settled === true;
+    const text = this.hub.translationSource(key, itemId, source, { manual: isManual, settled: isSettled });
     if (!text) return { status: 200, body: { translation: null } };
     try {
-      return { status: 200, body: { translation: await this.translation.translate(text) } };
+      return { status: 200, body: { translation: await this.translation.translate(text, { sessionKey: key, itemId, manual: isManual }) } };
     } catch (error) {
       // the reason stays in Core's log (no text, no key): "翻译失败" alone hid a wrong address for days
       console.warn("[translation] failed:", error instanceof Error ? error.message : String(error));

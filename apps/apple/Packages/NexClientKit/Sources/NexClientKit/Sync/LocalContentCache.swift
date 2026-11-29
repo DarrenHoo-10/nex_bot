@@ -94,6 +94,8 @@ actor LocalContentCache {
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let legacyImages = caches.appendingPathComponent("message-images", isDirectory: true)
             try? manager.removeItem(at: legacyImages)
+            let cachedVideos = caches.appendingPathComponent("message-videos", isDirectory: true)
+            try? manager.removeItem(at: cachedVideos)
         }
         guard let root, let folders = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for folder in folders where folder.lastPathComponent != active { try? manager.removeItem(at: folder) }

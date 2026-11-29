@@ -18,6 +18,7 @@ struct Composer: View {
     @Bindable var conversation: ConversationStore
     let bot: Bot?
     let onOpenImage: (ChatImagePreview) -> Void
+    let onOpenVideo: (ChatVideoPreview) -> Void
     @Environment(UIState.self) private var ui
     @FocusState private var focused: Bool
     @State private var showSkills = false
@@ -75,7 +76,7 @@ struct Composer: View {
     private var field: some View {
         VStack(spacing: 4) {
             if !conversation.attachments.isEmpty {
-                AttachmentChips(conversation: conversation, onOpenImage: onOpenImage)
+                AttachmentChips(conversation: conversation, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                     .padding(.horizontal, 4).padding(.top, 2)
             }
             textInput.padding(.horizontal, 4).padding(.top, 5)

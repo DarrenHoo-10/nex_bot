@@ -69,7 +69,7 @@ function markdownCard(markdown: string, actions?: Array<{ text: string; value: R
 
 /** A job report fits one Feishu message: generated images stay in the app, and anything left out says so. */
 export function reportBody(content: string, limit = 3400) {
-  let body = content.replace(/!\[[^\]]*\]\(\/api\/attachments\/[\w-]+\)|\[下载图片\]\(\/api\/attachments\/[\w-]+\)/g, "").replace(/\n{3,}/g, "\n\n").trim();
+  let body = content.replace(/!\[[^\]]*\]\(\/api\/attachments\/[\w-]+\)|\[(?:下载图片|下载视频)\]\(\/api\/attachments\/[\w-]+\)/g, "").replace(/\n{3,}/g, "\n\n").trim();
   const partial = body !== content.trim() || body.length > limit;
   if (body.length > limit) body = body.slice(0, limit).trimEnd();
   return partial ? `${body}\n\n完整结果在 App 中查看` : body;

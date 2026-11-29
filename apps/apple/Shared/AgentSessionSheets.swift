@@ -62,7 +62,7 @@ struct AgentLaunchDetail: View {
             // laid out like any conversation: the message, then the agent's reply slot
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !preview.isEmpty { AgentEchoBubble(text: preview, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage) }
+                    if !preview.isEmpty { AgentEchoBubble(text: preview, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                     if case .failed(let reason) = launch.phase {
                         VStack(alignment: .leading, spacing: 6) {
                             AgentByline(engine: launch.request.engine)
@@ -139,11 +139,12 @@ struct AgentEchoBubble: View {
     let text: String
     let loadImage: (String) async throws -> Data
     var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
 
     var body: some View {
         HStack {
             Spacer(minLength: 40)
-            AgentImageMessage(text: text, load: loadImage, loadOriginal: loadOriginalImage)
+            AgentImageMessage(text: text, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
         }
     }
 }

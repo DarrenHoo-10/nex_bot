@@ -156,6 +156,17 @@ describe("search, launch options and attachments", () => {
     expect(init?.body).toBe(preview);
   });
 
+  it("uploads videos raw to the Core media endpoint without image compression", async () => {
+    const fetchMock = capture({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000002" });
+    const file = new File([new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])], "demo.mp4", { type: "video/mp4" });
+    const encode = vi.spyOn(previewEncoder, "compressPickedImage");
+    expect(await uploadAttachment(key, file)).toEqual({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000002" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/cli-agents/images?key=${encodeURIComponent(key)}&name=demo.mp4`);
+    expect(encode).not.toHaveBeenCalled();
+    expect(init?.body).toBe(file);
+  });
+
   it("refuses a file over 8 MB before uploading, and a reply without a path", async () => {
     const fetchMock = capture({ path: "" });
     const big = new File([new Uint8Array(8 * 1024 * 1024 + 1)], "big.bin");

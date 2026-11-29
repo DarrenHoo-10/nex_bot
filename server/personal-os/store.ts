@@ -662,6 +662,21 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=63")) this.transaction(() => {
+      // Encrypted persistent cache of translated NexAgent assistant replies.
+      // Cascades when the owning session is deleted; cleared when translation settings change.
+      const schema = `CREATE TABLE cli_agent_translations (
+        session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        cache_key TEXT NOT NULL,
+        ciphertext TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_key, item_id, cache_key)
+      ) STRICT;
+      CREATE INDEX cli_agent_translations_recent ON cli_agent_translations(updated_at);`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 63, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

@@ -4,6 +4,7 @@ import {
   SCROLL_TO_BOTTOM_THRESHOLD,
   findUnreadJumpTarget,
   imageFilesFromClipboard,
+  mediaFilesFromClipboard,
   optimisticOutgoing,
   shouldShowScrollToBottom,
   withPendingOptimistic,
@@ -56,6 +57,9 @@ describe("transcript session", () => {
     expect(inferred.map((file) => [file.name, file.type, file.size])).toEqual([["diagram.png", "image/png", 4]]);
     const fromFiles = imageFilesFromClipboard({ items: [], files: [untypedJpg] });
     expect(fromFiles.map((file) => [file.name, file.type, file.size])).toEqual([["photo.jpg", "image/jpeg", 3]]);
+    const mp4 = new File([Uint8Array.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70])], "demo.mp4", { type: "" });
+    const media = mediaFilesFromClipboard({ items: [], files: [mp4, new File(["hi"], "a.txt", { type: "text/plain" })] });
+    expect(media.map((file) => [file.name, file.type, file.size])).toEqual([["demo.mp4", "video/mp4", 8]]);
   });
 
   it("finds the earliest unread main message or unread topic card in timeline order", () => {

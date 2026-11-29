@@ -32,7 +32,7 @@ import {
   type CliSessionView,
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
-import { cliImageId } from "../../../shared/cli-images";
+import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
   parseTeamRun,
   parseTeamRuns,
@@ -112,14 +112,36 @@ export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   return { items, more: data.more === true, ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}) };
 }
 
-export async function translateReply(key: CliSessionKey, itemId: string, source: string, signal: AbortSignal): Promise<string | undefined> {
+export async function fetchTranslationEnabled(signal?: AbortSignal): Promise<boolean | null> {
+  const data = await call<{ version?: unknown; available?: unknown }>("/translation-settings", undefined, "GET", signal);
+  return typeof data.version === "number" && data.version > 0 ? data.available === true : null;
+}
+
+export async function translateReply(
+  key: CliSessionKey,
+  itemId: string,
+  source: string,
+  signal: AbortSignal,
+  options?: { manual?: boolean; settled?: boolean },
+): Promise<string | undefined> {
   const scope = localCacheScope();
   const digest = scope && globalThis.crypto?.subtle ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined) : undefined;
   const cacheKey = digest ? `cli-translation:zh:v1:${key}:${itemId}:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")}` : undefined;
-  const stored = cacheKey ? await readLocalCache<string>(scope, cacheKey) : undefined;
+  const stored = cacheKey ? await readLocalCache<string>(scope, cacheKey, true) : undefined;
   signal.throwIfAborted();
   if (stored) return stored;
-  const result = await call<{ translation?: unknown }>("/translate", { key, itemId, source }, "POST", signal);
+  const result = await call<{ translation?: unknown }>(
+    "/translate",
+    {
+      key,
+      itemId,
+      source,
+      ...(options?.manual ? { manual: true } : {}),
+      ...(options?.settled ? { settled: true } : {}),
+    },
+    "POST",
+    signal,
+  );
   const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
   if (cacheKey && translation && !signal.aborted) queueLocalCache(scope, cacheKey, translation);
   return translation;
@@ -223,15 +245,18 @@ export async function attachTerminalFile(key: CliSessionKey, file: File): Promis
   return { path: data.path };
 }
 
-/** Images are stored in Core. Other files use the existing device attachment route. */
+/** Images and videos are stored in Core. Other files use the existing device attachment route. */
 export async function uploadAttachment(key: CliSessionKey, file: File): Promise<{ path: string }> {
-  const image = file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name);
-  if (!image && file.size > CLI_ATTACH_MAX_BYTES) throw new CliApiError(image ? "图片不能超过 5 MB" : "附件不能超过 8 MB", "too_large", 413);
+  const video = file.type.startsWith("video/") || isVideoFileName(file.name);
+  const image = !video && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+  if (video && file.size > CLI_VIDEO_MAX_BYTES) throw new CliApiError("视频不能超过 25 MB", "too_large", 413);
+  if (!image && !video && file.size > CLI_ATTACH_MAX_BYTES) throw new CliApiError("附件不能超过 8 MB", "too_large", 413);
   // Core takes a name of up to 200 units; the end keeps the extension
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
-  const data = await call<{ path?: unknown }>(`/${image ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, image ? await compressPickedImage(file) : file);
+  const media = image || video;
+  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, image ? await compressPickedImage(file) : file);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
-  if (image && !cliImageId(data.path)) throw new CliApiError("Core 版本过旧，升级后可发送图片");
+  if (media && !cliImageId(data.path)) throw new CliApiError(video ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片");
   return { path: data.path };
 }
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the

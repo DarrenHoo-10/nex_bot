@@ -35,7 +35,7 @@ struct AgentComposerAdd: View {
     var goalActive: Bool = false
     var onToggleGoal: (() -> Void)? = nil
     var permissions: AgentPermissionChoice?
-    private enum ImportKind { case images, files }
+    private enum ImportKind { case images, videos, files }
     @State private var importerPresented = false
     @State private var importKind: ImportKind?
     #if os(iOS)
@@ -48,13 +48,23 @@ struct AgentComposerAdd: View {
         importerPresented = true
     }
 
+    private var allowedImportTypes: [UTType] {
+        switch importKind {
+        case .images: [.image]
+        case .videos: [.movie, .mpeg4Movie, .quickTimeMovie] + [UTType(filenameExtension: "webm")].compactMap { $0 }
+        case .files, nil: [.item]
+        }
+    }
+
     var body: some View {
         Menu {
             #if os(iOS)
             Button("相册选择", systemImage: "photo.on.rectangle.angled") { pickingPhotos = true }
             Button("选择图片文件", systemImage: "photo") { openImporter(.images) }
+            Button("选择视频文件", systemImage: "film") { openImporter(.videos) }
             #else
             Button("图片", systemImage: "photo.on.rectangle") { openImporter(.images) }
+            Button("视频", systemImage: "film") { openImporter(.videos) }
             #endif
             Button("粘贴图片", systemImage: "clipboard", action: paste)
             if files != nil {
@@ -93,14 +103,32 @@ struct AgentComposerAdd: View {
         #endif
         .accessibilityLabel("添加")
         #if os(iOS)
-        .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: max(1, ChatAttachment.maxCount - images.count), matching: .images)
+        .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: max(1, ChatAttachment.maxCount - images.count), matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, picked in
             guard !picked.isEmpty else { return }
             let items = picked
             photoItems = []
             Task {
                 for (index, item) in items.enumerated() {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
+                    let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+                    if isVideo {
+                        guard let movie = try? await item.loadTransferable(type: PickedVideoMovie.self) else {
+                            error = "无法读取所选视频"
+                            continue
+                        }
+                        defer { try? FileManager.default.removeItem(at: movie.url) }
+                        if let size = try? movie.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > ChatAttachment.maxVideoBytes {
+                            error = ChatAttachment.videoTooLargeMessage
+                            continue
+                        }
+                        guard let bytes = try? Data(contentsOf: movie.url), !bytes.isEmpty else {
+                            error = "无法读取所选视频"
+                            continue
+                        }
+                        let rawExt = movie.url.pathExtension.lowercased()
+                        let ext = ChatAttachment.videoExtensions.contains(rawExt) ? rawExt : "mov"
+                        addVideo("视频\(index + 1).\(ext)", bytes: bytes)
+                    } else if let data = try? await item.loadTransferable(type: Data.self) {
                         add("照片\(index + 1).jpg", bytes: data)
                     }
                 }
@@ -109,7 +137,7 @@ struct AgentComposerAdd: View {
         #endif
         .fileImporter(
             isPresented: $importerPresented,
-            allowedContentTypes: importKind == .images ? [.image] : [.item],
+            allowedContentTypes: allowedImportTypes,
             allowsMultipleSelection: true
         ) { result in
             let kind = importKind
@@ -129,15 +157,28 @@ struct AgentComposerAdd: View {
                         guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { error = "无法读取所选图片"; continue }
                         add(url.lastPathComponent, bytes: bytes)
                     }
+                case .videos:
+                    for url in urls {
+                        let permitted = url.startAccessingSecurityScopedResource()
+                        defer { if permitted { url.stopAccessingSecurityScopedResource() } }
+                        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > ChatAttachment.maxVideoBytes {
+                            error = ChatAttachment.videoTooLargeMessage
+                            continue
+                        }
+                        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else { error = "无法读取所选视频"; continue }
+                        addVideo(url.lastPathComponent, bytes: bytes)
+                    }
                 case .files:
                     guard let files else { break }
                     for url in urls {
                         let permitted = url.startAccessingSecurityScopedResource()
                         defer { if permitted { url.stopAccessingSecurityScopedResource() } }
+                        let isVideo = ChatAttachment.isVideoFileName(url.lastPathComponent)
                         if let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]) {
                             if vals.isDirectory == true { error = "不支持直接附加文件夹"; continue }
-                            if let size = vals.fileSize, size > CoreClient.cliMaxAttachBytes {
-                                error = "单个附件不能超过 8 MB"
+                            let maxBytes = isVideo ? ChatAttachment.maxVideoBytes : CoreClient.cliMaxAttachBytes
+                            if let size = vals.fileSize, size > maxBytes {
+                                error = isVideo ? ChatAttachment.videoTooLargeMessage : "单个附件不能超过 8 MB"
                                 continue
                             }
                         }
@@ -145,7 +186,9 @@ struct AgentComposerAdd: View {
                             error = "无法读取文件 \(url.lastPathComponent)"
                             continue
                         }
-                        if Self.imageExtensions.contains(url.pathExtension.lowercased()) {
+                        if isVideo {
+                            addVideo(url.lastPathComponent, bytes: bytes)
+                        } else if Self.imageExtensions.contains(url.pathExtension.lowercased()) {
                             add(url.lastPathComponent, bytes: bytes)
                         } else {
                             files.wrappedValue.append(CliFileUpload(name: url.lastPathComponent, data: bytes))
@@ -169,9 +212,13 @@ struct AgentComposerAdd: View {
         Self.append(name: name, bytes: bytes, to: &images, error: &error)
     }
 
+    private func addVideo(_ name: String, bytes: Data) {
+        Self.appendVideo(name: name, bytes: bytes, to: &images, error: &error)
+    }
+
     private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"]
 
-    /// Reads an image (or copied image files on macOS) from the system clipboard and appends it to `images`.
+    /// Reads an image or copied media files on macOS from the system clipboard and appends them to `images`.
     /// When `requireImageOnly` is true (direct Cmd+V inside the text box), plain-text clipboards return false
     /// so text paste continues normally.
     @discardableResult
@@ -183,18 +230,24 @@ struct AgentComposerAdd: View {
         #else
         let clipboard = NSPasteboard.general
         let files = (clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-        let pictures = files.filter { imageExtensions.contains($0.pathExtension.lowercased()) }
-        if !pictures.isEmpty {
-            for url in pictures {
-                if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 32 * 1024 * 1024 {
-                    error = "图片不能超过 32 MB"
+        let media = files.filter { imageExtensions.contains($0.pathExtension.lowercased()) || ChatAttachment.isVideoFileName($0.lastPathComponent) }
+        if !media.isEmpty {
+            for url in media {
+                let isVideo = ChatAttachment.isVideoFileName(url.lastPathComponent)
+                let maxSize = isVideo ? ChatAttachment.maxVideoBytes : 32 * 1024 * 1024
+                if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxSize {
+                    error = isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 32 MB"
                     continue
                 }
-                guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-                    error = "无法读取所选图片"
+                guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+                    error = isVideo ? "无法读取所选视频" : "无法读取所选图片"
                     continue
                 }
-                append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &error)
+                if isVideo {
+                    appendVideo(name: url.lastPathComponent, bytes: bytes, to: &images, error: &error)
+                } else {
+                    append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &error)
+                }
             }
             return true
         }
@@ -205,6 +258,14 @@ struct AgentComposerAdd: View {
         append(name: "粘贴的图片.png", bytes: bytes, to: &images, error: &error)
         return true
         #endif
+    }
+
+    static func appendVideo(name: String, bytes: Data, to images: inout [CliImageUpload], error: inout String) {
+        guard images.count < ChatAttachment.maxCount else { error = "最多添加 5 个图片或视频"; return }
+        guard !bytes.isEmpty, bytes.count <= ChatAttachment.maxVideoBytes else { error = ChatAttachment.videoTooLargeMessage; return }
+        let finalName = ChatAttachment.isVideoFileName(name) ? name : (name.isEmpty ? "视频.mp4" : "\(name).mp4")
+        images.append(.init(name: finalName, data: bytes, isVideo: true))
+        error = ""
     }
 
     static func append(name: String, bytes: Data, to images: inout [CliImageUpload], error: inout String) {
@@ -312,17 +373,32 @@ struct AgentImageDrafts: View {
 
 private struct AgentImageDraft: View {
     let image: CliImageUpload
-    let remove: () -> Void
+    let remove: @MainActor () -> Void
     @State private var thumbnail: CGImage?
     @State private var open = false
+    @State private var videoPreview: ChatVideoPreview?
 
     var body: some View {
-        Button { open = true } label: {
-            Group {
+        Button {
+            if image.isVideo {
+                if let url = try? VideoPreviewInfo.writeTempVideo(data: image.data, name: image.name) {
+                    videoPreview = ChatVideoPreview(url: url, name: image.name, cleanupURL: true, delete: { remove() })
+                }
+            } else {
+                open = true
+            }
+        } label: {
+            ZStack {
                 if let thumbnail {
                     Image(thumbnail, scale: 1, label: Text(image.name)).resizable().scaledToFill()
                 } else {
-                    Theme.card.overlay { Image(systemName: "photo").foregroundStyle(Theme.muted) }
+                    (image.isVideo ? Color.black.opacity(0.85) : Theme.card).overlay {
+                        Image(systemName: image.isVideo ? "film" : "photo")
+                            .foregroundStyle(image.isVideo ? .white.opacity(0.75) : Theme.muted)
+                    }
+                }
+                if image.isVideo {
+                    VideoThumbnailBadge(compact: true)
                 }
             }
             .frame(width: 48, height: 48)
@@ -330,8 +406,8 @@ private struct AgentImageDraft: View {
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.border))
         }
         .buttonStyle(.plain)
-        .disabled(thumbnail == nil)
-        .accessibilityLabel("查看图片 " + image.name)
+        .disabled(!image.isVideo && thumbnail == nil)
+        .accessibilityLabel((image.isVideo ? "预览视频 " : "查看图片 ") + image.name)
         .overlay(alignment: .topTrailing) {
             Button(action: remove) {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
@@ -346,11 +422,19 @@ private struct AgentImageDraft: View {
         }
         .task(id: image.id) {
             let bytes = image.data
-            let preview = await Task.detached { agentPreview(bytes, pixels: 160) }.value
-            if !Task.isCancelled { thumbnail = preview }
+            if image.isVideo {
+                let info = await VideoPreviewInfo.load(data: bytes, name: image.name, maxDimension: 160)
+                if !Task.isCancelled { thumbnail = info.thumbnail }
+            } else {
+                let preview = await Task.detached { agentPreview(bytes, pixels: 160) }.value
+                if !Task.isCancelled { thumbnail = preview }
+            }
         }
         .sheet(isPresented: $open) {
             if let thumbnail { AgentImageViewer(data: image.data, thumbnail: thumbnail, name: image.name) }
+        }
+        .sheet(item: $videoPreview) { preview in
+            ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
     }
 }
@@ -360,8 +444,18 @@ struct AgentImageMessage: View {
     var markdown = false
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
     private static let pattern = /!\[([^\]\n]*)\]\((?:https?:\/\/[^\/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[^)\s]+)?\)/
     private static let standalone = /(?m)^[ \t]*(?:https?:\/\/[^\/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[^\s)]+)?[ \t]*$/
+
+    @ViewBuilder
+    private func mediaTile(name: String, path: String) -> some View {
+        if ChatAttachment.isVideoFileName(name), let loadVideo {
+            AgentVideoPreview(name: name, path: path, loadVideo: loadVideo)
+        } else {
+            AgentImagePreview(name: name, path: path, load: load, loadOriginal: loadOriginal)
+        }
+    }
 
     var body: some View {
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
@@ -373,24 +467,24 @@ struct AgentImageMessage: View {
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
         let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        // with words, the pictures sit in the bubble's top-left corner above them; without, they stand on their own
+        // with words, the media sits in the bubble's top-left corner above them; without, it stands on its own
         if markdown {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(images, id: \.path) { image in AgentImagePreview(name: image.name, path: image.path, load: load, loadOriginal: loadOriginal) }
+                ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path) }
                 if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14) }
             }
         } else if caption.isEmpty {
             OutlineFlow(spacing: 6, trailing: true) {
-                ForEach(images, id: \.path) { image in
-                    AgentImagePreview(name: image.name, path: image.path, load: load, loadOriginal: loadOriginal)
+                ForEach(images, id: \.path) { item in
+                    mediaTile(name: item.name, path: item.path)
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if !images.isEmpty {
                     OutlineFlow(spacing: 6, trailing: false) {
-                        ForEach(images, id: \.path) { image in
-                            AgentImagePreview(name: image.name, path: image.path, load: load, loadOriginal: loadOriginal)
+                        ForEach(images, id: \.path) { item in
+                            mediaTile(name: item.name, path: item.path)
                         }
                     }
                 }
@@ -401,6 +495,116 @@ struct AgentImageMessage: View {
                 LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: Bubble.user
             )
+        }
+    }
+}
+
+private struct AgentVideoPreview: View {
+    let name: String
+    let path: String
+    let loadVideo: (String, String) async throws -> (url: URL, contentType: String?)
+    @State private var fileURL: URL?
+    @State private var contentType: String?
+    @State private var info: VideoPreviewInfo?
+    @State private var failed = false
+    @State private var viewer: ChatVideoPreview?
+    @State private var saveError = ""
+    #if os(iOS)
+    @State private var shareURL: URL?
+    #endif
+
+    private var bounds: CGSize {
+        #if os(iOS)
+        CGSize(width: 160, height: 106)
+        #else
+        CGSize(width: 240, height: 160)
+        #endif
+    }
+
+    var body: some View {
+        Button {
+            if let fileURL {
+                viewer = ChatVideoPreview(url: fileURL, name: name, contentType: contentType)
+            }
+        } label: {
+            Group {
+                if fileURL != nil {
+                    ZStack {
+                        if let cgImage = info?.thumbnail {
+                            Image(cgImage, scale: 1, label: Text(name))
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            Color.black.opacity(0.85)
+                                .overlay { Image(systemName: "film").foregroundStyle(.white.opacity(0.75)) }
+                        }
+                        VideoThumbnailBadge(durationText: info?.durationText)
+                    }
+                    .frame(width: bounds.width, height: bounds.height)
+                } else {
+                    RoundedRectangle(cornerRadius: 12).fill(Theme.card)
+                        .overlay {
+                            if failed { Image(systemName: "film").foregroundStyle(Theme.muted) }
+                            else { ProgressView().controlSize(.small) }
+                        }
+                        .frame(width: bounds.width, height: bounds.height)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .disabled(fileURL == nil)
+        .accessibilityLabel(failed ? "视频无法显示：\(name)" : "播放视频 \(name)")
+        .contextMenu {
+            if let fileURL {
+                Button {
+                    Task { await saveFromContextMenu(url: fileURL) }
+                } label: {
+                    Label("保存视频", systemImage: "square.and.arrow.down")
+                }
+            }
+        }
+        .alert("无法保存视频", isPresented: Binding(get: { !saveError.isEmpty }, set: { if !$0 { saveError = "" } })) {
+            Button("好", role: .cancel) { saveError = "" }
+        } message: {
+            Text(saveError)
+        }
+        .task(id: path) {
+            do {
+                let loaded = try await loadVideo(path, name)
+                guard !Task.isCancelled else { return }
+                fileURL = loaded.url
+                contentType = loaded.contentType
+                let preview = await VideoPreviewInfo.load(url: loaded.url, maxDimension: 480)
+                if !Task.isCancelled { info = preview }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+        .sheet(item: $viewer) { preview in
+            ChatVideoViewer(preview: preview) { viewer = nil }
+        }
+        #if os(iOS)
+        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+            if let shareURL { VideoShareActivitySheet(url: shareURL) }
+        }
+        #endif
+    }
+
+    @MainActor
+    private func saveFromContextMenu(url: URL) async {
+        do {
+            #if os(iOS)
+            if VideoMediaSave.canSaveToPhotos(url: url, contentType: contentType) {
+                _ = try await VideoMediaSave.saveVideoFile(at: url, suggestedName: name, contentType: contentType)
+            } else {
+                shareURL = try VideoMediaSave.prepareShareCopy(from: url, suggestedName: name, contentType: contentType)
+            }
+            #else
+            _ = try await VideoMediaSave.saveVideoFile(at: url, suggestedName: name, contentType: contentType)
+            #endif
+        } catch {
+            saveError = VideoMediaSave.errorMessage(error)
         }
     }
 }

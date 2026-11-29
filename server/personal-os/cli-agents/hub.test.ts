@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CoreStore } from "../store.ts";
 import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
+import { CliTranslation } from "./translation.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
@@ -495,6 +496,93 @@ describe("assistant translation", () => {
     } }));
     expect((await retry).data.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
     expect(prompts).toEqual(["Perhaps a heading", "修复完成。Tests pass. See [[NEX_0]]."]);
+  });
+
+  it("persists encrypted translations in SQLite and supports streaming settlement and manual trigger", async () => {
+    vi.stubEnv("TYPESAFE_API_KEY", "");
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    let upstreamCalls = 0;
+    const provider = createServer(async (request, response) => {
+      upstreamCalls++;
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const content = String(data.messages[0].content).split("<source>\n")[1]!.split("\n</source>")[0]!;
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: `中文译文：${content}` } }] }));
+    });
+    await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => { provider.close(() => resolve()); provider.closeAllConnections(); }));
+
+    const f = await fixture();
+    const endpoint = `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`;
+    const connectionId = f.app.store.saveConnection({
+      name: "Persist fixture", provider: "openai", endpoint, apiKey: "persist-key", defaultModel: "fixture-model",
+    });
+    expect((await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId, model: "fixture-model" } })).status).toBe(200);
+
+    const device = await connectDevice(f, "persist-translation");
+    const key = keyOf(device, "a");
+    device.sessions([wire("a", { state: "running" })], { full: true });
+    await until(() => f.app.cliHub.session(key)?.state === "running", "running");
+
+    const earlier = item(1, "Checking the auth module first.");
+    const tool = { kind: "tool" as const, id: "t1", ts: 1002, name: "Read", input: "auth.ts", status: "running" as const };
+    const debouncedTail = item(3, "Pausing after streaming a paragraph.");
+    device.send({ type: "cli.items", ref: "claude:a", items: [earlier, tool, debouncedTail] });
+    await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, debouncedTail.id), "cached debounced tail");
+
+    // Earlier block followed by a tool call auto-translates even while running.
+    const settledRes = await f.call("cli-agents/translate", { key, itemId: earlier.id, source: earlier.text });
+    expect(settledRes.data.translation).toBe(`中文译文：${earlier.text}`);
+    expect(upstreamCalls).toBe(1);
+
+    // Persisted row in SQLite is encrypted and survives a fresh CliTranslation instance (Core restart).
+    const storedRow = f.app.store.get("SELECT ciphertext FROM cli_agent_translations WHERE session_key=? AND item_id=?", key, earlier.id);
+    expect(typeof storedRow?.ciphertext).toBe("string");
+    expect(String(storedRow?.ciphertext)).not.toContain("中文译文");
+    const freshTranslator = new CliTranslation(f.app.store);
+    expect(await freshTranslator.translate(earlier.text, { sessionKey: key, itemId: earlier.id })).toBe(`中文译文：${earlier.text}`);
+    expect(upstreamCalls).toBe(1);
+
+    // Live tail while running skips bare auto-translate, translates when settled debounce fires, and rejects spoofed text.
+    expect((await f.call("cli-agents/translate", { key, itemId: debouncedTail.id, source: debouncedTail.text })).data.translation).toBeNull();
+    expect((await f.call("cli-agents/translate", { key, itemId: debouncedTail.id, source: "stale text", settled: true })).data.translation).toBeNull();
+    expect(upstreamCalls).toBe(1);
+    const settledTailRes = await f.call("cli-agents/translate", { key, itemId: debouncedTail.id, source: debouncedTail.text, settled: true });
+    expect(settledTailRes.data.translation).toBe(`中文译文：${debouncedTail.text}`);
+    expect(upstreamCalls).toBe(2);
+
+    // Manual trigger also translates an in-flight block immediately and persists across restarts.
+    const streaming = item(4, "Still streaming the final explanation.");
+    device.send({ type: "cli.items", ref: "claude:a", items: [streaming] });
+    await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, streaming.id), "cached streaming");
+    expect((await f.call("cli-agents/translate", { key, itemId: streaming.id, source: streaming.text })).data.translation).toBeNull();
+    expect(upstreamCalls).toBe(2);
+    const manualRes = await f.call("cli-agents/translate", { key, itemId: streaming.id, source: streaming.text, manual: true });
+    expect(manualRes.data.translation).toBe(`中文译文：${streaming.text}`);
+    expect(upstreamCalls).toBe(3);
+
+    // After restart, an auto lookup reuses the persisted manual translation without calling the model again.
+    expect(await new CliTranslation(f.app.store).translate(streaming.text, { sessionKey: key, itemId: streaming.id })).toBe(`中文译文：${streaming.text}`);
+    expect(upstreamCalls).toBe(3);
+
+    // Waiting state (paused for user approval/question) auto-translates the trailing block too.
+    const waitingReply = item(5, "Should I run the database migration now?");
+    device.send({ type: "cli.items", ref: "claude:a", items: [waitingReply] });
+    device.sessions([wire("a", { state: "waiting" })], { full: true });
+    await until(
+      () => f.app.cliHub.session(key)?.state === "waiting" &&
+        f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, waitingReply.id),
+      "waiting",
+    );
+    const waitingRes = await f.call("cli-agents/translate", { key, itemId: waitingReply.id, source: waitingReply.text });
+    expect(waitingRes.data.translation).toBe(`中文译文：${waitingReply.text}`);
+    expect(upstreamCalls).toBe(4);
+
+    // Clearing translation settings wipes persisted translations.
+    expect((await f.call("cli-agents/translation-settings", { version: 1, selection: null })).status).toBe(200);
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0)).toBe(0);
   });
 });
 
@@ -1060,6 +1148,42 @@ describe("search, launch options and attachments", () => {
     } : defaultOp(op);
     const transcript = await f.call("cli-agents/items?key=" + encodeURIComponent(key));
     expect(transcript.data.items[0].text).toBe(text);
+  });
+
+  it("stores private NexAgent videos, streams byte ranges for playback, and supports downloads", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "video fixture");
+    device.sessions([wire("video-session")], { full: true });
+    await until(() => f.app.cliHub.session(keyOf(device, "video-session")));
+    const key = keyOf(device, "video-session");
+    const mp4 = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from("ftypisom", "ascii"),
+      Buffer.from([0x00, 0x00, 0x02, 0x00]),
+      Buffer.from("isommp41", "ascii"),
+      Buffer.from("mdat1234567890", "ascii"),
+    ]);
+    const uploaded = await fetch(f.app.origin + "/api/cli-agents/images?key=" + encodeURIComponent(key), {
+      method: "POST",
+      headers: { Authorization: "Bearer " + OWNER, "Content-Type": "video/mp4" },
+      body: new Uint8Array(mp4),
+    });
+    expect(uploaded.status).toBe(200);
+    const { path: videoPath } = await uploaded.json() as { path: string };
+    expect(videoPath).toMatch(/^\/api\/cli-agents\/images\/[0-9a-f-]+$/);
+    const text = `看看录屏\n\n![demo.mp4](${videoPath})`;
+    expect((await f.call("cli-agents/send", { key, text, delivery: "send", clientMessageId: "video-message", requestId: "video-send" })).status).toBe(200);
+    const auth = { Authorization: "Bearer " + OWNER };
+    const ranged = await fetch(f.app.origin + videoPath + "?preview=1", { headers: { ...auth, Range: "bytes=0-15" } });
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get("Content-Type")).toBe("video/mp4");
+    expect(ranged.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(ranged.headers.get("Content-Range")).toBe(`bytes 0-15/${mp4.length}`);
+    expect(Buffer.from(await ranged.arrayBuffer())).toEqual(mp4.subarray(0, 16));
+    const download = await fetch(f.app.origin + videoPath + "?download=1&name=demo.mp4", { headers: auth });
+    expect(download.status).toBe(200);
+    expect(download.headers.get("Content-Disposition")).toContain("attachment;");
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(mp4);
   });
 
   it("publishes a history image on first view and serves subsequent devices while the source is offline", async () => {

@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -16,6 +18,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -72,7 +75,11 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> workspace.finishSave(uri) }
     workspace.pickFiles = { picker.launch(arrayOf("*/*")) }
     workspace.chooseSave = { saver.launch(it) }
-    BackHandler { workspace.web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-back'))", null) }
+    BackHandler {
+        if (!workspace.exitFullscreen()) {
+            workspace.web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-back'))", null)
+        }
+    }
     LaunchedEffect(state.selectedBotId) {
         state.selectedBotId?.let { workspace.selectBot(it) }
     }
@@ -113,6 +120,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var bridgePort: WebMessagePort? = null
     private data class Save(val id: String, val bytes: ByteArray)
     private var save: Save? = null
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var fileCallback: ValueCallback<Array<Uri>>? = null
     var pickFiles: () -> Unit = {}
     var chooseSave: (String) -> Unit = {}
@@ -126,9 +135,22 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         settings.allowFileAccess = false
         settings.allowContentAccess = true // Android's user-selected document handles.
         settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.mediaPlaybackRequiresUserGesture = false
         settings.setSupportMultipleWindows(false)
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true)
         webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) { callback?.onCustomViewHidden(); return }
+                exitFullscreen()
+                val decor = (context as? ComponentActivity)?.window?.decorView as? FrameLayout
+                if (decor == null) { callback?.onCustomViewHidden(); return }
+                fullscreenView = view
+                fullscreenCallback = callback
+                decor.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+            override fun onHideCustomView() {
+                exitFullscreen()
+            }
             override fun onShowFileChooser(view: WebView?, callback: ValueCallback<Array<Uri>>, params: FileChooserParams?): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
@@ -148,21 +170,64 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             }
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest): WebResourceResponse? {
                 val uri = request.url
-                // data: contains only inline bytes. WebView otherwise routes it
-                // through this interceptor and replaces the preview with a 403.
-                if (uri.scheme == "data") return null
+                // data: and blob: contain only local inline bytes (e.g. composer image/video drafts).
+                if (uri.scheme == "data" || uri.scheme == "blob") return null
                 val path = uri.path.orEmpty()
-                // Image previews come from Core with the native token; storage URLs never reach the page.
+                val rangeHeader = request.requestHeaders?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
+                // Compact image previews stay on the fast local disk cache path.
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
-                    (WorkspaceTransport.isCliImagePreview(path, uri.query) ||
-                        WorkspaceTransport.isCompactAttachment(path, uri.query))) {
+                    WorkspaceTransport.isCompactAttachment(path, uri.query)) {
                     return try {
                         val reply = cachedImage(path)
                         response(reply.status, reply.contentType, ByteArrayInputStream(reply.body))
                     } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
                 }
+                // NexAgent media: images hit the disk cache, videos stream with Range/206 support.
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
+                    WorkspaceTransport.isCliImagePreview(path, uri.query)) {
+                    return try {
+                        if (rangeHeader.isNullOrBlank()) {
+                            transport.cachedImageOnly(path, imageDir)?.let { cached ->
+                                return response(cached.status, cached.contentType, ByteArrayInputStream(cached.body))
+                            }
+                        }
+                        val fullPath = path + uri.encodedQuery?.let { "?$it" }.orEmpty()
+                        val media = transport.streamMedia(fullPath, rangeHeader)
+                        val mime = media.contentType.substringBefore(';').trim()
+                        if (media.status == 416) {
+                            media.stream.close()
+                            mediaResponse(416, "text/plain", media.headers, ByteArrayInputStream(ByteArray(0)))
+                        } else if ((media.status == 200 || media.status == 206) && mime.startsWith("video/")) {
+                            mediaResponse(media.status, mime, media.headers, media.stream)
+                        } else if (media.status == 200 && mime.startsWith("image/")) {
+                            val bytes = media.stream.use { it.readBytes() }
+                            transport.saveCachedImage(path, imageDir, mime, bytes)
+                            response(200, mime, ByteArrayInputStream(bytes))
+                        } else {
+                            media.stream.close()
+                            response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
+                        }
+                    } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
+                }
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.host}" == origin &&
-                    (WorkspaceTransport.isAttachmentPreview(path, uri.query) || WorkspaceTransport.isGroupAvatar(path, uri.query))) {
+                    WorkspaceTransport.isAttachmentPreview(path, uri.query)) {
+                    return try {
+                        val fullPath = path + uri.encodedQuery?.let { "?$it" }.orEmpty()
+                        val media = transport.streamMedia(fullPath, rangeHeader)
+                        val mime = media.contentType.substringBefore(';').trim()
+                        if (media.status == 416) {
+                            media.stream.close()
+                            mediaResponse(416, "text/plain", media.headers, ByteArrayInputStream(ByteArray(0)))
+                        } else if ((media.status == 200 || media.status == 206) && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                            mediaResponse(media.status, mime, media.headers, media.stream)
+                        } else {
+                            media.stream.close()
+                            response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
+                        }
+                    } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
+                }
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.host}" == origin &&
+                    WorkspaceTransport.isGroupAvatar(path, uri.query)) {
                     return try {
                         val reply = transport.request(path + uri.encodedQuery?.let { "?$it" }.orEmpty(), "GET", "")
                         val mime = reply.contentType.substringBefore(';').trim()
@@ -216,8 +281,28 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
 
     private fun response(code: Int, mime: String, stream: java.io.InputStream, preview: Boolean = false) = WebResourceResponse(mime, "UTF-8", code, if (code == 200) "OK" else "Blocked", mapOf(
         "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
-        "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
+        "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     ), stream)
+
+    private fun mediaResponse(code: Int, mime: String, headers: Map<String, String>, stream: java.io.InputStream): WebResourceResponse {
+        val reason = when (code) {
+            200 -> "OK"
+            206 -> "Partial Content"
+            416 -> "Range Not Satisfiable"
+            else -> "Error"
+        }
+        return WebResourceResponse(mime, null, code, reason, headers, stream)
+    }
+
+    fun exitFullscreen(): Boolean {
+        val view = fullscreenView ?: return false
+        val callback = fullscreenCallback
+        fullscreenView = null
+        fullscreenCallback = null
+        ((context as? ComponentActivity)?.window?.decorView as? FrameLayout)?.removeView(view)
+        callback?.onCustomViewHidden()
+        return true
+    }
 
     private fun reply(id: String, result: JSONObject) {
         if (!closed) web.evaluateJavascript("window.__nexReply?.(${JSONObject.quote(id)},$result)", null)
@@ -280,7 +365,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         check(save == null) { "请先完成当前保存" }
                         val data = JSONObject(value)
                         val url = data.getString("url")
-                        require(url.startsWith("/api/attachments/")) { "附件地址无效" }
+                        val route = url.substringBefore('?')
+                        require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route)) { "附件地址无效" }
                         val result = withContext(Dispatchers.IO) { transport.request(url, "GET", "") }
                         check(result.status == 200) { "附件下载失败" }
                         beginSave(id, data.optString("name").ifBlank { "附件" }, result.body); return@launch
@@ -351,7 +437,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
 }
 
 internal fun openWorkspaceExternal(context: Context, url: String) {

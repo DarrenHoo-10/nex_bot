@@ -9,7 +9,7 @@ export function requestBody(request: IncomingMessage) {
       let size = 0; const buffers: Buffer[] = [];
       for await (const raw of request) {
         const buffer = Buffer.from(raw as Uint8Array); size += buffer.length;
-        const limit = request.url?.split("?")[0] === "/api/attachments" ? 7_100_000 : 256_000;
+        const limit = request.url?.split("?")[0] === "/api/attachments" ? 36_000_000 : 256_000;
         if (size > limit) throw new Error("请求过大");
         buffers.push(buffer);
       }

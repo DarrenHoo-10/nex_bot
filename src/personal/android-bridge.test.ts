@@ -56,10 +56,18 @@ it("relays a NexAgent image as bytes through the Android bridge", async () => {
   const attachBlob = new Blob([new Uint8Array([104, 105])], { type: "text/plain" });
   const attachPending = host.fetch(attachPath, { method: "POST", body: attachBlob });
   await vi.waitFor(() => expect(native.request).toHaveBeenCalledTimes(2));
-  const [attachId, attachRoute, attachMethod, attachBody] = native.request.mock.calls[1];
+  const attachId = native.request.mock.calls[1][0];
+  const [, attachRoute, attachMethod, attachBody] = native.request.mock.calls[1];
   expect([attachRoute, attachMethod, attachBody]).toEqual([attachPath, "POST", "aGk="]);
   host.__nexReply(attachId, { status: 200, body: '{"path":"/tmp/notes.txt"}' });
   expect((await attachPending).ok).toBe(true);
+  const videoBlob = new Blob([new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70])], { type: "video/mp4" });
+  const videoPending = host.fetch(path, { method: "POST", body: videoBlob });
+  await vi.waitFor(() => expect(native.request).toHaveBeenCalledTimes(3));
+  const [videoId, videoRoute, videoMethod] = native.request.mock.calls[2];
+  expect([videoRoute, videoMethod]).toEqual([path, "POST"]);
+  host.__nexReply(videoId, { status: 200, body: '{"path":"/api/cli-agents/images/12345678-0000-4000-8000-000000000003"}' });
+  expect((await videoPending).ok).toBe(true);
   await expect(host.fetch("/api/config", { method: "POST", body: blob })).rejects.toThrow();
 });
 

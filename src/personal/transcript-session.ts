@@ -138,9 +138,63 @@ const IMAGE_EXT_MIME: Record<string, string> = {
   gif: "image/gif",
 };
 
+const VIDEO_EXT_MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+};
+
 function inferImageMime(name: string): string {
   const match = /\.([a-z0-9]+)$/i.exec(name.trim());
   return match ? (IMAGE_EXT_MIME[match[1]!.toLowerCase()] ?? "") : "";
+}
+
+function inferVideoMime(name: string): string {
+  const match = /\.([a-z0-9]+)$/i.exec(name.trim());
+  return match ? (VIDEO_EXT_MIME[match[1]!.toLowerCase()] ?? "") : "";
+}
+
+/** Image or video files from a paste. Text-only clipboards return an empty list. */
+export function mediaFilesFromClipboard(clipboardData: { items?: ArrayLike<ClipboardFileItem> | null; files?: ArrayLike<File> | null } | null): File[] {
+  if (!clipboardData) return [];
+  const fromItems = mediaFilesFromItems(clipboardData.items);
+  if (fromItems.length) return fromItems;
+  const files = clipboardData.files;
+  if (!files?.length) return [];
+  const media: File[] = [];
+  for (let index = 0; index < files.length; index += 1) {
+    const named = namedMediaFile(files[index], files[index].type);
+    if (named) media.push(named);
+  }
+  return media;
+}
+
+function mediaFilesFromItems(items: ArrayLike<ClipboardFileItem> | null | undefined): File[] {
+  if (!items?.length) return [];
+  const media: File[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    if (item.kind !== "file") continue;
+    if (item.type && !item.type.startsWith("image/") && !item.type.startsWith("video/")) continue;
+    const file = item.getAsFile();
+    if (!file) continue;
+    const named = namedMediaFile(file, item.type);
+    if (named) media.push(named);
+  }
+  return media;
+}
+
+function namedMediaFile(file: File, itemType: string): File | null {
+  const image = namedImageFile(file, itemType);
+  if (image) return image;
+  const mime = file.type || itemType || inferVideoMime(file.name);
+  if (!mime.startsWith("video/")) return null;
+  const normalized = mime.split(";", 1)[0]!.trim().toLowerCase();
+  const extension = normalized === "video/webm" ? "webm" : normalized === "video/quicktime" ? "mov" : "mp4";
+  const name = file.name.trim() || `视频.${extension}`;
+  if (file.name === name && file.type === mime) return file;
+  return new File([file], name, { type: mime, lastModified: file.lastModified });
 }
 
 function imageFilesFromItems(items: ArrayLike<ClipboardFileItem> | null | undefined): File[] {

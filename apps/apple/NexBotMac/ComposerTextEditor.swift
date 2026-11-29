@@ -96,9 +96,9 @@ final class ComposerNSTextView: NSTextView {
     override func paste(_ sender: Any?) {
         let board = pasteboard
         let files = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-        let pictures = files.filter { ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"].contains($0.pathExtension.lowercased()) }
-        if !pictures.isEmpty {
-            for url in pictures { if let data = try? Data(contentsOf: url) { onPasteImage(data, url.lastPathComponent) } }
+        let media = files.filter { ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "mp4", "m4v", "webm", "mov"].contains($0.pathExtension.lowercased()) }
+        if !media.isEmpty {
+            for url in media { if let data = try? Data(contentsOf: url) { onPasteImage(data, url.lastPathComponent) } }
             return
         }
         if files.isEmpty, board.availableType(from: [.png, .tiff]) != nil, let image = NSImage(pasteboard: board),

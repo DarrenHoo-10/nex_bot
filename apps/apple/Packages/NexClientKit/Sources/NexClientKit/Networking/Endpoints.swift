@@ -431,11 +431,43 @@ extension CoreClient {
     }
 
     // Chat attachments and permission mode
-    /// `POST /api/attachments`: uploads one file (base64 in JSON) for `botID`. At most 5 MiB and not empty; the 5-per-message
-    /// limit is enforced when sending. Throws Core's text ("文件不能超过 5 MB") before sending anything when the size is wrong.
+    /// `POST /api/attachments`: uploads one file (base64 in JSON) for `botID`. Up to 5 MiB for regular files/images and 25 MiB
+    /// for videos; the 5-per-message limit is enforced when sending.
     public func uploadAttachment(botID: String, name: String, data: Data) async throws -> ChatAttachment {
-        guard !data.isEmpty, data.count <= ChatAttachment.maxBytes else { throw CoreError(kind: .http, message: ChatAttachment.tooLargeMessage, status: 400) }
+        let video = ChatAttachment.isVideoFileName(name) || Self.isVideoData(data)
+        let maxBytes = video ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
+        guard !data.isEmpty, data.count <= maxBytes else {
+            throw CoreError(kind: .http, message: video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage, status: 400)
+        }
         return try await post("/api/attachments", UploadBody(botId: botID, name: name, data: data.base64EncodedString()), timeout: 120)
+    }
+
+    static func isVideoData(_ data: Data) -> Bool {
+        let bytes = Array(data.prefix(128))
+        if bytes.count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            let major = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            if major == "qt  " { return true }
+            let excluded: Set<String> = ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1", "avif", "avis", "M4A ", "M4B ", "M4P ", "mp4a", "jp2 ", "jpx ", "jxl "]
+            if !excluded.contains(major) {
+                let mp4Brands: Set<String> = ["isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "mp71", "avc1", "hvc1", "hev1", "M4V ", "M4VH", "M4VP", "3gp4", "3gp5", "3gp6", "3gp7", "3g2a", "dash", "msnv", "f4v ", "kddi", "mmp4"]
+                if mp4Brands.contains(major) { return true }
+                var offset = 16
+                while offset + 4 <= bytes.count {
+                    let brand = String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii) ?? ""
+                    if mp4Brands.contains(brand) || brand == "qt  " { return true }
+                    offset += 4
+                }
+            }
+        }
+        if bytes.count >= 12 && bytes[0] == 0x1a && bytes[1] == 0x45 && bytes[2] == 0xdf && bytes[3] == 0xa3 {
+            for i in 4..<(bytes.count - 5) where bytes[i] == 0x42 && bytes[i + 1] == 0x82 {
+                let end = min(bytes.count - 4, i + 7)
+                for j in (i + 2)...end where bytes[j] == 0x77 && bytes[j + 1] == 0x65 && bytes[j + 2] == 0x62 && bytes[j + 3] == 0x6d {
+                    return true
+                }
+            }
+        }
+        return false
     }
     /// `GET /api/attachments/<id>` with the bearer. `filename` is decoded from `Content-Disposition` (`attachment` when absent).
     public func downloadAttachment(id: String) async throws -> (data: Data, filename: String) {

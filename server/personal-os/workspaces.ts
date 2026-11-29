@@ -98,7 +98,7 @@ export async function createWorkspaceService(options: AppOptions) {
         await target.handleRequest(request, response); return true;
       }
       // All password challenges belong to the endpoint, regardless of old cookies.
-      const fileId = request.method === "GET" ? cliImageId(route) : undefined;
+      const fileId = (request.method === "GET" || request.method === "HEAD") ? cliImageId(route) : undefined;
       if (fileId && new URL(request.url!, primary.origin).searchParams.has("ticket")) {
         const target = apps().find((app) => app.store.get("SELECT id FROM cli_agent_images WHERE id=? AND published=1", fileId));
         if (target && target !== primary) { await target.handleRequest(request, response); return true; }

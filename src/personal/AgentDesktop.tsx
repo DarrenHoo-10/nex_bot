@@ -11,11 +11,11 @@ import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
-import { cliImageId } from "../../shared/cli-images";
+import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageId } from "../../shared/cli-images";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
 import { agentModeAvailable, api, desktop, jobStageLabels, modelName, openJob, statuses, str, taskPhrase, toolLabels, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
@@ -39,7 +39,7 @@ import { replyLayout } from "./long-reply";
 import { MessageImages } from "./components/MessageImages";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { closeTopLayer } from "./android-back";
-import { isImageFileName, parseMessageMedia, type MessageImage } from "./message-media";
+import { isImageFileName, isVideoFileName, parseMessageMedia, type MessageImage } from "./message-media";
 import { useModelChoice } from "./components/use-model-choice";
 import { BotIdentity } from "./components/BotIdentity";
 import { RoutineDetail, routineSchedule, routineEnded } from "./components/RoutineDetail";
@@ -49,7 +49,7 @@ import { AssistantSwitcher } from "./components/AssistantSwitcher";
 import { ConversationActionButton } from "./components/ConversationActionButton";
 import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
-import { findUnreadJumpTarget, imageFilesFromClipboard, optimisticOutgoing, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
+import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
 
 // Agent mode pulls in the terminal stack, so it loads only when opened.
 const agentSection = agentModeAvailable;
@@ -95,15 +95,21 @@ function AttachmentImage({ path, alt }: { path: string; alt: string }) {
 }
 function MarkdownImage({ src, alt }: ComponentProps<'img'> & ExtraProps) {
   if (typeof src === "string" && cliImageId(src)) {
+    if (isVideoFileName(alt ?? "")) return <video className="generated-chat-video" src={`${src}?preview=1`} controls playsInline preload="metadata" aria-label={alt ?? "视频"}/>;
     return <AttachmentImage path={src} alt={alt ?? "图片"}/>;
   }
   const id = typeof src === "string" ? /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(src)?.[1] : undefined;
+  if (id && isVideoFileName(alt ?? "")) return <video className="generated-chat-video" src={`/api/attachments/${id}?preview=1`} controls playsInline preload="metadata" aria-label={alt ?? "视频"}/>;
   return id ? <AttachmentImage path={`/api/attachments/${id}?preview=1&compact=1`} alt={alt ?? "生成图片"}/> : <span>{alt ?? "图片"}</span>;
 }
 function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
   const attachment = href ? /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(href)?.[1] : undefined, label = String(children ?? "");
-  const image = attachment && imageName.test(label) ? <AttachmentImage path={`/api/attachments/${attachment}?preview=1&compact=1`} alt={label}/> : undefined;
-  return <>{image}<a href={href} target={href?.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={href?.startsWith("/api/attachments/") ? "file-chip" : undefined} download={href?.startsWith("/api/attachments/") || undefined} onClick={(e) => {
+  const media = attachment && imageName.test(label)
+    ? <AttachmentImage path={`/api/attachments/${attachment}?preview=1&compact=1`} alt={label}/>
+    : attachment && isVideoFileName(label)
+      ? <video className="generated-chat-video" src={`/api/attachments/${attachment}?preview=1`} controls playsInline preload="metadata" aria-label={label}/>
+      : undefined;
+  return <>{media}<a href={href} target={href?.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={href?.startsWith("/api/attachments/") ? "file-chip" : undefined} download={href?.startsWith("/api/attachments/") || undefined} onClick={(e) => {
     if (href?.startsWith("/api/attachments/")) {
       if (desktop?.downloadAttachment) { e.preventDefault(); void desktop.downloadAttachment(href, e.currentTarget.textContent || "附件").catch(() => window.dispatchEvent(new CustomEvent("nex-download-error"))); }
       return;
@@ -203,14 +209,20 @@ export function AgentDesktop() {
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
-  type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string };
+  type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
-  const [draftPreview, setDraftPreview] = useState<{ src: string; label: string }>();
+  const [draftPreview, setDraftPreview] = useState<{ src: string; label: string; kind: "image" | "video" }>();
   const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
+  const isLocalVideoFile = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
   const setFiles = (target: string, files: Attachment[]) => {
+    const prev = attachmentDrafts.current.get(target) ?? [];
+    const kept = new Set(files.map((entry) => entry.previewUrl));
+    for (const entry of prev) {
+      if (entry.previewUrl?.startsWith("blob:") && !kept.has(entry.previewUrl)) URL.revokeObjectURL(entry.previewUrl);
+    }
     attachmentDrafts.current.set(target, files);
     if (destination.current === target) setAttachments(files);
   };
@@ -226,9 +238,12 @@ export function AgentDesktop() {
       const uploaded = await api<Attachment>("attachments", { botId, name: item.file.name.trim() || "截图.png", data });
       if (item.controller.signal.aborted) return;
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).filter((entry) => entry.key !== item.key));
-      const mime = item.file.type || uploaded.mime || "";
-      const previewUrl = mime.startsWith("image/") ? `data:${mime};base64,${data}` : undefined;
-      setFiles(target, [...(attachmentDrafts.current.get(target) ?? []), { ...uploaded, mime: uploaded.mime || item.file.type, previewUrl }]);
+      const mime = uploaded.mime || item.file.type || "";
+      const isVideo = mime.startsWith("video/") || isVideoFileName(item.file.name);
+      const isImage = !isVideo && (mime.startsWith("image/") || isImageFileName(item.file.name));
+      const previewUrl = isVideo ? URL.createObjectURL(item.file) : isImage ? `data:${item.file.type || mime};base64,${data}` : undefined;
+      const mediaKind: "image" | "video" | undefined = isVideo ? "video" : isImage ? "image" : undefined;
+      setFiles(target, [...(attachmentDrafts.current.get(target) ?? []), { ...uploaded, mime, previewUrl, mediaKind }]);
     } catch (error) {
       if (item.controller.signal.aborted) return;
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).map((entry) => entry.key === item.key ? { ...entry, error: userErrorText(error, "上传失败，请重试") } : entry));
@@ -239,7 +254,9 @@ export function AgentDesktop() {
     if (!list.length) return;
     const target = draftKey, current = attachmentDrafts.current.get(target) ?? [], waiting = pendingDrafts.current.get(target) ?? [];
     if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); if (fileInput.current) fileInput.current.value = ""; return; }
-    if (list.some((file) => !file.size || file.size > 5 * 1024 * 1024)) { setError("请选择 5 MB 以内的非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
+    if (list.some((file) => !file.size)) { setError("请选择非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
+    if (list.some((file) => isLocalVideoFile(file) && file.size > CLI_VIDEO_MAX_BYTES)) { setError("视频不能超过 25 MB"); if (fileInput.current) fileInput.current.value = ""; return; }
+    if (list.some((file) => !isLocalVideoFile(file) && file.size > CLI_IMAGE_MAX_BYTES)) { setError("请选择 5 MB 以内的非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
     setError("");
     const items: PendingUpload[] = list.map((file) => ({ key: crypto.randomUUID(), file, controller: new AbortController() }));
     setPendingFiles(target, [...waiting, ...items]);
@@ -248,7 +265,7 @@ export function AgentDesktop() {
   };
   uploadRef.current = upload;
   const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = imageFilesFromClipboard(event.clipboardData);
+    const files = mediaFilesFromClipboard(event.clipboardData);
     if (!files.length) return;
     event.preventDefault();
     void upload(files);
@@ -269,6 +286,9 @@ export function AgentDesktop() {
   };
   useEffect(() => () => {
     for (const list of pendingDrafts.current.values()) for (const item of list) item.controller.abort();
+    for (const list of attachmentDrafts.current.values()) for (const entry of list) {
+      if (entry.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(entry.previewUrl);
+    }
   }, []);
   const [lookRevision, setLookRevision] = useState(0);
   const [motion] = useState(() => localStorage.getItem("nexbot.motion") !== "0");
@@ -1241,12 +1261,14 @@ export function AgentDesktop() {
           {quote ? <div className="quote-bar"><div><strong>引用 {quote.author}</strong><span>{quote.text}</span></div><button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X size={14}/></button></div> : null}
           {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={state.bots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
           <input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>
-          <form className="composer conversation-input glass" onSubmit={send}>
+          <form className="composer conversation-input glass" onSubmit={send} onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}>
             {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
               {attachments.map((file) => file.previewUrl
-                ? <div className="attachment-image-draft" key={file.id} role="listitem">
-                    <button type="button" className="attachment-image-preview" aria-label={`查看图片 ${file.name}`} onClick={() => setDraftPreview({ src: file.previewUrl!, label: file.name })}>
-                      <img className="attachment-thumb-tile" src={file.previewUrl} alt={file.name}/>
+                ? <div className={`attachment-image-draft ${file.mediaKind === "video" ? "is-video" : ""}`} key={file.id} role="listitem">
+                    <button type="button" className="attachment-image-preview" aria-label={file.mediaKind === "video" ? `预览视频 ${file.name}` : `查看图片 ${file.name}`} onClick={() => setDraftPreview({ src: file.previewUrl!, label: file.name, kind: file.mediaKind ?? "image" })}>
+                      {file.mediaKind === "video"
+                        ? <><video className="attachment-thumb-tile" src={file.previewUrl} muted playsInline preload="metadata"/><span className="attachment-video-badge" aria-hidden="true"><Play size={14} fill="currentColor"/></span></>
+                        : <img className="attachment-thumb-tile" src={file.previewUrl} alt={file.name}/>}
                     </button>
                     <button type="button" className="attachment-tile-remove" aria-label={`移除 ${file.name}`} disabled={busy} onClick={() => removeAttachment(file)}><X size={14}/></button>
                   </div>
@@ -1260,9 +1282,9 @@ export function AgentDesktop() {
                     <button type="button" className="attachment-thumb-tile is-error" aria-label={`上传失败：${item.file.name}，点击重试`} onClick={() => retryUpload(item)}><CircleAlert size={18}/></button>
                     <button type="button" className="attachment-tile-remove" aria-label={`移除 ${item.file.name}`} onClick={() => removePending(item)}><X size={12}/></button>
                   </div>
-                : item.file.type.startsWith("image/") || isImageFileName(item.file.name)
+                : item.file.type.startsWith("image/") || isImageFileName(item.file.name) || isLocalVideoFile(item.file)
                   ? <div className="attachment-image-draft is-uploading" key={item.key} role="listitem" aria-busy="true" aria-label={`${item.file.name} 正在上传`}>
-                      <span className="attachment-thumb-tile is-uploading" aria-hidden="true"><ImageIcon size={18}/></span>
+                      <span className="attachment-thumb-tile is-uploading" aria-hidden="true">{isLocalVideoFile(item.file) ? <Film size={18}/> : <ImageIcon size={18}/>}</span>
                       <button type="button" className="attachment-tile-remove" aria-label={`取消上传 ${item.file.name}`} onClick={() => removePending(item)}><X size={14}/></button>
                     </div>
                   : <div className="attachment-file-draft" key={item.key} role="listitem" aria-busy="true">
@@ -1360,7 +1382,7 @@ export function AgentDesktop() {
     </aside> : null}
 
     {dialogOverlay}
-    {draftPreview ? <ImageLightbox src={draftPreview.src} alt={draftPreview.label} deleteLabel="移除图片" onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
+    {draftPreview ? <ImageLightbox kind={draftPreview.kind} src={draftPreview.src} alt={draftPreview.label} deleteLabel={draftPreview.kind === "video" ? "移除视频" : "移除图片"} onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
     </div>
   </div>;
 }

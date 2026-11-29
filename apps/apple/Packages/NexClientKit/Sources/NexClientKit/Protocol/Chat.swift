@@ -9,8 +9,20 @@ public struct ChatAttachment: Codable, Sendable, Hashable, Identifiable {
     public static let maxCount = 5
     /// Each file is 1 byte to 5 MiB ("文件不能超过 5 MB").
     public static let maxBytes = 5 * 1024 * 1024
+    /// Videos may be up to 25 MiB ("视频不能超过 25 MB").
+    public static let maxVideoBytes = 25 * 1024 * 1024
     public static let tooLargeMessage = "文件不能超过 5 MB"
+    public static let videoTooLargeMessage = "视频不能超过 25 MB"
     public static let tooManyMessage = "最多添加 5 个附件"
+    public static let videoExtensions: Set<String> = ["mp4", "m4v", "webm", "mov"]
+
+    public static func isVideoFileName(_ name: String) -> Bool {
+        videoExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    public static func maxBytes(forFileName name: String) -> Int {
+        isVideoFileName(name) ? maxVideoBytes : maxBytes
+    }
 
     public var id: String
     public var botID: String
@@ -37,6 +49,7 @@ public struct ChatAttachment: Codable, Sendable, Hashable, Identifiable {
         try c.encode(mime, forKey: .init("mime")); try c.encode(size, forKey: .init("size"))
     }
     public var isImage: Bool { mime.hasPrefix("image/") }
+    public var isVideo: Bool { mime.hasPrefix("video/") }
 }
 
 /// A file in the composer, before the message is sent. Observe ``ConversationStore/attachments``.
@@ -52,12 +65,14 @@ public struct PendingAttachment: Sendable, Hashable, Identifiable {
     public var name: String
     public var size: Int
     public var state: State
-    /// The bytes of a picture, so the composer can show a thumbnail before sending.
+    /// The bytes of a picture or video, so the composer can show a thumbnail/preview before sending.
     public var preview: Data? = nil
     /// Retained original file bytes so a failed upload can be retried in one click; cleared once uploaded.
     public var payload: Data? = nil
-    public init(id: String, name: String, size: Int, state: State, preview: Data? = nil, payload: Data? = nil) {
-        self.id = id; self.name = name; self.size = size; self.state = state; self.preview = preview; self.payload = payload
+    /// True when this pending attachment is a video file.
+    public var isVideo: Bool = false
+    public init(id: String, name: String, size: Int, state: State, preview: Data? = nil, payload: Data? = nil, isVideo: Bool = false) {
+        self.id = id; self.name = name; self.size = size; self.state = state; self.preview = preview; self.payload = payload; self.isVideo = isVideo
     }
     /// The uploaded file once ``state`` is `.ready`.
     public var attachment: ChatAttachment? { if case .ready(let a) = state { a } else { nil } }
@@ -73,10 +88,14 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
     /// Set for pictures embedded with `![alt](...)`, whatever their name.
     public var picture: Bool
     public init(id: String, name: String, picture: Bool = false) { self.id = id; self.name = name; self.picture = picture }
+    /// Videos render as playable thumbnails instead of file cards.
+    public var isVideo: Bool { ChatAttachment.isVideoFileName(name) }
     /// Pictures render as thumbnails instead of file cards.
-    public var isImage: Bool { picture || ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"].contains((name as NSString).pathExtension.lowercased()) }
+    public var isImage: Bool { !isVideo && (picture || ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"].contains((name as NSString).pathExtension.lowercased())) }
+    /// Images and videos share the media gallery layout above the message bubble.
+    public var isMedia: Bool { isImage || isVideo }
 
-    /// Pictures embedded as `![alt](/api/attachments/<id>)` (generated images), in order.
+    /// Pictures or videos embedded as `![alt](/api/attachments/<id>)`, in order.
     public static func embeddedImages(_ content: String) -> [AttachmentLink] {
         guard content.contains("](/api/attachments/") else { return [] }
         let range = NSRange(content.startIndex..., in: content)
@@ -86,7 +105,7 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
         }
     }
     private static let embedded = try! NSRegularExpression(pattern: #"!\[([^\[\]]*)\]\(/api/attachments/([A-Za-z0-9_-]+)\)"#)
-    private static let downloadLine = try! NSRegularExpression(pattern: #"(?m)^\[(?:下载图片|下载|下载原图|保存图片)\]\(/api/attachments/[A-Za-z0-9_-]+\)\s*$"#)
+    private static let downloadLine = try! NSRegularExpression(pattern: #"(?m)^\[(?:下载图片|下载视频|下载|下载原图|保存图片|保存视频)\]\(/api/attachments/[A-Za-z0-9_-]+\)\s*$"#)
 
     /// Removes inline pictures and their generated 下载图片 links from a message body.
     /// The pictures are rendered as thumbnails by the native clients instead.
@@ -120,7 +139,8 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
         let parsed = parse(content)
         let body = stripMarkdown(stripped(parsed.body))
         if !body.isEmpty { return body }
-        if !embeddedImages(content).isEmpty || parsed.links.contains(where: { $0.isImage }) { return "图片" }
+        let media = embeddedImages(content) + parsed.links.filter(\.isMedia)
+        if !media.isEmpty { return media.allSatisfy(\.isVideo) ? "视频" : "图片" }
         return parsed.links.first?.name ?? ""
     }
 

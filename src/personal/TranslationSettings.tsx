@@ -32,7 +32,11 @@ export function TranslationSettings({ connections }: { connections: Connection[]
     setBusy(true);
     setError("");
     try {
-      setSettings(await api<Settings>(route, { selection, version: settings.version }));
+      const saved = await api<Settings>(route, { selection, version: settings.version });
+      setSettings(saved);
+      window.dispatchEvent(new CustomEvent<boolean | null>("nex-translation-settings", {
+        detail: saved.version > 0 ? saved.available : null,
+      }));
     } catch (failure) {
       setError(userErrorText(failure, "保存失败"));
       try { setSettings(await api<Settings>(route)); } catch { /* keep the original error */ }

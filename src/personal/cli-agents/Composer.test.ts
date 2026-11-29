@@ -208,6 +208,21 @@ describe("images", () => {
     expect(onSend.mock.calls[0][0]).toBe("![shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)");
   });
 
+  it("sends a pasted video as a private Core link with video preview label", async () => {
+    const onSend = vi.fn(async (_text: string) => ({ turn: 1 }));
+    const preview = vi.fn();
+    const row = session({ nativeId: "s-video" });
+    const video = new File([new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])], "demo.mp4", { type: "video/mp4" });
+    await act(async () => { root.render(createElement(Composer, { session: row, onSend, onUploadPreview: preview, onInterrupt: async () => ({}), features: [] })); });
+    await paste(video);
+    expect(container.querySelector(".na-file-chip[data-video]")).toBeTruthy();
+    await type("看看录屏");
+    await submit();
+    expect(preview).toHaveBeenCalledWith("看看录屏\n视频：demo.mp4");
+    expect(uploadAttachment).toHaveBeenCalledWith(row.key, expect.objectContaining({ name: "demo.mp4" }));
+    expect(onSend.mock.calls[0][0]).toBe("看看录屏\n\n![demo.mp4](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)");
+  });
+
   it("attaches screenshots pasted via Electron desktop onClipboardImage and skips when focus is in another input or terminal", async () => {
     let listener: ((image: { name: string; type: string; bytes: Uint8Array }) => void) | undefined;
     const unsubscribe = vi.fn();

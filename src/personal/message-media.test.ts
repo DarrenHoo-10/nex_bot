@@ -4,8 +4,10 @@ import {
   imageDownloadName,
   imageMenuPosition,
   isImageFileName,
+  isVideoFileName,
   messagePreview,
   parseMessageMedia,
+  videoDownloadName,
 } from "./message-media";
 
 describe("parseMessageMedia", () => {
@@ -103,12 +105,38 @@ describe("parseMessageMedia", () => {
     expect(parsed.text).toBe("第一行\n第二行");
     expect(parsed.images).toHaveLength(1);
   });
+
+  it("extracts NexBot and NexAgent video attachments with playback and download URLs", () => {
+    const parsed = parseMessageMedia("看下录屏\n\n[演示.mp4](/api/attachments/video-1)\n\n[下载视频](/api/attachments/video-1)");
+    expect(parsed.text).toBe("看下录屏");
+    expect(parsed.images).toEqual([{
+      id: "video-1",
+      kind: "video",
+      url: "/api/attachments/video-1",
+      previewUrl: "/api/attachments/video-1?preview=1",
+      name: "演示.mp4",
+      alt: "演示.mp4",
+    }]);
+
+    const cliPath = "/api/cli-agents/images/12345678-0000-4000-8000-000000000001";
+    const cliParsed = parseMessageMedia(`录屏结果\n\n![demo.mov](${cliPath}?ticket=example)`, true);
+    expect(cliParsed.text).toBe("录屏结果");
+    expect(cliParsed.images).toEqual([{
+      id: cliPath,
+      kind: "video",
+      url: `${cliPath}?download=1&name=demo.mov`,
+      previewUrl: `${cliPath}?preview=1`,
+      name: "demo.mov",
+      alt: "demo.mov",
+    }]);
+  });
 });
 
 describe("message previews and names", () => {
-  it("uses 图片 for an image-only conversation preview", () => {
+  it("uses 图片 or 视频 for media-only conversation previews", () => {
     expect(messagePreview("![生成图片](/api/attachments/image-4)")).toBe("图片");
     expect(messagePreview("[截图.png](/api/attachments/image-4)\n\n[下载图片](/api/attachments/image-4)")).toBe("图片");
+    expect(messagePreview("[录屏.mp4](/api/attachments/video-4)\n\n[下载视频](/api/attachments/video-4)")).toBe("视频");
     expect(messagePreview("普通消息\n\n[截图.png](/api/attachments/image-4)")).toBe("普通消息");
   });
 
@@ -125,11 +153,17 @@ describe("message previews and names", () => {
     expect(imageDownloadName("")).toBe("图片.png");
   });
 
-  it("recognizes only the bitmap types the attachment route previews", () => {
+  it("recognizes only the bitmap and video types the attachment route previews", () => {
     expect(isImageFileName("截图.png")).toBe(true);
     expect(isImageFileName("截图.JPEG")).toBe(true);
     expect(isImageFileName("动图.gif")).toBe(false);
     expect(isImageFileName("报告.pdf")).toBe(false);
+    expect(isVideoFileName("演示.mp4")).toBe(true);
+    expect(isVideoFileName("录屏.MOV")).toBe(true);
+    expect(isVideoFileName("clip.webm")).toBe(true);
+    expect(isVideoFileName("报告.pdf")).toBe(false);
+    expect(videoDownloadName("录屏")).toBe("录屏.mp4");
+    expect(videoDownloadName("demo.MOV")).toBe("demo.MOV");
   });
 
   it("formats file sizes compactly", () => {

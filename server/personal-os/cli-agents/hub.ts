@@ -18,7 +18,7 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   CORE_ITEM_CACHE,
-  completedCliReplies,
+  translatableCliReplies,
   CORE_STREAM_BUFFER_MAX,
   FRAME_PAYLOAD_MAX,
   PAGE_SIZE,
@@ -1322,9 +1322,12 @@ export class CliAgentHub {
     return item.kind === "assistant" ? item : undefined;
   }
 
-  /** The client names its message and version. Only this workspace's completed
-   * cached assistant output can be sent to the configured translation provider. */
-  translationSource(key: string, itemId: string, source: string): string | null {
+  /** The client names its message and version. Only this workspace's cached
+   * assistant output can be sent to the configured translation provider. Auto
+   * translation waits until the block has settled (or paused unchanged for the
+   * client's debounce window); manual clicks may translate an in-flight block
+   * immediately. */
+  translationSource(key: string, itemId: string, source: string, options: { manual?: boolean; settled?: boolean } = {}): string | null {
     this.requireKey(key);
     const session = this.sessionRow(key);
     if (!session) return null;
@@ -1332,12 +1335,13 @@ export class CliAgentHub {
     if (!row) return null;
     const item = this.decodeCachedItem(row.body);
     if (item.kind !== "assistant" || item.text !== source) return null;
+    if (options.manual || options.settled) return item.text;
     const following = this.store.all(
       "SELECT body FROM cli_agent_items WHERE session_key=? AND (ts>? OR (ts=? AND rowid>?)) ORDER BY ts,rowid",
       key, Number(row.ts), Number(row.ts), Number(row.rowid),
     ).map(entry => this.decodeCachedItem(entry.body));
-    const active = session.state === "running" || session.state === "waiting";
-    return completedCliReplies([item, ...following], active).has(item.id) ? item.text : null;
+    const running = session.state === "running";
+    return translatableCliReplies([item, ...following], running).has(item.id) ? item.text : null;
   }
 
   /** The listener gets `items` messages for the session. The first listener
