@@ -28,6 +28,27 @@ struct TodosView: View {
     private var anchorKey: String { TodoDates.key(anchor) }
     private var days: [Date] { TodoDates.days(anchor, period: period) }
     private var dayKeys: Set<String> { Set(days.map(TodoDates.key)) }
+    private var stageMaxWidth: CGFloat {
+        #if os(macOS)
+        period == "day" ? 920 : 1360
+        #else
+        .infinity
+        #endif
+    }
+    private var quickBarMaxWidth: CGFloat {
+        #if os(macOS)
+        920
+        #else
+        .infinity
+        #endif
+    }
+    private var monthEventLimit: Int {
+        #if os(macOS)
+        2
+        #else
+        1
+        #endif
+    }
 
     private var scoped: [TodoItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -174,9 +195,11 @@ struct TodosView: View {
                         Text("正在读取待办…").font(.caption).foregroundStyle(Theme.muted)
                         Spacer()
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.background)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 16) {
                             if period == "month" {
                                 monthCalendar
                             } else if period == "week" {
@@ -186,10 +209,8 @@ struct TodosView: View {
                             }
                             if !unscheduled.isEmpty {
                                 DisclosureGroup(isExpanded: $unscheduledExpanded) {
-                                    VStack(spacing: 8) {
-                                        ForEach(unscheduled) { item in todoRow(item) }
-                                    }
-                                    .padding(.top, 8)
+                                    todoCardGroup(unscheduled)
+                                        .padding(.top, 8)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: "checklist").font(.caption).foregroundStyle(Theme.muted)
@@ -205,8 +226,11 @@ struct TodosView: View {
                                 .padding(.top, 8)
                             }
                         }
-                        .padding(16)
+                        .frame(maxWidth: stageMaxWidth, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .padding(18)
                     }
+                    .background(Theme.background)
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
@@ -258,49 +282,44 @@ struct TodosView: View {
 
     private var contentHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
+            #if os(macOS)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    headerTitleBadge
+                    Rectangle()
+                        .fill(Theme.borderStrong)
+                        .frame(width: 1, height: 18)
+                    headerDateControl
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 10)
+                    dateStepper
+                    periodPicker
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        headerTitleBadge
+                        Spacer(minLength: 8)
+                        periodPicker
+                    }
+                    HStack(spacing: 8) {
+                        headerDateControl
+                        Spacer(minLength: 4)
+                        dateStepper
+                    }
+                }
+            }
+            #else
             HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Text("待办").font(.system(size: 18, weight: .bold))
-                    Text("\(filtered.count + unscheduled.count)")
-                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(Theme.brand)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Theme.brandSoft, in: Capsule())
-                }
+                headerTitleBadge
                 Spacer(minLength: 8)
-                Picker("时间视角", selection: $period) {
-                    Text("日").tag("day")
-                    Text("周").tag("week")
-                    Text("月").tag("month")
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 160)
-                .onChange(of: period) { _, _ in selected = nil }
+                periodPicker
             }
-
             HStack(spacing: 8) {
-                Text(periodTitleText).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.foreground)
-                DatePicker("查看日期", selection: $anchor, displayedComponents: .date)
-                    .labelsHidden()
-                    .controlSize(.small)
+                headerDateControl
                 Spacer(minLength: 4)
-                HStack(spacing: 4) {
-                    Button { move(-1) } label: {
-                        Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28).background(Theme.secondary, in: Circle())
-                    }.buttonStyle(.plain).accessibilityLabel("上一时段")
-                    Button("今天") { anchor = Date(); selected = nil }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 10).frame(height: 28)
-                        .background(Theme.secondary, in: Capsule())
-                        .buttonStyle(.plain)
-                    Button { move(1) } label: {
-                        Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28).background(Theme.secondary, in: Circle())
-                    }.buttonStyle(.plain).accessibilityLabel("下一时段")
-                }
+                dateStepper
             }
+            #endif
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -311,7 +330,71 @@ struct TodosView: View {
                 }
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(maxWidth: stageMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18).padding(.vertical, 13)
+    }
+
+    private var headerTitleBadge: some View {
+        HStack(spacing: 7) {
+            Text("待办").font(.system(size: 19, weight: .bold))
+            Text("\(filtered.count + unscheduled.count)")
+                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(Theme.brandInk)
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                .background(Theme.brandSoft, in: Capsule())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var headerDateControl: some View {
+        HStack(spacing: 6) {
+            Text(periodTitleText)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Theme.foreground)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            DatePicker("查看日期", selection: $anchor, displayedComponents: .date)
+                .labelsHidden()
+                .controlSize(.small)
+        }
+    }
+
+    private var periodPicker: some View {
+        Picker("时间视角", selection: $period) {
+            Text("日").tag("day")
+            Text("周").tag("week")
+            Text("月").tag("month")
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 152)
+        .onChange(of: period) { _, _ in selected = nil }
+    }
+
+    private var dateStepper: some View {
+        HStack(spacing: 4) {
+            Button { move(-1) } label: {
+                Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+            }.buttonStyle(.plain).accessibilityLabel("上一时段")
+            Button("今天") { anchor = Date(); selected = nil }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+                .padding(.horizontal, 10).frame(height: 28)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+                .buttonStyle(.plain)
+            Button { move(1) } label: {
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
+            }.buttonStyle(.plain).accessibilityLabel("下一时段")
+        }
     }
 
     private func filterChip(id: String, label: String) -> some View {
@@ -343,12 +426,20 @@ struct TodosView: View {
                     Button { editing = TodoItem(date: anchorKey) } label: {
                         Label("安排一件事", systemImage: "plus")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Theme.brand)
+                            .foregroundStyle(Theme.brandInk)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(Theme.brandSoft, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 44)
+                .padding(.vertical, 48)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                )
             }
         } else {
             let statusGroups: [(key: String, title: String, icon: String, tint: Color)] = [
@@ -361,19 +452,34 @@ struct TodosView: View {
                     group.key == "running" ? (item.status == "running" || item.status == "review") : item.status == group.key
                 }
                 if !list.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: group.icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(group.tint)
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 7) {
+                            Image(systemName: group.icon).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(group.tint)
                             Text(group.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text("\(list.count)").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-                                .padding(.horizontal, 6).padding(.vertical, 1)
+                            Text("\(list.count)").font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 7).padding(.vertical, 1.5)
                                 .background(Theme.secondary, in: Capsule())
                         }
-                        ForEach(list) { item in todoRow(item) }
+                        .padding(.horizontal, 4)
+                        todoCardGroup(list)
                     }
                 }
             }
         }
+    }
+
+    private func todoCardGroup(_ list: [TodoItem]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(list.enumerated()), id: \.element.id) { index, item in
+                if index > 0 {
+                    Divider().overlay(Theme.border)
+                }
+                todoRow(item)
+            }
+        }
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Theme.border))
     }
 
     // MARK: Week Board (7 Columns)
@@ -439,7 +545,8 @@ struct TodosView: View {
                 }
                 Text(item.title)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.foreground)
+                    .foregroundStyle(item.status == "done" ? Theme.muted : Theme.foreground)
+                    .strikethrough(item.status == "done")
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 HStack(spacing: 5) {
@@ -490,11 +597,15 @@ struct TodosView: View {
                             }
                             .buttonStyle(.plain).accessibilityLabel("在 \(key) 添加待办")
                         }
-                        if let first = dayItems.first {
-                            Button { selected = first.id } label: {
+                        ForEach(Array(dayItems.prefix(monthEventLimit))) { entry in
+                            Button { selected = entry.id } label: {
                                 HStack(spacing: 3) {
-                                    Circle().fill(statusColor(first.status)).frame(width: 5, height: 5)
-                                    Text(first.title).font(.system(size: 10.5)).foregroundStyle(Theme.foreground).lineLimit(1)
+                                    Circle().fill(statusColor(entry.status)).frame(width: 5, height: 5)
+                                    Text(entry.title)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(entry.status == "done" ? Theme.muted : Theme.foreground)
+                                        .strikethrough(entry.status == "done")
+                                        .lineLimit(1)
                                 }
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -502,9 +613,9 @@ struct TodosView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        if dayItems.count > 1 {
+                        if dayItems.count > monthEventLimit {
                             Button { anchor = day; period = "day"; selected = nil } label: {
-                                Text("+\(dayItems.count - 1)")
+                                Text("+\(dayItems.count - monthEventLimit)")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(Theme.brand)
                             }
@@ -528,13 +639,14 @@ struct TodosView: View {
         let on = selected == item.id
         let isOverdue = !item.date.isEmpty && item.date < todayKey && item.status != "done"
         let runningAI = item.status == "running" && item.taskId != nil
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             Button {
                 let targetAction = item.status == "done" ? "reopen" : "complete"
                 Task { await act(item, targetAction, nil) }
             } label: {
-                statusGlyph(item.status, size: 18)
+                statusGlyph(item.status, size: 17)
                     .frame(width: 28, height: 28)
+                    .background(statusBadgeBackground(item.status), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -545,7 +657,7 @@ struct TodosView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 14.5, weight: .medium))
                             .foregroundStyle(item.status == "done" ? Theme.muted : Theme.foreground)
                             .strikethrough(item.status == "done")
                             .lineLimit(2)
@@ -555,46 +667,68 @@ struct TodosView: View {
                                 Text("待验收")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(Theme.approval)
-                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .padding(.horizontal, 7).padding(.vertical, 1.5)
                                     .background(Theme.approvalSoft, in: Capsule())
                             }
                             if item.priority == "高" {
                                 Label("高优先级", systemImage: "flag.fill")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Theme.danger)
+                                    .padding(.horizontal, 7).padding(.vertical, 1.5)
+                                    .background(Theme.danger.opacity(0.10), in: Capsule())
                             }
                             Label(dueText(item.date), systemImage: "calendar")
-                                .font(.system(size: 11))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(isOverdue ? Theme.danger : Theme.muted)
                             if !item.steps.isEmpty {
                                 let doneCount = item.steps.filter(\.done).count
                                 Label("\(doneCount)/\(item.steps.count)", systemImage: "checklist")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(Theme.muted)
                             }
                         }
                     }
                     Spacer(minLength: 6)
                     HStack(spacing: 6) {
-                        ownerAvatar(item.owner, size: 24)
-                        Text(ownerName(item.owner)).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                        ownerAvatar(item.owner, size: 22)
+                        Text(ownerName(item.owner))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
                     }
+                    .padding(.leading, 4).padding(.trailing, 9).padding(.vertical, 3.5)
+                    .background(Theme.secondary, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.border))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(on ? Theme.brandSoft.opacity(0.6) : Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Theme.brand.opacity(0.45) : Theme.border))
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(on ? Theme.brandSoft : Color.clear)
+        .overlay(alignment: .leading) {
+            if on {
+                Rectangle().fill(Theme.brand).frame(width: 3)
+            }
+        }
+    }
+
+    private func statusBadgeBackground(_ status: String) -> Color {
+        switch status {
+        case "running": Theme.brandSoft
+        case "review": Theme.approvalSoft
+        case "done": Theme.successSoft
+        default: Color.clear
+        }
     }
 
     private var quickAddBar: some View {
         let trimmed = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: 8) {
             Button { editing = TodoItem(date: anchorKey) } label: {
-                Image(systemName: "plus").font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.muted)
-                    .frame(width: 32, height: 32).background(Theme.secondary, in: Circle())
+                Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.muted)
+                    .frame(width: 30, height: 30)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
             .help("填写完整待办")
@@ -609,14 +743,19 @@ struct TodosView: View {
             Button { Task { await addQuick() } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
                     .foregroundStyle(!trimmed.isEmpty ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(!trimmed.isEmpty ? Theme.primary : Theme.secondary, in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(busy || trimmed.isEmpty)
             .accessibilityLabel("添加待办")
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Theme.background, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Theme.borderStrong))
+        .frame(maxWidth: quickBarMaxWidth)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18).padding(.vertical, 10)
     }
 
     // MARK: Helpers & Actions
@@ -852,14 +991,32 @@ private struct TodoDetailsPane: View {
         return s
     }
 
+    private var statusPillForeground: Color {
+        switch item.status {
+        case "running": Theme.brandInk
+        case "review": Theme.approval
+        case "done": Theme.success
+        default: Theme.muted
+        }
+    }
+
+    private var statusPillBackground: Color {
+        switch item.status {
+        case "running": Theme.brandSoft
+        case "review": Theme.approvalSoft
+        case "done": Theme.successSoft
+        default: Theme.secondary
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(item.statusTitle)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Theme.brand)
-                    .padding(.horizontal, 9).padding(.vertical, 3)
-                    .background(Theme.brandSoft, in: Capsule())
+                    .foregroundStyle(statusPillForeground)
+                    .padding(.horizontal, 10).padding(.vertical, 3.5)
+                    .background(statusPillBackground, in: Capsule())
                 Spacer()
                 Button { deleting = true } label: {
                     Image(systemName: "trash").font(.system(size: 13)).foregroundStyle(Theme.danger)
