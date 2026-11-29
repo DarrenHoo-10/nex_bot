@@ -248,6 +248,8 @@ struct AgentSessionList: View {
     @State private var pendingForkRequestId: [CliSessionKey: String] = [:]
     @State private var actionBusy = false
     @State private var actionError = ""
+    /// the device whose projects the manager sheet is open for
+    @State private var managingDevice: String?
     #if os(macOS)
     @State private var hoveredSession: CliSessionKey?
     @State private var hoveredFolder: String?
@@ -293,6 +295,19 @@ struct AgentSessionList: View {
         let current = CliSessions.rememberProjects(nonScratch, saved: map[deviceId] ?? [])
         map[deviceId] = CliSessions.moveProject(current, moving: moving, target: target, after: after)
         saveOrder(map)
+    }
+
+    /// Hides or shows every session of one project; the archive view and the manager still list them.
+    private func hideProject(_ folder: CliFolderGroup, of group: CliDeviceGroup, hidden: Bool) {
+        let sessions = folder.sessions.filter { model.isArchived($0) != hidden }
+        guard !sessions.isEmpty else { return }
+        Task {
+            actionBusy = true; defer { actionBusy = false }
+            for session in sessions {
+                do { try await model.setHidden(session.key, hidden) }
+                catch { actionError = CliErrorText.text(for: error) }
+            }
+        }
     }
 
     private func matches(_ session: CliSession, folderLabel: String = "", root: String = "") -> Bool {
@@ -665,6 +680,11 @@ struct AgentSessionList: View {
                     toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
                         byTime.toggle()
                     }
+                    if single, !archivedMode, let deviceId = groups.first?.device.id {
+                        toolbarIcon("line.3.horizontal", label: "管理项目", active: false) {
+                            managingDevice = deviceId
+                        }
+                    }
                     toolbarIcon(model.notificationsOn ? "bell.fill" : "bell.slash", label: model.notificationsOn ? "关闭通知" : "开启通知", active: model.notificationsOn) {
                         Task {
                             if model.notificationsOn { model.setNotifications(false) }
@@ -823,6 +843,15 @@ struct AgentSessionList: View {
         } message: {
             Text(showingID?.nativeId ?? "")
         }
+        .sheet(isPresented: Binding(get: { managingDevice != nil }, set: { if !$0 { managingDevice = nil } })) {
+            if let deviceId = managingDevice {
+                ProjectManagerSheet(model: model, deviceId: deviceId, order: projectOrder[deviceId] ?? []) { next in
+                    var map = projectOrder
+                    map[deviceId] = next
+                    saveOrder(map)
+                }
+            }
+        }
     }
 
     private func toolbarIcon(_ symbol: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -914,9 +943,10 @@ struct AgentSessionList: View {
                     Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Spacer()
                     if !archivedMode {
-                        Button { onNew(group.device.id, nil) } label: { Image(systemName: "plus") }
+                        Button { managingDevice = group.device.id } label: { Image(systemName: "line.3.horizontal") }
                             .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
-                            .accessibilityLabel("在 \(group.device.name) 上新建会话")
+                            .accessibilityLabel("管理 \(group.device.name) 的项目")
+                            .help("管理项目")
                     }
                 }
             }
@@ -933,7 +963,7 @@ struct AgentSessionList: View {
                             if dropHere && dropTarget?.after == false {
                                 Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                             }
-                            folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, count: tree.totalVisible, dragPayload: dragPayload, movable: movable)
+                            folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable)
                             if dropHere && dropTarget?.after == true {
                                 Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                             }
@@ -1004,7 +1034,7 @@ struct AgentSessionList: View {
     }
 
     @ViewBuilder
-    private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, count: Int, dragPayload: String, movable: Bool) -> some View {
+    private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, dragPayload: String, movable: Bool) -> some View {
         let header = HStack(spacing: 5) {
             Button { toggleNode(folderNodeId) } label: {
                 Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
@@ -1037,7 +1067,26 @@ struct AgentSessionList: View {
                 .accessibilityLabel("在 \(folder.label) 中新建会话")
                 #endif
             }
-            Text("\(count)").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+            if !archivedMode && !folder.scratch {
+                Menu {
+                    Button {
+                        hideProject(folder, of: group, hidden: true)
+                    } label: {
+                        Label("隐藏项目", systemImage: "eye.slash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 12.5)).frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                #endif
+                .foregroundStyle(Theme.nexAgentMuted)
+                .accessibilityLabel("\(folder.label) 的项目操作")
+                .help("项目操作")
+            }
         }
         .padding(.horizontal, 4).padding(.top, 6).padding(.bottom, 2)
         .contentShape(Rectangle())
@@ -1394,5 +1443,203 @@ struct AgentStateDot: View {
             .overlay(Circle().stroke(tone == .running ? Theme.nexAgentAccent.opacity(breathing ? 0 : 0.35) : .clear, lineWidth: breathing ? 6 : 1))
             .onAppear { if tone == .running { withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) { breathing = true } } }
             .accessibilityHidden(true)
+    }
+}
+
+/// One project row of the manager sheet.
+struct ManagedProject: Identifiable {
+    let key: String
+    let label: String
+    let root: String
+    let scratch: Bool
+    let sessions: Int
+    let hidden: Bool
+    var id: String { key }
+}
+
+/// Device-level project manager: drag to reorder, pick projects to batch hide or show.
+/// Hidden projects stay listed here so they can be shown again.
+struct ProjectManagerSheet: View {
+    let model: CliAgentsModel
+    let deviceId: String
+    let order: [String]
+    let onReorder: ([String]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: Set<String> = []
+    @State private var dragging: String?
+    @State private var busy = false
+    @State private var error = ""
+
+    private var device: CliDeviceView? { model.devices.first { $0.id == deviceId } }
+
+    private var managerProjects: [ManagedProject] {
+        let group = model.groups.first { $0.device.id == deviceId }
+        let rows = (group?.folders.flatMap { $0.sessions } ?? []).filter { !model.isDeleted($0) && !model.isSideSession($0) }
+        var byKey: [String: (project: ManagedProject, latest: Double)] = [:]
+        for session in rows {
+            let key = managerProjectKey(of: session)
+            let hidden = session.hidden
+            if let at = byKey[key] {
+                byKey[key] = (ManagedProject(key: at.project.key, label: at.project.label, root: at.project.root, scratch: at.project.scratch, sessions: at.project.sessions + 1, hidden: at.project.hidden || hidden), max(at.latest, Double(session.lastActivityAt)))
+            } else {
+                let scratch = CliSessions.isScratchCwd(session.cwd)
+                let root = session.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let path = root.isEmpty ? CliSessions.worktreeRoot(session.cwd) : CliSessions.stripLongPath(root)
+                byKey[key] = (ManagedProject(key: key, label: scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(path), root: scratch ? "" : path, scratch: scratch, sessions: 1, hidden: hidden), Double(session.lastActivityAt))
+            }
+        }
+        let grouped = byKey.values.map { $0.project }
+        let known = grouped.filter { $0.scratch || order.contains($0.key) }
+            .sorted {
+                if $0.scratch != $1.scratch { return !$0.scratch }
+                let atA = order.firstIndex(of: $0.key), atB = order.firstIndex(of: $1.key)
+                switch (atA, atB) {
+                case let (a?, b?): return a < b
+                case (_, nil): return true
+                case (nil, _): return false
+                }
+            }
+        // projects the saved order does not know yet lead the list, newest activity first
+        let fresh = grouped.filter { !$0.scratch && !order.contains($0.key) }
+            .sorted { $0.root < $1.root }
+        return fresh + known
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.vertical, 6)
+                }
+                List(managerProjects) { project in
+                    managerRow(project)
+                }
+                .listStyle(.plain)
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            .background(Theme.nexAgentCanvas)
+            .navigationTitle("管理项目")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(device?.name ?? "").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    HStack {
+                        Button { setHiddenProjects(true) } label: { Label("隐藏所选", systemImage: "eye.slash") }
+                            .disabled(picked.isEmpty || busy)
+                        Spacer()
+                        Button { setHiddenProjects(false) } label: { Label("显示所选", systemImage: "eye") }
+                            .disabled(picked.isEmpty || busy)
+                    }
+                }
+            }
+            .overlay { if busy { ProgressView() } }
+            .interactiveDismissDisabled(busy)
+        }
+    }
+
+    @ViewBuilder
+    private func managerRow(_ project: ManagedProject) -> some View {
+        let base = HStack(spacing: 10) {
+            if project.scratch {
+                Color.clear.frame(width: 22, height: 22)
+            } else {
+                Image(systemName: "line.3.horizontal").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+            }
+            Image(systemName: picked.contains(project.key) ? "checkmark.square.fill" : "square")
+                .font(.system(size: 15))
+                .foregroundStyle(picked.contains(project.key) ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(project.label).font(.system(size: 13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                if !project.root.isEmpty {
+                    Text(project.root).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                }
+            }
+            Spacer()
+            if project.hidden {
+                Text("已隐藏").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Theme.nexAgentSoft, in: Capsule())
+            }
+            Text("\(project.sessions)").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).monospacedDigit()
+        }
+        base
+            .contentShape(Rectangle())
+            .onTapGesture { toggle(project.key) }
+            .opacity(project.hidden ? 0.62 : 1)
+            .opacity(dragging == project.key ? 0.45 : 1)
+            .onDrag { dragging = project.key; return NSItemProvider(object: project.key as NSString) }
+            .onDrop(of: [.text], delegate: ProjectDropDelegate(target: project.key, dragging: $dragging) { moving, after in
+                dropOn(moving, target: project.key, after: after)
+            })
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+    }
+
+    private func toggle(_ key: String) {
+        if picked.contains(key) { picked.remove(key) } else { picked.insert(key) }
+    }
+
+    private func dropOn(_ moving: String, target: String, after: Bool) {
+        guard moving != target, !target.hasPrefix(CliSessions.scratchKey) else { return }
+        var next = order.filter { $0 != moving }
+        guard let index = next.firstIndex(of: target) else { return }
+        next.insert(moving, at: index + (after ? 1 : 0))
+        onReorder(next)
+        dragging = nil
+    }
+
+    private func setHiddenProjects(_ hidden: Bool) {
+        let chosen = picked
+        Task {
+            busy = true; defer { busy = false }
+            var failures = 0
+            for project in managerProjects where chosen.contains(project.key) {
+                for session in sessionsOf(project) where model.isArchived(session) != hidden {
+                    do { try await model.setHidden(session.key, hidden) }
+                    catch { failures += 1 }
+                }
+            }
+            picked = []
+            if failures > 0 { error = failures == 1 ? "1 个会话处理失败" : "\(failures) 个会话处理失败" }
+        }
+    }
+
+    private func sessionsOf(_ project: ManagedProject) -> [CliSession] {
+        let group = model.groups.first { $0.device.id == deviceId }
+        return (group?.folders.flatMap { $0.sessions } ?? [])
+            .filter { !model.isDeleted($0) && !model.isSideSession($0) && managerProjectKey(of: $0) == project.key }
+    }
+
+    /// The manager's project key for one session (same derivation as `managerProjects`).
+    private func managerProjectKey(of session: CliSession) -> String {
+        let root = session.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let candidate = root.isEmpty ? session.cwd : root
+        if CliSessions.isScratchCwd(candidate) { return CliSessions.scratchKey }
+        let path = root.isEmpty ? CliSessions.worktreeRoot(session.cwd) : CliSessions.stripLongPath(root)
+        return CliSessions.folderLabel(path).lowercased()
+    }
+}
+
+private struct ProjectDropDelegate: DropDelegate {
+    let target: String
+    @Binding var dragging: String?
+    let onDrop: (String, Bool) -> Void
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let provider = info.itemProviders(for: [.text]).first else { return false }
+        let after = info.location.y > 24
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let key = object as? String else { return }
+            DispatchQueue.main.async { onDrop(key, after) }
+        }
+        return true
     }
 }
