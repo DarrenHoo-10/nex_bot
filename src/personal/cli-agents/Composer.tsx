@@ -3,7 +3,7 @@
 // when the session cannot be driven from here.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Undo2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
@@ -11,7 +11,7 @@ import { mediaFilesFromClipboard } from "../transcript-session";
 import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
-import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
+import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
 import type { CliQueue } from "./api";
@@ -100,6 +100,10 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
+  // the context popover names the model like the chip does: display label, not the raw catalog id
+  const { catalog } = useModelCatalog(session.deviceId, session.engine, !!features?.includes("models"));
+  const modelName = launch?.model || model || "";
+  const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
@@ -432,7 +436,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={launch?.model || model || undefined} telemetry={telemetry}/>:null}
+        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");
