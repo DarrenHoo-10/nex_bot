@@ -650,7 +650,7 @@ private struct ChatMarkdownInline: View {
             .textSelection(.enabled)
     }
 
-    static func plainText(_ nodes: [ChatInline]) -> String {
+    nonisolated static func plainText(_ nodes: [ChatInline]) -> String {
         nodes.map { node in
             switch node {
             case .text(let s), .code(let s): return s
