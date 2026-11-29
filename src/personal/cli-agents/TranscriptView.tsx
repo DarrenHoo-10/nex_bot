@@ -440,30 +440,34 @@ function UserMessageContent({ text: raw }: { text: string }) {
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
   const parts = useMemo(() => (caption ? parseUserMessageParts(caption) : []), [caption]);
-  // the pictures sit in the message's top-left corner; without words they stand on their own
+  const hasMedia = media.images.length > 0;
+  // the pictures sit in the message's top-left corner, outside the bubble so they never inflate it;
+  // without words they stand on their own
   if (!caption) return <MessageImages images={media.images} fitImage/>;
   const plain = parts.length === 0 || isPlainUserMessageParts(parts);
-  return <div className="cli-bubble" data-media={media.images.length ? true : undefined}>
-    <MessageImages images={media.images} fitImage/>
-    {plain ? caption : (
-      <div className="na-user-parts">
-        {parts.map((part, index) => (
-          part.kind === "quote"
-            ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
-            : <div key={`t-${index}`} className="na-user-text">
-                {part.segments.map((seg, segIndex) => (
-                  seg.kind === "quoteChip"
-                    ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
-                        <Quote size={10} aria-hidden="true"/>
-                        <span>引用</span>
-                      </span>
-                    : <span key={`s-${segIndex}`}>{seg.text}</span>
-                ))}
-              </div>
-        ))}
-      </div>
-    )}
-  </div>;
+  return <>
+    {hasMedia ? <MessageImages images={media.images} fitImage/> : null}
+    <div className="cli-bubble" data-media={hasMedia ? true : undefined}>
+      {plain ? caption : (
+        <div className="na-user-parts">
+          {parts.map((part, index) => (
+            part.kind === "quote"
+              ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
+              : <div key={`t-${index}`} className="na-user-text">
+                  {part.segments.map((seg, segIndex) => (
+                    seg.kind === "quoteChip"
+                      ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
+                          <Quote size={10} aria-hidden="true"/>
+                          <span>引用</span>
+                        </span>
+                      : <span key={`s-${segIndex}`}>{seg.text}</span>
+                  ))}
+                </div>
+          ))}
+        </div>
+      )}
+    </div>
+  </>;
 }
 
 /** A message the user sent that the session's records do not hold yet. */
