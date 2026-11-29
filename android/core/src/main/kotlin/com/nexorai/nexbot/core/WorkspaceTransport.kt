@@ -4,7 +4,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.Base64
 import java.io.File
 import java.nio.file.Files
@@ -14,6 +16,12 @@ import java.util.concurrent.TimeUnit
 /** The bundled workspace can call only the signed-in Core's API, never a supplied host. */
 class WorkspaceTransport(private val origin: String, private val token: () -> String?, private val http: OkHttpClient = CoreClient.defaultHttp()) {
     data class Reply(val status: Int, val body: ByteArray, val contentType: String = "")
+    data class MediaStream(
+        val status: Int,
+        val contentType: String,
+        val headers: Map<String, String>,
+        val stream: InputStream,
+    )
     private data class Asset(val reply: Reply, val etag: String?, val expires: Long)
     private val assets = LinkedHashMap<String, Asset>(16, 0.75f, true)
     private var assetToken: String? = null
@@ -46,9 +54,9 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             method == "GET" -> builder.get()
             method == "PUT" -> builder.put(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
             route == "/api/cli-agents/images" || route == "/api/cli-agents/attach" -> {
-                val isImage = route == "/api/cli-agents/images"
-                val maxBytes = if (isImage) 5 * 1024 * 1024 else 8 * 1024 * 1024
-                val message = if (isImage) "图片不能超过 5 MB" else "附件不能超过 8 MB"
+                val isMedia = route == "/api/cli-agents/images"
+                val maxBytes = if (isMedia) 25 * 1024 * 1024 else 8 * 1024 * 1024
+                val message = if (isMedia) "视频不能超过 25 MB" else "附件不能超过 8 MB"
                 require(body.length <= ((maxBytes + 2) / 3) * 4) { message }
                 val bytes = Base64.getDecoder().decode(body)
                 require(bytes.size in 1..maxBytes) { message }
@@ -72,6 +80,70 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
                 }
             }
             return reply
+        }
+    }
+
+    /** Streams authenticated image/video bytes with Range support directly to WebView without buffering large videos. */
+    fun streamMedia(path: String, rangeHeader: String? = null): MediaStream {
+        validate(path, "GET")
+        val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        val builder = Request.Builder().url(origin.trimEnd('/') + path).header("Authorization", "Bearer $bearer").get()
+        if (!rangeHeader.isNullOrBlank()) builder.header("Range", rangeHeader)
+        val response = longHttp.newCall(builder.build()).execute()
+        if (token() != bearer) {
+            response.close()
+            throw IOException("登录已失效")
+        }
+        val body = response.body
+        if (body == null) {
+            val status = response.code
+            val contentType = response.header("Content-Type").orEmpty()
+            response.close()
+            return MediaStream(status, contentType, emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+        }
+        val headers = linkedMapOf<String, String>(
+            "Cache-Control" to "no-store",
+            "X-Content-Type-Options" to "nosniff",
+        )
+        for (name in listOf("Accept-Ranges", "Content-Range", "Content-Length", "Content-Disposition", "ETag")) {
+            response.header(name)?.let { headers[name] = it }
+        }
+        val closingStream = object : FilterInputStream(body.byteStream()) {
+            override fun close() {
+                try { super.close() } finally { response.close() }
+            }
+        }
+        return MediaStream(response.code, response.header("Content-Type").orEmpty(), headers, closingStream)
+    }
+
+    /** Returns an already cached image preview without touching the network. */
+    fun cachedImageOnly(path: String, directory: File): Reply? {
+        val cli = isCliImage(path)
+        if (!cli && !attachmentPreview.matches(path)) return null
+        val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        val id = (if (cli) "cli-" else "chat-") + path.substringAfterLast('/')
+        for ((mime, ext) in imageTypes) {
+            val cached = File(directory, "$id.$ext")
+            if (cached.isFile) {
+                val bytes = cached.readBytes()
+                if (token() != bearer) throw IOException("登录已失效")
+                return Reply(200, bytes, mime)
+            }
+        }
+        return null
+    }
+
+    fun saveCachedImage(path: String, directory: File, mime: String, bytes: ByteArray) {
+        val ext = imageTypes[mime.substringBefore(';').trim()] ?: return
+        if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) return
+        val id = (if (isCliImage(path)) "cli-" else "chat-") + path.substringAfterLast('/')
+        runCatching {
+            directory.mkdirs()
+            val tmp = File.createTempFile("image-", ".tmp", directory)
+            try {
+                tmp.writeBytes(bytes)
+                Files.move(tmp.toPath(), File(directory, "$id.$ext").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
         }
     }
 
@@ -119,7 +191,8 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/items",
         )
         fun usesLongTimeout(route: String, query: String?, method: String) =
-            (method == "GET" && isCliImagePreview(route, query)) || route == "/api/cli-agents/images" || route in longCliRoutes
+            (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route))) ||
+                route == "/api/attachments" || route == "/api/cli-agents/images" || route in longCliRoutes
         private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp")
         private val cliImagePath = Regex("^/api/cli-agents/images/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
         fun isCliImage(path: String) = cliImagePath.matches(path)

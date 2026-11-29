@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { parseCliKey } from "../../../shared/cli-agents.ts";
 import { CLI_IMAGE_PREFIX, mapCliImageLinks } from "../../../shared/cli-images.ts";
 import { compressImagePreview } from "../image-preview.ts";
-import { ChatFiles, attachmentLimit, attachmentMime } from "../chat-files.ts";
+import { ChatFiles, attachmentLimit, attachmentMime, videoAttachmentLimit } from "../chat-files.ts";
 import { id, now, type CoreStore } from "../store.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 
@@ -18,9 +18,13 @@ export class CliImages {
   }
 
   upload(deviceId: string, origin: string, bytes: Buffer) {
-    if (!bytes.length || bytes.length > attachmentLimit) throw new CliOpError("too_large", "图片不能超过 5 MB");
+    if (!bytes.length) throw new CliOpError("too_large", "媒体文件不能为空");
     const mime = attachmentMime(bytes);
-    if (!mime.startsWith("image/")) throw new CliOpError("invalid", "请上传 PNG、JPEG 或 WebP 图片");
+    const isImage = mime.startsWith("image/");
+    const isVideo = mime.startsWith("video/");
+    if (!isImage && !isVideo) throw new CliOpError("invalid", "请上传 PNG、JPEG、WebP 图片或 MP4、WebM、MOV 视频");
+    const maxBytes = isVideo ? videoAttachmentLimit : attachmentLimit;
+    if (bytes.length > maxBytes) throw new CliOpError("too_large", isVideo ? "视频不能超过 25 MB" : "图片不能超过 5 MB");
     const fileId = id(), ciphertext = this.store.encrypt(bytes.toString("base64"));
     this.store.transaction(() => {
       this.store.run("DELETE FROM cli_agent_images WHERE published=0 AND created_at<?", now() - UNPUBLISHED_TTL);
@@ -84,7 +88,7 @@ export class CliImages {
     const source = this.store.get("SELECT session_key,item_id,locator,file_id FROM cli_history_images WHERE id=?", imageId);
     if (!source) {
       const image = await this.read(imageId);
-      if (!image || !preview) return image;
+      if (!image || !preview || !image.mime.startsWith("image/")) return image;
       return { mime: "image/webp", bytes: await compressImagePreview(image.bytes) };
     }
     if (source.file_id) return this.read(String(source.file_id));

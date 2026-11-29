@@ -49,6 +49,7 @@ targetTemplates:
       - path: ../Shared/AgentWorkbenchInspector.swift
       - path: ../Shared/ChatSkillPicker.swift
       - path: ../Shared/AgentImages.swift
+      - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift

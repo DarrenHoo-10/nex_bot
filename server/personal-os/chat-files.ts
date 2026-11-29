@@ -1,10 +1,11 @@
-import { cliImageMime } from "../../shared/cli-images.ts";
+import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliMediaMime } from "../../shared/cli-images.ts";
 import { hash, id, now, text, type CoreStore } from "./store.ts";
 
-export const attachmentLimit = 5 * 1024 * 1024;
+export const attachmentLimit = CLI_IMAGE_MAX_BYTES;
+export const videoAttachmentLimit = CLI_VIDEO_MAX_BYTES;
 export const attachmentQuota = 200 * 1024 * 1024;
 export function attachmentMime(bytes: Buffer): string {
-  return cliImageMime(bytes) ?? (bytes.subarray(0, 4).toString() === "%PDF" ? "application/pdf" : "application/octet-stream");
+  return cliMediaMime(bytes) ?? (bytes.subarray(0, 4).toString() === "%PDF" ? "application/pdf" : "application/octet-stream");
 }
 const TERMINAL_TASK_STATUSES = new Set(["succeeded", "failed", "cancelled", "rejected"]);
 
@@ -28,13 +29,17 @@ export class ChatFiles {
   upload(data: Record<string, unknown>, sessionId: string) {
     const botId = text(data.botId, 100), name = text(data.name, 200).replace(/[\\/\r\n\0]/g, "_");
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手不存在");
-    const encoded = text(data.data, Math.ceil(attachmentLimit / 3) * 4);
-    if ((encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))) throw new Error("文件编码无效");
+    const raw = typeof data.data === "string" ? data.data.trim() : "";
+    if (!raw) throw new Error("文件编码无效");
+    if (raw.length > Math.ceil(videoAttachmentLimit / 3) * 4) throw new Error("视频不能超过 25 MB");
+    if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) throw new Error("文件编码无效");
+    const encoded = raw;
     const bytes = Buffer.from(encoded, "base64");
-    if (!bytes.length || bytes.length > attachmentLimit) throw new Error("文件不能超过 5 MB");
+    const mime = attachmentMime(bytes);
+    const maxBytes = mime.startsWith("video/") ? videoAttachmentLimit : attachmentLimit;
+    if (!bytes.length || bytes.length > maxBytes) throw new Error(mime.startsWith("video/") ? "视频不能超过 25 MB" : "文件不能超过 5 MB");
     this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0)", now() - 86400_000);
     this.checkQuota(bytes.length);
-    const mime = attachmentMime(bytes);
     const file = { id: id(), botId, name, mime, size: bytes.length };
     this.store.insert("chat_attachments", { id: file.id, bot_id: botId, session_id: sessionId, name, mime, size: bytes.length, ciphertext: this.store.encrypt(encoded), created_at: now(), message_id: null });
     return file;
@@ -122,6 +127,7 @@ export class ChatFiles {
   async read(botId: string, fileId: string) {
     const { row, bytes } = await this.file(fileId, botId);
     if (String(row.mime).startsWith("image/")) return { name: row.name, images: [{ type: "image", mimeType: row.mime, data: bytes.toString("base64") }] };
+    if (String(row.mime).startsWith("video/")) return { name: row.name, mime: row.mime, size: row.size, note: "这是视频附件，已在对话中渲染展示并支持播放和下载。" };
     let content: string;
     if (row.mime === "application/pdf") {
       const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -142,7 +148,8 @@ export class ChatFiles {
     const message = this.store.get("SELECT id,content,task_id FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
     if (!message || !String(message.content).includes(`/api/attachments/${fileId}`)) throw new Error("图片不存在或已删除");
     const attachment = this.store.get("SELECT id,mime FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
-    if (!attachment || !String(attachment.mime).startsWith("image/")) throw new Error("图片不存在或已删除");
+    const mime = String(attachment?.mime ?? "");
+    if (!attachment || (!mime.startsWith("image/") && !mime.startsWith("video/"))) throw new Error("图片不存在或已删除");
     const task = message.task_id ? this.store.get("SELECT status FROM tasks WHERE id=?", String(message.task_id)) : undefined;
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);

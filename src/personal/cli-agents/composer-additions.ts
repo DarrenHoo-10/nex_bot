@@ -1,5 +1,5 @@
 import {CLI_PERMISSION_MODES, MAX_SEND_TEXT, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
-import {cliImageId, cliImageReference} from "../../../shared/cli-images";
+import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {uploadAttachment} from "./api";
 import {localCacheScope, queueLocalCache} from "../local-content-cache";
 
@@ -7,9 +7,11 @@ export interface PickedFile {id:string; file:File}
 export interface ComposerExtras {files:PickedFile[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
 const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
-export const isPickedImage = (file: File) => file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name);
+export const isPickedVideo = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
+export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
 export function attachmentPreview(text: string, files: readonly File[]): string {
-  return [text.trim(), ...files.map(file => (isPickedImage(file) ? "图片：" : "附件：") + file.name)].filter(Boolean).join("\n");
+  return [text.trim(), ...files.map(file => (isPickedVideo(file) ? "视频：" : isPickedImage(file) ? "图片：" : "附件：") + file.name)].filter(Boolean).join("\n");
 }
 const goalKey=(key:string)=>"nexagent.goal."+key;
 export function getExtras(key:string):ComposerExtras {
@@ -71,11 +73,11 @@ export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:bo
   const {file}=entry;
   const cached=deliveredFiles.get(file);
   if(cached?.key===key)return cached.reference;
-  if(typeof upload==="function" || (upload===false && isPickedImage(file))){
+  if(typeof upload==="function" || (upload===false && isPickedMedia(file))){
     const scope = localCacheScope();
     const {path}=await (typeof upload==="function" ? upload(file) : uploadAttachment(key,file));
     const image = cliImageId(path);
-    if (image && file.size < 2 * 1024 * 1024) queueLocalCache(scope, "image:" + path, file);
+    if (image && isPickedImage(file) && file.size < 2 * 1024 * 1024) queueLocalCache(scope, "image:" + path, file);
     const reference=image ? cliImageReference(file.name,path) : "附件："+file.name+"\n"+path;
     deliveredFiles.set(file,{key,reference});return reference;
   }
@@ -98,8 +100,8 @@ export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:bo
 }
 
 export async function attachmentReferences(files: readonly PickedFile[], key: CliSessionKey, upload: Parameters<typeof fileReference>[2]): Promise<string[]> {
-  // The at-most-five Core images are independent. Device file operations still run in order.
-  if (files.length > 1 && files.length <= 5 && files.every(entry => isPickedImage(entry.file))) {
+  // The at-most-five Core media files are independent. Device file operations still run in order.
+  if (files.length > 1 && files.length <= 5 && files.every(entry => isPickedMedia(entry.file))) {
     const results = await Promise.allSettled(files.map(entry => fileReference(entry, key, upload)));
     return results.map(result => { if (result.status === "rejected") throw result.reason; return result.value; });
   }

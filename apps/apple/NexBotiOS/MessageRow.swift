@@ -141,14 +141,14 @@ struct MessageRow: View {
 
     private var userColumn: some View {
         let split = parsed
-        let images = split.links.filter(\.isImage), files = split.links.filter { !$0.isImage }
+        let media = split.links.filter(\.isMedia), files = split.links.filter { !$0.isMedia }
         let conversation = workspace.conversation(for: message.botID)
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.caption).foregroundStyle(Theme.muted)
             }
-            if !images.isEmpty {
-                AttachmentCards(links: images, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
+            if !media.isEmpty {
+                AttachmentCards(links: media, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
             }
             if !split.body.isEmpty {
                 ChatMarkdown(source: split.body, hug: true)

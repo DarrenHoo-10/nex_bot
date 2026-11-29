@@ -37,6 +37,7 @@ struct ComposerView: View {
     @State private var showModels = false
     @State private var showPolicy = false
     @State private var draftImage: ImagePreview?
+    @State private var draftVideo: ChatVideoPreview?
     @State private var revokingRule = false
 
     private var hasModel: Bool { workspace.state?.config != nil }
@@ -126,7 +127,7 @@ struct ComposerView: View {
             if case .success(let urls) = result { Task { await addFiles(urls) } }
             else if case .failure(let error) = result { actionError = coreMessage(error) }
         }
-        .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: ChatAttachment.maxCount, matching: .images)
+        .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: ChatAttachment.maxCount, matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
@@ -142,6 +143,7 @@ struct ComposerView: View {
         .sheet(isPresented: $showPolicy) { PolicyEditorSheet(workspace: workspace, botID: botID) }
         .sheet(item: $exportFile) { file in ShareSheet(url: file.url).presentationDetents([.medium, .large]) }
         .fullScreenCover(item: $draftImage) { preview in NativeImageViewer(preview: preview) }
+        .fullScreenCover(item: $draftVideo) { preview in ChatVideoViewer(preview: preview) { draftVideo = nil } }
         .debugCommand { command, arg in
             switch command {
             case "type": conversation.draft = arg
@@ -242,7 +244,7 @@ struct ComposerView: View {
         VStack(spacing: 0) {
             heading("添加")
             menuRow("paperclip", "文件", "file", disabled: conversation.isUploadingAttachments) { menu = nil; showFiles = true }
-            menuRow("photo", "照片", "photo", disabled: conversation.isUploadingAttachments) { menu = nil; showPhotos = true }
+            menuRow("photo", "照片与视频", "media", disabled: conversation.isUploadingAttachments) { menu = nil; showPhotos = true }
             pasteRow
             heading("指令")
             menuRow("book", "技能", disabled: bot == nil) { menu = nil; showSkills = true }
@@ -353,7 +355,8 @@ struct ComposerView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(conversation.attachments) { file in
-                    if file.preview != nil { composerPicture(file) }
+                    if file.isVideo { IOSComposerVideoTile(file: file, conversation: conversation) { draftVideo = $0 } }
+                    else if file.preview != nil { composerPicture(file) }
                     else { fileChip(file) }
                 }
             }
@@ -445,19 +448,45 @@ struct ComposerView: View {
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = url.lastPathComponent
+            let video = ChatAttachment.isVideoFileName(name)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if size > ChatAttachment.maxBytes { actionError = ChatAttachment.tooLargeMessage; continue }
-            guard let data = try? Data(contentsOf: url) else { actionError = "无法读取 \(url.lastPathComponent)"; continue }
-            await conversation.addAttachment(name: url.lastPathComponent, data: data)
+            if size > ChatAttachment.maxBytes(forFileName: name) {
+                actionError = video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage
+                continue
+            }
+            guard let data = try? Data(contentsOf: url) else { actionError = "无法读取 \(name)"; continue }
+            await conversation.addAttachment(name: name, data: data)
         }
     }
 
     private func addPhotos(_ items: [PhotosPickerItem]) async {
         actionError = nil
         for (index, item) in items.enumerated() {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { actionError = "无法读取所选照片"; continue }
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-            await conversation.addAttachment(name: "照片-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(ext)", data: data)
+            let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+            if isVideo {
+                guard let picked = try? await item.loadTransferable(type: PickedVideoMovie.self) else {
+                    actionError = "无法读取所选视频"
+                    continue
+                }
+                defer { try? FileManager.default.removeItem(at: picked.url) }
+                let size = (try? picked.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if size > ChatAttachment.maxVideoBytes {
+                    actionError = ChatAttachment.videoTooLargeMessage
+                    continue
+                }
+                guard let data = try? Data(contentsOf: picked.url), !data.isEmpty else {
+                    actionError = "无法读取所选视频"
+                    continue
+                }
+                let rawExt = picked.url.pathExtension.lowercased()
+                let ext = ChatAttachment.videoExtensions.contains(rawExt) ? rawExt : "mov"
+                await conversation.addAttachment(name: "视频-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(ext)", data: data)
+            } else {
+                guard let data = try? await item.loadTransferable(type: Data.self) else { actionError = "无法读取所选照片"; continue }
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                await conversation.addAttachment(name: "照片-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(ext)", data: data)
+            }
         }
     }
 
@@ -510,6 +539,74 @@ struct ComposerView: View {
         stopping = true
         defer { stopping = false }
         for task in tasks where task.status != "cancelling" { try? await workspace.cancelTask(task.id) }
+    }
+}
+
+private struct IOSComposerVideoTile: View {
+    let file: PendingAttachment
+    let conversation: ConversationStore
+    let onOpenVideo: (ChatVideoPreview) -> Void
+    @State private var info: VideoPreviewInfo?
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                if file.canRetry {
+                    Task { await conversation.retryAttachment(file) }
+                } else if let data = file.preview, let url = try? VideoPreviewInfo.writeTempVideo(data: data, name: file.name) {
+                    onOpenVideo(ChatVideoPreview(url: url, name: file.name, cleanupURL: true, delete: {
+                        conversation.removeAttachment(file)
+                    }))
+                }
+            } label: {
+                ZStack {
+                    if let cgImage = info?.thumbnail {
+                        Image(cgImage, scale: 1, label: Text(file.name))
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.black.opacity(0.85)
+                            .overlay { Image(systemName: "film").font(.system(size: 18)).foregroundStyle(.white.opacity(0.7)) }
+                    }
+                    if !file.isUploading && file.errorMessage == nil {
+                        VideoThumbnailBadge(compact: true)
+                    }
+                }
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
+                .overlay {
+                    if file.isUploading {
+                        ProgressView().controlSize(.small)
+                    } else if file.errorMessage != nil {
+                        VStack(spacing: 3) {
+                            Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
+                                .font(.system(size: 18)).foregroundStyle(.white)
+                            if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(.white) }
+                        }
+                        .padding(8)
+                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "预览视频 \(file.name)")
+
+            Button { conversation.removeAttachment(file) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white).frame(width: 26, height: 26)
+                    .background(Color(white: 0.13), in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+            }
+            .buttonStyle(.plain).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .accessibilityLabel("移除 \(file.name)")
+        }
+        .padding(5)
+        .task(id: file.id) {
+            guard let bytes = file.preview else { return }
+            let result = await VideoPreviewInfo.load(data: bytes, name: file.name, maxDimension: 240)
+            if !Task.isCancelled { info = result }
+        }
     }
 }
 

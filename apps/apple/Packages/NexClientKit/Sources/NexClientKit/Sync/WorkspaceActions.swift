@@ -24,6 +24,12 @@ extension WorkspaceStore {
         return try await act(refresh: false) { try await client.cachedImagePreview("/api/attachments/\(id)?preview=1&compact=1", workspaceID: scope) }
     }
 
+    public func attachmentVideo(id: String, name: String = "视频.mp4") async throws -> (url: URL, contentType: String?) {
+        guard id.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else { throw CoreError(kind: .http, message: "视频不存在", status: 404) }
+        let scope = sync.map { "\($0.coreId)/\($0.privacyEpoch)" }
+        return try await act(refresh: false) { try await client.cachedVideoFile("/api/attachments/\(id)?preview=1", workspaceID: scope, suggestedName: name) }
+    }
+
     private func currentBot(_ id: String) throws -> Bot {
         guard let b = bot(id) else { throw missing("Agent 不存在") }
         return b
@@ -560,11 +566,15 @@ extension WorkspaceStore {
     /// Lists a saved provider's models with its saved key; saves nothing.
     public func listModels(connectionID: String) async throws -> ModelCatalog { try await act(refresh: false) { try await client.listModels(connectionID: connectionID) } }
     public func cliTranslationSettings() async throws -> CliTranslationSettings {
-        try await act(refresh: false) { try await client.cliTranslationSettings() }
+        let settings = try await act(refresh: false) { try await client.cliTranslationSettings() }
+        cliTranslationEnabled = settings.version > 0 && settings.available
+        return settings
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
-        try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
+        let settings = try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
+        cliTranslationEnabled = settings.version > 0 && settings.available
+        return settings
     }
 
     /// Saves which models a provider offers (`nil` = every model). `version` is the one the edit started from.

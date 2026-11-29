@@ -1095,7 +1095,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (String(call.tool_name).startsWith("routine.") && this.routineExecutor) result = this.routineExecutor(call, args);
       else if (String(call.tool_name).startsWith("device.") && this.deviceExecutor) {
         result = await this.deviceExecutor(call, args);
-        if (call.tool_name === "device.read") await this.publishDeviceImage(call, result, worker);
+        if (call.tool_name === "device.read") result = await this.publishDeviceImage(call, result, worker);
       }
       else if (String(call.tool_name).startsWith("connector.") && this.connectorExecutor) result = await this.connectorExecutor(call, args, async () => { this.assert(worker); await this.requireIdentity(worker); const { policy, approvalRequired } = evaluateTool(this.store, String(call.bot_id), args); if (policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("工具权限已变化"); if (approvalRequired && !this.store.get("SELECT id FROM approvals WHERE tool_call_id=? AND status IN ('approved','consumed') AND argument_hash=?", call.id, call.argument_hash)) throw new Error("已切换标准权限，此操作需要批准"); });
       else throw new Error("能力尚未配置");
@@ -1109,26 +1109,32 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.resolveCall(call, { error: error instanceof Error ? error.message : "工具执行失败" }, true, worker);
     }
   }
-  /** Shows an image read from a device in the chat, the same way a generated image is shown. */
+  /** Shows an image or video read from a device in the chat, the same way a generated image is shown. */
   async publishDeviceImage(call: Row, result: unknown, worker: Running) {
-    const read = result as { path?: unknown; images?: Array<{ mimeType?: string; data?: string }> } | undefined;
-    const image = read?.images?.[0];
-    if (!image?.data) return;
+    const read = result as { path?: unknown; mime?: unknown; size?: unknown; images?: Array<{ mimeType?: string; data?: string }>; videos?: Array<{ mimeType?: string; data?: string }> } | undefined;
+    const media = read?.images?.[0] ?? read?.videos?.[0];
+    const isVideo = !read?.images?.[0] && !!read?.videos?.[0];
+    if (!media?.data) return result;
+    const stripped = isVideo ? { path: read?.path, mime: read?.mime, size: read?.size } : result;
     try {
       const files = new ChatFiles(this.store), task = this.assert(worker);
-      const name = String(read?.path ?? "").split(/[\\/]/).pop() || "图片";
-      const file = files.upload({ botId: call.bot_id, name, data: image.data }, String(task.authorized_session_id));
+      const name = String(read?.path ?? "").split(/[\\/]/).pop() || (isVideo ? "视频.mp4" : "图片");
+      const file = files.upload({ botId: call.bot_id, name, data: media.data }, String(task.authorized_session_id));
       await files.persist(file.id);
+      let attachmentUrl = `/api/attachments/${file.id}`;
       this.store.transaction(() => {
         const task = this.assert(worker);
         const url = `/api/attachments/${file.id}`, label = name.replace(/[[\]\\\r\n]/g, " ");
+        attachmentUrl = url;
         const content = `![${label}](${url})`, source = `image:${call.id}`;
         this.store.message(String(task.conversation_id), String(task.id), "assistant", content, source);
         this.onResult?.(task, "assistant", content, source);
         const message = this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source);
         if (message) this.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", message.id, file.id);
       });
-    } catch { /* Display is best effort; the model already has the image. */ }
+      return isVideo ? { ...stripped as Record<string, unknown>, attachmentId: file.id, url: attachmentUrl, published: true } : result;
+    } catch { /* Display is best effort; the model already has the image or metadata. */ }
+    return stripped;
   }
   resolveCall(call: Row, result: unknown, failed: boolean, worker?: Running) {
     // Fencing prevents cancelled or replaced workers from committing late results.

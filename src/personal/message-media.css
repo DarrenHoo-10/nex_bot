@@ -27,8 +27,25 @@
   -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; user-select: none;
 }
 .rk-workspace .message-image:hover { border-color: color-mix(in srgb, var(--foreground) 22%, var(--border)); }
-.rk-workspace .message-image img { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; -webkit-user-drag: none; }
+.rk-workspace .message-image img,
+.rk-workspace .message-video video { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; -webkit-user-drag: none; }
+.rk-workspace .message-video { cursor: pointer; background: #111; }
+.cli-app.rk-workspace .message-video video { object-fit: contain; }
+.cli-app.rk-workspace .message-video:not(.is-fitted) video { position: static; visibility: visible; }
+.rk-workspace .message-video-play {
+  position: absolute; inset: 0; margin: auto; display: grid; place-items: center;
+  width: 42px; height: 42px; border-radius: 50%; padding-left: 2px;
+  background: rgb(0 0 0 / 56%); color: #fff; box-shadow: 0 2px 10px rgb(0 0 0 / 28%);
+  pointer-events: none; transition: transform 120ms ease, background 120ms ease;
+}
+.rk-workspace .message-video:hover .message-video-play { background: rgb(0 0 0 / 74%); transform: scale(1.05); }
+.rk-workspace .message-video-duration {
+  position: absolute; right: 7px; bottom: 7px; padding: 2px 6px; border-radius: 999px;
+  background: rgb(0 0 0 / 64%); color: #fff; font-size: 10px; font-weight: 600;
+  line-height: 1.3; font-variant-numeric: tabular-nums; pointer-events: none;
+}
 .rk-workspace .message-image.is-failed { cursor: default; }
+.rk-workspace .message-video.is-failed { cursor: pointer; background: var(--secondary); }
 .rk-workspace .message-image-loading, .rk-workspace .message-image-failed {
   display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; gap: 7px;
   padding: 10px; color: var(--muted-foreground); font-size: 10px; line-height: 1.4; text-align: center;
@@ -60,11 +77,13 @@
   backdrop-filter: blur(10px);
 }
 .rk-workspace .image-lightbox-frame { position: relative; display: inline-flex; max-width: 100%; max-height: 100%; }
-.rk-workspace .image-lightbox-frame img {
+.rk-workspace .image-lightbox-frame img,
+.rk-workspace .image-lightbox-frame .image-lightbox-video {
   display: block; max-width: calc(100vw - 48px); max-height: calc(100dvh - 48px);
   object-fit: contain; border-radius: 10px; box-shadow: 0 18px 48px rgb(0 0 0 / 24%);
 }
-.rk-workspace .image-lightbox-actions { position: absolute; top: 8px; right: 8px; display: flex; gap: 8px; }
+.rk-workspace .image-lightbox-frame .image-lightbox-video { background: #000; }
+.rk-workspace .image-lightbox-actions { position: absolute; top: 8px; right: 8px; z-index: 2; display: flex; gap: 8px; }
 .rk-workspace .image-lightbox-actions button {
   display: grid; place-items: center;
   width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%;
@@ -72,7 +91,8 @@
 }
 .rk-workspace .image-lightbox-actions button:hover:not(:disabled) { background: rgb(0 0 0 / 78%); }
 .rk-workspace .image-lightbox-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-.rk-workspace .image-lightbox-delete:disabled svg { animation: nex-image-spin 900ms linear infinite; }
+.rk-workspace .image-lightbox-delete:disabled svg,
+.rk-workspace .image-lightbox-download:disabled svg { animation: nex-image-spin 900ms linear infinite; }
 .rk-workspace .image-lightbox-error {
   position: fixed; z-index: 150; left: 50%; bottom: 28px; transform: translateX(-50%);
   max-width: calc(100vw - 32px); padding: 9px 14px; border-radius: 999px;
@@ -93,7 +113,13 @@
    thumbnail replaces it afterwards. */
 .rk-workspace .composer .attachment-drafts { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 2px 0; padding: 6px 6px 0 0; }
 .rk-workspace .attachment-image-draft { position: relative; width: 96px; height: 96px; flex: 0 0 96px; }
-.rk-workspace .attachment-image-preview { display: block; padding: 0; border: 0; border-radius: 12px; background: transparent; line-height: 0; cursor: zoom-in; }
+.rk-workspace .attachment-image-preview { position: relative; display: block; padding: 0; border: 0; border-radius: 12px; background: transparent; line-height: 0; cursor: zoom-in; }
+.rk-workspace .attachment-image-draft.is-video .attachment-image-preview { cursor: pointer; }
+.rk-workspace .attachment-video-badge {
+  position: absolute; inset: 0; margin: auto; display: grid; place-items: center;
+  width: 30px; height: 30px; border-radius: 50%; padding-left: 2px;
+  background: rgb(0 0 0 / 58%); color: #fff; pointer-events: none;
+}
 .rk-workspace .attachment-image-draft .attachment-thumb-tile {
   display: block; width: 96px; height: 96px; object-fit: contain;
   border: 1px solid var(--border); border-radius: 12px; background: var(--input);
@@ -142,7 +168,8 @@
 
 @media (max-width: 720px) {
   .rk-workspace .image-lightbox { padding: 12px; }
-  .rk-workspace .image-lightbox-frame img { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); border-radius: 8px; }
+  .rk-workspace .image-lightbox-frame img,
+  .rk-workspace .image-lightbox-frame .image-lightbox-video { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); border-radius: 8px; }
   .rk-workspace .message-image { width: min(240px, 70vw); }
   .cli-app.rk-workspace .message-image {
     --message-image-max-width: 36px;
@@ -150,6 +177,13 @@
     aspect-ratio: 1;
     border-radius: 5px;
   }
+  .cli-app.rk-workspace .message-video {
+    --message-image-max-width: 160px;
+    --message-image-max-height: 106px;
+    aspect-ratio: 3 / 2;
+    border-radius: 10px;
+  }
+  .cli-app.rk-workspace .message-video .message-video-play { width: 32px; height: 32px; }
   .cli-app.rk-workspace .message-image-loading,
   .cli-app.rk-workspace .message-image-failed { padding: 0; }
   .cli-app.rk-workspace .message-image-failed span { display: none; }

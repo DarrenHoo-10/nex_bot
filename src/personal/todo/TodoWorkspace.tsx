@@ -7,12 +7,12 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ArrowLeft,
   ArrowUp,
   CalendarDays,
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Circle,
   CircleCheck,
@@ -119,16 +119,23 @@ function Modal({
     >
       <div className="todo-modal-heading">
         <h2>{title}</h2>
-        <button className="icon-button" onClick={close} aria-label="关闭弹窗">
+        <button
+          type="button"
+          className="icon-button"
+          onClick={close}
+          aria-label="关闭弹窗"
+        >
           <X size={18} />
         </button>
       </div>
-      {error && (
-        <p className="todo-error" role="alert">
-          {error}
-        </p>
-      )}
-      {children}
+      <div className="todo-modal-body">
+        {error && (
+          <p className="todo-error" role="alert">
+            {error}
+          </p>
+        )}
+        {children}
+      </div>
     </dialog>
   );
 }
@@ -368,9 +375,10 @@ export function TodoWorkspace({
   function Row({ item, card = false }: { item: Item; card?: boolean }) {
     return (
       <div
-        className={`todo-row ${card ? "todo-board-card" : ""} ${selected === item.id ? "is-selected" : ""}`}
+        className={`todo-row status-${item.status} ${card ? "todo-board-card" : ""} ${selected === item.id ? "is-selected" : ""}`}
       >
         <button
+          type="button"
           className={`todo-check status-${item.status}`}
           aria-label={`${item.status === "done" ? "重新打开" : "完成"}：${item.title}`}
           disabled={busy || (item.status === "running" && !!item.taskId)}
@@ -380,9 +388,10 @@ export function TodoWorkspace({
             })
           }
         >
-          <StatusIcon status={item.status} size={18} />
+          <StatusIcon status={item.status} size={17} />
         </button>
         <button
+          type="button"
           className="todo-row-content"
           onClick={() => choose(item.id)}
           aria-label={`打开：${item.title}`}
@@ -418,13 +427,16 @@ export function TodoWorkspace({
           </span>
         </button>
         <button
+          type="button"
           className="todo-row-owner"
           aria-label={`查看${item.title}的负责人`}
           onClick={() => choose(item.id)}
           title={ownerName(item.owner)}
         >
-          <Avatar owner={item.owner} size={26} />
-          {!card && <span>{ownerName(item.owner)}</span>}
+          <Avatar owner={item.owner} size={22} />
+          {!card && (
+            <span className="todo-row-owner-name">{ownerName(item.owner)}</span>
+          )}
         </button>
       </div>
     );
@@ -463,6 +475,16 @@ export function TodoWorkspace({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
+                {search && (
+                  <button
+                    type="button"
+                    className="todo-search-clear"
+                    aria-label="清除搜索"
+                    onClick={() => setSearch("")}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
               </label>
             </div>
             <div className="contact-heading who glass">
@@ -499,86 +521,98 @@ export function TodoWorkspace({
               正在读取待办…
             </div>
           )}
-          <section className="todo-content glass" aria-busy={loading || busy}>
-            <div className="todo-page-heading">
-              <div>
-                <h1>
-                  {title}
-                  <span>{filtered.length + unscheduled.length}</span>
-                </h1>
+          <section
+            className="todo-content glass"
+            data-view={view}
+            aria-busy={loading || busy}
+          >
+            <div className="todo-header-band">
+              <div className="todo-header-inner">
+                <div className="todo-page-heading">
+                  <div className="todo-heading-main">
+                    <h1>
+                      {title}
+                      <span>{filtered.length + unscheduled.length}</span>
+                    </h1>
+                    <span className="todo-heading-sep" aria-hidden="true" />
+                    <div className="calendar-range">
+                      <h2 aria-live="polite">{periodTitle(anchor, view)}</h2>
+                      <DatePicker
+                        label="选择查看日期"
+                        compact
+                        clearable={false}
+                        value={anchor}
+                        onChange={(date) => {
+                          setAnchor(date);
+                          setSelected(null);
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="todo-heading-controls">
+                    <div className="calendar-navigation">
+                      <button
+                        type="button"
+                        className="calendar-arrow"
+                        aria-label={
+                          view === "day"
+                            ? "上一天"
+                            : view === "week"
+                              ? "上一周"
+                              : "上个月"
+                        }
+                        onClick={() => movePeriod(-1)}
+                      >
+                        <ChevronLeft size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        className="calendar-today"
+                        onClick={() => {
+                          setAnchor(dateOf());
+                          setSelected(null);
+                        }}
+                      >
+                        今天
+                      </button>
+                      <button
+                        type="button"
+                        className="calendar-arrow"
+                        aria-label={
+                          view === "day"
+                            ? "下一天"
+                            : view === "week"
+                              ? "下一周"
+                              : "下个月"
+                        }
+                        onClick={() => movePeriod(1)}
+                      >
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                    <GlassSwitch
+                      label="时间视角"
+                      className="period-switch"
+                      value={view}
+                      onChange={selectPeriod}
+                      items={[
+                        { id: "day", label: "日" },
+                        { id: "week", label: "周" },
+                        { id: "month", label: "月" },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="todo-toolbar">
+                  <GlassSwitch
+                    label="状态筛选"
+                    className="status-switch"
+                    value={filter}
+                    onChange={setFilter}
+                    items={statusOptions}
+                  />
+                </div>
               </div>
-              <GlassSwitch
-                label="时间视角"
-                className="period-switch"
-                value={view}
-                onChange={selectPeriod}
-                items={[
-                  { id: "day", label: "日" },
-                  { id: "week", label: "周" },
-                  { id: "month", label: "月" },
-                ]}
-              />
-            </div>
-            <div className="calendar-control-row">
-              <div className="calendar-range">
-                <h2 aria-live="polite">{periodTitle(anchor, view)}</h2>
-                <DatePicker
-                  label="选择查看日期"
-                  compact
-                  clearable={false}
-                  value={anchor}
-                  onChange={(date) => {
-                    setAnchor(date);
-                    setSelected(null);
-                  }}
-                />
-              </div>
-              <div className="calendar-navigation">
-                <button
-                  className="calendar-arrow"
-                  aria-label={
-                    view === "day"
-                      ? "上一天"
-                      : view === "week"
-                        ? "上一周"
-                        : "上个月"
-                  }
-                  onClick={() => movePeriod(-1)}
-                >
-                  <ArrowLeft size={14} />
-                </button>
-                <button
-                  className="calendar-today"
-                  onClick={() => {
-                    setAnchor(dateOf());
-                    setSelected(null);
-                  }}
-                >
-                  今天
-                </button>
-                <button
-                  className="calendar-arrow"
-                  aria-label={
-                    view === "day"
-                      ? "下一天"
-                      : view === "week"
-                        ? "下一周"
-                        : "下个月"
-                  }
-                  onClick={() => movePeriod(1)}
-                >
-                  <ChevronRight size={17} />
-                </button>
-              </div>
-            </div>
-            <div className="todo-toolbar">
-              <GlassSwitch
-                label="状态筛选"
-                className="status-switch"
-                value={filter}
-                onChange={setFilter}
-                items={statusOptions}
-              />
             </div>
             <div
               className={`todo-list-scroll calendar-scroll view-${view}`}
@@ -614,13 +648,15 @@ export function TodoWorkspace({
                             <div
                               className={`todo-group-heading status-${status}`}
                             >
-                              <StatusIcon status={status} />
+                              <StatusIcon status={status} size={14} />
                               <h2>{labels[status]}</h2>
                               <span>{list.length}</span>
                             </div>
-                            {list.map((item) => (
-                              <Row key={item.id} item={item} />
-                            ))}
+                            <div className="todo-group-list">
+                              {list.map((item) => (
+                                <Row key={item.id} item={item} />
+                              ))}
+                            </div>
                           </section>
                         )
                       );
@@ -738,8 +774,9 @@ export function TodoWorkspace({
                             </button>
                           </div>
                           <div className="month-events">
-                            {dayItems.slice(0, 1).map((item) => (
+                            {dayItems.slice(0, 2).map((item) => (
                               <button
+                                type="button"
                                 key={item.id}
                                 className={`month-event status-${item.status}`}
                                 onClick={() => choose(item.id)}
@@ -750,13 +787,14 @@ export function TodoWorkspace({
                                 <span>{item.title}</span>
                               </button>
                             ))}
-                            {dayItems.length > 1 && (
+                            {dayItems.length > 2 && (
                               <button
+                                type="button"
                                 className="month-more"
-                                aria-label={`查看${day}其余${dayItems.length - 1}项待办`}
+                                aria-label={`查看${day}其余${dayItems.length - 2}项待办`}
                                 onClick={() => openDay(day)}
                               >
-                                +{dayItems.length - 1}
+                                +{dayItems.length - 2}
                               </button>
                             )}
                           </div>
@@ -784,7 +822,7 @@ export function TodoWorkspace({
                     </span>
                     <ChevronDown size={15} />
                   </summary>
-                  <div>
+                  <div className="todo-group-list">
                     {unscheduled.map((item) => (
                       <Row key={item.id} item={item} />
                     ))}
@@ -792,38 +830,40 @@ export function TodoWorkspace({
                 </details>
               )}
             </div>
-            <form
-              className="todo-quick"
-              onSubmit={(e) => {
-                e.preventDefault();
-                addQuick();
-              }}
-            >
-              <button
-                type="button"
-                className="icon-button"
-                aria-label="填写完整待办"
-                onClick={() => setModal("new")}
+            <div className="todo-quick-wrap">
+              <form
+                className="todo-quick"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addQuick();
+                }}
               >
-                <Plus size={20} />
-              </button>
-              <input
-                ref={inputRef}
-                placeholder={`添加待办 · ${due(anchor)}`}
-                aria-label="快速添加待办"
-                value={quick}
-                onChange={(e) => setQuick(e.target.value)}
-                maxLength={120}
-              />
-              <button
-                className="todo-send"
-                type="submit"
-                disabled={!quick.trim()}
-                aria-label="添加待办"
-              >
-                <ArrowUp size={17} />
-              </button>
-            </form>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="填写完整待办"
+                  onClick={() => setModal("new")}
+                >
+                  <Plus size={18} />
+                </button>
+                <input
+                  ref={inputRef}
+                  placeholder={`添加待办 · ${due(anchor)}`}
+                  aria-label="快速添加待办"
+                  value={quick}
+                  onChange={(e) => setQuick(e.target.value)}
+                  maxLength={120}
+                />
+                <button
+                  className="todo-send"
+                  type="submit"
+                  disabled={!quick.trim()}
+                  aria-label="添加待办"
+                >
+                  <ArrowUp size={16} />
+                </button>
+              </form>
+            </div>
           </section>
         </main>
         {task && (
@@ -835,7 +875,8 @@ export function TodoWorkspace({
               </span>
               <div>
                 <button
-                  className="icon-button"
+                  type="button"
+                  className="icon-button todo-icon-danger"
                   aria-label="删除待办"
                   onClick={() => setModal("delete")}
                 >
@@ -1283,12 +1324,17 @@ export function TodoWorkspace({
           >
             <p className="todo-modal-copy">{task.title}</p>
             <div className="todo-modal-actions">
-              <button className="todo-secondary" onClick={() => setModal(null)}>
+              <button
+                type="button"
+                className="todo-secondary"
+                onClick={() => setModal(null)}
+              >
                 取消
               </button>
-              <GlowButton
+              <button
+                type="button"
+                className="todo-danger"
                 disabled={busy}
-                className=""
                 onClick={async () => {
                   if (await action(task, "delete")) {
                     setSelected(null);
@@ -1297,7 +1343,7 @@ export function TodoWorkspace({
                 }}
               >
                 删除
-              </GlowButton>
+              </button>
             </div>
           </Modal>
         )}

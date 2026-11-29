@@ -515,6 +515,93 @@ public enum CliTranscript {
         return ids
     }
 
+    /// Assistant blocks that have finished streaming and can be auto-translated.
+    /// Unlike turn-level completion, a block already followed by a tool/thinking/next
+    /// assistant block, or explicitly marked commentary/final/artifact, or paused in waiting
+    /// state, will not grow further and can translate immediately.
+    public static func translatableReplies(_ items: [CliItem], running: Bool) -> Set<String> {
+        var ready: Set<String> = []
+        var settled = !running
+        var aborted = false
+        for item in items.reversed() {
+            if item.kind == .turn {
+                aborted = item.phase == .aborted
+                settled = !aborted
+                continue
+            }
+            if item.kind == .user {
+                aborted = false
+                settled = true
+                continue
+            }
+            if item.kind == .assistant {
+                let explicit = item.replyPhase == "final" || item.replyPhase == "commentary" || item.replyPhase == "artifact"
+                if !aborted && (settled || explicit) { ready.insert(item.id) }
+                if !aborted { settled = true }
+                continue
+            }
+            if !aborted { settled = true }
+        }
+        return ready
+    }
+
+    private static let fenceMarkerRegex = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
+    private static let fenceClosingRegex = try! NSRegularExpression(pattern: #"^[ \t]*[`~]+[ \t]*$"#)
+    private static let literalProseLineRegex = try! NSRegularExpression(
+        pattern: #"^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))"#
+    )
+    private static let inlineNonProseRegex = try! NSRegularExpression(
+        pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|css|html?|py|rs|go|java|kt|swift|sh|ya?ml|toml|lock|sql|txt|log)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
+    )
+    private static let englishWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{3,}"#)
+    private static let hanRegex = try! NSRegularExpression(pattern: #"\p{Han}"#)
+    private static let englishClauseRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{2,}(?:[ \t]+[A-Za-z]{2,}){2,}"#)
+
+    private static func stripProseLines(_ source: String) -> [String] {
+        var out: [String] = []
+        var fence: String?
+        for rawLine in source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let range = NSRange(line.startIndex..., in: line)
+            let mark: String? = fenceMarkerRegex.firstMatch(in: line, range: range).flatMap { match in
+                Range(match.range(at: 1), in: line).map { String(line[$0]) }
+            }
+            if let openFence = fence {
+                if let mark,
+                   mark.first == openFence.first,
+                   mark.count >= openFence.count,
+                   fenceClosingRegex.firstMatch(in: line, range: range) != nil {
+                    fence = nil
+                }
+                continue
+            }
+            if let mark { fence = mark; continue }
+            if literalProseLineRegex.firstMatch(in: line, range: range) != nil { continue }
+            let cleaned = inlineNonProseRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { out.append(cleaned) }
+        }
+        return out
+    }
+
+    /// True when Markdown prose outside code/links/paths contains English words worth checking for translation.
+    public static func hasEnglishCandidate(_ source: String) -> Bool {
+        stripProseLines(source).contains { line in
+            let range = NSRange(line.startIndex..., in: line)
+            return englishWordRegex.firstMatch(in: line, range: range) != nil
+        }
+    }
+
+    /// True when a reply contains readable English prose (not just code, paths, or stray technical nouns in Chinese).
+    public static func canOfferManualTranslation(_ source: String) -> Bool {
+        stripProseLines(source).contains { line in
+            let range = NSRange(line.startIndex..., in: line)
+            guard englishWordRegex.firstMatch(in: line, range: range) != nil else { return false }
+            let hasHan = hanRegex.firstMatch(in: line, range: range) != nil
+            return !hasHan || englishClauseRegex.firstMatch(in: line, range: range) != nil
+        }
+    }
+
     /// An id already shown is replaced in place; a new id goes after the last item that is not newer. `reset` swaps the list.
     public static func merge(_ existing: [CliItem], _ incoming: [CliItem], reset: Bool = false, appendInRecordOrder: Bool = false) -> [CliItem] {
         if reset { return dedupe(incoming) }

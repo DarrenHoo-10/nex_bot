@@ -5,7 +5,7 @@ export interface AttachmentObjects {
   get(key: string): Promise<string>;
   delete?(key: string): Promise<void>;
 }
-const limit = 10 * 1024 * 1024;
+const limit = 50 * 1024 * 1024;
 
 /** Private, encrypted objects; never expose OSS credentials or object URLs to clients. */
 export class OssAttachmentObjects implements AttachmentObjects {

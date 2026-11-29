@@ -16,7 +16,7 @@ export const DEVICE_DEADLINE_MS = 120_000;
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
   readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string }>();
-  readonly wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+  readonly wss = new WebSocketServer({ noServer: true, maxPayload: 36 * 1024 * 1024 });
   hostDeviceId?: string;
   leases?: DeviceLeases;
   /** Agent mode: gets the `cli.*` traffic of devices that declared `cliAgents` in their hello. */

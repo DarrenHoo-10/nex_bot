@@ -422,6 +422,70 @@ export function completedCliReplies(items: readonly CliItem[], active: boolean):
   return complete;
 }
 
+/** Assistant blocks that have finished streaming and can be auto-translated.
+ * Unlike turn-level completion, a block already followed by a tool/thinking/next
+ * assistant block, or explicitly marked commentary/final, or paused in waiting
+ * state, will not grow further and can translate immediately. */
+export function translatableCliReplies(items: readonly CliItem[], running: boolean): Set<string> {
+  const ready = new Set<string>();
+  let settled = !running;
+  let aborted = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = normalizeCliTaskItem(items[i]!);
+    if (item.kind === "turn") {
+      aborted = item.phase === "aborted";
+      settled = !aborted;
+      continue;
+    }
+    if (item.kind === "user") {
+      aborted = false;
+      settled = true;
+      continue;
+    }
+    if (item.kind === "assistant") {
+      if (!aborted && (settled || item.replyPhase === "final" || item.replyPhase === "commentary" || item.replyPhase === "artifact")) {
+        ready.add(item.id);
+      }
+      if (!aborted) settled = true;
+      continue;
+    }
+    if (!aborted) settled = true;
+  }
+  return ready;
+}
+
+const LITERAL_PROSE_LINE = /^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))/;
+const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|css|html?|py|rs|go|java|kt|swift|sh|ya?ml|toml|lock|sql|txt|log)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b/g;
+
+function stripCliProseLines(source: string): string[] {
+  const out: string[] = [];
+  let fence: string | undefined;
+  for (const line of source.split(/\r?\n/)) {
+    const mark = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (mark && mark[0] === fence[0] && mark.length >= fence.length && /^[ \t]*[`~]+[ \t]*$/.test(line)) fence = undefined;
+      continue;
+    }
+    if (mark) { fence = mark; continue; }
+    if (LITERAL_PROSE_LINE.test(line)) continue;
+    const cleaned = line.replace(INLINE_NON_PROSE, " ").trim();
+    if (cleaned) out.push(cleaned);
+  }
+  return out;
+}
+
+/** True when Markdown prose outside code/links/paths contains English words worth checking for translation. */
+export function hasTranslatableEnglishCandidate(source: string): boolean {
+  return stripCliProseLines(source).some((line) => /[a-z]{3,}/i.test(line));
+}
+
+/** True when a reply contains readable English prose (not just code, paths, or stray technical nouns in Chinese). */
+export function canOfferManualCliTranslation(source: string): boolean {
+  return stripCliProseLines(source).some(
+    (line) => /[a-z]{3,}/i.test(line) && (!/\p{Script=Han}/u.test(line) || /[a-z]{2,}(?:[ \t]+[a-z]{2,}){2,}/i.test(line)),
+  );
+}
+
 export type CliTurnReason = "end" | "error" | "interrupted";
 export const CLI_TURN_REASONS: readonly CliTurnReason[] = ["end", "error", "interrupted"];
 
@@ -811,6 +875,7 @@ export const CLI_SEARCH = { queryMax: 200, defaultLimit: 50, maxLimit: 100, snip
  * whose frames the executor accepts up to CLI_LINK_FRAME_MAX. */
 export const CLI_ATTACH_MAX_BYTES = 8 * 1024 * 1024;
 export const CLI_HISTORY_IMAGE_MAX = 512 * 1024;
+export const CLI_HISTORY_VIDEO_MAX = 25 * 1024 * 1024;
 export const HISTORY_IMAGE_LOCATOR = /^history:(\d{1,16}):[0-9a-f]{64}$/;
 export const CLI_ATTACH_NAME_MAX = 200;
 const ATTACH_BASE64_MAX = Math.ceil(CLI_ATTACH_MAX_BYTES / 3) * 4;
@@ -991,7 +1056,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   git: 20_000,
   // the device stops scanning well before this (its own budget is ~8 s)
   search: 10_000,
-  history_image: 30_000,
+  history_image: 60_000,
   attach: 20_000,
   models: 8000,
   skills: 15_000,
@@ -1823,9 +1888,9 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
     }),
   }),
   history_image: (o) => {
-    const data = str(o.data, Math.ceil(CLI_HISTORY_IMAGE_MAX / 3) * 4, 1);
+    const data = str(o.data, Math.ceil(CLI_HISTORY_VIDEO_MAX / 3) * 4, 1);
     const size = base64DecodedLength(data);
-    if (size < 1 || size > CLI_HISTORY_IMAGE_MAX) fail();
+    if (size < 1 || size > CLI_HISTORY_VIDEO_MAX) fail();
     return { data };
   },
   attach: (o) => {

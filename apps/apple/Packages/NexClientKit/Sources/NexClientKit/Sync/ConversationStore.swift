@@ -196,14 +196,20 @@ public final class ConversationStore {
         draft = ""; attachments = []; optimisticMessages = []; pending = nil; sendError = nil; replyJob = nil
     }
 
-    /// Uploads a file for the next message. A file over 5 MiB or empty, or a sixth file, sets ``sendError`` ("文件不能超过 5 MB" /
-    /// "最多添加 5 个附件") and adds nothing. A failed upload stays in ``attachments`` as `.failed` until retried or removed.
+    /// Uploads a file for the next message. A file over 5 MiB (25 MiB for video) or empty, or a sixth file, sets ``sendError``
+    /// and adds nothing. A failed upload stays in ``attachments`` as `.failed` until retried or removed.
     public func addAttachment(name: String, data: Data) async {
         guard attachments.count < ChatAttachment.maxCount else { sendError = ChatAttachment.tooManyMessage; return }
-        guard !data.isEmpty, data.count <= ChatAttachment.maxBytes else { sendError = ChatAttachment.tooLargeMessage; return }
+        let link = AttachmentLink(id: "", name: name)
+        let video = link.isVideo
+        let maxBytes = video ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
+        guard !data.isEmpty, data.count <= maxBytes else {
+            sendError = video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage
+            return
+        }
         sendError = nil
-        let picture = AttachmentLink(id: "", name: name).isImage
-        let local = PendingAttachment(id: UUID().uuidString, name: name, size: data.count, state: .uploading, preview: picture ? data : nil, payload: data)
+        let picture = link.isImage
+        let local = PendingAttachment(id: UUID().uuidString, name: name, size: data.count, state: .uploading, preview: (picture || video) ? data : nil, payload: data, isVideo: video)
         attachments.append(local)
         await uploadPending(id: local.id, name: name, data: data)
     }
@@ -353,6 +359,11 @@ public final class ConversationStore {
     /// Image bytes of a sent or generated picture, served by Core (clients never receive storage URLs).
     public func image(_ link: AttachmentLink) async throws -> Data {
         try await workspace.attachmentImage(id: link.id)
+    }
+
+    /// Local cached file URL of a sent or generated video, served by Core for playback and saving.
+    public func video(_ link: AttachmentLink) async throws -> (url: URL, contentType: String?) {
+        try await workspace.attachmentVideo(id: link.id, name: link.name)
     }
 
     /// Cancels the bot's unfinished main-chat task. Background jobs keep running; stop them from their card or the profile.

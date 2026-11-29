@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   CLI_LIMITS, CLI_MODEL_LIMITS, CLI_EFFORTS, SUMMARY_MAX,
@@ -7,7 +8,7 @@ import {
   type CliErrorCode, type CliItem, type CliLaunchOptions, type CliModelCatalog,
   type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliSessionRef, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { CLI_IMAGE_PREFIX, mapCliImageLinks } from "../../../shared/cli-images.ts";
+import { CLI_IMAGE_PREFIX, CLI_VIDEO_MAX_BYTES, isVideoMime, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
 import {
   isInsideDir,
   isLeadAllowedTempFilePath,
@@ -171,39 +172,65 @@ function fieldsOf(schema: AgyRecord): RequestField[] | null {
   return new Set(fields.map((field) => field.label)).size === fields.length ? fields : null;
 }
 
-/** Resolve only signed NexAgent images from the bound Core. Never put their ticket in AGY's transcript. */
+/** Resolve only signed NexAgent media from the bound Core. Never put their ticket in AGY's transcript. */
 async function promptContent(text: string, origin: string, acceptsImages: boolean): Promise<{ text: string; prompt: AgyRecord[] }> {
-  const images = new Map<string, URL>();
+  const media = new Map<string, URL>();
   const boundOrigin = URL.canParse(origin) ? new URL(origin).origin : "";
   const clean = mapCliImageLinks(text, (id, original) => {
     const url = URL.canParse(original) ? new URL(original) : null;
-    if (url?.origin === boundOrigin && !url.username && !url.password && url.searchParams.has("ticket")) images.set(id, url);
+    if (url?.origin === boundOrigin && !url.username && !url.password && url.searchParams.has("ticket")) media.set(id, url);
     return CLI_IMAGE_PREFIX + id;
   });
-  if (images.size > 5) throw new AgyError("too_large", "最多添加 5 张图片");
-  if (images.size && !acceptsImages) throw new AgyError("invalid", "当前 Antigravity 模型不支持图片");
-  const attachments = await Promise.all([...images.values()].map(async (url): Promise<AgyRecord> => {
+  if (media.size > 5) throw new AgyError("too_large", "最多添加 5 张图片");
+  const videoPaths: string[] = [];
+  const attachments: AgyRecord[] = [];
+  for (const [id, url] of media.entries()) {
+    let response: Response;
     try {
-      const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-      const mimeType = response.headers.get("content-type")?.split(";", 1)[0] ?? "";
-      if (!response.ok || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) throw new Error();
-      const reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
+      response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+    } catch {
+      throw new AgyError("invalid", "Antigravity CLI 无法读取媒体文件，请重新上传");
+    }
+    const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim() ?? "";
+    const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
+    const isVideo = isVideoMime(mimeType);
+    if (!response.ok || (!isImage && !isVideo)) {
+      await response.body?.cancel();
+      throw new AgyError("invalid", "Antigravity CLI 无法读取图片，请重新上传");
+    }
+    if (isImage && !acceptsImages) {
+      await response.body?.cancel();
+      throw new AgyError("invalid", "当前 Antigravity 模型不支持图片");
+    }
+    const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : MAX_IMAGE;
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
       while (reader) {
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > MAX_IMAGE) { await reader.cancel(); throw new Error(); }
+        if (size > maxBytes) { await reader.cancel(); throw new Error(); }
         chunks.push(value);
       }
       if (!size) throw new Error();
-      return { type: "image", mimeType, data: Buffer.concat(chunks).toString("base64") };
     } catch {
-      throw new AgyError("invalid", "Antigravity CLI 无法读取图片，请重新上传");
+      throw new AgyError("invalid", isVideo ? "Antigravity CLI 无法读取视频，请重新上传" : "Antigravity CLI 无法读取图片，请重新上传");
     }
-  }));
-  return { text: clean, prompt: [{ type: "text", text: clean }, ...attachments] };
+    const bytes = Buffer.concat(chunks);
+    if (isVideo) {
+      const dir = path.join(os.tmpdir(), "nexbot-attachments", "agy-videos");
+      await mkdir(dir, { recursive: true });
+      const target = path.join(dir, `${id}.${videoExtensionForMime(mimeType)}`);
+      await writeFile(target, bytes, { mode: 0o600 });
+      videoPaths.push(path.resolve(target));
+    } else {
+      attachments.push({ type: "image", mimeType, data: bytes.toString("base64") });
+    }
+  }
+  const promptText = videoPaths.length ? `${clean}\n\n${videoPaths.map((p) => `附件视频：${p}`).join("\n")}` : clean;
+  return { text: clean, prompt: [{ type: "text", text: promptText }, ...attachments] };
 }
 
 export class AgyRuntime {

@@ -11,6 +11,7 @@ import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/br
 import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
 import { DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
+import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
@@ -284,13 +285,18 @@ export class DeviceNode {
           const handle = openSync(file, "r");
           try {
             const stat = fstatSync(handle);
-            if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw new Error("只支持 20 MB 以内的文件");
+            const isVideo = isVideoFileName(file);
+            if (!stat.isFile() || stat.size > (isVideo ? CLI_VIDEO_MAX_BYTES : 20 * 1024 * 1024)) throw new Error(isVideo ? "只支持 25 MB 以内的视频" : "只支持 20 MB 以内的文件");
             const buffer = readFileSync(handle);
             const imageType = /\.png$/i.test(file) ? "image/png" : /\.jpe?g$/i.test(file) ? "image/jpeg" : /\.webp$/i.test(file) ? "image/webp" : "";
+            const videoType = isVideo ? cliVideoMime(buffer) : undefined;
             if (imageType) {
               // Images go to the model as images; Core also shows them in the chat.
               if (buffer.length > 5 * 1024 * 1024) throw new Error("图片超过 5 MB，无法读取");
               result = { path: args.path, mime: imageType, size: buffer.length, images: [{ type: "image", mimeType: imageType, data: buffer.toString("base64") }] };
+            } else if (videoType) {
+              // Videos are published to the chat for playback & download; Core strips raw bytes before storing tool results.
+              result = { path: args.path, mime: videoType, size: buffer.length, videos: [{ type: "video", mimeType: videoType, data: buffer.toString("base64") }] };
             } else if (/\.pdf$/i.test(file)) {
               const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
               const loading = pdfjs.getDocument({ data: new Uint8Array(buffer), useSystemFonts: false });

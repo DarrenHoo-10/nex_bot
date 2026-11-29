@@ -15,8 +15,15 @@ interface TranslationModel extends Selection {
 export const MAX_TRANSLATION_SOURCE = 32_768;
 const CHUNK_SIZE = 2000;
 const MAX_CACHED = 150;
+const MAX_PERSISTED = 4000;
 const MAX_PENDING = 64;
 const CONCURRENCY = 3;
+
+export interface TranslateOptions {
+  sessionKey?: string;
+  itemId?: string;
+  manual?: boolean;
+}
 const MARKER = /\[\[NEX_(\d+)\]\]/g;
 const PROMPT = [
   "Translate the English prose in the input to natural Simplified Chinese. Output only the translation.",
@@ -170,6 +177,7 @@ export class CliTranslation {
         "INSERT INTO cli_translation_settings(id,connection_id,model,version) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET connection_id=excluded.connection_id,model=excluded.model,version=excluded.version",
         selection?.connectionId ?? null, selection?.model ?? null, previous.version + 1,
       );
+      this.store.run("DELETE FROM cli_agent_translations");
       this.cache.clear();
     });
     return this.settings();
@@ -201,34 +209,99 @@ export class CliTranslation {
     return current?.settingsVersion === model.settingsVersion && current.version === model.version;
   }
 
-  translate(source: string): Promise<string | null> {
+  private remember(key: string, value: string | null) {
+    this.cache.delete(key);
+    this.cache.set(key, value);
+    if (this.cache.size > MAX_CACHED) this.cache.delete(this.cache.keys().next().value!);
+  }
+
+  private readPersisted(sessionKey: string, itemId: string, cacheKey: string): { hit: true; value: string | null } | { hit: false } {
+    const row = this.store.get(
+      "SELECT ciphertext FROM cli_agent_translations WHERE session_key=? AND item_id=? AND cache_key=?",
+      sessionKey, itemId, cacheKey,
+    );
+    if (!row) return { hit: false };
+    if (row.ciphertext === null || row.ciphertext === undefined) return { hit: true, value: null };
+    try {
+      return { hit: true, value: this.store.decrypt(String(row.ciphertext)) };
+    } catch {
+      return { hit: false };
+    }
+  }
+
+  private writePersisted(sessionKey: string, itemId: string, cacheKey: string, translation: string | null) {
+    try {
+      const ciphertext = translation === null ? null : this.store.encrypt(translation);
+      this.store.transaction(() => {
+        this.store.run(
+          "INSERT INTO cli_agent_translations(session_key,item_id,cache_key,ciphertext,updated_at) VALUES(?,?,?,?,?) " +
+          "ON CONFLICT(session_key,item_id,cache_key) DO UPDATE SET ciphertext=excluded.ciphertext,updated_at=excluded.updated_at",
+          sessionKey, itemId, cacheKey, ciphertext, Date.now(),
+        );
+        const total = Number(this.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0);
+        if (total > MAX_PERSISTED) {
+          this.store.run(
+            "DELETE FROM cli_agent_translations WHERE rowid IN (SELECT rowid FROM cli_agent_translations ORDER BY updated_at ASC, rowid ASC LIMIT ?)",
+            total - MAX_PERSISTED,
+          );
+        }
+      });
+    } catch {
+      // Session may have been deleted concurrently while translation was in flight.
+    }
+  }
+
+  private lookupCache(cacheKey: string, sessionKey: string | undefined, itemId: string | undefined, requireNonNull: boolean): { hit: true; value: string | null } | { hit: false } {
+    if (this.cache.has(cacheKey)) {
+      const value = this.cache.get(cacheKey) ?? null;
+      if (!requireNonNull || value !== null) return { hit: true, value };
+    }
+    if (sessionKey && itemId) {
+      const stored = this.readPersisted(sessionKey, itemId, cacheKey);
+      if (stored.hit && (!requireNonNull || stored.value !== null)) {
+        this.remember(cacheKey, stored.value);
+        return stored;
+      }
+    }
+    return { hit: false };
+  }
+
+  translate(source: string, options: TranslateOptions = {}): Promise<string | null> {
     const model = this.currentModel();
     if (!model) return Promise.resolve(null);
-    const jevKey = jevAvailable() ? this.jevKey() : undefined;
-    const key = createHash("sha256").update(JSON.stringify([model, !!jevKey, source])).digest("hex");
-    if (this.cache.has(key)) return Promise.resolve(this.cache.get(key) ?? null);
-    const existing = this.pending.get(key);
+    const manual = options.manual === true;
+    const { sessionKey, itemId } = options;
+    const autoJevKey = jevAvailable() ? this.jevKey() : undefined;
+    const autoKey = createHash("sha256").update(JSON.stringify([model, !!autoJevKey, source])).digest("hex");
+    const manualKey = createHash("sha256").update(JSON.stringify([model, "manual", source])).digest("hex");
+    const manualHit = this.lookupCache(manualKey, sessionKey, itemId, true);
+    if (manualHit.hit) return Promise.resolve(manualHit.value);
+    const autoHit = this.lookupCache(autoKey, sessionKey, itemId, manual);
+    if (autoHit.hit) return Promise.resolve(autoHit.value);
+    const key = manual ? manualKey : autoKey;
+    const pendingKey = sessionKey && itemId ? `${sessionKey}\0${itemId}\0${key}` : key;
+    const existing = this.pending.get(pendingKey);
     if (existing) return existing;
     if (this.pending.size >= MAX_PENDING) return Promise.reject(new Error("translation queue full"));
     const signal = AbortSignal.timeout(45_000);
     const result = new Promise<string | null>((resolve, reject) => {
       this.queue.push(() => {
         this.active++;
-        void this.translateSource(source, model, signal, jevKey).then(({ translation, cacheable }) => {
+        void this.translateSource(source, model, signal, manual ? undefined : autoJevKey, manual).then(({ translation, cacheable }) => {
           if (!this.stillSelected(model)) { resolve(null); return; }
-          if (cacheable) {
-            this.cache.set(key, translation);
-            if (this.cache.size > MAX_CACHED) this.cache.delete(this.cache.keys().next().value!);
+          if (cacheable && (!manual || translation !== null)) {
+            this.remember(key, translation);
+            if (sessionKey && itemId) this.writePersisted(sessionKey, itemId, key, translation);
           }
           resolve(translation);
         }, reject).finally(() => {
           this.active--;
-          this.pending.delete(key);
+          this.pending.delete(pendingKey);
           this.next();
         });
       });
     });
-    this.pending.set(key, result);
+    this.pending.set(pendingKey, result);
     this.next();
     return result;
   }
@@ -237,17 +310,19 @@ export class CliTranslation {
     if (this.active < CONCURRENCY) this.queue.shift()?.();
   }
 
-  private async translateSource(source: string, model: TranslationModel, signal: AbortSignal, jevKey?: string) {
+  private async translateSource(source: string, model: TranslationModel, signal: AbortSignal, jevKey?: string, manual = false) {
     // Prevent a literal marker in the source colliding with a generated marker.
     if (/\[\[NEX_/.test(source)) return NO_TRANSLATION;
     const parts = translationParts(source);
     // Keep obviously non-English paragraphs local after removing protected spans.
     const candidates = parts.flatMap(({ prose }) => prose && /[a-z]{3,}/i.test(prose) ? [prose] : []);
     if (!this.stillSelected(model)) return NO_TRANSLATION;
-    const approved = jevKey && candidates.length ? await tryJevTranslationFilter(candidates, jevKey, signal) : undefined;
-    const cacheable = !jevKey || !candidates.length || approved !== undefined;
+    const approved = !manual && jevKey && candidates.length ? await tryJevTranslationFilter(candidates, jevKey, signal) : undefined;
+    const cacheable = manual || !jevKey || !candidates.length || approved !== undefined;
     const prose = parts.filter(part => part.prose !== undefined &&
-      (approved ? approved.has(part.prose) : legacyTranslationFilter(part.text)));
+      (manual
+        ? /[a-z]{3,}/i.test(part.prose)
+        : (approved ? approved.has(part.prose) : legacyTranslationFilter(part.text))));
     if (!prose.length) return { translation: null, cacheable };
     for (let start = 0; start < prose.length;) {
       let end = start;

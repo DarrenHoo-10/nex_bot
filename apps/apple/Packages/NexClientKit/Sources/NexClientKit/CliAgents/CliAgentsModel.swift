@@ -494,7 +494,9 @@ public final class CliAgentsModel {
     }
 
     public func imageMessage(_ key: CliSessionKey, text: String, images: [CliImageUpload]) async throws -> String {
-        guard images.count <= ChatAttachment.maxCount else { throw CoreError(kind: .http, message: "最多添加 5 张图片", status: 400) }
+        guard images.count <= ChatAttachment.maxCount else {
+            throw CoreError(kind: .http, message: images.contains(where: \.isVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片", status: 400)
+        }
         let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !images.isEmpty else { return caption }
         let client = clientProvider()
@@ -517,16 +519,54 @@ public final class CliAgentsModel {
         try await clientProvider().cliDownloadOriginalImage(path)
     }
 
+    public func downloadVideo(_ path: String, name: String) async throws -> (url: URL, contentType: String?) {
+        try await clientProvider().cliDownloadVideo(path, name: name, workspaceID: cacheScope())
+    }
+
     public func attachTerminalFile(_ key: CliSessionKey, name: String, data: Data) async throws -> String {
         try await clientProvider().cliAttachFile(key: key, name: name, data: data)
     }
 
-    public func translateReply(_ key: CliSessionKey, item: CliItem) async throws -> String? {
+    public func applyTranslationEnabled(_ enabled: Bool) {
+        let scope = cacheScope()
+        for key in transcripts.keys {
+            if transcripts[key]?.translationEnabled != enabled {
+                transcripts[key]?.translationEnabled = enabled
+            }
+        }
+        for (key, var tail) in cachedTails {
+            tail.translationEnabled = enabled
+            cachedTails[key] = tail
+            if let scope {
+                let persistable = tail.persistable
+                Task { await LocalContentCache.shared.enqueue(persistable, scope: scope, key: "cli-tail:" + key) }
+            }
+        }
+    }
+
+    private func refreshTranslationEnabled(_ key: CliSessionKey) async {
+        guard let settings = try? await clientProvider().cliTranslationSettings() else { return }
+        guard subscribed[key] != nil, !awaitingCacheAuthorization else { return }
+        let enabled = settings.version > 0 && settings.available
+        if transcripts[key]?.translationEnabled != enabled {
+            transcripts[key]?.translationEnabled = enabled
+        }
+        if var tail = cachedTails[key], tail.translationEnabled != enabled {
+            tail.translationEnabled = enabled
+            cachedTails[key] = tail
+            if let scope = cacheScope() {
+                let persistable = tail.persistable
+                Task { await LocalContentCache.shared.enqueue(persistable, scope: scope, key: "cli-tail:" + key) }
+            }
+        }
+    }
+
+    public func translateReply(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> String? {
         let scope = cacheScope()
         let cacheKey = "translation:zh:v1:" + key + ":" + item.id + ":" + LocalContentCache.digest(item.text)
         if let scope, let cached = await LocalContentCache.shared.load(String.self, scope: scope, key: cacheKey), scope == cacheScope() { return cached }
         try Task.checkCancellation()
-        let text = try await clientProvider().cliTranslateReply(key: key, itemId: item.id, source: item.text)
+        let text = try await clientProvider().cliTranslateReply(key: key, itemId: item.id, source: item.text, manual: manual, settled: settled)
         if let scope, let text, scope == cacheScope() {
             Task { await LocalContentCache.shared.enqueue(text, scope: scope, key: cacheKey) }
         }
@@ -991,6 +1031,7 @@ public final class CliAgentsModel {
             Task {
                 await stream?.updateSessionKnown(key, known: snapshot)
                 await LocalContentCache.shared.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
+                await refreshTranslationEnabled(key)
             }
         case .itemFragment(let key, let items, let reset, let more):
             guard subscribed[key] != nil else { return }

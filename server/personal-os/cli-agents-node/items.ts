@@ -24,6 +24,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { isVideoFileName, videoExtension } from "../../../shared/cli-images.ts";
 import { inboxWords } from "./inbox.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
 
@@ -95,13 +96,13 @@ export interface ItemContext {
   shareTools?: boolean;
 }
 
-/** Rewrite local Markdown image destinations only. Keep literal examples inside code intact. */
+/** Rewrite local Markdown image/video destinations only. Keep literal examples inside code intact. */
 export function localImageLinks(item: CliItem, ctx: ItemContext): CliItem {
   const imageRef = ctx.imageRef;
-  if (!imageRef || (item.kind !== "assistant" && item.kind !== "user") || !item.text.includes("![")) return item;
+  if (!imageRef || (item.kind !== "assistant" && item.kind !== "user") || !item.text.includes("](")) return item;
   let count = 0;
-  const text = item.text.replace(/`{3}[\s\S]*?`{3}|`[^`\n]*`|(!\[[^\]\n]*\]\()\s*(?:<([^<>\n]+)>|([^\]\n]*?\.(?:png|jpe?g|webp)))\s*\)/gi,
-    (match, before?: string, quoted?: string, bare?: string) => {
+  const text = item.text.replace(/`{3}[\s\S]*?`{3}|`[^`\n]*`|(!?\[([^\]\n]*)\]\()\s*(?:<([^<>\n]+)>|([^\]\n]*?\.(?:png|jpe?g|webp|mp4|m4v|webm|mov)))\s*\)/gi,
+    (match, before?: string, label?: string, quoted?: string, bare?: string) => {
       if (!before || count >= 20) return match;
       let value = (quoted ?? bare ?? "").trim();
       if (/^file:\/\//i.test(value)) {
@@ -110,9 +111,21 @@ export function localImageLinks(item: CliItem, ctx: ItemContext): CliItem {
         if (/^(?:[a-z][a-z+.-]{1,}:|[\\/]{2}|\/api\/)/i.test(value)) return match;
         try { value = decodeURIComponent(value).replace(/^\/([a-z]:[\\/])/i, "$1"); } catch { /* a literal percent in a filename */ }
       }
-      if (!/\.(?:png|jpe?g|webp)$/i.test(value)) return match;
+      const videoExt = videoExtension(value);
+      const isImg = /\.(?:png|jpe?g|webp)$/i.test(value);
+      if (!isImg && !videoExt) return match;
+      if (isImg && !before.startsWith("!")) return match;
       count++;
-      return before + imageRef(ctx.offset, { kind: "markdown", value }) + ")";
+      const locator = imageRef(ctx.offset, { kind: "markdown", value });
+      if (videoExt) {
+        const cleanLabel = (label ?? "").trim();
+        const fallbackName = value.split(/[\\/]/).pop() || `视频.${videoExt}`;
+        const finalLabel = cleanLabel
+          ? (isVideoFileName(cleanLabel) ? cleanLabel : `${cleanLabel}.${videoExt}`)
+          : fallbackName;
+        return `![${finalLabel.replace(/[[\]\\\r\n]/g, "_")}](${locator})`;
+      }
+      return before + locator + ")";
     });
   return text === item.text ? item : { ...item, text };
 }

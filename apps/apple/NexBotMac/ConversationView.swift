@@ -25,6 +25,7 @@ struct ConversationView: View {
     @State private var memoryBaseline: [String: String]?
     @State private var memoryNotice = ""
     @State private var imagePreview: ChatImagePreview?
+    @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
 
     private var dropHighlight: some View {
@@ -64,6 +65,7 @@ struct ConversationView: View {
                     conversation: conv,
                     bot: bot,
                     onOpenImage: { imagePreview = $0 },
+                    onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { openTopicID = $0 }
                 )
                 VStack(spacing: 10) {
@@ -72,7 +74,7 @@ struct ConversationView: View {
                         ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
-                    Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 })
+                    Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
                 }
                 .frame(maxWidth: Theme.readingWidth)
                 .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
@@ -81,6 +83,7 @@ struct ConversationView: View {
         }
         .overlay { if dropTargeted { dropHighlight } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
+        .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
             guard openTopicID == nil, bot != nil, !conv.isSending, workspace.connection == .connected else { return false }
             Task { await conv.addFiles(urls.filter(\.isFileURL)) }
@@ -215,6 +218,7 @@ private struct MessageList: View {
     let conversation: ConversationStore
     let bot: Bot?
     let onOpenImage: (ChatImagePreview) -> Void
+    let onOpenVideo: (ChatVideoPreview) -> Void
     let onOpenTopic: (String) -> Void
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
@@ -339,7 +343,7 @@ private struct MessageList: View {
                                     UnreadDivider()
                                 }
                                 MessageRow(message: message, bot: bot, workspace: workspace, joined: joined,
-                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, onOpenImage: onOpenImage)
+                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                                     .overlay {
                                         if message.id == focusedID {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
@@ -605,6 +609,7 @@ private struct MessageRow: View {
     var groupEnd = true
     var hasJobReply = false
     let onOpenImage: (ChatImagePreview) -> Void
+    let onOpenVideo: (ChatVideoPreview) -> Void
     @Environment(UIState.self) private var ui
     @Environment(\.colorScheme) private var scheme
     @State private var hover = false
@@ -623,11 +628,11 @@ private struct MessageRow: View {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {
                     JobReportCard(message: message, workspace: workspace, open: openJob, reply: replyTo, hasReply: hasJobReply) {
-                        let images = AttachmentLink.embeddedImages(message.content)
-                        if !images.isEmpty {
+                        let media = AttachmentLink.embeddedImages(message.content)
+                        if !media.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
-                                ForEach(images) { link in
-                                    AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage)
+                                ForEach(media) { link in
+                                    mediaThumbnail(link)
                                 }
                             }
                         }
@@ -662,19 +667,27 @@ private struct MessageRow: View {
         }
     }
 
+    @ViewBuilder private func mediaThumbnail(_ link: AttachmentLink) -> some View {
+        if link.isVideo {
+            VideoAttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenVideo)
+        } else {
+            AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage)
+        }
+    }
+
     // MARK: User
 
     private var userRow: some View {
         let parsed = AttachmentLink.parse(message.content)
-        let images = parsed.links.filter(\.isImage), files = parsed.links.filter { !$0.isImage }
+        let media = parsed.links.filter(\.isMedia), files = parsed.links.filter { !$0.isMedia }
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.system(size: 11)).foregroundStyle(Theme.muted)
             }
-            if !images.isEmpty {
+            if !media.isEmpty {
                 VStack(alignment: .trailing, spacing: 8) {
-                    ForEach(images) { link in
-                        AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage)
+                    ForEach(media) { link in
+                        mediaThumbnail(link)
                     }
                 }
             }
@@ -724,12 +737,12 @@ private struct MessageRow: View {
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .cardSurface(Bubble.assistant(tail: groupEnd))
                 } else {
-                    let images = AttachmentLink.embeddedImages(message.content)
+                    let media = AttachmentLink.embeddedImages(message.content)
                     let body = AttachmentLink.stripped(message.content)
-                    if !images.isEmpty {
+                    if !media.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(images) { link in
-                                AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage)
+                            ForEach(media) { link in
+                                mediaThumbnail(link)
                             }
                         }
                     }

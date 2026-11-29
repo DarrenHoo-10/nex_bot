@@ -51,13 +51,14 @@ struct QuickLookSheet: UIViewControllerRepresentable {
 func attachmentIcon(_ name: String) -> String {
     switch (name as NSString).pathExtension.lowercased() {
     case "png", "jpg", "jpeg", "gif", "webp", "heic": "photo"
+    case "mp4", "m4v", "webm", "mov": "film"
     case "pdf": "doc.richtext"
     case "zip", "gz", "tar": "doc.zipper"
     default: "doc.text"
     }
 }
 
-/// Sent attachments of a message: pictures are thumbnails, other files are cards.
+/// Sent attachments of a message: pictures and videos are thumbnails, other files are cards.
 struct AttachmentCards: View {
     let links: [AttachmentLink]
     let workspace: WorkspaceStore
@@ -69,11 +70,20 @@ struct AttachmentCards: View {
     @State private var preview: SharedFile?
     @State private var shareFile: SharedFile?
     @State private var imagePreview: ImagePreview?
+    @State private var videoPreview: ChatVideoPreview?
 
     var body: some View {
         VStack(alignment: trailing ? .trailing : .leading, spacing: 6) {
             ForEach(links) { link in
-                if link.isImage {
+                if link.isVideo {
+                    VideoThumbnail(link: link, workspace: workspace, onOpen: { url, contentType in
+                        videoPreview = ChatVideoPreview(url: url, name: link.name, contentType: contentType, delete: {
+                            try await conversation.deleteImage(link, messageID: messageID)
+                        })
+                    }, onSave: { url, contentType in
+                        Task { await saveVideo(url: url, name: link.name, contentType: contentType) }
+                    })
+                } else if link.isImage {
                     ImageThumbnail(link: link, workspace: workspace, onOpen: { image in
                         imagePreview = ImagePreview(image: image, prepareSave: {
                             try await prepareShareURL(link)
@@ -89,6 +99,7 @@ struct AttachmentCards: View {
         .sheet(item: $preview) { file in QuickLookSheet(url: file.url).ignoresSafeArea() }
         .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
         .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
+        .fullScreenCover(item: $videoPreview) { preview in ChatVideoViewer(preview: preview) { videoPreview = nil } }
         .onDebugUI { cmd, arg in
             if cmd == "openattachment", let link = links.first(where: { arg.isEmpty || $0.name.contains(arg) }) { Task { await open(link) } }
         }
@@ -134,6 +145,76 @@ struct AttachmentCards: View {
         do {
             shareFile = SharedFile(url: try await prepareShareURL(link))
         } catch { errorText = coreMessage(error) }
+    }
+
+    private func saveVideo(url: URL, name: String, contentType: String?) async {
+        errorText = nil
+        do {
+            let shareCopy = try VideoMediaSave.prepareShareCopy(from: url, suggestedName: name, contentType: contentType)
+            shareFile = SharedFile(url: shareCopy)
+        } catch { errorText = coreMessage(error) }
+    }
+}
+
+/// A sent or generated video, loaded through Core with frame thumbnail, duration badge, tap playback, and save.
+struct VideoThumbnail: View {
+    let link: AttachmentLink
+    let workspace: WorkspaceStore
+    let onOpen: (URL, String?) -> Void
+    let onSave: (URL, String?) -> Void
+    @State private var fileURL: URL?
+    @State private var contentType: String?
+    @State private var info: VideoPreviewInfo?
+    @State private var failed = false
+
+    var body: some View {
+        Button {
+            if let fileURL { onOpen(fileURL, contentType) }
+        } label: {
+            Group {
+                if fileURL != nil {
+                    ZStack {
+                        if let cgImage = info?.thumbnail {
+                            Image(cgImage, scale: 1, label: Text(link.name))
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            Color.black.opacity(0.85)
+                                .overlay { Image(systemName: "film").font(.title3).foregroundStyle(.white.opacity(0.75)) }
+                        }
+                        VideoThumbnailBadge(durationText: info?.durationText)
+                    }
+                    .frame(width: 240, height: 160)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
+                        .frame(width: 240, height: 160)
+                        .overlay {
+                            if failed { Image(systemName: "film").font(.title3).foregroundStyle(Theme.muted) }
+                            else { ProgressView() }
+                        }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if let fileURL {
+                Button { onSave(fileURL, contentType) } label: { Label("存储视频", systemImage: "square.and.arrow.down") }
+            }
+        }
+        .accessibilityLabel("视频 \(link.name)")
+        .task(id: link.id) {
+            do {
+                let loaded = try await workspace.attachmentVideo(id: link.id, name: link.name)
+                guard !Task.isCancelled else { return }
+                fileURL = loaded.url
+                contentType = loaded.contentType
+                let previewInfo = await VideoPreviewInfo.load(url: loaded.url, maxDimension: 480)
+                if !Task.isCancelled { info = previewInfo }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
     }
 }
 

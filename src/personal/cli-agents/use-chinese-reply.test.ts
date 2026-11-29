@@ -6,8 +6,8 @@ import { isEnglishReply, resetReplyTranslations, splitReply, STABLE_MS } from ".
 
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", { "data-testid": "rich" }, value) }));
 
-import { type CliSessionKey } from "../../../shared/cli-agents";
-import { ReplyText } from "./TranscriptView";
+import { canOfferManualCliTranslation, hasTranslatableEnglishCandidate, translatableCliReplies, type CliSessionKey } from "../../../shared/cli-agents";
+import { CORE_STREAM_STABLE_MS, ReplyText } from "./TranscriptView";
 
 const ENGLISH = "Please restart the server and check the logs again.";
 const zh = (text: string) => `[中]${text}`;
@@ -109,6 +109,105 @@ describe("Core reply translation", () => {
     expect(shown()).toBe("请重启服务器，然后再检查一次日志。");
     await act(async () => { container.querySelector("button")!.click(); });
     expect(shown()).toBe(ENGLISH);
+  });
+
+  it("offers a manual translate button while streaming and when auto-translation skips a reply", async () => {
+    const fetchTranslation = vi.fn<typeof fetch>();
+    fetchTranslation.mockResolvedValueOnce(Response.json({ translation: "请重启服务器，然后再检查一次日志。" }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    const streamingCore = { key: "fixture:claude:session" as CliSessionKey, id: "stream-1", auto: false };
+
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core: streamingCore })); });
+    expect(fetchTranslation).not.toHaveBeenCalled();
+    expect(button()).toContain("翻译成中文");
+
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchTranslation.mock.calls[0]?.[1]?.body))).toMatchObject({ itemId: "stream-1", manual: true });
+    expect(shown()).toBe("请重启服务器，然后再检查一次日志。");
+    expect(button()).toContain("查看原文");
+
+    // Flipping auto to true once the stream settles must not re-fetch an already translated reply.
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core: { ...streamingCore, auto: true } })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+
+    // If auto-translation returns null, a manual button stays available to force translation.
+    const autoCore = { key: "fixture:claude:session" as CliSessionKey, id: "skip-1", auto: true };
+    fetchTranslation
+      .mockResolvedValueOnce(Response.json({ translation: null }))
+      .mockResolvedValueOnce(Response.json({ translation: "已手动翻译。" }));
+    await act(async () => { root.render(createElement(ReplyText, { source: "Checking the logs now.", local: false, core: autoCore })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(2);
+    expect(button()).toContain("翻译成中文");
+
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetchTranslation.mock.calls[2]?.[1]?.body))).toMatchObject({ itemId: "skip-1", manual: true });
+    expect(shown()).toBe("已手动翻译。");
+  });
+
+  it("auto-translates a live streaming block after it stays unchanged for the debounce window", async () => {
+    const fetchTranslation = vi.fn<typeof fetch>();
+    fetchTranslation.mockResolvedValueOnce(Response.json({ translation: "请重启服务器，然后再检查一次日志。" }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    const debouncedCore = { key: "fixture:claude:session" as CliSessionKey, id: "stream-debounce", auto: false, debounce: true };
+
+    await act(async () => { root.render(createElement(ReplyText, { source: "Please restart the server", local: false, core: debouncedCore })); });
+    await advance(CORE_STREAM_STABLE_MS - 400);
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core: debouncedCore })); });
+    await advance(CORE_STREAM_STABLE_MS - 400);
+    expect(fetchTranslation).not.toHaveBeenCalled();
+    expect(button()).toContain("翻译成中文");
+
+    await advance(500);
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchTranslation.mock.calls[0]?.[1]?.body))).toEqual({
+      key: debouncedCore.key,
+      itemId: "stream-debounce",
+      source: ENGLISH,
+      settled: true,
+    });
+    expect(shown()).toBe("请重启服务器，然后再检查一次日志。");
+    expect(button()).toContain("查看原文");
+
+    // Settling the turn later does not re-fetch the already translated reply.
+    await act(async () => { root.render(createElement(ReplyText, { source: ENGLISH, local: false, core: { ...debouncedCore, auto: true, debounce: false } })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the manual button on Chinese replies containing only code or technical nouns", async () => {
+    const fetchTranslation = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchTranslation);
+    const core = { key: "fixture:claude:session" as CliSessionKey, id: "zh-1", auto: false };
+    const chineseWithCode = "已修复 `src/api.ts` 中的 React 问题。\n```ts\nconst restartServerNow = true;\n```";
+    await act(async () => { root.render(createElement(ReplyText, { source: chineseWithCode, local: false, core })); });
+    expect(container.querySelector("button")).toBeNull();
+    expect(hasTranslatableEnglishCandidate(chineseWithCode)).toBe(true);
+    expect(canOfferManualCliTranslation(chineseWithCode)).toBe(false);
+    expect(canOfferManualCliTranslation("请看下面：\n```ts\nconst unclosedStreamingCode = 1;")).toBe(false);
+    expect(canOfferManualCliTranslation("已修复。The streaming handler now translates properly.")).toBe(true);
+  });
+
+  it("marks settled streaming blocks translatable while leaving the active tail pending", () => {
+    const settled = translatableCliReplies([
+      { kind: "user", id: "u1", ts: 1, text: "fix" },
+      { kind: "assistant", id: "a1", ts: 2, text: "Checking files." },
+      { kind: "tool", id: "t1", ts: 3, name: "Read", input: "a.ts", status: "running" },
+      { kind: "assistant", id: "a2", ts: 4, text: "Streaming tail..." },
+    ], true);
+    expect([...settled]).toEqual(["a1"]);
+
+    const explicitFinal = translatableCliReplies([
+      { kind: "user", id: "u1", ts: 1, text: "fix" },
+      { kind: "assistant", id: "a1", ts: 2, text: "All done.", replyPhase: "final" },
+    ], true);
+    expect([...explicitFinal]).toEqual(["a1"]);
+
+    const waiting = translatableCliReplies([
+      { kind: "user", id: "u1", ts: 1, text: "fix" },
+      { kind: "assistant", id: "a1", ts: 2, text: "Should I proceed?" },
+    ], false);
+    expect([...waiting]).toEqual(["a1"]);
   });
 });
 
