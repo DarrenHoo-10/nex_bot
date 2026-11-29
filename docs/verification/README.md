@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [NexAgent 会话目录项目管理与项目隐藏 · 0.9.71 四端与生产 Core 发布记录（2026-11-30）](nexagent-0971-release-20261130.md)
+
 - [NexAgent 实时流式解码 TPS（P50 / 均值 / P99）、引用渲染与统计看板优化 · 0.9.70 四端、生产 Core 与 TokenDance 联合发布记录（2026-11-29）](nexagent-tps-quote-release-0970-20261129.md)
 
 - [助手自定义头像（≤ 10 MB）、飞书群回复方式与引用上下文优化 · 0.9.69 四端与生产 Core 发布记录（2026-11-29）](custom-avatar-feishu-release-0969-20261129.md)
