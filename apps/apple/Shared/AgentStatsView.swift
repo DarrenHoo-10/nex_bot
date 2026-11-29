@@ -2,7 +2,7 @@ import SwiftUI
 import NexClientKit
 
 /// Native macOS & iOS unified statistics dashboard (`NexAgent × TokenDance`).
-/// Consumes Core BFF `/api/cli-agents/stats/{overview,models,skills,quotas}` and
+/// Consumes Core BFF `/api/cli-agents/stats/{overview,models,skills,quotas,activity}` and
 /// tracks the selected `NexAgentSkin` live via `@AppStorage`.
 struct AgentStatsView: View {
     let client: CoreClient
@@ -14,6 +14,7 @@ struct AgentStatsView: View {
         case models = "模型与效率"
         case quotas = "配额监控"
         case skills = "Skill"
+        case activity = "活动明细"
         var id: String { rawValue }
         var icon: String {
             switch self {
@@ -21,6 +22,7 @@ struct AgentStatsView: View {
             case .models: "cpu"
             case .quotas: "gauge.with.dots.needle.67percent"
             case .skills: "sparkles"
+            case .activity: "list.bullet.rectangle"
             }
         }
     }
@@ -30,6 +32,7 @@ struct AgentStatsView: View {
         case d7 = "7d"
         case d30 = "30d"
         case d90 = "90d"
+        case all = "all"
         var id: String { rawValue }
         var label: String {
             switch self {
@@ -37,6 +40,7 @@ struct AgentStatsView: View {
             case .d7: "7 天"
             case .d30: "30 天"
             case .d90: "90 天"
+            case .all: "全部"
             }
         }
     }
@@ -61,13 +65,19 @@ struct AgentStatsView: View {
     @State private var tab: StatsTab = .overview
     @State private var range: StatsRange = .d30
     @State private var selectedDevice = ""
+    @State private var selectedAgent = ""
+    @State private var selectedModel = ""
     @State private var trendView: TrendView = .byModel
+    @State private var selectedTrendIdx: Int? = nil
     @State private var refreshTick = 0
 
     @State private var overview: CliStatsOverviewResponse?
     @State private var modelsData: CliStatsModelsResponse?
     @State private var quotasData: CliStatsQuotasResponse?
     @State private var skillsData: CliStatsSkillsResponse?
+    @State private var activityData: CliStatsActivityResponse?
+    @State private var activityItems: [CliStatsActivityItem] = []
+    @State private var loadingMoreActivity = false
     @State private var loading = false
     @State private var errorText = ""
 
@@ -91,12 +101,17 @@ struct AgentStatsView: View {
         }
     }
 
+    private var availableAgents: [String] { overview?.availableAgents ?? [] }
+    private var availableModels: [String] { overview?.availableModels ?? [] }
+    private var hasFilters: Bool { !selectedDevice.isEmpty || !selectedAgent.isEmpty || !selectedModel.isEmpty }
+
     private var activeConfigured: Bool? {
         switch tab {
         case .overview: overview?.configured
         case .models: modelsData?.configured
         case .quotas: quotasData?.configured
         case .skills: skillsData?.configured
+        case .activity: activityData?.configured
         }
     }
 
@@ -107,11 +122,12 @@ struct AgentStatsView: View {
         case .models: return modelsData?.error ?? ""
         case .quotas: return quotasData?.error ?? ""
         case .skills: return skillsData?.error ?? ""
+        case .activity: return activityData?.error ?? ""
         }
     }
 
     private var taskKey: String {
-        "\(tab.rawValue)|\(range.rawValue)|\(selectedDevice)|\(trendView == .byHarness ? "h" : "m")|\(refreshTick)"
+        "\(tab.rawValue)|\(range.rawValue)|\(selectedDevice)|\(selectedAgent)|\(selectedModel)|\(trendView == .byHarness ? "h" : "m")|\(refreshTick)"
     }
 
     var body: some View {
@@ -131,12 +147,13 @@ struct AgentStatsView: View {
                         case .models: modelsContent(p)
                         case .quotas: quotasContent(p)
                         case .skills: skillsContent(p)
+                        case .activity: activityContent(p)
                         }
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 16)
-                .frame(maxWidth: 1040, alignment: .leading)
+                .frame(maxWidth: 1120, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
         }
@@ -148,28 +165,43 @@ struct AgentStatsView: View {
         }
     }
 
-    // MARK: - Header & Tabs
+    // MARK: - Header & Filters
 
     private func header(_ p: NexAgentPalette) -> some View {
-        ViewThatFits(in: .horizontal) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text("用量统计")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(p.ink)
                 Spacer(minLength: 8)
-                headerControls(p)
+                if tab != .quotas { rangePicker(p) }
+                refreshButton(p)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("用量统计")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(p.ink)
-                    Spacer()
-                    refreshButton(p)
-                }
-                HStack(spacing: 8) {
-                    if tab != .quotas { rangePicker(p) }
-                    if !deviceOptions.isEmpty { deviceMenu(p) }
+            if (!deviceOptions.isEmpty && tab != .activity) || (!availableAgents.isEmpty && tab != .quotas) || (!availableModels.isEmpty && (tab == .overview || tab == .models || tab == .activity)) || hasFilters {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if !deviceOptions.isEmpty && tab != .activity { deviceMenu(p) }
+                        if !availableAgents.isEmpty && tab != .quotas { agentMenu(p) }
+                        if !availableModels.isEmpty && (tab == .overview || tab == .models || tab == .activity) { modelMenu(p) }
+                        if hasFilters {
+                            Button {
+                                selectedDevice = ""
+                                selectedAgent = ""
+                                selectedModel = ""
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
+                                    Text("重置").font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundStyle(Color(hex: 0xE11D48))
+                                .padding(.horizontal, 9)
+                                .frame(height: 26)
+                                .background(Color(hex: 0xF43F5E).opacity(0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color(hex: 0xF43F5E).opacity(0.28)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
         }
@@ -178,27 +210,17 @@ struct AgentStatsView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
     }
 
-    private func headerControls(_ p: NexAgentPalette) -> some View {
-        HStack(spacing: 8) {
-            if tab != .quotas { rangePicker(p) }
-            if !deviceOptions.isEmpty { deviceMenu(p) }
-            refreshButton(p)
-        }
-    }
-
     private func rangePicker(_ p: NexAgentPalette) -> some View {
         HStack(spacing: 2) {
             ForEach(StatsRange.allCases) { item in
-                let active = range == item
-                Button {
-                    range = item
-                } label: {
+                let isSel = range == item
+                Button { range = item } label: {
                     Text(item.label)
-                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? p.ink : p.muted)
-                        .padding(.horizontal, 9)
+                        .font(.system(size: 11.5, weight: isSel ? .semibold : .medium))
+                        .foregroundStyle(isSel ? p.ink : p.muted)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(active ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(isSel ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -206,6 +228,19 @@ struct AgentStatsView: View {
         .padding(3)
         .background(p.inset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.border))
+    }
+
+    private func filterMenuChip(_ p: NexAgentPalette, icon: String, label: String, active: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 10.5)).foregroundStyle(active ? statsAccent : p.muted)
+            Text(label).font(.system(size: 11.5, weight: active ? .semibold : .regular)).lineLimit(1)
+            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(p.muted)
+        }
+        .foregroundStyle(p.ink)
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background(active ? statsAccent.opacity(0.10) : p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? statsAccent.opacity(0.4) : p.border))
     }
 
     private func deviceMenu(_ p: NexAgentPalette) -> some View {
@@ -219,21 +254,42 @@ struct AgentStatsView: View {
         return Menu {
             Button("全部设备") { selectedDevice = "" }
             ForEach(deviceOptions) { dev in
-                Button(deviceLabel(dev)) {
-                    selectedDevice = dev.deviceId ?? dev.installationId
-                }
+                Button(deviceLabel(dev)) { selectedDevice = dev.deviceId ?? dev.installationId }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "desktopcomputer").font(.system(size: 11))
-                Text(currentLabel).font(.system(size: 12)).lineLimit(1)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            filterMenuChip(p, icon: "desktopcomputer", label: currentLabel, active: !selectedDevice.isEmpty)
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
+    }
+
+    private func agentMenu(_ p: NexAgentPalette) -> some View {
+        Menu {
+            Button("全部 Agent") { selectedAgent = "" }
+            ForEach(availableAgents, id: \.self) { id in
+                Button(id) { selectedAgent = id }
             }
-            .foregroundStyle(p.ink)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(p.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border))
+        } label: {
+            filterMenuChip(p, icon: "cpu", label: selectedAgent.isEmpty ? "全部 Agent" : selectedAgent, active: !selectedAgent.isEmpty)
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
+    }
+
+    private func modelMenu(_ p: NexAgentPalette) -> some View {
+        Menu {
+            Button("全部模型") { selectedModel = "" }
+            ForEach(availableModels, id: \.self) { id in
+                Button(id) { selectedModel = id }
+            }
+        } label: {
+            filterMenuChip(p, icon: "cube", label: selectedModel.isEmpty ? "全部模型" : selectedModel, active: !selectedModel.isEmpty)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)
@@ -265,18 +321,18 @@ struct AgentStatsView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(StatsTab.allCases) { item in
-                    let active = tab == item
+                    let isSel = tab == item
                     Button { tab = item } label: {
                         VStack(spacing: 6) {
                             HStack(spacing: 5) {
                                 Image(systemName: item.icon).font(.system(size: 12))
-                                Text(item.rawValue).font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                Text(item.rawValue).font(.system(size: 12.5, weight: isSel ? .semibold : .medium))
                             }
-                            .foregroundStyle(active ? statsAccent : p.muted)
+                            .foregroundStyle(isSel ? statsAccent : p.muted)
                             .padding(.horizontal, 10)
                             .padding(.top, 8)
                             Rectangle()
-                                .fill(active ? statsAccent : .clear)
+                                .fill(isSel ? statsAccent : .clear)
                                 .frame(height: 2)
                                 .clipShape(Capsule())
                         }
@@ -293,10 +349,15 @@ struct AgentStatsView: View {
 
     @ViewBuilder
     private func overviewContent(_ p: NexAgentPalette) -> some View {
-        if let summary = overview?.summary {
+        if let data = overview, let summary = data.summary {
             let cachePct = ratePercent(summary.cacheHitRate)
             let tpsKnown = summary.outputTps.knownCount ?? 0
             let savings = formatCost(summary.estimatedSavings)
+            let inputCtx = summary.inputContextTokens ?? summary.inputTokens
+            let genLines = summary.generatedCodeLines ?? summary.codeAddedLines
+
+            contextStrip(p, data: data, summary: summary)
+
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 10)], spacing: 10) {
                 kpiCard(
                     p,
@@ -323,15 +384,17 @@ struct AgentStatsView: View {
                     icon: "square.stack.3d.up",
                     value: formatTokens(summary.totalTokens),
                     unit: nil,
-                    sub: "输入 \(formatTokens(summary.inputTokens)) · 输出 \(formatTokens(summary.outputTokens))"
+                    sub: "输入上下文 \(formatTokens(inputCtx)) · 输出 \(formatTokens(summary.outputTokens))",
+                    iconColor: Color(hex: 0x6366F1)
                 )
                 kpiCard(
                     p,
-                    title: "会话 / 请求",
+                    title: "会话与消息",
                     icon: "clock",
-                    value: "\(summary.sessionCount)",
-                    unit: "会话",
-                    sub: "\(summary.childSessionCount > 0 ? "子会话 \(summary.childSessionCount) · " : "")\(summary.modelRequestCount) 请求 · \(formatDuration(summary.activeTimeMs))"
+                    value: "\(summary.sessionCount > 0 ? summary.sessionCount : (summary.messageCount ?? 0))",
+                    unit: summary.sessionCount > 0 ? "会话" : "消息",
+                    sub: "\(summary.messageCount.map { "\($0) 消息" } ?? "\(summary.modelRequestCount) 请求")\(summary.userMessageCount.map { $0 > 0 ? " (\($0) 用户)" : "" } ?? "") · \(formatDuration(summary.activeTimeMs))",
+                    iconColor: Color(hex: 0xEC4899)
                 )
                 kpiCard(
                     p,
@@ -339,25 +402,247 @@ struct AgentStatsView: View {
                     icon: "dollarsign.circle",
                     value: formatCost(summary.estimatedCosts),
                     unit: nil,
-                    sub: savings != "--" ? "缓存省 \(savings)" : "推理 \(formatTokens(summary.reasoningTokens))"
+                    sub: savings != "--" ? "缓存省 \(savings)" : "推理 \(formatTokens(summary.reasoningTokens))",
+                    iconColor: Color(hex: 0xF59E0B)
                 )
                 kpiCard(
                     p,
-                    title: "代码与工具",
+                    title: "代码产出",
                     icon: "chevron.left.forwardslash.chevron.right",
-                    value: "+\(formatTokens(summary.codeAddedLines))",
+                    value: "+\(formatTokens(genLines))",
                     unit: "行",
-                    sub: "-\(formatTokens(summary.codeRemovedLines)) · \(summary.toolCallCount) 工具 · \(summary.skillUseCount) Skill"
+                    sub: "-\(formatTokens(summary.codeRemovedLines))\(summary.codeFileTouchCount > 0 ? " · \(summary.codeFileTouchCount) 文件" : "")",
+                    iconColor: Color(hex: 0xA855F7)
+                )
+                kpiCard(
+                    p,
+                    title: "单行代码 Token",
+                    icon: "doc.text.magnifyingglass",
+                    value: formatDecimal(summary.tokensPerCodeLine),
+                    unit: nil,
+                    sub: genLines > 0 ? "基于 \(formatTokens(genLines)) 行生成代码" : "暂无代码行采样",
+                    iconColor: Color(hex: 0xF43F5E)
+                )
+                kpiCard(
+                    p,
+                    title: "工具与 Skill",
+                    icon: "wrench.and.screwdriver",
+                    value: "\(summary.toolCallCount + summary.skillUseCount)",
+                    unit: "次",
+                    sub: "\(summary.toolCallCount) 工具 · \(summary.skillUseCount) Skill",
+                    iconColor: Color(hex: 0x0EA5E9)
                 )
             }
 
-            if let data = overview {
-                AgentTokenCalendarView(days: data.calendar, streak: summary.currentStreakDays, activeDays: summary.activeDays)
-                hourlySection(p, distribution: data.hourlyDistribution)
+            AgentTrajectoryCard(
+                points: data.trendPoints ?? [],
+                period: data.period,
+                summary: summary,
+                granularity: data.trendGranularity
+            )
+
+            AgentDonutCard(
+                agents: data.agents ?? [],
+                selectedAgent: selectedAgent,
+                onSelect: { selectedAgent = selectedAgent == $0 ? "" : $0 }
+            )
+
+            AgentModelShareCard(
+                models: data.models ?? [],
+                selectedModel: selectedModel,
+                onSelect: { selectedModel = selectedModel == $0 ? "" : $0 }
+            )
+
+            hourlySection(p, distribution: data.hourlyDistribution)
+
+            AgentTokenCalendarView(days: data.calendar, streak: summary.currentStreakDays, activeDays: summary.activeDays)
+
+            if let skills = data.topSkills, !skills.isEmpty {
+                topSkillsSection(p, skills: skills)
             }
+
+            deviceSyncSection(p, sync: data.sync, devices: data.devices)
         } else {
             emptyCard(p, title: loading ? "正在加载统计…" : "暂无统计数据", subtitle: nil)
         }
+    }
+
+    private func contextStrip(_ p: NexAgentPalette, data: CliStatsOverviewResponse, summary: CliStatsSummary) -> some View {
+        let rankText = data.ranking?.rank.map { "#\($0)" } ?? "暂未上榜"
+        let delta = data.ranking?.delta
+        let syncLabel = data.sync?.lastCommittedAt != nil ? "已同步至 TokenDance" : "等待首次同步"
+        let watermark = shortWatermark(data.sync?.watermarkAt ?? data.range?.to)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                HStack(spacing: 5) {
+                    Image(systemName: "trophy.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0xF59E0B))
+                    Text("社区排名").foregroundStyle(p.muted)
+                    Text(rankText).fontWeight(.semibold).foregroundStyle(p.ink)
+                    if let delta, delta != 0 {
+                        deltaChip(delta > 0 ? Double(delta) : Double(delta), isPercent: false)
+                    }
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "flame.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0xF43F5E))
+                    Text("连续活跃").foregroundStyle(p.muted)
+                    Text("\(summary.currentStreakDays) 天").fontWeight(.semibold).foregroundStyle(p.ink)
+                    if summary.longestStreakDays > 0 {
+                        Text("(最长 \(summary.longestStreakDays) 天)").foregroundStyle(p.muted)
+                    }
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.shield.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0x0EA5E9))
+                    Text(syncLabel).foregroundStyle(p.muted)
+                }
+                if !watermark.isEmpty {
+                    Text("\(watermark) · UTC+8")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(p.muted)
+                }
+            }
+            .font(.system(size: 11.5))
+            .monospacedDigit()
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+        }
+        .background(
+            LinearGradient(
+                colors: [Color(hex: 0x6366F1).opacity(0.08), Color(hex: 0x0EA5E9).opacity(0.06), Color(hex: 0xF43F5E).opacity(0.05)],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border))
+    }
+
+    private func topSkillsSection(_ p: NexAgentPalette, skills: [CliStatsSkillItem]) -> some View {
+        sectionCard(p, title: "Skill 排行", trailing: {
+            Button { tab = .skills } label: {
+                HStack(spacing: 3) {
+                    Text("全部")
+                    Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold))
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(statsAccent)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(statsAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }) {
+            VStack(spacing: 7) {
+                ForEach(Array(skills.prefix(4).enumerated()), id: \.offset) { idx, item in
+                    HStack(spacing: 10) {
+                        Text(String(format: "%02d", idx + 1))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0x6366F1))
+                            .frame(width: 24, height: 24)
+                            .background(Color(hex: 0x6366F1).opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(p.ink).lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(item.activeDays.map { "使用 \($0) 天" } ?? "近期活跃")
+                                    .font(.system(size: 10.5)).foregroundStyle(p.muted)
+                                if let delta = item.previousDeltaPct, delta != 0 {
+                                    deltaChip(delta, isPercent: true)
+                                }
+                            }
+                        }
+                        Spacer()
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(item.useCount)").font(.system(size: 13, weight: .bold, design: .monospaced)).foregroundStyle(p.ink)
+                            Text("次").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func deviceSyncSection(_ p: NexAgentPalette, sync: CliStatsSyncInfo?, devices: [CliStatsDeviceOption]) -> some View {
+        let status = sync?.status ?? (sync?.lastCommittedAt != nil ? "healthy" : "unknown")
+        let statusText = status == "healthy" ? "同步正常" : status == "warning" ? "同步告警" : "等待同步"
+        let statusColor: Color = status == "healthy" ? Color(hex: 0x0EA5E9) : status == "warning" ? Color(hex: 0xF59E0B) : p.muted
+        let onlineCount = devices.filter { $0.online == true }.count
+
+        return sectionCard(p, title: "设备与同步", trailing: {
+            Text(statusText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(statusColor)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(statusColor.opacity(0.14), in: Capsule())
+        }) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    syncFactBox(p, label: "最近提交", value: relativeTime(sync?.lastCommittedAt))
+                    syncFactBox(p, label: "待同步记录", value: sync?.pendingLocalCount.map { "\($0)" } ?? "—")
+                    syncFactBox(p, label: "已连接设备", value: onlineCount > 0 ? "\(devices.count) (\(onlineCount) 在线)" : "\(devices.count)")
+                }
+                if !devices.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(devices.prefix(5)) { dev in
+                            let owner = dev.collectorOwner == "nexbot" ? "NexBot 内置采集" : dev.collectorOwner == "tokendance" ? "TokenDance 桌面端" : nil
+                            let meta = [dev.osType.isEmpty ? nil : dev.osType, dev.architecture, dev.collectorVersion.map { "v\($0)" }, owner].compactMap { $0 }.joined(separator: " · ")
+                            let ok = dev.online != false && dev.installationStatus != "disabled" && dev.installationStatus != "revoked"
+                            HStack(spacing: 9) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color(hex: 0x6366F1))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dev.deviceName?.isEmpty == false ? dev.deviceName! : "\(dev.osType) (\(dev.installationId.prefix(6)))")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                        .lineLimit(1)
+                                    Text(meta.isEmpty ? "采集设备" : meta)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(p.muted)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text(relativeTime(dev.lastSeenAt))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(p.muted)
+                                Circle()
+                                    .fill(ok ? Color(hex: 0x0EA5E9) : Color(hex: 0xF59E0B))
+                                    .frame(width: 7, height: 7)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncFactBox(_ p: NexAgentPalette, label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 10.5)).foregroundStyle(p.muted)
+            Text(value)
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(p.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func deltaChip(_ value: Double, isPercent: Bool) -> some View {
+        let up = value > 0
+        let color = up ? Color(hex: 0x6366F1) : Color(hex: 0xE11D48)
+        let text = isPercent ? String(format: "%.0f%%", abs(value)) : "\(Int(abs(value)))"
+        return HStack(spacing: 1) {
+            Image(systemName: up ? "arrow.up.right" : "arrow.down.right").font(.system(size: 8.5, weight: .bold))
+            Text(text).font(.system(size: 10, weight: .semibold, design: .monospaced))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 5).padding(.vertical, 1)
+        .background(color.opacity(0.14), in: Capsule())
     }
 
     private func kpiCard(
@@ -368,17 +653,18 @@ struct AgentStatsView: View {
         unit: String?,
         sub: String,
         highlight: Color? = nil,
+        iconColor: Color? = nil,
         progress: Double? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(p.muted)
                 Spacer()
-                Image(systemName: icon).font(.system(size: 12)).foregroundStyle(highlight ?? p.muted)
+                Image(systemName: icon).font(.system(size: 12)).foregroundStyle(highlight ?? iconColor ?? p.muted)
             }
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 22, weight: .bold, design: .monospaced))
+                    .font(.system(size: 21, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
@@ -482,15 +768,7 @@ struct AgentStatsView: View {
                 .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
 
                 HStack {
-                    Text("00:00")
-                    Spacer()
-                    Text("06:00")
-                    Spacer()
-                    Text("12:00")
-                    Spacer()
-                    Text("18:00")
-                    Spacer()
-                    Text("23:00")
+                    Text("00:00"); Spacer(); Text("06:00"); Spacer(); Text("12:00"); Spacer(); Text("18:00"); Spacer(); Text("23:00")
                 }
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(p.muted)
@@ -522,13 +800,16 @@ struct AgentStatsView: View {
             sectionCard(p, title: "趋势分析", trailing: {
                 HStack(spacing: 2) {
                     ForEach(TrendView.allCases) { item in
-                        let active = trendView == item
-                        Button { trendView = item } label: {
+                        let isSel = trendView == item
+                        Button {
+                            trendView = item
+                            selectedTrendIdx = nil
+                        } label: {
                             Text(item.label)
-                                .font(.system(size: 11, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? p.ink : p.muted)
+                                .font(.system(size: 11, weight: isSel ? .semibold : .medium))
+                                .foregroundStyle(isSel ? p.ink : p.muted)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(active ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .background(isSel ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -538,6 +819,12 @@ struct AgentStatsView: View {
             }) {
                 trendChart(p, points: data.trendPoints)
             }
+
+            AgentModelShareCard(
+                models: data.models,
+                selectedModel: selectedModel,
+                onSelect: { selectedModel = selectedModel == $0 ? "" : $0 }
+            )
 
             sectionCard(p, title: "模型效率明细", badge: "\(data.models.count) 个模型") {
                 if data.models.isEmpty {
@@ -600,35 +887,127 @@ struct AgentStatsView: View {
             case .byModel, .byHarness: Double(pt.totalTokens)
             }
         }
-        let maxVal = trendView == .cache ? 100.0 : max(1.0, values.max() ?? 1.0)
-        let barColor: Color = switch trendView {
+        let maxVal = trendView == .cache ? 100.0 : max(1.0, (values.max() ?? 1.0) * 1.1)
+        let lineColor: Color = switch trendView {
         case .tps: Color(hex: 0x8B5CF6)
         case .cache: Color(hex: 0x0EA5E9)
         case .byModel, .byHarness: Color(hex: 0x6366F1)
         }
+        let activeIdx = points.isEmpty ? nil : min(max(0, selectedTrendIdx ?? (points.count - 1)), points.count - 1)
 
         return Group {
             if points.isEmpty {
                 Text("暂无趋势数据").font(.system(size: 12)).foregroundStyle(p.muted)
             } else {
-                VStack(spacing: 6) {
-                    HStack(alignment: .bottom, spacing: 3) {
-                        ForEach(Array(points.enumerated()), id: \.element.id) { idx, pt in
-                            let val = values[idx]
-                            let ratio = val > 0 ? max(0.05, min(1.0, val / maxVal)) : 0.02
-                            let tip: String = switch trendView {
-                            case .tps: "\(pt.bucket) · \(formatTps(pt.outputTps)) tok/s"
-                            case .cache: "\(pt.bucket) · \(formatRate(pt.cacheHitRate))"
-                            case .byModel, .byHarness: "\(pt.bucket) · \(formatTokens(pt.totalTokens)) tokens"
-                            }
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(barColor.opacity(val > 0 ? 0.85 : 0.18))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: max(3, CGFloat(ratio) * 116))
-                                .help(tip)
+                VStack(alignment: .leading, spacing: 8) {
+                    if let idx = activeIdx {
+                        let pt = points[idx]
+                        let valText: String = switch trendView {
+                        case .tps: "\(formatTps(pt.outputTps)) tok/s"
+                        case .cache: formatRate(pt.cacheHitRate)
+                        case .byModel, .byHarness: "\(formatTokens(pt.totalTokens)) Token"
+                        }
+                        HStack(spacing: 8) {
+                            Text(shortBucket(pt.bucket))
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                            Text(valText)
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(lineColor)
+                            Spacer()
+                            Text("拖动或悬停查看各点")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(p.muted)
                         }
                     }
-                    .frame(height: 120, alignment: .bottom)
+
+                    if trendView == .tps || trendView == .cache {
+                        GeometryReader { geo in
+                            let w = max(1, geo.size.width)
+                            let h = max(1, geo.size.height)
+                            let coords: [CGPoint] = values.enumerated().map { idx, val in
+                                let x = points.count == 1 ? w / 2 : (CGFloat(idx) / CGFloat(points.count - 1)) * w
+                                let y = h - CGFloat(max(0, min(1, val / maxVal))) * (h - 14) - 4
+                                return CGPoint(x: x, y: y)
+                            }
+                            ZStack {
+                                Path { path in
+                                    for (i, pt) in coords.enumerated() {
+                                        if i == 0 { path.move(to: pt) }
+                                        else {
+                                            let prev = coords[i - 1]
+                                            let mid = (prev.x + pt.x) / 2
+                                            path.addCurve(to: pt, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: pt.y))
+                                        }
+                                    }
+                                    if let last = coords.last, let first = coords.first {
+                                        path.addLine(to: CGPoint(x: last.x, y: h))
+                                        path.addLine(to: CGPoint(x: first.x, y: h))
+                                        path.closeSubpath()
+                                    }
+                                }
+                                .fill(LinearGradient(colors: [lineColor.opacity(0.32), lineColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
+
+                                Path { path in
+                                    for (i, pt) in coords.enumerated() {
+                                        if i == 0 { path.move(to: pt) }
+                                        else {
+                                            let prev = coords[i - 1]
+                                            let mid = (prev.x + pt.x) / 2
+                                            path.addCurve(to: pt, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: pt.y))
+                                        }
+                                    }
+                                }
+                                .stroke(lineColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+
+                                if let idx = activeIdx, idx < coords.count {
+                                    let c = coords[idx]
+                                    Path { path in
+                                        path.move(to: CGPoint(x: c.x, y: c.y))
+                                        path.addLine(to: CGPoint(x: c.x, y: h))
+                                    }
+                                    .stroke(lineColor.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                    Circle()
+                                        .fill(lineColor)
+                                        .overlay(Circle().stroke(p.surface, lineWidth: 2))
+                                        .frame(width: 9, height: 9)
+                                        .position(c)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0).onChanged { g in
+                                    let frac = max(0, min(1, g.location.x / w))
+                                    selectedTrendIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                                }
+                            )
+                        }
+                        .frame(height: 132)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+                    } else {
+                        HStack(alignment: .bottom, spacing: 3) {
+                            ForEach(Array(points.enumerated()), id: \.offset) { idx, pt in
+                                let val = values[idx]
+                                let ratio = val > 0 ? max(0.05, min(1.0, val / maxVal)) : 0.02
+                                let isSel = activeIdx == idx
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: isSel ? [Color(hex: 0xD946EF), Color(hex: 0x6366F1)] : [Color(hex: 0x818CF8), Color(hex: 0x4F46E5)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
+                                    .opacity(val > 0 ? (activeIdx == nil || isSel ? 0.95 : 0.55) : 0.18)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: max(3, CGFloat(ratio) * 124))
+                                    .onTapGesture { selectedTrendIdx = idx }
+                                    .help("\(pt.bucket) · \(formatTokens(pt.totalTokens)) tokens")
+                            }
+                        }
+                        .frame(height: 128, alignment: .bottom)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+                    }
 
                     HStack {
                         Text(shortBucket(points.first?.bucket ?? ""))
@@ -800,16 +1179,26 @@ struct AgentStatsView: View {
                 let maxCount = max(1, data.items.map(\.useCount).max() ?? 1)
                 sectionCard(p, title: "Skill 使用排行", badge: "\(data.items.count) 项") {
                     VStack(spacing: 8) {
-                        ForEach(data.items) { item in
+                        ForEach(Array(data.items.enumerated()), id: \.offset) { idx, item in
                             let ratio = Double(item.useCount) / Double(maxCount)
                             let sr = formatRate(item.successRate)
                             let dur = item.avgDurationMs.value.map { formatDuration(Int($0)) }
                             HStack(spacing: 10) {
-                                Text(item.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                    .lineLimit(1)
-                                    .frame(minWidth: 90, maxWidth: .infinity, alignment: .leading)
+                                Text(String(format: "%02d", idx + 1))
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Color(hex: 0x6366F1))
+                                    .frame(width: 24, height: 24)
+                                    .background(Color(hex: 0x6366F1).opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.name)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                        .lineLimit(1)
+                                    if let days = item.activeDays, days > 0 {
+                                        Text("使用 \(days) 天").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                                    }
+                                }
+                                .frame(minWidth: 90, maxWidth: .infinity, alignment: .leading)
                                 GeometryReader { proxy in
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(p.surface)
@@ -818,12 +1207,17 @@ struct AgentStatsView: View {
                                             .frame(width: max(0.04, ratio) * proxy.size.width)
                                     }
                                 }
-                                .frame(width: 84, height: 6)
-                                Text("\(item.useCount) 次\(sr == "--" ? "" : " · \(sr)")\(dur.map { " · \($0)" } ?? "")")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(p.muted)
-                                    .lineLimit(1)
+                                .frame(width: 78, height: 6)
+                                HStack(spacing: 5) {
+                                    Text("\(item.useCount) 次\(sr == "--" ? "" : " · \(sr)")\(dur.map { " · \($0)" } ?? "")")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(p.muted)
+                                        .lineLimit(1)
+                                    if let delta = item.previousDeltaPct, delta != 0 {
+                                        deltaChip(delta, isPercent: true)
+                                    }
+                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
@@ -837,6 +1231,73 @@ struct AgentStatsView: View {
         }
     }
 
+    // MARK: - Activity Tab
+
+    @ViewBuilder
+    private func activityContent(_ p: NexAgentPalette) -> some View {
+        if let data = activityData {
+            if data.supported == false {
+                emptyCard(p, title: "TokenDance 服务端尚未开启内部活动明细接口", subtitle: "升级 TokenDance 服务端启用 /api/internal/nex/activity 后将自动展示逐条调用记录")
+            } else if activityItems.isEmpty {
+                emptyCard(p, title: loading ? "正在加载活动明细…" : "本周期暂无活动明细记录", subtitle: nil)
+            } else {
+                sectionCard(p, title: "最近活动明细", badge: "\(activityItems.count) 条记录") {
+                    VStack(spacing: 7) {
+                        ForEach(Array(activityItems.enumerated()), id: \.offset) { _, row in
+                            HStack(spacing: 10) {
+                                harnessBadge(p, harnessId: row.agentId)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(row.agentId)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(p.ink)
+                                        if let model = row.modelId, !model.isEmpty {
+                                            Text(model)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(p.muted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    HStack(spacing: 8) {
+                                        Text(row.date).font(.system(size: 10.5, design: .monospaced))
+                                        if let msgs = row.messageCount, msgs > 0 { Text("\(msgs) 消息") }
+                                        if let dur = row.activeDurationMs, dur > 0 { Text(formatDuration(dur)) }
+                                        if row.generatedCodeLines > 0 { Text("+\(formatTokens(row.generatedCodeLines)) 行") }
+                                    }
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(p.muted)
+                                }
+                                Spacer()
+                                Text("\(formatTokens(row.totalTokens)) tok")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(p.ink)
+                            }
+                            .padding(.horizontal, 11).padding(.vertical, 8)
+                            .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if let cursor = data.nextCursor, !cursor.isEmpty {
+                            Button {
+                                Task { await loadMoreActivity(cursor: cursor) }
+                            } label: {
+                                Text(loadingMoreActivity ? "加载中…" : "加载更多记录")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(statsAccent)
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(statsAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(loadingMoreActivity)
+                            .padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        } else {
+            emptyCard(p, title: loading ? "正在加载活动明细…" : "暂无活动明细", subtitle: nil)
+        }
+    }
+
     // MARK: - Helpers & Loading
 
     private func loadActiveTab() async {
@@ -847,19 +1308,46 @@ struct AgentStatsView: View {
         let matched = deviceOptions.first { $0.deviceId == selectedDevice || $0.installationId == selectedDevice }
         let devId = matched?.deviceId
         let instId = devId == nil ? (matched?.installationId ?? (selectedDevice.isEmpty ? nil : selectedDevice)) : nil
+        let agent = selectedAgent.isEmpty ? nil : selectedAgent
+        let model = selectedModel.isEmpty ? nil : selectedModel
 
         do {
             switch tab {
             case .overview:
-                overview = try await client.cliStatsOverview(range: range.rawValue, deviceId: devId, installationId: instId)
+                overview = try await client.cliStatsOverview(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model)
             case .models:
                 let mode = trendView == .byHarness ? "by_harness" : "by_model"
-                modelsData = try await client.cliStatsModels(range: range.rawValue, deviceId: devId, installationId: instId, mode: mode)
+                modelsData = try await client.cliStatsModels(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model, mode: mode)
             case .quotas:
                 quotasData = try await client.cliStatsQuotas(deviceId: devId, installationId: instId)
             case .skills:
-                skillsData = try await client.cliStatsSkills(range: range.rawValue, deviceId: devId, installationId: instId)
+                skillsData = try await client.cliStatsSkills(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent)
+            case .activity:
+                let res = try await client.cliStatsActivity(range: range.rawValue, agent: agent, model: model, limit: 50)
+                activityData = res
+                activityItems = res.items
             }
+        } catch {
+            if !Task.isCancelled {
+                errorText = CliErrorText.text(for: error)
+            }
+        }
+    }
+
+    private func loadMoreActivity(cursor: String) async {
+        guard !loadingMoreActivity else { return }
+        loadingMoreActivity = true
+        defer { loadingMoreActivity = false }
+        do {
+            let next = try await client.cliStatsActivity(
+                range: range.rawValue,
+                agent: selectedAgent.isEmpty ? nil : selectedAgent,
+                model: selectedModel.isEmpty ? nil : selectedModel,
+                cursor: cursor,
+                limit: 50
+            )
+            activityData = next
+            activityItems.append(contentsOf: next.items)
         } catch {
             if !Task.isCancelled {
                 errorText = CliErrorText.text(for: error)
@@ -978,6 +1466,11 @@ struct AgentStatsView: View {
         return v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
     }
 
+    private func formatDecimal(_ m: CliStatsMetricDouble?) -> String {
+        guard let v = m?.value, v.isFinite else { return "--" }
+        return v >= 100 ? "\(Int(v.rounded()))" : String(format: "%.1f", v)
+    }
+
     private func ratePercent(_ m: CliStatsMetricDouble) -> Double {
         guard let v = m.value, v.isFinite else { return 0 }
         let pct = v <= 1 ? v * 100 : v
@@ -1027,6 +1520,27 @@ struct AgentStatsView: View {
         return fmt.string(from: date)
     }
 
+    private func relativeTime(_ iso: String?) -> String {
+        guard let iso, !iso.isEmpty else { return "—" }
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let f2 = ISO8601DateFormatter()
+        guard let date = f1.date(from: iso) ?? f2.date(from: iso) else { return "—" }
+        let mins = Int(Date().timeIntervalSince(date) / 60)
+        if mins < 1 { return "刚刚" }
+        if mins < 60 { return "\(mins) 分钟前" }
+        let hrs = mins / 60
+        if hrs < 24 { return "\(hrs) 小时前" }
+        return "\(hrs / 24) 天前"
+    }
+
+    private func shortWatermark(_ iso: String?) -> String {
+        guard let iso, iso.count >= 10 else { return "" }
+        let parts = iso.prefix(10).split(separator: "-")
+        guard parts.count == 3 else { return "" }
+        return "\(parts[1]).\(parts[2])"
+    }
+
     private func quotaWindowLabel(_ label: String, minutes: Int) -> String {
         let lower = label.lowercased()
         if lower == "five_hour" || lower == "5h" || minutes == 300 { return "5 小时窗口" }
@@ -1036,7 +1550,594 @@ struct AgentStatsView: View {
     }
 
     private func shortBucket(_ bucket: String) -> String {
-        bucket.count >= 10 ? String(bucket.dropFirst(5).prefix(5)) : bucket
+        if bucket.count >= 16, bucket.contains(":") { return String(bucket.dropFirst(5).prefix(11)).replacingOccurrences(of: "-", with: ".") }
+        if bucket.count >= 10 { return String(bucket.dropFirst(5).prefix(5)).replacingOccurrences(of: "-", with: ".") }
+        return bucket
+    }
+}
+
+// MARK: - Shared Non-Green Multi-Hue Spectrum
+
+private enum StatsMultiHue {
+    static let palette: [Color] = [
+        Color(hex: 0x6366F1), // Indigo
+        Color(hex: 0x0EA5E9), // Sky
+        Color(hex: 0xA855F7), // Violet
+        Color(hex: 0xF43F5E), // Rose
+        Color(hex: 0xF59E0B), // Amber
+        Color(hex: 0xEC4899), // Pink
+        Color(hex: 0x3B82F6), // Cobalt
+        Color(hex: 0xF97316), // Tangerine
+    ]
+
+    static func harnessColor(_ key: String, index: Int) -> Color {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude", "claude-code": return Color(hex: 0xF97316)
+        case "codex": return Color(hex: 0x6366F1)
+        case "agy", "antigravity": return Color(hex: 0xA855F7)
+        case "cursor": return Color(hex: 0x0EA5E9)
+        case "zcode": return Color(hex: 0xEC4899)
+        case "gemini": return Color(hex: 0x3B82F6)
+        case "windsurf": return Color(hex: 0xD946EF)
+        default: return palette[index % palette.count]
+        }
+    }
+
+    static func compactTokens(_ n: Int) -> String {
+        if n <= 0 { return "0" }
+        let d = Double(n)
+        if d >= 1e9 { return String(format: "%.2fB", d / 1e9) }
+        if d >= 1e6 { return String(format: d >= 1e7 ? "%.1fM" : "%.2fM", d / 1e6) }
+        if d >= 1e3 { return String(format: "%.1fK", d / 1e3) }
+        return "\(n)"
+    }
+}
+
+// MARK: - 1 & 2. Token Trajectory Smooth Bezier Area + Structure Breakdown
+
+private struct AgentTrajectoryCard: View {
+    let points: [CliStatsTrendPoint]
+    let period: String
+    let summary: CliStatsSummary
+    let granularity: String?
+
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @State private var mode: Int = 0 // 0 = total spline, 1 = structure stacked
+    @State private var activeIdx: Int? = nil
+
+    private var palette: NexAgentPalette {
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+    }
+
+    private struct Segment: Identifiable {
+        let id: String
+        let label: String
+        let value: Int
+        let color: Color
+    }
+
+    private var structureSegments: [Segment] {
+        let rawIn = summary.inputContextTokens ?? summary.inputTokens
+        let cacheRead = max(0, summary.cacheReadTokens)
+        let freshInput = rawIn >= cacheRead ? rawIn - cacheRead : rawIn
+        return [
+            Segment(id: "cacheRead", label: "缓存读取", value: cacheRead, color: Color(hex: 0x0EA5E9)),
+            Segment(id: "cacheWrite", label: "缓存写入", value: max(0, summary.cacheWriteTokens), color: Color(hex: 0x6366F1)),
+            Segment(id: "freshInput", label: "新输入", value: max(0, freshInput), color: Color(hex: 0xA855F7)),
+            Segment(id: "output", label: "输出", value: max(0, summary.outputTokens), color: Color(hex: 0xF43F5E)),
+            Segment(id: "reasoning", label: "推理", value: max(0, summary.reasoningTokens), color: Color(hex: 0xF59E0B)),
+        ].filter { $0.value > 0 }
+    }
+
+    private func shortBucket(_ b: String) -> String {
+        if b.count >= 16, b.contains(":") { return String(b.dropFirst(5).prefix(11)).replacingOccurrences(of: "-", with: ".") }
+        if b.count >= 10 { return String(b.dropFirst(5).prefix(5)).replacingOccurrences(of: "-", with: ".") }
+        return b
+    }
+
+    var body: some View {
+        let p = palette
+        let maxTotal = max(1.0, Double(points.map(\.totalTokens).max() ?? 1) * 1.08)
+        let currentIdx = points.isEmpty ? nil : min(max(0, activeIdx ?? (points.count - 1)), points.count - 1)
+        let granLabel = granularity == "hour" || period == "today" ? "按小时" : granularity == "month" ? "按月" : "按天"
+        let segSum = max(1, structureSegments.reduce(0) { $0 + $1.value })
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Token 创作轨迹")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(StatsMultiHue.compactTokens(summary.totalTokens))
+                            .font(.system(size: 26, weight: .bold, design: .monospaced))
+                            .foregroundStyle(p.ink)
+                        Text("Token")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.muted)
+                        Text(granLabel)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.muted)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(p.inset, in: Capsule())
+                    }
+                }
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach([(0, "总用量曲线"), (1, "结构堆叠")], id: \.0) { id, label in
+                        Button { mode = id } label: {
+                            Text(label)
+                                .font(.system(size: 11, weight: mode == id ? .semibold : .medium))
+                                .foregroundStyle(mode == id ? p.ink : p.muted)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(mode == id ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(p.inset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if points.isEmpty {
+                Text("当前周期暂无轨迹数据")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.muted)
+                    .frame(maxWidth: .infinity, minHeight: 140)
+            } else {
+                GeometryReader { geo in
+                    let w = max(1, geo.size.width)
+                    let h = max(1, geo.size.height)
+                    let topPad: CGFloat = 46
+                    let bottomPad: CGFloat = 6
+                    let plotH = max(1, h - topPad - bottomPad)
+                    let coords: [CGPoint] = points.enumerated().map { idx, pt in
+                        let x = points.count == 1 ? w / 2 : 8 + (CGFloat(idx) / CGFloat(points.count - 1)) * (w - 16)
+                        let y = (h - bottomPad) - CGFloat(Double(pt.totalTokens) / maxTotal) * plotH
+                        return CGPoint(x: x, y: y)
+                    }
+
+                    ZStack {
+                        // Dashed vertical guides
+                        ForEach(0..<4, id: \.self) { i in
+                            let gx = 8 + (CGFloat(i) / 3.0) * (w - 16)
+                            Path { path in
+                                path.move(to: CGPoint(x: gx, y: 24))
+                                path.addLine(to: CGPoint(x: gx, y: h - bottomPad))
+                            }
+                            .stroke(p.border.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [3, 5]))
+                        }
+
+                        if mode == 0 {
+                            Path { path in
+                                for (i, pt) in coords.enumerated() {
+                                    if i == 0 { path.move(to: pt) }
+                                    else {
+                                        let prev = coords[i - 1]
+                                        let mid = (prev.x + pt.x) / 2
+                                        path.addCurve(to: pt, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: pt.y))
+                                    }
+                                }
+                                if let last = coords.last, let first = coords.first {
+                                    path.addLine(to: CGPoint(x: last.x, y: h - bottomPad))
+                                    path.addLine(to: CGPoint(x: first.x, y: h - bottomPad))
+                                    path.closeSubpath()
+                                }
+                            }
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(hex: 0x6366F1).opacity(0.42), Color(hex: 0xA855F7).opacity(0.16), Color(hex: 0x0EA5E9).opacity(0.02)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+
+                            Path { path in
+                                for (i, pt) in coords.enumerated() {
+                                    if i == 0 { path.move(to: pt) }
+                                    else {
+                                        let prev = coords[i - 1]
+                                        let mid = (prev.x + pt.x) / 2
+                                        path.addCurve(to: pt, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: pt.y))
+                                    }
+                                }
+                            }
+                            .stroke(
+                                LinearGradient(colors: [Color(hex: 0x0EA5E9), Color(hex: 0x6366F1), Color(hex: 0xD946EF)], startPoint: .leading, endPoint: .trailing),
+                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round)
+                            )
+                        } else {
+                            HStack(alignment: .bottom, spacing: 3) {
+                                ForEach(Array(points.enumerated()), id: \.offset) { idx, pt in
+                                    let cacheR = max(0, pt.cacheReadTokens)
+                                    let cacheW = max(0, pt.cacheWriteTokens ?? 0)
+                                    let fresh = pt.inputTokens >= cacheR ? pt.inputTokens - cacheR : pt.inputTokens
+                                    let out = max(0, pt.outputTokens)
+                                    let reas = max(0, pt.reasoningTokens ?? 0)
+                                    let totalH = max(2, CGFloat(Double(pt.totalTokens) / maxTotal) * plotH)
+                                    let parts = [
+                                        (cacheR, Color(hex: 0x0EA5E9)),
+                                        (cacheW, Color(hex: 0x6366F1)),
+                                        (fresh, Color(hex: 0xA855F7)),
+                                        (out, Color(hex: 0xF43F5E)),
+                                        (reas, Color(hex: 0xF59E0B)),
+                                    ]
+                                    let sumP = max(1, parts.reduce(0) { $0 + $1.0 })
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(parts.reversed().enumerated()), id: \.offset) { _, seg in
+                                            if seg.0 > 0 {
+                                                Rectangle().fill(seg.1).frame(height: max(1, totalH * CGFloat(seg.0) / CGFloat(sumP)))
+                                            }
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                                    .opacity(currentIdx == nil || currentIdx == idx ? 1 : 0.45)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.top, topPad)
+                            .padding(.bottom, bottomPad)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+
+                        if let idx = currentIdx, idx < coords.count {
+                            let c = coords[idx]
+                            let pt = points[idx]
+                            Path { path in
+                                path.move(to: CGPoint(x: c.x, y: c.y))
+                                path.addLine(to: CGPoint(x: c.x, y: h - bottomPad))
+                            }
+                            .stroke(Color(hex: 0x6366F1).opacity(0.75), style: StrokeStyle(lineWidth: 1.2, dash: [3, 4]))
+
+                            Circle()
+                                .fill(Color(hex: 0x4F46E5))
+                                .overlay(Circle().stroke(p.surface, lineWidth: 2.5))
+                                .frame(width: 10, height: 10)
+                                .position(c)
+
+                            VStack(spacing: 1) {
+                                Text(StatsMultiHue.compactTokens(pt.totalTokens))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Color(hex: 0xA5B4FC))
+                                Text(shortBucket(pt.bucket))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Color(hex: 0x181C30).opacity(0.95), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .position(x: max(48, min(w - 48, c.x)), y: max(20, c.y - 28))
+                        }
+                    }
+                    .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0).onChanged { g in
+                            let frac = max(0, min(1, (g.location.x - 8) / max(1, w - 16)))
+                            activeIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                        }
+                    )
+                }
+                .frame(height: 185)
+
+                HStack {
+                    Text(shortBucket(points.first?.bucket ?? ""))
+                    Spacer()
+                    if points.count > 2 {
+                        Text(shortBucket(points[points.count / 2].bucket))
+                        Spacer()
+                    }
+                    Text(shortBucket(points.last?.bucket ?? ""))
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(p.muted)
+            }
+
+            if !structureSegments.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    GeometryReader { proxy in
+                        HStack(spacing: 2) {
+                            ForEach(structureSegments) { seg in
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(seg.color)
+                                    .frame(width: max(4, (CGFloat(seg.value) / CGFloat(segSum)) * proxy.size.width - 2))
+                            }
+                        }
+                    }
+                    .frame(height: 8)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(structureSegments) { seg in
+                                HStack(spacing: 4) {
+                                    RoundedRectangle(cornerRadius: 2).fill(seg.color).frame(width: 8, height: 8)
+                                    Text(seg.label).foregroundStyle(p.muted)
+                                    Text(StatsMultiHue.compactTokens(seg.value)).fontWeight(.semibold).foregroundStyle(p.ink)
+                                    Text(String(format: "%.1f%%", Double(seg.value) / Double(segSum) * 100)).foregroundStyle(p.muted)
+                                }
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 4)
+                .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+            }
+
+            HStack {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(LinearGradient(colors: [Color(hex: 0x0EA5E9), Color(hex: 0x6366F1), Color(hex: 0xD946EF)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 8, height: 8)
+                    Text("已同步 Token").font(.system(size: 11)).foregroundStyle(p.muted)
+                }
+                Spacer()
+                if summary.currentStreakDays > 0 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "flame.fill").font(.system(size: 10.5))
+                        Text("连续活跃 \(summary.currentStreakDays) 天\(summary.longestStreakDays > summary.currentStreakDays ? " · 最长 \(summary.longestStreakDays) 天" : "")")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(hex: 0xE11D48))
+                }
+            }
+            .padding(.top, 4)
+            .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+        }
+        .padding(16)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
+    }
+}
+
+// MARK: - 3. Agent Donut Chart
+
+private struct AgentDonutCard: View {
+    let agents: [CliStatsBreakdownItem]
+    let selectedAgent: String
+    let onSelect: (String) -> Void
+
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    private var palette: NexAgentPalette {
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+    }
+
+    private struct DonutSlice {
+        let item: CliStatsBreakdownItem
+        let start: Double
+        let end: Double
+        let pct: Double
+        let color: Color
+    }
+
+    private func buildSlices() -> (slices: [DonutSlice], total: Int) {
+        let active = agents.filter { $0.totalTokens > 0 }
+        let total = max(1, active.reduce(0) { $0 + $1.totalTokens })
+        var cursor: Double = 0
+        let list = active.enumerated().map { idx, item -> DonutSlice in
+            let frac = Double(item.totalTokens) / Double(total)
+            let s = cursor
+            cursor += frac
+            let gap = active.count > 1 ? 0.008 : 0
+            let e = max(s, cursor - gap)
+            return DonutSlice(item: item, start: s, end: e, pct: frac * 100, color: StatsMultiHue.harnessColor(item.key, index: idx))
+        }
+        return (list, total)
+    }
+
+    var body: some View {
+        let p = palette
+        let built = buildSlices()
+        let slices = built.slices
+        let total = built.total
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Agent 构成").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(p.ink)
+                Spacer()
+                Text("\(slices.count) 个来源")
+                    .font(.system(size: 11)).foregroundStyle(p.muted)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(p.inset, in: Capsule())
+            }
+
+            if slices.isEmpty {
+                Text("暂无 Agent 用量数据").font(.system(size: 12)).foregroundStyle(p.muted)
+            } else {
+                HStack(spacing: 18) {
+                    ZStack {
+                        ForEach(Array(slices.enumerated()), id: \.offset) { _, sl in
+                            Circle()
+                                .trim(from: sl.start, to: sl.end)
+                                .stroke(sl.color, style: StrokeStyle(lineWidth: 18, lineCap: .butt))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        VStack(spacing: 2) {
+                            Text("总 Tokens").font(.system(size: 9.5)).foregroundStyle(p.muted)
+                            Text(StatsMultiHue.compactTokens(total))
+                                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                        }
+                    }
+                    .frame(width: 114, height: 114)
+                    .padding(8)
+
+                    VStack(spacing: 6) {
+                        ForEach(Array(slices.prefix(5).enumerated()), id: \.offset) { _, sl in
+                            let isSel = selectedAgent == sl.item.key
+                            Button { onSelect(sl.item.key) } label: {
+                                HStack(spacing: 7) {
+                                    Circle().fill(sl.color).frame(width: 8, height: 8)
+                                    Text(sl.item.name)
+                                        .font(.system(size: 12, weight: isSel ? .semibold : .medium))
+                                        .foregroundStyle(p.ink)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(String(format: "%.0f%%", sl.pct))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(p.muted)
+                                    Text(StatsMultiHue.compactTokens(sl.item.totalTokens))
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(p.ink)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(isSel ? Color(hex: 0x6366F1).opacity(0.14) : p.inset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(isSel ? Color(hex: 0x6366F1).opacity(0.45) : .clear))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
+    }
+}
+
+// MARK: - 4. Model Share Stacked Bar + Deduplicated Ranking
+
+private struct AgentModelShareCard: View {
+    let models: [CliStatsBreakdownItem]
+    let selectedModel: String
+    let onSelect: (String) -> Void
+
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    private var palette: NexAgentPalette {
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+    }
+
+    private struct ShareRow: Identifiable {
+        let id: String
+        let rawKey: String
+        let label: String
+        let tokens: Int
+        let pct: Double
+        let color: Color
+        let isOther: Bool
+    }
+
+    private func foldKey(_ modelId: String) -> String {
+        let lower = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let range = lower.range(of: "/models/") {
+            return String(lower[range.upperBound...])
+        }
+        return lower
+    }
+
+    private var rows: (list: [ShareRow], count: Int) {
+        var merged: [String: (rawKey: String, label: String, tokens: Int, top: Int)] = [:]
+        for item in models where item.totalTokens > 0 {
+            let k = foldKey(item.key)
+            let label = item.key.lowercased().contains("/models/") ? k : (item.name.isEmpty ? item.key : item.name)
+            if var cur = merged[k] {
+                cur.tokens += item.totalTokens
+                if item.totalTokens > cur.top {
+                    cur.top = item.totalTokens
+                    cur.rawKey = item.key
+                    cur.label = label
+                }
+                merged[k] = cur
+            } else {
+                merged[k] = (item.key, label, item.totalTokens, item.totalTokens)
+            }
+        }
+        let sorted = merged.sorted { $0.value.tokens > $1.value.tokens }
+        let grandTotal = max(1, sorted.reduce(0) { $0 + $1.value.tokens })
+        let limit = sorted.count > 7 ? 6 : 7
+        var out: [ShareRow] = sorted.prefix(limit).enumerated().map { idx, entry in
+            ShareRow(
+                id: entry.key,
+                rawKey: entry.value.rawKey,
+                label: entry.value.label,
+                tokens: entry.value.tokens,
+                pct: Double(entry.value.tokens) / Double(grandTotal) * 100,
+                color: StatsMultiHue.palette[idx % StatsMultiHue.palette.count],
+                isOther: false
+            )
+        }
+        let rest = sorted.dropFirst(limit)
+        if !rest.isEmpty {
+            let restTok = rest.reduce(0) { $0 + $1.value.tokens }
+            out.append(
+                ShareRow(
+                    id: "__other__",
+                    rawKey: "",
+                    label: "其他 (\(rest.count))",
+                    tokens: restTok,
+                    pct: Double(restTok) / Double(grandTotal) * 100,
+                    color: Color(hex: 0x94A3B8),
+                    isOther: true
+                )
+            )
+        }
+        return (out, sorted.count)
+    }
+
+    var body: some View {
+        let p = palette
+        let built = rows
+        let sumTok = max(1, built.list.reduce(0) { $0 + $1.tokens })
+
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("模型占比").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(p.ink)
+                Spacer()
+                Text("\(built.count) 个模型")
+                    .font(.system(size: 11)).foregroundStyle(p.muted)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(p.inset, in: Capsule())
+            }
+
+            if built.list.isEmpty {
+                Text("当前周期暂无模型记录").font(.system(size: 12)).foregroundStyle(p.muted)
+            } else {
+                GeometryReader { proxy in
+                    HStack(spacing: 2) {
+                        ForEach(built.list) { row in
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(row.color)
+                                .frame(width: max(4, (CGFloat(row.tokens) / CGFloat(sumTok)) * proxy.size.width - 2))
+                        }
+                    }
+                }
+                .frame(height: 10)
+
+                VStack(spacing: 5) {
+                    ForEach(built.list) { row in
+                        let isSel = !selectedModel.isEmpty && row.rawKey == selectedModel
+                        Button {
+                            if !row.isOther { onSelect(row.rawKey) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                RoundedRectangle(cornerRadius: 2.5).fill(row.color).frame(width: 9, height: 9)
+                                Text(row.label)
+                                    .font(.system(size: 12, weight: isSel ? .semibold : .medium))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(row.pct > 0 && row.pct < 0.1 ? "<0.1%" : String(format: "%.1f%%", row.pct))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(p.muted)
+                                Text("\(StatsMultiHue.compactTokens(row.tokens)) Token")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(p.ink)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(isSel ? Color(hex: 0x6366F1).opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isSel ? Color(hex: 0x6366F1).opacity(0.45) : .clear))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(row.isOther)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
     }
 }
 
@@ -1105,7 +2206,7 @@ struct AgentTokenCalendarView: View {
               let range = cal.range(of: .day, in: .month, for: start) else {
             return (y, m, 0, 30)
         }
-        let weekday = cal.component(.weekday, from: start) // 1=Sun, 2=Mon...
+        let weekday = cal.component(.weekday, from: start)
         let leading = (weekday + 5) % 7
         return (y, m, leading, range.count)
     }
