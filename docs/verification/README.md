@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [助手自定义头像（≤ 10 MB）、飞书群回复方式与引用上下文优化 · 0.9.69 四端与生产 Core 发布记录（2026-11-29）](custom-avatar-feishu-release-0969-20261129.md)
+
 - [NexAgent 统一用量统计看板（TPS / 缓存命中率 / 配额监控）与多皮肤视觉升级 · 0.9.68 四端、生产 Core 与 TokenDance 联合发布记录（2026-11-29）](nexagent-stats-skins-release-0968-20261129.md)
 
 - [Mac / iPhone 全面功能与 UI 对齐、多 Agent 协作界面补齐与审查修复 · 0.9.67 四端与生产 Core 发布记录（2026-11-29）](apple-parity-release-0967-20261129.md)
