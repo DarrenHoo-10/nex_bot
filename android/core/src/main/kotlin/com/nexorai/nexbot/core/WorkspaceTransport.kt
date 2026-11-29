@@ -41,6 +41,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         val query = path.substringAfter('?', "")
         val preview = method == "GET" && isAttachmentPreview(route, query)
         val avatar = method == "GET" && isGroupAvatar(route, query)
+        val botAvatar = method == "GET" && isBotAvatar(route)
         val cliPreview = method == "GET" && isCliImagePreview(route, query)
         val now = System.currentTimeMillis()
         val old = if (preview || avatar) synchronized(this) {
@@ -65,7 +66,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             else -> builder.post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
         }
         (if (usesLongTimeout(route, query.ifEmpty { null }, method)) longHttp else http).newCall(builder.build()).execute().use { response ->
-            if ((preview || avatar || cliPreview) && token() != bearer) throw IOException("登录已失效")
+            if ((preview || avatar || botAvatar || cliPreview) && token() != bearer) throw IOException("登录已失效")
             if (preview && response.code == 304 && old != null) return old.reply
             val source = response.body?.source() ?: return Reply(response.code, ByteArray(0))
             val limit = 32L * 1024 * 1024
@@ -178,6 +179,37 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         return reply
     }
 
+    /** Custom assistant avatar cached in the account-scoped WebView image directory (immutable id). */
+    fun botAvatar(path: String, directory: File): Reply {
+        require(isBotAvatar(path))
+        val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        fun checkSession() { if (token() != bearer) throw IOException("登录已失效") }
+        val id = "avatar-" + path.substringAfterLast('/')
+        for ((mime, ext) in imageTypes) {
+            val cached = File(directory, "$id.$ext")
+            if (cached.isFile) {
+                val bytes = cached.readBytes()
+                checkSession()
+                return Reply(200, bytes, mime)
+            }
+        }
+        val reply = request(path, "GET", "")
+        checkSession()
+        val ext = imageTypes[reply.contentType.substringBefore(';').trim()]
+        if (reply.status != 200 || ext == null || reply.body.isEmpty() || reply.body.size > 10 * 1024 * 1024) {
+            throw IOException("头像加载失败")
+        }
+        runCatching {
+            directory.mkdirs()
+            val tmp = File.createTempFile("avatar-", ".tmp", directory)
+            try {
+                tmp.writeBytes(reply.body)
+                Files.move(tmp.toPath(), File(directory, "$id.$ext").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
+        }
+        return reply
+    }
+
     companion object {
         private val longCliRoutes = setOf(
             "/api/cli-agents/start",
@@ -191,11 +223,13 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/items",
         )
         fun usesLongTimeout(route: String, query: String?, method: String) =
-            (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route))) ||
-                route == "/api/attachments" || route == "/api/cli-agents/images" || route in longCliRoutes
-        private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp")
+            (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route))) ||
+                route == "/api/attachments" || route == "/api/bots/avatars" || route == "/api/cli-agents/images" || route in longCliRoutes
+        private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp", "image/gif" to "gif")
         private val cliImagePath = Regex("^/api/cli-agents/images/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
         fun isCliImage(path: String) = cliImagePath.matches(path)
+        private val botAvatarPath = Regex("^/api/bots/avatars/[A-Za-z0-9_-]{8,64}$")
+        fun isBotAvatar(path: String) = botAvatarPath.matches(path)
         private val attachmentPreview = Regex("^/api/attachments/[a-zA-Z0-9-]+$")
         fun isCliImagePreview(path: String, query: String?) = (query.isNullOrEmpty() || query == "preview=1") && isCliImage(path)
         /** Core-served image previews, fetched with the native token for <img> tags. */

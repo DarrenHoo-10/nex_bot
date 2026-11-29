@@ -59,6 +59,33 @@ extension WorkspaceStore {
         let b = try currentBot(botID)
         try await act { try await client.updateAppearance(id: botID, appearance: choice, version: b.appearanceVersion) }
     }
+    /// Uploads a custom assistant avatar image (up to 10 MiB) and caches its bytes locally.
+    public func uploadBotAvatar(data: Data) async throws -> String {
+        let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }
+        storeBotAvatar(id, data: data)
+        if let scope = contentCacheScope, data.count <= 1_400_000 {
+            Task { await LocalContentCache.shared.enqueue(data, scope: scope, key: "bot-avatar:" + id) }
+        }
+        return id
+    }
+    /// Fetches a custom assistant avatar's bytes, using memory and account-scoped local cache.
+    public func botAvatar(id: String) async throws -> Data {
+        guard CoreClient.isValidCustomAvatarID(id) else {
+            throw CoreError(kind: .http, message: "头像不存在", status: 404)
+        }
+        return try await cachedBotAvatar(id) {
+            let scope = self.contentCacheScope
+            let key = "bot-avatar:" + id
+            if let scope, let cached = await LocalContentCache.shared.load(Data.self, scope: scope, key: key), scope == self.contentCacheScope {
+                return cached
+            }
+            let bytes = try await self.act(refresh: false) { try await self.client.botAvatar(id: id) }
+            if let scope, scope == self.contentCacheScope, bytes.count <= 1_400_000 {
+                Task { await LocalContentCache.shared.enqueue(bytes, scope: scope, key: key) }
+            }
+            return bytes
+        }
+    }
     public func updatePolicy(botID: String, tools: [String]) async throws {
         let b = try currentBot(botID)
         try await act { try await client.updatePolicy(id: botID, version: b.policyVersion, tools: tools) }
@@ -285,9 +312,9 @@ extension WorkspaceStore {
         }
         return result
     }
-    public func saveFeishuGroup(appID: String, group: FeishuGroup, trigger: String, session: String, context: String) async throws -> FeishuGroup {
+    public func saveFeishuGroup(appID: String, group: FeishuGroup, trigger: String, replyInThread: Bool, context: String) async throws -> FeishuGroup {
         let app = try feishuApp(appID)
-        let saved = try await act { try await client.feishuSaveGroup(id: app.id, chatID: group.chatID, trigger: trigger, session: session, context: context, version: group.version) }
+        let saved = try await act { try await client.feishuSaveGroup(id: app.id, chatID: group.chatID, trigger: trigger, replyInThread: replyInThread, context: context, version: group.version) }
         feishuGroupLists = feishuGroupLists.filter { !$0.key.hasPrefix(app.id + ":") }
         return saved
     }

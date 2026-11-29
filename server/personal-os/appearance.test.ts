@@ -6,7 +6,7 @@ import { expect, it } from "vitest";
 import { createPersonalApp } from "./index.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 import { startFakeIdentity } from "./testing/fake-identity.ts";
-import { graphicAvatarIds, qAvatarIds, type Appearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_MAX_BYTES, graphicAvatarIds, qAvatarIds, type Appearance } from "../../shared/personal-appearance.ts";
 
 it("syncs appearance across sessions, rejects stale/invalid/foreign changes and persists through restart", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-appearance-fixture-"));
@@ -93,5 +93,99 @@ it("syncs appearance across sessions, rejects stale/invalid/foreign changes and 
   } finally {
     await app?.close(); await legacy?.close(); await provider.close();
     if (path.dirname(root).toLowerCase() === os.tmpdir().toLowerCase() && path.basename(root).startsWith("nex-appearance-fixture-")) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}, 60_000);
+
+it("uploads, isolates, persists and cleans up custom assistant avatars up to 10 MB", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "nex-custom-avatar-fixture-"));
+  const provider = await startFakeIdentity();
+  const options = { dir: root, key: randomBytes(32), token: "synthetic-bootstrap", memoryRuntime: false as const, identity: { fixtureOrigin: provider.origin } };
+  let legacy: Awaited<ReturnType<typeof createPersonalApp>> | undefined;
+  let app: Awaited<ReturnType<typeof createWorkspaceService>> | undefined;
+  async function request(route: string, token: string, data?: unknown) {
+    const res = await fetch(app!.origin + "/api/" + route, {
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      ...(data !== undefined ? { method: "POST", body: JSON.stringify(data) } : {}),
+    });
+    return { status: res.status, body: await res.json() as Record<string, unknown> };
+  }
+  async function login(account: string) {
+    const start = await request("auth/start", "", { account, name: "Custom avatar fixture" });
+    expect(start.status).toBe(200);
+    const result = await request("auth/respond", "", { ...start.body, password: " synthetic password " });
+    expect(result.status).toBe(200);
+    return String(result.body.token);
+  }
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70]);
+  const webpBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+  const gifBytes = Buffer.from("GIF89a\x01\x00\x01\x00\x00\x00\x00;", "binary");
+  try {
+    legacy = await createPersonalApp(options);
+    const operator = legacy.store.get("SELECT * FROM user_sessions WHERE id=?", legacy.store.session)!;
+    const start = legacy.identity!.start({ account: "owner@example.test", name: "Owner fixture" }, operator);
+    const owner = await legacy.identity!.respond({ ...start, password: " synthetic password " }, operator);
+    const bot = legacy.store.createBot("Custom avatar companion");
+    await legacy.close(); legacy = undefined;
+    app = await createWorkspaceService(options);
+    const secondSession = await login("owner@example.test");
+    const other = await login("other@example.test");
+
+    // Reject unauthenticated, non-image, SVG, invalid base64, and >10 MB payloads.
+    expect((await request("bots/avatars", "", { data: pngBytes.toString("base64") })).status).toBe(401);
+    expect((await request("bots/avatars", owner.token, { data: "" })).status).toBe(400);
+    expect((await request("bots/avatars", owner.token, { data: "not-base64!" })).status).toBe(400);
+    expect((await request("bots/avatars", owner.token, { data: Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>").toString("base64") })).status).toBe(400);
+    const oversized = Buffer.alloc(CUSTOM_AVATAR_MAX_BYTES + 1, 0);
+    pngBytes.copy(oversized, 0);
+    expect((await request("bots/avatars", owner.token, { data: oversized.toString("base64") })).status).toBe(400);
+
+    // Accept PNG, JPEG, WebP and GIF.
+    for (const [bytes, expectedMime] of [[pngBytes, "image/png"], [jpgBytes, "image/jpeg"], [webpBytes, "image/webp"], [gifBytes, "image/gif"]] as const) {
+      const uploaded = await request("bots/avatars", owner.token, { data: bytes.toString("base64") });
+      expect(uploaded.status).toBe(200);
+      expect(uploaded.body.mime).toBe(expectedMime);
+      expect(uploaded.body.size).toBe(bytes.length);
+      expect(uploaded.body.url).toBe(`/api/bots/avatars/${String(uploaded.body.id)}`);
+    }
+
+    // Upload a custom PNG and verify authenticated fetch, headers, and account isolation.
+    const uploaded = await request("bots/avatars", owner.token, { data: pngBytes.toString("base64") });
+    expect(uploaded.status).toBe(200);
+    const avatarId = String(uploaded.body.id);
+    const avatarUrl = `${app.origin}/api/bots/avatars/${avatarId}`;
+    expect((await fetch(avatarUrl)).status).toBe(401);
+    expect((await fetch(avatarUrl, { headers: { Authorization: `Bearer ${other}` } })).status).toBe(404);
+    const fetched = await fetch(avatarUrl, { headers: { Authorization: `Bearer ${secondSession}` } });
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("content-type")).toBe("image/png");
+    expect(fetched.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(fetched.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await fetched.arrayBuffer())).toEqual(pngBytes);
+
+    // Reject foreign / nonexistent / malformed custom avatar IDs.
+    expect((await request("bots/appearance", owner.token, { id: bot, version: 0, appearance: { kind: "custom", id: "https://example.test/x.png" } })).status).toBe(400);
+    expect((await request("bots/appearance", owner.token, { id: bot, version: 0, appearance: { kind: "custom", id: "missing_avatar_id" } })).status).toBe(400);
+    expect((await request("bots", other, { name: "Foreign bot", appearance: { kind: "custom", id: avatarId } })).status).toBe(400);
+
+    // Apply custom avatar to existing bot and create another bot with a custom avatar.
+    expect((await request("bots/appearance", owner.token, { id: bot, version: 0, appearance: { kind: "custom", id: avatarId } })).status).toBe(200);
+    const secondUpload = await request("bots/avatars", owner.token, { data: jpgBytes.toString("base64") });
+    const createdBot = await request("bots", owner.token, { name: "New custom avatar bot", appearance: { kind: "custom", id: String(secondUpload.body.id) } });
+    expect(createdBot.status).toBe(200);
+
+    // Survives Core restart.
+    await app.close(); app = undefined;
+    app = await createWorkspaceService(options);
+    const afterRestart = await fetch(`${app.origin}/api/bots/avatars/${avatarId}`, { headers: { Authorization: `Bearer ${secondSession}` } });
+    expect(afterRestart.status).toBe(200);
+    expect(Buffer.from(await afterRestart.arrayBuffer())).toEqual(pngBytes);
+
+    // Switching away deletes the now-unreferenced custom avatar.
+    expect((await request("bots/appearance", owner.token, { id: bot, version: 1, appearance: { kind: "graphic", id: "secretary-01" } })).status).toBe(200);
+    expect((await fetch(`${app.origin}/api/bots/avatars/${avatarId}`, { headers: { Authorization: `Bearer ${secondSession}` } })).status).toBe(404);
+  } finally {
+    await app?.close(); await legacy?.close(); await provider.close();
+    if (path.dirname(root).toLowerCase() === os.tmpdir().toLowerCase() && path.basename(root).startsWith("nex-custom-avatar-fixture-")) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }, 60_000);

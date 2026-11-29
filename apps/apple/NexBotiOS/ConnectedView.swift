@@ -26,11 +26,13 @@ struct ConnectedView: View {
 
     var body: some View {
         lifecycleBoundContacts
+            .environment(workspace)
             .environment(nav)
             .environment(preferences)
             .environment(updater)
             .sheet(isPresented: $nav.showMenu) {
                 AccountMenu(model: model, nav: nav)
+                    .environment(workspace)
                     .environment(nav)
                     .environment(preferences)
             }

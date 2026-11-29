@@ -64,6 +64,23 @@
 .graphic-avatar { isolation: isolate; overflow: visible; }
 .graphic-avatar-frame { display: block; width: 100%; height: 100%; overflow: hidden; border-radius: 50%; background: #f6f2e9; transform-origin: 50% 75%; }
 .graphic-avatar-frame > svg { display: block; width: 100%; height: 100%; }
+.custom-avatar { isolation: isolate; overflow: visible; }
+.custom-avatar-frame { display: block; width: 100%; height: 100%; overflow: hidden; border-radius: 50%; background: var(--secondary); border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); box-sizing: border-box; }
+.custom-avatar-image { display: block; width: 100%; height: 100%; object-fit: cover; }
+.custom-avatar[data-state="offline"] .custom-avatar-frame { filter: saturate(.35); opacity: .6; }
+.custom-avatar[data-state="paused"] .custom-avatar-frame { opacity: .8; }
+.custom-avatar-section { padding-bottom: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--border); }
+.custom-avatar-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rk-workspace .custom-avatar-option { position: relative; display: grid; place-items: center; padding: 6px; border: 1px solid var(--border); border-radius: 12px; background: transparent; }
+.rk-workspace .custom-avatar-option:hover:not(:disabled) { background: var(--secondary); }
+.rk-workspace .custom-avatar-option[aria-pressed="true"] { border-color: var(--identity-accent); background: color-mix(in srgb, var(--identity-accent) 7%, var(--card)); }
+.custom-avatar-option > svg { position: absolute; right: 4px; top: 4px; color: var(--identity-accent); }
+.custom-avatar-upload { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.rk-workspace .custom-avatar-upload-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); color: var(--foreground); font-size: 12px; font-weight: 500; }
+.rk-workspace .custom-avatar-upload-btn:hover:not(:disabled) { border-color: var(--identity-accent); }
+.rk-workspace .custom-avatar-upload-btn:disabled { opacity: .55; cursor: not-allowed; }
+.custom-avatar-hint { font-size: 11px; color: var(--muted-foreground); }
+.custom-avatar-error { margin: 8px 0 0; }
 .graphic-avatar[data-state="approval"] .graphic-avatar-frame { transform: rotate(var(--graphic-tilt)); }
 .graphic-avatar[data-state="failed"] .graphic-avatar-frame { transform: rotate(calc(var(--graphic-tilt) * -.5)); }
 .graphic-avatar[data-state="offline"] .graphic-avatar-frame { filter: saturate(.35); opacity: .6; }

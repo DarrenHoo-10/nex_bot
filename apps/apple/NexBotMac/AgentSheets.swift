@@ -21,7 +21,7 @@ struct AgentEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             DialogHeader(title: editing == nil ? "添加 Agent" : "Agent 身份") { dismiss() }
-            if editing == nil { NewAgentAvatarField(appearance: $appearance) }
+            if editing == nil { NewAgentAvatarField(appearance: $appearance).environment(workspace) }
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "名字")
                 DialogTextField(placeholder: "名字", text: $name).accessibilityLabel("名字")

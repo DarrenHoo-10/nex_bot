@@ -20,7 +20,7 @@ struct AgentEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                if botID == nil { Section { NewAgentAvatarField(appearance: $appearance) } }
+                if botID == nil { Section { NewAgentAvatarField(appearance: $appearance).environment(workspace) } }
                 Section {
                     TextField("名字", text: $name).submitLabel(.next)
                         .accessibilityLabel("名字")

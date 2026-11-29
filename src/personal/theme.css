@@ -1013,6 +1013,7 @@
     letter-spacing: -0.02em;
     line-height: 1.35;
   }
+  .rk-workspace .custom-avatar-option[aria-pressed="true"],
   .rk-workspace .graphic-avatar-option[aria-pressed="true"],
   .rk-workspace .identity-shapes button[aria-pressed="true"],
   .rk-workspace .identity-presets button[aria-pressed="true"] {

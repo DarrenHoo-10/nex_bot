@@ -18,6 +18,11 @@ final class GraphicAvatarTests: XCTestCase {
         }
         let classic = try JSONEncoder().encode(AppearanceChoice.portrait("fox"))
         XCTAssertEqual(try JSONSerialization.jsonObject(with: classic) as? [String: String], ["kind": "portrait", "id": "fox"])
+        let custom = try JSONEncoder().encode(AppearanceChoice.custom("avatar_12345678"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: custom) as? [String: String], ["kind": "custom", "id": "avatar_12345678"])
+        XCTAssertTrue(CoreClient.isValidCustomAvatarID("avatar_12345678"))
+        XCTAssertFalse(CoreClient.isValidCustomAvatarID("short"))
+        XCTAssertFalse(CoreClient.isValidCustomAvatarID("../secret/path"))
         XCTAssertEqual(AvatarCatalog.portraits.count, 20)
         XCTAssertNil(AvatarCatalog.graphic("missing"))
     }

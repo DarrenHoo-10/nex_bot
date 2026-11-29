@@ -19,7 +19,7 @@ nonisolated(unsafe) private let feishuState: [String: Any] = [
     ],
 ]
 
-nonisolated(unsafe) private let feishuGroup: [String: Any] = ["chatId": "oc_1", "name": "投研群", "kind": "group", "members": 5, "claimed": false, "trigger": "topic", "session": "new-topic", "context": "", "version": 1]
+nonisolated(unsafe) private let feishuGroup: [String: Any] = ["chatId": "oc_1", "name": "投研群", "kind": "group", "members": 5, "claimed": false, "trigger": "topic", "replyInThread": false, "context": "", "version": 1]
 
 @MainActor
 final class FeishuTests: XCTestCase {
@@ -90,8 +90,8 @@ final class FeishuTests: XCTestCase {
     func testFeishuGroups() async throws {
         let (core, store) = await loaded { r in
             switch r.path {
-            case "/api/feishu/groups": .json(["groups": [feishuGroup, ["chatId": "oc_2", "name": "盯盘", "kind": "topic", "members": NSNull(), "claimed": true, "trigger": "always", "session": "chat", "context": "只谈港股", "version": 3]], "error": NSNull()])
-            case "/api/feishu/groups/save": .json(feishuGroup.merging(["claimed": true, "trigger": "ambient", "session": "chat-topic", "context": "先给结论", "version": 2]) { $1 })
+            case "/api/feishu/groups": .json(["groups": [feishuGroup, ["chatId": "oc_2", "name": "盯盘", "kind": "topic", "members": NSNull(), "claimed": true, "trigger": "always", "replyInThread": false, "context": "只谈港股", "version": 3]], "error": NSNull()])
+            case "/api/feishu/groups/save": .json(feishuGroup.merging(["claimed": true, "trigger": "ambient", "replyInThread": true, "context": "先给结论", "version": 2]) { $1 })
             default: .json(["ok": true])
             }
         }
@@ -99,13 +99,13 @@ final class FeishuTests: XCTestCase {
         XCTAssertNil(list.error)
         XCTAssertEqual(list.groups.map(\.chatID), ["oc_1", "oc_2"])
         XCTAssertEqual(list.groups[0].summary, "普通群 · 5 人 · 未开放")
-        XCTAssertEqual(list.groups[1].summary, "话题群 · 必须 @ · 每个话题一个会话 · 已设上下文")
+        XCTAssertEqual(list.groups[1].summary, "话题群 · 必须 @ · 已设上下文")
         XCTAssertTrue(list.groups[1].isTopicGroup)
-        let saved = try await store.saveFeishuGroup(appID: "f1", group: list.groups[0], trigger: "ambient", session: "chat-topic", context: "先给结论")
+        let saved = try await store.saveFeishuGroup(appID: "f1", group: list.groups[0], trigger: "ambient", replyInThread: true, context: "先给结论")
         let j = core.recorded("/api/feishu/groups/save")[0].json
         XCTAssertEqual(j["id"] as? String, "f1"); XCTAssertEqual(j["chatId"] as? String, "oc_1"); XCTAssertEqual(j["trigger"] as? String, "ambient")
-        XCTAssertEqual(j["session"] as? String, "chat-topic"); XCTAssertEqual(j["context"] as? String, "先给结论"); XCTAssertEqual(j["version"] as? Int, 1)
-        XCTAssertEqual(saved.summary, "普通群 · 5 人 · 默认应答 · 群聊共享，话题独立 · 已设上下文")
+        XCTAssertEqual(j["replyInThread"] as? Bool, true); XCTAssertEqual(j["context"] as? String, "先给结论"); XCTAssertEqual(j["version"] as? Int, 1)
+        XCTAssertEqual(saved.summary, "普通群 · 5 人 · 默认应答 · 开话题回复 · 已设上下文")
     }
 
     func testFeishuGuardsWithoutApp() async throws {

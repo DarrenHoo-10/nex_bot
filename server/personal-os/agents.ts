@@ -150,8 +150,19 @@ export class AgentModule {
       if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("Agent 已归档");
       const current = this.store.get("SELECT appearance_json,version FROM bot_appearance WHERE bot_id=?", botId);
       if (!Number.isSafeInteger(version) || version < 0 || Number(current?.version ?? 0) !== version) throw new Error("头像已在其他设备更新，请关闭后重新打开");
+      if (appearance.kind === "custom" && !this.store.hasCustomAvatar(appearance.id)) throw new Error("自定义头像不存在或已过期，请重新上传");
+      const previousCustomId = (() => {
+        if (!current?.appearance_json) return undefined;
+        try {
+          const prev = parseAppearance(JSON.parse(String(current.appearance_json)));
+          return prev.kind === "custom" ? prev.id : undefined;
+        } catch { return undefined; }
+      })();
       if (current) this.store.run("UPDATE bot_appearance SET appearance_json=?,version=version+1 WHERE bot_id=?", JSON.stringify(appearance), botId);
       else this.store.insert("bot_appearance", { bot_id: botId, appearance_json: JSON.stringify(appearance), version: 1 });
+      if (previousCustomId && (appearance.kind !== "custom" || previousCustomId !== appearance.id)) {
+        this.store.deleteUnusedCustomAvatar(previousCustomId);
+      }
       if (current?.appearance_json !== JSON.stringify(appearance)) this.onProfileChanged?.(botId);
       this.store.audit("agent.appearance.update", "bot", botId, { version: version + 1 });
     });

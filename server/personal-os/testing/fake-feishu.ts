@@ -3,13 +3,13 @@ import type { RegisterAppOptions } from "../feishu/transport.ts";
 
 export interface FakeTransportEntry { handlers: { onMessage(event: unknown): void; onCardAction(event: unknown): Promise<unknown> } }
 
-export function messageEvent(input: { appId?: string; messageId: string; chatId: string; chatType?: "p2p" | "group"; senderOpenId: string; senderType?: string; messageType?: string; content: string; mentions?: unknown[]; parentId?: string; threadId?: string }) {
+export function messageEvent(input: { appId?: string; messageId: string; chatId: string; chatType?: "p2p" | "group"; senderOpenId: string; senderType?: string; messageType?: string; content: string; mentions?: unknown[]; parentId?: string; rootId?: string; threadId?: string; createTime?: string }) {
   return {
     schema: "2.0",
-    header: { event_id: `evt_${input.messageId}`, event_type: "im.message.receive_v1", create_time: String(Date.now()), tenant_key: "fake", app_id: input.appId ?? "cli_fake" },
+    header: { event_id: `evt_${input.messageId}`, event_type: "im.message.receive_v1", create_time: input.createTime ?? String(Date.now()), tenant_key: "fake", app_id: input.appId ?? "cli_fake" },
     event: {
       sender: { sender_id: { union_id: "un_x", user_id: "u_x", open_id: input.senderOpenId }, sender_type: input.senderType ?? "user", tenant_key: "fake" },
-      message: { message_id: input.messageId, root_id: input.parentId ?? "", parent_id: input.parentId ?? "", create_time: String(Date.now()), chat_id: input.chatId, chat_type: input.chatType ?? "p2p", ...(input.threadId ? { thread_id: input.threadId } : {}), message_type: input.messageType ?? "text", content: input.content, ...(input.mentions ? { mentions: input.mentions } : {}) },
+      message: { message_id: input.messageId, root_id: input.rootId ?? input.parentId ?? "", parent_id: input.parentId ?? "", create_time: input.createTime ?? String(Date.now()), chat_id: input.chatId, chat_type: input.chatType ?? "p2p", ...(input.threadId ? { thread_id: input.threadId } : {}), message_type: input.messageType ?? "text", content: input.content, ...(input.mentions ? { mentions: input.mentions } : {}) },
     },
   };
 }
@@ -29,7 +29,7 @@ export interface FakeFeishu {
   createTransport(app: { appId: string }, handlers: FakeTransportEntry["handlers"]): Promise<{ close(): Promise<void> }>;
   deliver(appId: string, event: unknown): void;
   card(appId: string, event: unknown): Promise<unknown>;
-  sent: Array<{ path: string; body: Record<string, unknown> }>;
+  sent: Array<{ path: string; targetId?: string; body: Record<string, unknown> }>;
   /** 通用工具打到的 OpenAPI 调用（bot/user 身份都会记录）。 */
   registrationPresets: Array<RegisterAppOptions["appPreset"]>;
   apiCalls: Array<{ method: string; path: string; authorization: string; body: Record<string, unknown> }>;
@@ -41,6 +41,8 @@ export interface FakeFeishu {
   setPendingPolls(count: number): void;
   /** Groups the bot is in, served by the chat list and chat info endpoints. */
   setChats(chats: Array<{ chatId: string; name: string; mode?: "group" | "topic"; members?: number; avatar?: string }>): void;
+  /** Messages served by GET /open-apis/im/v1/messages/:message_id. */
+  setMessages(items: Array<Record<string, unknown>>): void;
   /** App id returned by the next scan registrations, in order. */
   queueAppIds(...ids: string[]): void;
 }
@@ -55,6 +57,7 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
   let registerFailure = "";
   let userOpenId = "ou_owner";
   let chats: Parameters<FakeFeishu["setChats"]>[0] = [];
+  const messages = new Map<string, Record<string, unknown>>();
   const appIds: string[] = [];
   const server: Server = createServer((request, response) => { void (async () => {
     const url = new URL(request.url ?? "/", "http://fixture");
@@ -112,13 +115,22 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
       json({ code: 0, msg: "success", data: { message_id: `om_out_${sent.length}` } });
       return;
     }
-    if (/^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {
-      sent.push({ path: "reply", body: payload });
-      json({ code: 0, msg: "success", data: { message_id: `om_out_${sent.length}` } });
+    const replyMatch = /^\/open-apis\/im\/v1\/messages\/([^/]+)\/reply$/.exec(url.pathname);
+    if (replyMatch) {
+      const targetId = decodeURIComponent(replyMatch[1]);
+      sent.push({ path: "reply", targetId, body: payload });
+      json({ code: 0, msg: "success", data: { message_id: `om_out_${sent.length}`, ...(payload.reply_in_thread === true ? { thread_id: `omt_${targetId}` } : {}) } });
       return;
     }
-    if (request.method === "PATCH" && /^\/open-apis\/im\/v1\/messages\/[^/]+$/.test(url.pathname)) {
-      sent.push({path:"patch",body:payload});json({code:0,data:{}});return;
+    const patchMatch = request.method === "PATCH" ? /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
+    if (patchMatch) {
+      sent.push({ path: "patch", targetId: decodeURIComponent(patchMatch[1]), body: payload }); json({ code: 0, data: {} }); return;
+    }
+    const msgMatch = request.method === "GET" ? /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
+    if (msgMatch && messages.has(decodeURIComponent(msgMatch[1]))) {
+      apiCalls.push({ method: "GET", path: url.pathname, authorization: String(request.headers.authorization ?? ""), body: {} });
+      json({ code: 0, msg: "success", data: { items: [messages.get(decodeURIComponent(msgMatch[1]))] } });
+      return;
     }
     if (url.pathname === "/open-apis/application/v7/app_avatar/upload") {
       apiCalls.push({ method: request.method!, path: url.pathname, authorization: request.headers.authorization ?? "", body: payload });
@@ -156,6 +168,7 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
     setUserOpenId(openId: string) { userOpenId = openId; },
     setPendingPolls(count: number) { pendingPolls = count; polls = 0; },
     setChats(next) { chats = next; },
+    setMessages(items) { messages.clear(); for (const item of items) if (typeof item.message_id === "string") messages.set(item.message_id, item); },
     queueAppIds(...ids) { appIds.push(...ids); },
   };
 }

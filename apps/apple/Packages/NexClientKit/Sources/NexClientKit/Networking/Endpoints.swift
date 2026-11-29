@@ -8,6 +8,7 @@ public enum AppearanceChoice: Sendable, Hashable, Encodable {
     case portrait(String)
     case graphic(String)
     case q(String)
+    case custom(String)
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
         switch self {
@@ -19,6 +20,8 @@ public enum AppearanceChoice: Sendable, Hashable, Encodable {
             try c.encode("graphic", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         case .q(let id):
             try c.encode("q", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
+        case .custom(let id):
+            try c.encode("custom", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         }
     }
 }
@@ -321,7 +324,7 @@ struct FeishuIDBody: Encodable { let id: String }
 struct FeishuSaveBody: Encodable { let appId: String; let appSecret: String; let brand: String; let botId: String }
 struct FeishuReceiverBody: Encodable { let id: String; let version: Int; let botId: String }
 struct FeishuToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
-struct FeishuGroupBody: Encodable { let id: String; let chatId: String; let trigger: String; let session: String; let context: String; let version: Int }
+struct FeishuGroupBody: Encodable { let id: String; let chatId: String; let trigger: String; let replyInThread: Bool; let context: String; let version: Int }
 struct EmptyPost: Encodable {}
 struct BindCodeResult: Decodable { let code: String }
 struct NameBody: Encodable { let name: String }
@@ -333,6 +336,7 @@ struct BotRef: Encodable { let botId: String; let ref: String }
 struct ForgetBody: Encodable { let botId: String; let query: String; let revision: String }
 struct MemoryDeleteBody: Encodable { let id: String; let version: Int }
 struct UploadBody: Encodable { let botId: String; let name: String; let data: String }
+struct BotAvatarUploadBody: Encodable { let data: String }
 struct ApprovalModeBody: Encodable { let id: String; let mode: String; let version: Int }
 struct IDResult: Decodable, Sendable {
     let id: String
@@ -370,6 +374,37 @@ extension CoreClient {
     /// `POST /api/bots/appearance`. `version` is `Bot.appearanceVersion`.
     public func updateAppearance(id: String, appearance: AppearanceChoice, version: Int) async throws {
         try await post("/api/bots/appearance", body: AppearanceBody(id: id, appearance: appearance, version: version))
+    }
+    /// Maximum byte size accepted by `POST /api/bots/avatars` (10 MiB).
+    public static let botAvatarMaxBytes = 10 * 1024 * 1024
+    /// Matches Core's `CUSTOM_AVATAR_ID_PATTERN` (`/^[A-Za-z0-9_-]{8,64}$/`).
+    public static func isValidCustomAvatarID(_ id: String) -> Bool {
+        let count = id.utf8.count
+        guard count >= 8 && count <= 64 else { return false }
+        return id.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        }
+    }
+    /// `POST /api/bots/avatars`: uploads a custom assistant avatar image (PNG/JPEG/WebP/GIF, up to 10 MiB).
+    public func uploadBotAvatar(data: Data) async throws -> String {
+        guard !data.isEmpty else {
+            throw CoreError(kind: .http, message: "图片内容为空", status: 400)
+        }
+        guard data.count <= Self.botAvatarMaxBytes else {
+            throw CoreError(kind: .http, message: "图片不能超过 10 MB", status: 400)
+        }
+        return try await post("/api/bots/avatars", BotAvatarUploadBody(data: data.base64EncodedString()), timeout: 120, as: IDResult.self).id
+    }
+    /// `GET /api/bots/avatars/:id`: fetches a custom assistant avatar's image bytes.
+    public func botAvatar(id: String) async throws -> Data {
+        guard Self.isValidCustomAvatarID(id) else {
+            throw CoreError(kind: .http, message: "头像不存在", status: 404)
+        }
+        let (bytes, headers) = try await getData("/api/bots/avatars/\(id)", timeout: 120)
+        guard headers["content-type"]?.hasPrefix("image/") == true, !bytes.isEmpty else {
+            throw CoreError(kind: .http, message: "头像加载失败")
+        }
+        return bytes
     }
     /// `POST /api/bots/policy`. `version` is `Bot.policyVersion`.
     public func updatePolicy(id: String, version: Int, tools: [String]) async throws {
@@ -447,8 +482,8 @@ extension CoreClient {
     /// `GET /api/feishu/groups?id=`: groups the app's bot is in. `error` carries a failed refresh; the cached list is still returned.
     public func feishuGroups(id: String) async throws -> FeishuGroupList { try await get("/api/feishu/groups", query: [("id", id)]) }
     /// `POST /api/feishu/groups/save`: one group's reply mode and context. Saving an unclaimed group claims it for the bound owner.
-    public func feishuSaveGroup(id: String, chatID: String, trigger: String, session: String, context: String, version: Int) async throws -> FeishuGroup {
-        try await post("/api/feishu/groups/save", body: FeishuGroupBody(id: id, chatId: chatID, trigger: trigger, session: session, context: context, version: version), as: FeishuGroup.self)
+    public func feishuSaveGroup(id: String, chatID: String, trigger: String, replyInThread: Bool, context: String, version: Int) async throws -> FeishuGroup {
+        try await post("/api/feishu/groups/save", body: FeishuGroupBody(id: id, chatId: chatID, trigger: trigger, replyInThread: replyInThread, context: context, version: version), as: FeishuGroup.self)
     }
 
     // Chat attachments and permission mode

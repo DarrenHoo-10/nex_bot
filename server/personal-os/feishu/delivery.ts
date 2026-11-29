@@ -60,6 +60,7 @@ export function ensureFeishuDeliverySchema(store: CoreStore) {
       version INTEGER NOT NULL DEFAULT 1,refreshed_at INTEGER,updated_at INTEGER NOT NULL,
       PRIMARY KEY(app_id,chat_id)) STRICT;`);
     add("feishu_group_settings", "avatar_url", "TEXT");
+    add("feishu_group_settings", "reply_in_thread", "INTEGER NOT NULL DEFAULT 0");
     // Legacy attempted POSTs have no trustworthy start time. Never infer it from queue creation.
     store.run("UPDATE feishu_delivery_parts SET state='needs_reconciliation',error='legacy_unknown_post_time' WHERE post_tracking_version=0 AND attempts>0 AND operation='send' AND state IN ('pending','sending')");
     store.run("UPDATE feishu_delivery_parts SET post_tracking_version=1 WHERE post_tracking_version=0 AND (attempts=0 OR operation='patch')");

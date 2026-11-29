@@ -235,6 +235,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         else response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
                     } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
                 }
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.host}" == origin &&
+                    WorkspaceTransport.isBotAvatar(path)) {
+                    return try {
+                        val reply = transport.botAvatar(path, imageDir)
+                        val mime = reply.contentType.substringBefore(';').trim()
+                        if (reply.status == 200 && mime.startsWith("image/")) response(200, mime, ByteArrayInputStream(reply.body))
+                        else response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
+                    } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
+                }
                 if (uri.scheme != "https" || "https://${uri.host}" != origin || request.method != "GET" ||
                     path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/companions/") && path.endsWith(".png")))) {
                     return response(403, "text/plain", ByteArrayInputStream(ByteArray(0)))

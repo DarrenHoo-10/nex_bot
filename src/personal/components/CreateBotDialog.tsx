@@ -11,9 +11,10 @@ import { AvatarOptions } from "./AvatarPicker";
 export function CreateBotDialog({ onClose, onCreated }: { onClose(): void; onCreated(id: string): void }) {
   const [appearance, setAppearance] = useState<Appearance>();
   const [choice, setChoice] = useState<Appearance>();
-  const [saving, setSaving] = useState(false), [error, setError] = useState("");
+  const [saving, setSaving] = useState(false), [uploading, setUploading] = useState(false), [error, setError] = useState("");
   const avatarButton = useRef<HTMLButtonElement>(null);
   function finishChoice(apply: boolean) {
+    if (uploading) return;
     if (apply) setAppearance(choice);
     setChoice(undefined);
     requestAnimationFrame(() => avatarButton.current?.focus({ preventScroll: true }));
@@ -36,10 +37,10 @@ export function CreateBotDialog({ onClose, onCreated }: { onClose(): void; onCre
     open
     variant="sheet"
     onClose={choice ? () => finishChoice(false) : onClose}
-    busy={saving}
+    busy={saving || uploading}
     title={choice ? "选择头像" : "添加 Agent"}
     headerStart={choice ? (
-      <Button variant="icon" size="md" aria-label="返回" disabled={saving} onClick={() => finishChoice(false)}>
+      <Button variant="icon" size="md" aria-label="返回" disabled={saving || uploading} onClick={() => finishChoice(false)}>
         <ChevronLeft size={18} />
       </Button>
     ) : undefined}
@@ -78,10 +79,10 @@ export function CreateBotDialog({ onClose, onCreated }: { onClose(): void; onCre
       </div>
     </form>
     {choice && <div className="create-bot-picker">
-      <AvatarOptions selected={choice} setSelected={setChoice} />
+      <AvatarOptions selected={choice} setSelected={setChoice} onUploadingChange={setUploading} />
       <div className="actions create-bot-picker-actions">
-        <button type="button" onClick={() => finishChoice(false)}>取消</button>
-        <button type="button" className="primary" onClick={() => finishChoice(true)}>使用头像</button>
+        <button type="button" disabled={uploading} onClick={() => finishChoice(false)}>取消</button>
+        <button type="button" className="primary" disabled={uploading} onClick={() => finishChoice(true)}>使用头像</button>
       </div>
     </div>}
   </Dialog>;
