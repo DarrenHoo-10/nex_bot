@@ -199,6 +199,17 @@ export function isCliKey(value: unknown): value is CliSessionKey {
 /** How full a session's context is: the tokens its last request carried, and the window when known. */
 export interface CliContextUsage { used: number; window?: number }
 
+/** Verified streaming throughput & first-token latency observed by the local executor. */
+export interface CliSessionTelemetry {
+  liveTps?: number;
+  medianTps?: number;
+  meanTps?: number;
+  p99Tps?: number;
+  ttftMs?: number;
+  streaming?: boolean;
+  sampleCount?: number;
+}
+
 export interface CliSessionWire {
   engine: CliEngine;
   nativeId: string;
@@ -226,6 +237,8 @@ export interface CliSessionWire {
   cliVersion?: string;
   /** what the last request of the session carried; absent until the CLI wrote one down */
   context?: CliContextUsage;
+  /** verified real-time streaming TPS & TTFT observed by the executor */
+  telemetry?: CliSessionTelemetry;
   /** epoch ms */
   lastActivityAt: number;
   /** True when the native harness has archived this session. */
@@ -1398,6 +1411,7 @@ function sessionWire(value: unknown): CliSessionWire {
     cliVersion: optStr(o, "cliVersion", CLI_LIMITS.cliVersion),
     // a usage this side cannot read is left out rather than dropping the row
     context: present(o, "context") ? guard(() => contextUsage(rec(o.context))) ?? undefined : undefined,
+    telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
@@ -1407,6 +1421,25 @@ function sessionWire(value: unknown): CliSessionWire {
 const TOKENS_MAX = 100_000_000;
 function contextUsage(o: Rec): CliContextUsage {
   return pick({ used: int(o.used, 1, TOKENS_MAX), window: optInt(o, "window", 1, TOKENS_MAX) });
+}
+
+function optFinite(o: Rec, key: string, min: number, max: number): number | undefined {
+  if (!present(o, key)) return undefined;
+  const v = o[key];
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) fail();
+  return v;
+}
+
+function sessionTelemetry(o: Rec): CliSessionTelemetry {
+  return pick({
+    liveTps: optFinite(o, "liveTps", 0, 1000),
+    medianTps: optFinite(o, "medianTps", 0, 1000),
+    meanTps: optFinite(o, "meanTps", 0, 1000),
+    p99Tps: optFinite(o, "p99Tps", 0, 1000),
+    ttftMs: optFinite(o, "ttftMs", 0, 300_000),
+    streaming: optBool(o, "streaming"),
+    sampleCount: optInt(o, "sampleCount", 0, 1_000_000),
+  });
 }
 
 function sessionView(value: unknown): CliSessionView {
@@ -2340,6 +2373,153 @@ export function unwrapPastedContent(text: string): string {
   if (!text.includes("pasted_content")) return text;
   const unwrapped = text.replace(PASTED_CONTENT_TAG, "");
   return unwrapped === text ? text : unwrapped.trim();
+}
+
+export type CliUserInlineSegment =
+  | { kind: "text"; text: string }
+  | { kind: "quoteChip" };
+
+export type CliUserMessagePart =
+  | { kind: "quote"; text: string }
+  | { kind: "text"; segments: CliUserInlineSegment[] };
+
+const USER_REPLY_COMMENT_LINE = /^[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*$/i;
+const USER_REPLY_COMMENT_LINE_ANY = /(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)/i;
+const USER_BLOCKQUOTE_LINE = /^[ \t]*>[ \t]?(.*)$/;
+const AGY_INLINE_QUOTE = /@\[Quote(?::\s*([^\]]+))?\]/gi;
+const AGY_INLINE_QUOTE_ANY = /@\[Quote(?::|\])/i;
+
+export function hasUserQuoteMarkup(text: string): boolean {
+  return USER_REPLY_COMMENT_LINE_ANY.test(text) || AGY_INLINE_QUOTE_ANY.test(text);
+}
+
+function appendUserTextChunk(parts: CliUserMessagePart[], rawChunk: string): void {
+  if (!rawChunk) return;
+  if (!AGY_INLINE_QUOTE_ANY.test(rawChunk)) {
+    if (rawChunk.trim()) parts.push({ kind: "text", segments: [{ kind: "text", text: rawChunk }] });
+    return;
+  }
+  let segments: CliUserInlineSegment[] = [];
+  const flushSegments = () => {
+    while (segments.length) {
+      const first = segments[0];
+      if (first.kind === "text" && first.text === "") segments.shift();
+      else break;
+    }
+    while (segments.length) {
+      const last = segments[segments.length - 1];
+      if (last.kind === "text" && last.text === "") segments.pop();
+      else break;
+    }
+    if (segments.length) parts.push({ kind: "text", segments });
+    segments = [];
+  };
+  let cursor = 0;
+  let afterChip = false;
+  for (const match of rawChunk.matchAll(AGY_INLINE_QUOTE)) {
+    const index = match.index ?? 0;
+    let before = rawChunk.slice(cursor, index);
+    if (afterChip) before = before.replace(/^[ \t]+/, "");
+    const excerpt = match[1]?.trim();
+    if (excerpt) {
+      before = before.replace(/[ \t]+$/, "").replace(/\n+$/, "");
+      if (before) segments.push({ kind: "text", text: before });
+      flushSegments();
+      parts.push({ kind: "quote", text: excerpt });
+      afterChip = true;
+    } else {
+      before = before.replace(/[ \t]+$/, "");
+      if (before) segments.push({ kind: "text", text: before });
+      segments.push({ kind: "quoteChip" });
+      afterChip = true;
+    }
+    cursor = index + match[0].length;
+  }
+  let tail = rawChunk.slice(cursor);
+  if (afterChip) tail = tail.replace(/^[ \t]+/, "");
+  if (tail) segments.push({ kind: "text", text: tail });
+  flushSegments();
+}
+
+/** Parses Claude Code `<!-- reply N -->` quote-replies and Antigravity `@[Quote]` markers
+ * into structured quote blocks and text segments. Plain messages pass through untouched. */
+export function parseUserMessageParts(text: string): CliUserMessagePart[] {
+  if (!hasUserQuoteMarkup(text)) {
+    return text ? [{ kind: "text", segments: [{ kind: "text", text }] }] : [];
+  }
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (!USER_REPLY_COMMENT_LINE_ANY.test(normalized)) {
+    const parts: CliUserMessagePart[] = [];
+    appendUserTextChunk(parts, normalized);
+    return parts;
+  }
+  const lines = normalized.split("\n");
+  const parts: CliUserMessagePart[] = [];
+  let textLines: string[] = [];
+  const flushText = () => {
+    while (textLines.length && textLines[0].trim() === "") textLines.shift();
+    while (textLines.length && textLines[textLines.length - 1].trim() === "") textLines.pop();
+    if (textLines.length) appendUserTextChunk(parts, textLines.join("\n"));
+    textLines = [];
+  };
+  let i = 0;
+  while (i < lines.length) {
+    if (USER_REPLY_COMMENT_LINE.test(lines[i])) {
+      flushText();
+      i++;
+      while (i < lines.length && lines[i].trim() === "") i++;
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const quoted = USER_BLOCKQUOTE_LINE.exec(lines[i]);
+        if (!quoted) break;
+        quoteLines.push(quoted[1]);
+        i++;
+      }
+      while (quoteLines.length && quoteLines[quoteLines.length - 1].trim() === "") quoteLines.pop();
+      const quoteText = quoteLines.join("\n").trim();
+      if (quoteText) parts.push({ kind: "quote", text: quoteText });
+      while (i < lines.length && lines[i].trim() === "") i++;
+      continue;
+    }
+    textLines.push(lines[i]);
+    i++;
+  }
+  flushText();
+  return parts;
+}
+
+export function isPlainUserMessageParts(parts: readonly CliUserMessagePart[]): boolean {
+  return parts.length === 1 && parts[0].kind === "text" && parts[0].segments.length === 1 && parts[0].segments[0].kind === "text";
+}
+
+/** Clean preview of a user message for session titles and timelines:
+ * unwraps `<pasted_content>` and prefers the user's own reply over reply/quote markup. */
+export function summarizeUserMessage(text: string): string {
+  const unwrapped = unwrapPastedContent(text);
+  if (!hasUserQuoteMarkup(unwrapped)) return unwrapped;
+  const parts = parseUserMessageParts(unwrapped);
+  const textChunks: string[] = [];
+  let firstQuote = "";
+  let sawChip = false;
+  for (const part of parts) {
+    if (part.kind === "quote") {
+      if (!firstQuote && part.text.trim()) firstQuote = part.text.replace(/\s+/g, " ").trim();
+      continue;
+    }
+    const pieceParts: string[] = [];
+    for (const seg of part.segments) {
+      if (seg.kind === "quoteChip") {
+        sawChip = true;
+      } else {
+        const cleaned = seg.text.replace(/\s+/g, " ").trim();
+        if (cleaned) pieceParts.push(cleaned);
+      }
+    }
+    if (pieceParts.length) textChunks.push(pieceParts.join(" "));
+  }
+  if (textChunks.length) return textChunks.join(" ");
+  if (firstQuote) return firstQuote;
+  return sawChip ? "引用消息" : "";
 }
 
 /** Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …").

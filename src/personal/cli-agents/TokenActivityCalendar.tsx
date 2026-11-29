@@ -1,5 +1,5 @@
-// TokenDance-inspired monthly Token activity heatmap calendar with rich multi-hue
-// Prism Aurora / Sunset intensity levels (no monochrome green).
+// Monthly Token activity heatmap calendar with skin-harmonized tonal ramps,
+// quantile intensity scaling, token-only cells, and hover date tooltips.
 // Reused in both Settings -> 用量统计 and the NexAgent New Session page.
 import { useMemo, useState } from "react";
 import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Flame } from "lucide-react";
@@ -15,10 +15,13 @@ export interface TokenActivityCalendarProps {
   onOpenStats?(): void;
 }
 
+const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as const;
+const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+
 function formatCompact(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "";
   if (value >= 1e9) return `${(value / 1e9).toFixed(value >= 1e10 ? 1 : 2).replace(/\.0+$/, "")}B`;
-  if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e7 ? 1 : 1).replace(/\.0$/, "")}M`;
+  if (value >= 1e6) return `${(value / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
   if (value >= 1e3) return `${(value / 1e3).toFixed(value >= 1e4 ? 0 : 1).replace(/\.0$/, "")}K`;
   return String(Math.round(value));
 }
@@ -27,17 +30,29 @@ function formatMonthHeading(year: number, monthNumber: number): string {
   return `${year} 年 ${monthNumber} 月`;
 }
 
+function parseYmd(date: string): { year: number; month: number; day: number; weekday: string } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const weekday = WEEKDAY_NAMES[new Date(Date.UTC(year, month - 1, day)).getUTCDay()] ?? "";
+  return { year, month, day, weekday };
+}
+
+function formatFullDate(date: string, today: string): string {
+  const parts = parseYmd(date);
+  if (!parts) return date;
+  const base = `${parts.year}年${parts.month}月${parts.day}日 ${parts.weekday}`;
+  return date === today ? `${base} · 今天` : base;
+}
+
 function formatSelectedDate(date: string | undefined, today: string): string {
   if (!date) return "暂无记录";
   if (date === today) return "今天";
-  const parsed = new Date(`${date}T00:00:00+08:00`);
-  if (Number.isNaN(parsed.getTime())) return date;
-  return parsed.toLocaleDateString("zh-CN", {
-    month: "long",
-    day: "numeric",
-    weekday: "short",
-    timeZone: "Asia/Shanghai",
-  });
+  const parts = parseYmd(date);
+  if (!parts) return date;
+  return `${parts.month}月${parts.day}日 ${parts.weekday}`;
 }
 
 function shanghaiTodayString(): string {
@@ -48,7 +63,35 @@ function shanghaiTodayString(): string {
   }
 }
 
-const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as const;
+function buildLevelClassifier(records: readonly CliStatsCalendarDay[]): (record: CliStatsCalendarDay | undefined) => number {
+  const positives = records
+    .map((d) => d.totalTokens)
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+
+  return (record) => {
+    if (!record || !Number.isFinite(record.totalTokens) || record.totalTokens <= 0) return 0;
+    const n = positives.length;
+    if (n === 0) return 0;
+    const min = positives[0];
+    const max = positives[n - 1];
+    if (max <= min) return Math.max(1, Math.min(4, record.level || 2));
+    if (n < 4) {
+      const ratio = record.totalTokens / max;
+      if (ratio >= 0.8) return 4;
+      if (ratio >= 0.5) return 3;
+      if (ratio >= 0.25) return 2;
+      return 1;
+    }
+    const q1 = positives[Math.floor((n - 1) * 0.25)];
+    const q2 = positives[Math.floor((n - 1) * 0.55)];
+    const q3 = positives[Math.floor((n - 1) * 0.82)];
+    if (record.totalTokens > q3) return 4;
+    if (record.totalTokens > q2) return 3;
+    if (record.totalTokens > q1) return 2;
+    return 1;
+  };
+}
 
 export function TokenActivityCalendar({
   days,
@@ -68,6 +111,7 @@ export function TokenActivityCalendar({
 
   const [chosenMonth, setChosenMonth] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
 
   const month =
     chosenMonth && first && chosenMonth >= first.slice(0, 7) && chosenMonth <= latestMonth
@@ -84,34 +128,20 @@ export function TokenActivityCalendar({
   const litDays = useMemo(() => monthRecords.filter((d) => d.totalTokens > 0).length, [monthRecords]);
   const monthTokens = useMemo(() => monthRecords.reduce((sum, d) => sum + (d.totalTokens || 0), 0), [monthRecords]);
 
-  // Recalculate quantile-friendly level when server returns flat levels or all 4s
-  const monthMaxTokens = useMemo(
-    () => Math.max(0, ...monthRecords.map((d) => d.totalTokens || 0)),
-    [monthRecords],
-  );
+  // Quantile-based scaling across active days so light, medium, heavy, and peak days remain visually distinct.
+  const cellLevel = useMemo(() => buildLevelClassifier(records), [records]);
 
-  const cellLevel = (record: CliStatsCalendarDay | undefined): number => {
-    if (!record || record.totalTokens <= 0) return 0;
-    if (record.level >= 1 && record.level <= 4) return record.level;
-    if (monthMaxTokens <= 0) return 1;
-    const ratio = record.totalTokens / monthMaxTokens;
-    if (ratio >= 0.72) return 4;
-    if (ratio >= 0.42) return 3;
-    if (ratio >= 0.16) return 2;
-    return 1;
-  };
-
-  const selectedDate =
-    selected && byDate.has(selected) && selected.startsWith(month)
-      ? selected
-      : monthRecords.filter((d) => d.totalTokens > 0).at(-1)?.date ?? monthRecords.at(-1)?.date;
-  const detail = selectedDate ? byDate.get(selectedDate) : undefined;
+  const activeSelected = selected && byDate.has(selected) && selected.startsWith(month) ? selected : null;
+  const summaryDate =
+    activeSelected ?? monthRecords.filter((d) => d.totalTokens > 0).at(-1)?.date ?? monthRecords.at(-1)?.date;
+  const detail = summaryDate ? byDate.get(summaryDate) : undefined;
   const selectedTokens = detail?.totalTokens ?? 0;
 
   const changeMonth = (delta: number) => {
     const next = new Date(Date.UTC(year, monthNumber - 1 + delta, 1)).toISOString().slice(0, 7);
     setChosenMonth(next);
     setSelected(null);
+    setHoveredDate(null);
   };
 
   const canPrev = Boolean(first && month > first.slice(0, 7));
@@ -171,29 +201,50 @@ export function TokenActivityCalendar({
         {Array.from({ length: daysInMonth }, (_, idx) => {
           const dayNum = idx + 1;
           const date = `${month}-${String(dayNum).padStart(2, "0")}`;
+          const colIdx = (leading + idx) % 7;
+          const tooltipAlign = colIdx === 0 ? "start" : colIdx === 6 ? "end" : "center";
           const record = byDate.get(date);
           const level = cellLevel(record);
           const tokens = record?.totalTokens ?? 0;
           const compactLabel = tokens > 0 ? formatCompact(tokens) : "";
-          const isSelected = date === selectedDate;
+          const isSelected = activeSelected === date;
+          const isHovered = hoveredDate === date;
           const isToday = date === shanghaiToday;
+          const fullDate = formatFullDate(date, shanghaiToday);
+          const tooltipUsage = record
+            ? tokens > 0
+              ? `${tokens.toLocaleString("en-US")} Token`
+              : "0 Token"
+            : "暂无记录";
 
           return (
             <button
               key={date}
               type="button"
-              disabled={!record}
               data-level={level}
+              data-empty={!record ? "1" : undefined}
               data-selected={isSelected ? "1" : undefined}
               data-today={isToday ? "1" : undefined}
               className={`na-tcal-cell${compactLabel ? " has-usage" : ""}`}
               aria-pressed={isSelected}
-              aria-label={record ? `${date} · ${compactLabel || "0"} tokens` : `${date} · 暂无记录`}
-              title={record ? `${date} · ${tokens.toLocaleString()} tokens` : `${date} · 暂无记录`}
-              onClick={() => setSelected(date)}
+              aria-disabled={!record || undefined}
+              aria-label={`${fullDate} · ${record ? (compactLabel ? `${compactLabel} Token` : "0 Token") : "暂无记录"}`}
+              onMouseEnter={() => setHoveredDate(date)}
+              onMouseLeave={() => setHoveredDate((cur) => (cur === date ? null : cur))}
+              onFocus={() => setHoveredDate(date)}
+              onBlur={() => setHoveredDate((cur) => (cur === date ? null : cur))}
+              onClick={() => {
+                if (!record) return;
+                setSelected((cur) => (cur === date ? null : date));
+              }}
             >
-              <span className="na-tcal-num">{dayNum}</span>
-              {compactLabel ? <span className="na-tcal-val">{compactLabel}</span> : <i className="na-tcal-dot" aria-hidden="true" />}
+              {compactLabel ? <span className="na-tcal-val">{compactLabel}</span> : null}
+              {isHovered ? (
+                <span className="na-tcal-tip" data-align={tooltipAlign} role="tooltip">
+                  <span className="na-tcal-tip-date">{fullDate}</span>
+                  <span className="na-tcal-tip-val">{tooltipUsage}</span>
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -208,7 +259,7 @@ export function TokenActivityCalendar({
           <span>多</span>
         </div>
         <div className="na-tcal-summary" aria-live="polite">
-          <span>{formatSelectedDate(selectedDate, shanghaiToday)}</span>
+          <span>{formatSelectedDate(summaryDate, shanghaiToday)}</span>
           <strong>{selectedTokens > 0 ? `${formatCompact(selectedTokens)} Token` : "0 Token"}</strong>
           <span className="na-tcal-sep">·</span>
           <span>本月 {monthTokens > 0 ? formatCompact(monthTokens) : "—"}</span>

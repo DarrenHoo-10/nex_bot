@@ -296,7 +296,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
       : "";
 
   const activeIdx =
-    axis.points.length > 0 ? Math.max(0, Math.min(hoveredIdx ?? axis.points.length - 1, axis.points.length - 1)) : -1;
+    hoveredIdx !== null && axis.points.length > 0 ? Math.max(0, Math.min(hoveredIdx, axis.points.length - 1)) : -1;
   const activePoint = activeIdx >= 0 ? axis.points[activeIdx] : null;
   const activeCoord = activeIdx >= 0 ? coords[activeIdx] : null;
   const activeStruct = activePoint ? splitPointStructure(activePoint) : null;
@@ -363,6 +363,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
             onPointerMove={handlePointer}
             onPointerDown={handlePointer}
             onPointerLeave={() => setHoveredIdx(null)}
+            onPointerCancel={() => setHoveredIdx(null)}
           >
             <defs>
               <linearGradient id={`na-traj-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -983,7 +984,7 @@ export function InteractiveModelsTrendChart({
 
   if (view === "tps" || view === "cache") {
     const values = points.map((pt) => {
-      if (view === "tps") return pt.outputTps.value;
+      if (view === "tps") return pt.outputTps.p50 ?? pt.outputTps.value;
       if (pt.cacheHitRate.value === null) return null;
       return pt.cacheHitRate.value <= 1 ? pt.cacheHitRate.value * 100 : pt.cacheHitRate.value;
     });
@@ -991,7 +992,17 @@ export function InteractiveModelsTrendChart({
     if (!defined.length) {
       return <div className="na-kpi-sub">{view === "tps" ? "暂无 TPS 采样数据" : "暂无缓存命中采样数据"}</div>;
     }
-    const maxVal = view === "cache" ? 100 : Math.max(10, Math.ceil(Math.max(...defined) * 1.15));
+    const p99Values = view === "tps"
+      ? points.map((pt) =>
+        typeof pt.outputTps.p99 === "number" && Number.isFinite(pt.outputTps.p99) && pt.outputTps.p99 > 0
+          ? pt.outputTps.p99
+          : null,
+      )
+      : points.map(() => null);
+    const p99Defined = p99Values.filter((v): v is number => v !== null);
+    const maxVal = view === "cache"
+      ? 100
+      : Math.max(10, Math.ceil(Math.max(...defined, ...p99Defined) * 1.15));
     const strokeColor = view === "tps" ? "var(--na-chart-tps, #8b5cf6)" : "var(--na-chart-cache, #0ea5e9)";
     const coords = points
       .map((pt, i) => {
@@ -999,17 +1010,34 @@ export function InteractiveModelsTrendChart({
         if (val === null || !Number.isFinite(val)) return null;
         const x = padLeft + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
         const y = bottom - (Math.max(0, val) / maxVal) * plotH;
-        return { x, y, val, bucket: pt.bucket };
+        const p99 = p99Values[i];
+        const p99Y = p99 !== null ? bottom - (Math.max(0, p99) / maxVal) * plotH : null;
+        const mean = view === "tps" && typeof pt.outputTps.mean === "number" && Number.isFinite(pt.outputTps.mean) && pt.outputTps.mean > 0
+          ? pt.outputTps.mean
+          : null;
+        return { x, y, val, p99, p99Y, mean, bucket: pt.bucket };
       })
-      .filter((c): c is { x: number; y: number; val: number; bucket: string } => c !== null);
+      .filter((c): c is { x: number; y: number; val: number; p99: number | null; p99Y: number | null; mean: number | null; bucket: string } => c !== null);
 
+    const p99Pairs = view === "tps"
+      ? coords.filter((c): c is typeof c & { p99: number; p99Y: number } => c.p99 !== null && c.p99Y !== null)
+      : [];
     const linePath = smoothSplinePath(coords);
     const areaPath =
       coords.length > 1
         ? `${linePath} L ${coords[coords.length - 1]!.x.toFixed(1)} ${bottom} L ${coords[0]!.x.toFixed(1)} ${bottom} Z`
         : "";
-    const activeIdx = Math.max(0, Math.min(hoveredIdx ?? coords.length - 1, coords.length - 1));
-    const active = coords[activeIdx]!;
+    const p99LinePath = p99Pairs.length > 1
+      ? smoothSplinePath(p99Pairs.map((c) => ({ x: c.x, y: c.p99Y })))
+      : "";
+    const p99BandPath = p99Pairs.length > 1
+      ? `${p99LinePath} L ${[...p99Pairs].reverse().map((c) => `${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" L ")} Z`
+      : "";
+    const activeIdx = hoveredIdx !== null && coords.length > 0 ? Math.max(0, Math.min(hoveredIdx, coords.length - 1)) : -1;
+    const active = activeIdx >= 0 ? coords[activeIdx]! : null;
+    const activeHasDist = Boolean(view === "tps" && active && (active.p99 !== null || active.mean !== null));
+    const tipHalfW = activeHasDist ? 74 : 46;
+    const tipAnchorY = active ? Math.min(active.y, active.p99Y ?? active.y) : 0;
 
     const onMove = (e: PointerEvent<SVGSVGElement>) => {
       const rect = e.currentTarget.getBoundingClientRect();
@@ -1036,6 +1064,7 @@ export function InteractiveModelsTrendChart({
         onPointerMove={onMove}
         onPointerDown={onMove}
         onPointerLeave={() => setHoveredIdx(null)}
+        onPointerCancel={() => setHoveredIdx(null)}
       >
         <defs>
           <linearGradient id={`na-mtrend-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -1055,19 +1084,44 @@ export function InteractiveModelsTrendChart({
             </g>
           );
         })}
+        {p99BandPath ? <path d={p99BandPath} fill={strokeColor} fillOpacity="0.11" /> : null}
         {areaPath ? <path d={areaPath} fill={`url(#na-mtrend-${uid})`} /> : null}
+        {p99LinePath ? (
+          <path d={p99LinePath} fill="none" stroke={strokeColor} strokeOpacity="0.55" strokeWidth="1.4" strokeDasharray="3.5 3.5" strokeLinecap="round" />
+        ) : null}
         <path d={linePath} fill="none" stroke={strokeColor} strokeWidth="2.3" strokeLinecap="round" />
-        <line x1={active.x} x2={active.x} y1={active.y} y2={bottom} stroke={strokeColor} strokeDasharray="3 3" opacity={0.7} />
-        <circle cx={active.x} cy={active.y} r="4.5" fill={strokeColor} stroke="var(--na-paper, #fff)" strokeWidth="2.4" />
-        <g transform={`translate(${Math.max(padLeft + 46, Math.min(width - padRight - 46, active.x))},${Math.max(2, active.y - 48)})`}>
-          <rect x="-46" width="92" height="38" rx="8" fill="#181c30" opacity="0.95" />
-          <text y="16" textAnchor="middle" fill="#e0e7ff" fontSize="11.5" fontWeight="700">
-            {view === "cache" ? `${active.val.toFixed(1)}%` : `${active.val.toFixed(1)} tok/s`}
-          </text>
-          <text y="30" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
-            {shortBucketLabel(active.bucket)}
-          </text>
-        </g>
+        {p99LinePath && !active ? (
+          <g transform={`translate(${width - padRight - 118}, ${padTop + 4})`} opacity="0.82">
+            <line x1="0" y1="4" x2="14" y2="4" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" />
+            <text x="18" y="7.5" fontSize="9.5" fill="var(--na-muted)">中位 P50</text>
+            <line x1="66" y1="4" x2="80" y2="4" stroke={strokeColor} strokeOpacity="0.65" strokeWidth="1.4" strokeDasharray="3 3" strokeLinecap="round" />
+            <text x="84" y="7.5" fontSize="9.5" fill="var(--na-muted)">P99</text>
+          </g>
+        ) : null}
+        {active ? (
+          <>
+            <line x1={active.x} x2={active.x} y1={tipAnchorY} y2={bottom} stroke={strokeColor} strokeDasharray="3 3" opacity={0.7} />
+            {active.p99Y !== null ? (
+              <circle cx={active.x} cy={active.p99Y} r="3.4" fill="var(--na-paper, #fff)" stroke={strokeColor} strokeWidth="1.8" opacity={0.9} />
+            ) : null}
+            <circle cx={active.x} cy={active.y} r="4.5" fill={strokeColor} stroke="var(--na-paper, #fff)" strokeWidth="2.4" />
+            <g transform={`translate(${Math.max(padLeft + tipHalfW, Math.min(width - padRight - tipHalfW, active.x))},${Math.max(2, tipAnchorY - 48)})`}>
+              <rect x={-tipHalfW} width={tipHalfW * 2} height="40" rx="8" fill="#181c30" opacity="0.95" />
+              <text y="16" textAnchor="middle" fill="#e0e7ff" fontSize="11" fontWeight="700">
+                {view === "cache"
+                  ? `${active.val.toFixed(1)}%`
+                  : activeHasDist
+                    ? `中位 ${active.val.toFixed(1)}${active.p99 !== null ? ` · P99 ${active.p99.toFixed(1)}` : ""}`
+                    : `${active.val.toFixed(1)} tok/s`}
+              </text>
+              <text y="31" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
+                {activeHasDist && active.mean !== null
+                  ? `${shortBucketLabel(active.bucket)} · 均 ${active.mean.toFixed(1)} tok/s`
+                  : shortBucketLabel(active.bucket)}
+              </text>
+            </g>
+          </>
+        ) : null}
         {axisTickIndices(points.length).map((idx) => {
           const x = padLeft + (points.length === 1 ? plotW / 2 : (idx / (points.length - 1)) * plotW);
           return (
@@ -1105,6 +1159,7 @@ export function InteractiveModelsTrendChart({
         onPointerMove={onMove}
         onPointerDown={onMove}
         onPointerLeave={() => setHoveredIdx(null)}
+        onPointerCancel={() => setHoveredIdx(null)}
       >
         {[0, 0.5, 1].map((ratio) => {
           const y = bottom - plotH * ratio;

@@ -1,14 +1,11 @@
 // Inline composer telemetry pills (5h quota, TPS with hover TTFT card, cache hit rate)
-// and the upgraded Context & Quota popover with the interactive 3D liquid "实体试管".
+// and the Context & Telemetry popover with the 3D liquid test tube.
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUpRight } from "lucide-react";
 import type { CliContextUsage } from "../../../shared/cli-agents";
 import { formatCompactTokens } from "../../lib/token-count";
 import {
   formatTpsNumber,
   formatTtft,
-  readTestTubeEnabled,
-  writeTestTubeEnabled,
   type ComposerTelemetryData,
   type QuotaWindowSummary,
 } from "./composer-telemetry";
@@ -84,14 +81,13 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
           </button>
           {tpsHover && !panelOpen ? (
             <div className="na-tps-tip" role="tooltip">
-              <div className="na-tps-tip-title">吞吐速率</div>
               <div className="na-tps-tip-row">
-                <span>首字延迟</span>
-                <strong>{formatTtft(telemetry.ttftMs)}</strong>
+                <span>TPS</span>
+                <strong>{telemetry.recentTps !== null ? `${formatTpsNumber(telemetry.recentTps)} tok/s` : `${formatTpsNumber(displayTps)} tok/s`}</strong>
               </div>
               <div className="na-tps-tip-row">
-                <span>最近速率</span>
-                <strong>{telemetry.recentTps !== null ? `${formatTpsNumber(telemetry.recentTps)} tok/s` : "--"}</strong>
+                <span>TTFT</span>
+                <strong>{formatTtft(telemetry.ttftMs)}</strong>
               </div>
             </div>
           ) : null}
@@ -119,7 +115,6 @@ export interface ContextTelemetryPopoverProps {
   usage: CliContextUsage | undefined;
   modelName?: string;
   telemetry?: ComposerTelemetryData;
-  onOpenStats?(): void;
 }
 
 function formatTick(tokens: number): string {
@@ -136,8 +131,7 @@ function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "hig
   return share >= 0.9 ? "full" : share >= 0.7 ? "high" : "low";
 }
 
-export function ContextTelemetryPopover({ usage, modelName, telemetry, onOpenStats }: ContextTelemetryPopoverProps) {
-  const [tubeOn, setTubeOn] = useState<boolean>(readTestTubeEnabled);
+export function ContextTelemetryPopover({ usage, modelName, telemetry }: ContextTelemetryPopoverProps) {
   const [providerId, setProviderId] = useState<string>(telemetry?.preferredProviderId ?? telemetry?.providers[0]?.id ?? "");
 
   useEffect(() => {
@@ -147,17 +141,8 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry, onOpenSta
     }
   }, [telemetry?.providers, telemetry?.preferredProviderId, providerId]);
 
-  const toggleTube = () => {
-    setTubeOn((prev) => {
-      const next = !prev;
-      writeTestTubeEnabled(next);
-      return next;
-    });
-  };
-
   const share = usage?.window ? Math.min(1, usage.used / usage.window) : null;
   const pct = share !== null ? Math.round(share * 100) : 0;
-  const remainingPct = Math.max(0, 100 - pct);
   const level = contextLevel(usage);
 
   const activeProvider = useMemo(() => {
@@ -180,105 +165,72 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry, onOpenSta
     ];
   }, [usage?.window]);
 
-  const tubeSpeed = telemetry?.recentTps ?? telemetry?.avgTps ?? null;
+  const displayTps = telemetry?.avgTps ?? telemetry?.recentTps ?? null;
   const hasTelemetryDetails = Boolean(
     modelName ||
       telemetry?.fiveHour ||
       telemetry?.weekly ||
-      telemetry?.avgTps !== null ||
-      telemetry?.recentTps !== null ||
-      telemetry?.ttftMs !== null ||
-      telemetry?.cacheHitRate !== null ||
-      (telemetry?.providers.length ?? 0) > 0,
+      displayTps !== null ||
+      (telemetry?.ttftMs !== null && telemetry?.ttftMs !== undefined) ||
+      (telemetry?.cacheHitRate !== null && telemetry?.cacheHitRate !== undefined),
   );
 
   // Preserve exact `.na-context-detail` first `strong` (`78%`) and first `small` (`已用 ... tokens` / `暂无记录`) contracts.
   return (
-    <div className="na-context-detail na-ctx-card" data-level={level} data-tube={tubeOn ? "1" : "0"}>
-      {tubeOn ? (
-        <div className="na-tube-col" aria-hidden="true">
-          <div className="na-tube-head">
-            <span className="na-tube-tag">CTX</span>
-            <span className="na-tube-pct">{share === null ? "--" : `${pct}%`}</span>
-          </div>
-          <div className="na-tube-stage">
-            <div className="na-tube-glass">
-              <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, pct)}%` }}>
-                <span className="na-tube-meniscus" />
-                <span className="na-tube-bubble na-tb-1" />
-                <span className="na-tube-bubble na-tb-2" />
-                <span className="na-tube-bubble na-tb-3" />
-              </div>
-              <span className="na-tube-glare" />
-            </div>
-            <div className="na-tube-ticks">
-              {ticks.map((tick) => (
-                <span key={tick.pct} className="na-tube-tick" style={{ bottom: `${tick.pct}%` }}>
-                  <i>—</i>
-                  {tick.label}
-                </span>
-              ))}
-            </div>
-          </div>
-          <span className="na-tube-foot">
-            {tubeSpeed !== null ? `${formatTpsNumber(tubeSpeed)} tok/s` : usage ? formatCompactTokens(usage.used) : "--"}
-          </span>
+    <div className="na-context-detail na-ctx-card" data-level={level}>
+      <div className="na-tube-col" aria-hidden="true">
+        <div className="na-tube-head">
+          <span className="na-tube-tag">CTX</span>
+          <span className="na-tube-pct">{share === null ? "--" : `${pct}%`}</span>
         </div>
-      ) : null}
+        <div className="na-tube-stage">
+          <div className="na-tube-glass">
+            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, pct)}%` }}>
+              <span className="na-tube-meniscus" />
+              <span className="na-tube-bubble na-tb-1" />
+              <span className="na-tube-bubble na-tb-2" />
+              <span className="na-tube-bubble na-tb-3" />
+            </div>
+            <span className="na-tube-glare" />
+          </div>
+          <div className="na-tube-ticks">
+            {ticks.map((tick) => (
+              <span key={tick.pct} className="na-tube-tick" style={{ bottom: `${tick.pct}%` }}>
+                <i>—</i>
+                {tick.label}
+              </span>
+            ))}
+          </div>
+        </div>
+        <span className="na-tube-foot">
+          {displayTps !== null ? `${formatTpsNumber(displayTps)} tok/s` : usage ? formatCompactTokens(usage.used) : "--"}
+        </span>
+      </div>
 
       <div className="na-ctx-main">
         <div className="na-ctx-top">
           <b>上下文窗口</b>
-          <button
-            type="button"
-            className="na-tube-toggle"
-            aria-pressed={tubeOn}
-            onClick={toggleTube}
-          >
-            <i className="na-tube-dot" aria-hidden="true" />
-            <span>实体试管</span>
-          </button>
+          {usage ? (
+            <strong>{share !== null ? `${pct}%` : formatCompactTokens(usage.used)}</strong>
+          ) : null}
         </div>
 
         {usage ? (
           <>
-            <div className="na-context-head na-ctx-hero">
-              {share !== null ? (
-                <span className="na-ctx-hero-line">
-                  <strong>{pct}%</strong>
-                  <span className="na-ctx-hero-rest"> 已用 · {remainingPct}% 剩余</span>
-                </span>
-              ) : (
-                <strong>{formatCompactTokens(usage.used)}</strong>
-              )}
-            </div>
-            <small className="na-ctx-sub">
-              {share === null
-                ? `已用 ${formatCompactTokens(usage.used)} tokens`
-                : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
-            </small>
             {share !== null ? (
               <div className="na-context-bar na-ctx-bar">
                 <span style={{ width: `${Math.max(2, share * 100)}%` }} />
               </div>
             ) : null}
+            <small className="na-ctx-sub">
+              {share === null
+                ? `已用 ${formatCompactTokens(usage.used)} tokens`
+                : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
+            </small>
           </>
         ) : (
           <small role="status" className="na-ctx-empty">暂无记录</small>
         )}
-
-        {telemetry && (telemetry.ttftMs !== null || tubeSpeed !== null) ? (
-          <div className="na-ctx-strip">
-            <span>
-              {telemetry.ttftMs !== null ? `TTFT ${formatTtft(telemetry.ttftMs)}` : "TTFT --"}
-              {" · "}
-              {tubeSpeed !== null ? `TPS ${formatTpsNumber(tubeSpeed)} tok/s` : "TPS --"}
-            </span>
-            {usage?.window ? (
-              <span>{formatCompactTokens(usage.used)} / {formatCompactTokens(usage.window)}</span>
-            ) : null}
-          </div>
-        ) : null}
 
         {hasTelemetryDetails ? (
           <div className="na-ctx-rows">
@@ -306,13 +258,16 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry, onOpenSta
                 </span>
               </div>
             ) : null}
-            {telemetry && (telemetry.avgTps !== null || telemetry.ttftMs !== null) ? (
+            {displayTps !== null ? (
               <div className="na-ctx-row">
-                <span>吞吐速率</span>
-                <span className="na-ctx-val">
-                  {telemetry.avgTps !== null ? `${formatTpsNumber(telemetry.avgTps)} tok/s` : "--"}
-                  {telemetry.ttftMs !== null ? ` · TTFT ${formatTtft(telemetry.ttftMs)}` : ""}
-                </span>
+                <span>TPS</span>
+                <span className="na-ctx-val">{formatTpsNumber(displayTps)} tok/s</span>
+              </div>
+            ) : null}
+            {telemetry && telemetry.ttftMs !== null ? (
+              <div className="na-ctx-row">
+                <span>TTFT</span>
+                <span className="na-ctx-val">{formatTtft(telemetry.ttftMs)}</span>
               </div>
             ) : null}
             {telemetry && telemetry.cacheHitRate !== null ? (
@@ -364,15 +319,6 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry, onOpenSta
                 </div>
               ))}
             </div>
-          </div>
-        ) : null}
-
-        {onOpenStats ? (
-          <div className="na-ctx-footer">
-            <button type="button" className="na-ctx-stats-link" onClick={onOpenStats}>
-              <span>完整用量统计</span>
-              <ArrowUpRight size={13} aria-hidden="true" />
-            </button>
           </div>
         ) : null}
       </div>

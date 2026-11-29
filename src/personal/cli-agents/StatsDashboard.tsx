@@ -85,9 +85,32 @@ function formatTokens(n: number): string {
   return Math.round(n).toLocaleString();
 }
 
+function formatTpsNumber(v?: number | null): string {
+  if (v === undefined || v === null || !Number.isFinite(v) || v <= 0) return "--";
+  return v >= 100 ? v.toFixed(0) : v.toFixed(1);
+}
+
+function primaryTpsValue(metric?: CliStatsMetric<number>): number | null {
+  if (!metric) return null;
+  const v = metric.p50 ?? metric.value;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
 function formatTps(metric?: CliStatsMetric<number>): string {
-  if (!metric || metric.value === null || !Number.isFinite(metric.value)) return "--";
-  return metric.value >= 100 ? metric.value.toFixed(0) : metric.value.toFixed(1);
+  return formatTpsNumber(primaryTpsValue(metric));
+}
+
+function hasTpsDistribution(metric?: CliStatsMetric<number>): boolean {
+  if (!metric) return false;
+  return (
+    (typeof metric.p50 === "number" && Number.isFinite(metric.p50) && metric.p50 > 0) ||
+    (typeof metric.p99 === "number" && Number.isFinite(metric.p99) && metric.p99 > 0)
+  );
+}
+
+function formatTpsDistPair(metric?: CliStatsMetric<number>): string {
+  if (!metric) return "-- / --";
+  return `${formatTpsNumber(metric.mean)} / ${formatTpsNumber(metric.p99)}`;
 }
 
 function formatDecimal(metric?: CliStatsMetric<number>): string {
@@ -581,15 +604,36 @@ function OverviewTab({
       <div className="na-kpi-grid">
         <article className="na-kpi-card" data-highlight="tps">
           <div className="na-kpi-label">
-            <span>输出速度 (TPS)</span>
+            <span className="na-kpi-label-group">
+              <span>输出速度 (TPS)</span>
+              {summary.outputTps.p50 !== null && summary.outputTps.p50 !== undefined ? (
+                <span className="na-kpi-tps-badge">中位数</span>
+              ) : null}
+            </span>
             <Zap size={14} style={{ color: "var(--na-chart-tps, #8b5cf6)" }} />
           </div>
           <div className="na-kpi-value">
             {formatTps(summary.outputTps)}
             <span className="na-kpi-unit">tok/s</span>
           </div>
+          {hasTpsDistribution(summary.outputTps) ? (
+            <div className="na-kpi-tps-dist">
+              <span>
+                <em>均值</em>
+                <b>{formatTpsNumber(summary.outputTps.mean ?? summary.outputTps.value)}</b>
+              </span>
+              <span data-primary="1">
+                <em>中位</em>
+                <b>{formatTpsNumber(summary.outputTps.p50 ?? summary.outputTps.value)}</b>
+              </span>
+              <span>
+                <em>P99</em>
+                <b>{formatTpsNumber(summary.outputTps.p99)}</b>
+              </span>
+            </div>
+          ) : null}
           <div className="na-kpi-sub">
-            {tpsKnown > 0 ? `采样 ${tpsKnown.toLocaleString()} 次 · 输出 ${formatTokens(summary.outputTokens)}` : `输出 ${formatTokens(summary.outputTokens)}`}
+            {tpsKnown > 0 ? `流式采样 ${tpsKnown.toLocaleString()} 次 · 输出 ${formatTokens(summary.outputTokens)}` : `输出 ${formatTokens(summary.outputTokens)}`}
           </div>
         </article>
 
@@ -861,7 +905,7 @@ function ModelsTab({
 
   const maxModelTps = Math.max(
     1,
-    ...data.models.map((item) => (item.outputTps.value !== null && Number.isFinite(item.outputTps.value) ? item.outputTps.value : 0)),
+    ...data.models.map((item) => primaryTpsValue(item.outputTps) ?? 0),
   );
 
   return (
@@ -906,7 +950,8 @@ function ModelsTab({
               <thead>
                 <tr>
                   <th>模型</th>
-                  <th className="num">TPS</th>
+                  <th className="num">TPS (中位数)</th>
+                  <th className="num">均值 / P99</th>
                   <th className="num">缓存命中率</th>
                   <th className="num">总 Tokens</th>
                   <th className="num">占比</th>
@@ -942,7 +987,18 @@ function ModelsTab({
                 </div>
                 <div className="na-harness-metrics">
                   <span>{formatTokens(agent.totalTokens)} tok</span>
-                  <span>TPS {formatTps(agent.outputTps)}</span>
+                  <span
+                    title={
+                      hasTpsDistribution(agent.outputTps)
+                        ? `中位 ${formatTps(agent.outputTps)} · 均值 ${formatTpsNumber(agent.outputTps.mean)} · P99 ${formatTpsNumber(agent.outputTps.p99)} tok/s`
+                        : undefined
+                    }
+                  >
+                    TPS {formatTps(agent.outputTps)}
+                    {agent.outputTps.p99 !== null && agent.outputTps.p99 !== undefined
+                      ? ` · P99 ${formatTpsNumber(agent.outputTps.p99)}`
+                      : ""}
+                  </span>
                   <span>缓存 {formatRatePercent(agent.cacheHitRate)}</span>
                   <span>{agent.requestCount.toLocaleString()} 次</span>
                 </div>
@@ -958,7 +1014,7 @@ function ModelsTab({
 }
 
 function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: number }) {
-  const tpsVal = item.outputTps.value ?? 0;
+  const tpsVal = primaryTpsValue(item.outputTps) ?? 0;
   const tpsWidth = tpsVal > 0 ? Math.max(6, Math.min(100, Math.round((tpsVal / maxTps) * 100))) : 0;
   const cachePct = rateToPercent(item.cacheHitRate);
   return (
@@ -976,6 +1032,7 @@ function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: numbe
           </span>
         </span>
       </td>
+      <td className="num na-model-tps-dist">{formatTpsDistPair(item.outputTps)}</td>
       <td className="num">
         <span className="na-mini-bar">
           <span>{formatRatePercent(item.cacheHitRate)}</span>

@@ -3,13 +3,13 @@ import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
+import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { BOTTOM_FOLLOW_THRESHOLD, followBottomGrowth, useBottomFollowResize } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
+import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, Quote, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -414,15 +414,55 @@ export function editableMessages(blocks: readonly Block[], now: number): { ids: 
   return { ids, next };
 }
 
+function UserQuoteCard({ text }: { text: string }) {
+  const long = text.length > 120 || text.split("\n").length > 3;
+  const [expanded, setExpanded] = useState(false);
+  const toggle = () => {
+    if (!long) return;
+    if (window.getSelection?.()?.toString()) return;
+    setExpanded((value) => !value);
+  };
+  return (
+    <blockquote
+      className="na-user-quote"
+      data-collapsible={long ? "1" : undefined}
+      data-expanded={expanded ? "1" : undefined}
+      title={long ? (expanded ? "点击收起引用" : "点击展开完整引用") : undefined}
+      onClick={toggle}
+    >
+      <span className="na-user-quote-body">{text}</span>
+    </blockquote>
+  );
+}
+
 function UserMessageContent({ text: raw }: { text: string }) {
   const text = unwrapPastedContent(raw);
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
+  const parts = useMemo(() => (caption ? parseUserMessageParts(caption) : []), [caption]);
   // the pictures sit in the message's top-left corner; without words they stand on their own
   if (!caption) return <MessageImages images={media.images} fitImage/>;
+  const plain = parts.length === 0 || isPlainUserMessageParts(parts);
   return <div className="cli-bubble" data-media={media.images.length ? true : undefined}>
     <MessageImages images={media.images} fitImage/>
-    {caption}
+    {plain ? caption : (
+      <div className="na-user-parts">
+        {parts.map((part, index) => (
+          part.kind === "quote"
+            ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
+            : <div key={`t-${index}`} className="na-user-text">
+                {part.segments.map((seg, segIndex) => (
+                  seg.kind === "quoteChip"
+                    ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
+                        <Quote size={10} aria-hidden="true"/>
+                        <span>引用</span>
+                      </span>
+                    : <span key={`s-${segIndex}`}>{seg.text}</span>
+                ))}
+              </div>
+        ))}
+      </div>
+    )}
   </div>;
 }
 

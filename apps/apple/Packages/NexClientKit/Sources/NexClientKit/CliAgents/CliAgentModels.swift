@@ -42,6 +42,35 @@ public struct CliContextUsage: Sendable, Hashable, Decodable {
     public init(used: Int, window: Int? = nil) { self.used = used; self.window = window }
 }
 
+/// Real-time streaming decode TPS / TTFT telemetry captured by the device's stream observer.
+public struct CliSessionTelemetry: Sendable, Hashable, Decodable {
+    public var liveTps: Double?
+    public var medianTps: Double?
+    public var meanTps: Double?
+    public var p99Tps: Double?
+    public var ttftMs: Double?
+    public var streaming: Bool?
+    public var sampleCount: Int?
+
+    public init(
+        liveTps: Double? = nil,
+        medianTps: Double? = nil,
+        meanTps: Double? = nil,
+        p99Tps: Double? = nil,
+        ttftMs: Double? = nil,
+        streaming: Bool? = nil,
+        sampleCount: Int? = nil
+    ) {
+        self.liveTps = liveTps
+        self.medianTps = medianTps
+        self.meanTps = meanTps
+        self.p99Tps = p99Tps
+        self.ttftMs = ttftMs
+        self.streaming = streaming
+        self.sampleCount = sampleCount
+    }
+}
+
 public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public var key: CliSessionKey
     public var deviceId: String
@@ -64,6 +93,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public var repoRoot: String?
     /// What the last request carried; absent until the CLI wrote one down.
     public var context: CliContextUsage?
+    /// Real-time streaming decode telemetry pushed from the device observer.
+    public var telemetry: CliSessionTelemetry?
     /// Native session ID of the parent when forked natively on the device.
     public var forkOf: String?
     /// Native session ID of the parent when this session is a native side-chat (`/btw`).
@@ -88,18 +119,19 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public init(key: CliSessionKey, deviceId: String, hidden: Bool = false, archived: Bool = false, online: Bool = true, engine: CliEngine = .claude, nativeId: String,
                 configDir: String = "", cwd: String, title: String = "", gitBranch: String? = nil, state: CliSessionState = .idle,
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
-                lastActivityAt: Int = 0, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil, sendVia: String? = nil,
+                lastActivityAt: Int = 0, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
+                telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
                 forkOf: String? = nil, sideOf: String? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
         self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt
-        self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.sendVia = sendVia
+        self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf
     }
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, sendVia, forkOf, sideOf
+        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +159,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         repoRoot = try? c.decodeIfPresent(String.self, forKey: .repoRoot)
         // a usage this side cannot read is left out rather than dropping the row
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
+        telemetry = try? c.decodeIfPresent(CliSessionTelemetry.self, forKey: .telemetry)
         forkOf = try? c.decodeIfPresent(String.self, forKey: .forkOf)
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
     }

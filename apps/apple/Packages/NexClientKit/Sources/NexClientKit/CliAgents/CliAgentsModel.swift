@@ -132,7 +132,7 @@ public final class CliAgentsModel {
 
     public func displayTitle(for session: CliSession) -> String {
         if let custom = workbenchMeta[session.key]?.title {
-            let trimmed = CliTranscript.unwrapPastedContent(custom).trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = CliTranscript.summarizeUserMessage(custom).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
         if let workerTitle = teamIndex.workerBySession[session.key]?.worker.title, !workerTitle.isEmpty {

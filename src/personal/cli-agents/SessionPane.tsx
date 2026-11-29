@@ -4,7 +4,7 @@
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, List, MessageSquare, Network, Share2 } from "lucide-react";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, unwrapPastedContent, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 import { ModelFailureDialog } from "./ModelFailureDialog";
 import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued } from "./api";
@@ -65,7 +65,6 @@ export interface SessionPaneProps {
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   workspaceTelemetry?: WorkspaceTelemetryState;
   companionsEnabled?: boolean;
-  onOpenStats?(): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
@@ -95,10 +94,10 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, onOpenStats }: SessionPaneProps) {
+export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
-  const heading=unwrapPastedContent(details?.title||title?.trim()||"")||sessionTitle(session);
+  const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
   const [teamOpen,setTeamOpen]=useState(false);
   const workspaceId=useId();
@@ -140,8 +139,8 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     }
   }, [session.state, workspaceTelemetry]);
   const telemetry = useMemo(
-    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now)),
-    [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now],
+    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry)),
+    [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry],
   );
   const [uploadPreview, setUploadPreview] = useState<string | null>(null);
   // handled cards show their outcome for a moment, then leave the space above the box
@@ -475,7 +474,6 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
         telemetry={telemetry}
         companionsEnabled={companionsEnabled}
         celebrateNonce={celebrateNonce}
-        onOpenStats={onOpenStats}
       />
       {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>

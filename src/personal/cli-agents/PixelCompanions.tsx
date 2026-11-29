@@ -33,7 +33,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       aria-hidden="true"
     >
       {/* 1. Mini Lavender Imp */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-1" onClick={poke} title="像素伙伴">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-1" onClick={poke} title="Claude 玩宠">
         <svg viewBox="0 0 12 10" width="20" height="16" shapeRendering="crispEdges">
           <rect x="2" y="2" width="2" height="2" fill="#7c6cf0" />
           <rect x="7" y="2" width="2" height="2" fill="#7c6cf0" />
@@ -47,7 +47,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 2. Cloud Cat / Axolotl */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-2" onClick={poke} title="像素伙伴">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-2" onClick={poke} title="Claude 玩宠">
         {celebrating ? <span key={`p2-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           {/* ears */}
@@ -71,7 +71,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 3. Terracotta Claude Buddy */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-3" onClick={poke} title="像素伙伴">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-3" onClick={poke} title="Claude 玩宠">
         {celebrating ? <span key={`p3-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           <rect x="2" y="2" width="12" height="9" fill="#d97745" />
@@ -90,7 +90,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 4. Violet Prism Buddy */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-4" onClick={poke} title="像素伙伴">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-4" onClick={poke} title="Claude 玩宠">
         {celebrating ? <span key={`p4-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           {/* horns */}

@@ -32,7 +32,8 @@ enum AgentTimelineBuilder {
             let withoutImages = unwrapped
                 .replacingOccurrences(of: Self.imageMarkdown, with: "", options: .regularExpression)
                 .replacingOccurrences(of: Self.standaloneImage, with: "", options: .regularExpression)
-            let question = cleanPreview(withoutImages, maxChars: 140)
+            let summarized = CliTranscript.summarizeUserMessage(withoutImages)
+            let question = cleanPreview(summarized, maxChars: 140)
             let label = question.isEmpty ? (hadImages ? "图片消息" : "消息") : question
             result.append(AgentTimelineTurn(
                 id: block.id,

@@ -4,7 +4,6 @@ import NexClientKit
 /// Persistent preferences shared across NexAgent composer enhancements (aligned with Web `localStorage`).
 enum NexAgentComposerPrefs {
     static let companionsKey = "nexagent.companions"
-    static let testTubeKey = "nexagent.testtube"
 }
 
 struct AgentQuotaWindowInfo: Identifiable, Sendable {
@@ -43,9 +42,10 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     static func build(
         overview: CliStatsOverviewResponse?,
         quotas: CliStatsQuotasResponse?,
-        items: [CliItem],
+        items _: [CliItem],
         engine: CliEngine,
-        deviceId: String
+        deviceId: String,
+        sessionTelemetry: CliSessionTelemetry? = nil
     ) -> AgentComposerTelemetrySnapshot {
         let providers = buildProviders(quotas: quotas, deviceId: deviceId)
         let preferredKey = engineProviderKey(engine)
@@ -57,24 +57,34 @@ struct AgentComposerTelemetrySnapshot: Sendable {
             let pct = raw <= 1 ? raw * 100 : raw
             return min(100, max(0, pct))
         }
-        let overviewTps: Double? = summary?.outputTps.value.flatMap { raw in
-            guard raw.isFinite, raw > 0 else { return nil }
-            return (raw * 10).rounded() / 10
-        }
-        let derived = deriveTurnMetrics(items: items)
-        let avgTps = overviewTps ?? derived.tps
-        let recentTps = derived.tps ?? overviewTps
+        let overviewTps = sanitizeTps(summary?.outputTps.p50 ?? summary?.outputTps.value)
+        let liveTps = (sessionTelemetry?.streaming == true) ? sanitizeTps(sessionTelemetry?.liveTps) : nil
+        let idleTps = sanitizeTps(sessionTelemetry?.medianTps)
+            ?? overviewTps
+            ?? sanitizeTps(sessionTelemetry?.liveTps)
+        let unifiedTps = liveTps ?? idleTps
+        let ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs)
 
         return AgentComposerTelemetrySnapshot(
             fiveHour: preferred?.fiveHour,
             weekly: preferred?.weekly,
             providers: providers,
             preferredProviderId: preferred?.id,
-            avgTps: avgTps,
-            recentTps: recentTps,
-            ttftMs: derived.ttftMs,
+            avgTps: unifiedTps,
+            recentTps: unifiedTps,
+            ttftMs: ttftMs,
             cacheHitRate: cacheRate
         )
+    }
+
+    private static func sanitizeTps(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite, raw >= 0.5, raw <= 600 else { return nil }
+        return (raw * 10).rounded() / 10
+    }
+
+    private static func sanitizeTtft(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite, raw >= 10, raw <= 120_000 else { return nil }
+        return raw.rounded()
     }
 
     private static func engineProviderKey(_ engine: CliEngine) -> String {
@@ -183,45 +193,6 @@ struct AgentComposerTelemetrySnapshot: Sendable {
                 windows: windows
             )
         }
-    }
-
-    private static func estimateTokens(_ text: String) -> Double {
-        var cjk = 0.0
-        var other = 0.0
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3040...0x30FF).contains(v) {
-                cjk += 1
-            } else {
-                other += 1
-            }
-        }
-        return cjk * 0.68 + other * 0.27
-    }
-
-    private static func deriveTurnMetrics(items: [CliItem]) -> (ttftMs: Double?, tps: Double?) {
-        guard let lastUserIdx = items.lastIndex(where: { $0.kind == .user }) else { return (nil, nil) }
-        let userTs = items[lastUserIdx].ts
-        var firstReplyTs: Int?
-        var lastReplyTs: Int?
-        var totalTokens = 0.0
-        if lastUserIdx + 1 < items.count {
-            for item in items[(lastUserIdx + 1)...] {
-                if item.kind == .assistant || item.kind == .thinking {
-                    if firstReplyTs == nil { firstReplyTs = item.ts }
-                    lastReplyTs = item.ts
-                    totalTokens += estimateTokens(item.text)
-                } else if item.kind == .turn && item.phase == .ended, firstReplyTs != nil {
-                    lastReplyTs = max(lastReplyTs ?? item.ts, item.ts)
-                }
-            }
-        }
-        let ttftRaw = firstReplyTs.map { Double($0 - userTs) }
-        let ttftMs = (ttftRaw != nil && ttftRaw! >= 50 && ttftRaw! <= 120_000) ? ttftRaw : nil
-        let spanSec: Double = (firstReplyTs != nil && lastReplyTs != nil) ? Double(lastReplyTs! - firstReplyTs!) / 1000.0 : 0
-        let rawTps: Double? = (spanSec >= 0.5 && totalTokens >= 8) ? (totalTokens / spanSec) : nil
-        let tps = (rawTps != nil && rawTps! >= 1 && rawTps! <= 600) ? ((rawTps! * 10).rounded() / 10) : nil
-        return (ttftMs, tps)
     }
 
     static func formatTtft(_ ms: Double?) -> String {
@@ -380,7 +351,7 @@ struct AgentTelemetryControl: View {
                     Text(AgentComposerTelemetrySnapshot.formatTps(tps)).fontWeight(.semibold).foregroundStyle(Theme.nexAgentInk)
                     Text("tok/s").foregroundStyle(Theme.nexAgentMuted)
                 }
-                .help("吞吐速率 · 首字延迟 \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs)) · 最近速率 \(AgentComposerTelemetrySnapshot.formatTps(telemetry?.recentTps)) tok/s")
+                .help("TPS \(AgentComposerTelemetrySnapshot.formatTps(telemetry?.recentTps ?? tps)) tok/s · TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs))")
             }
             if let cache = telemetry?.cacheHitRate {
                 telemetryPill {
@@ -455,12 +426,10 @@ struct AgentTelemetryPopover: View {
     let telemetry: AgentComposerTelemetrySnapshot?
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
-    @AppStorage(NexAgentComposerPrefs.testTubeKey) private var tubeOn = true
     @State private var selectedProviderId = ""
 
     private var share: Double? { CliContext.share(usage) }
     private var pct: Int { share.map { Int(($0 * 100).rounded()) } ?? 0 }
-    private var remainingPct: Int { max(0, 100 - pct) }
 
     private var liquidGradient: LinearGradient {
         switch CliContext.level(usage) {
@@ -470,6 +439,15 @@ struct AgentTelemetryPopover: View {
             LinearGradient(colors: [Color(hex: 0xFBBF24), Color(hex: 0xD97706), Color(hex: 0x9A3412)], startPoint: .top, endPoint: .bottom)
         default:
             LinearGradient(colors: [Theme.nexAgentAccent2, Theme.nexAgentAccent, Theme.nexAgentSolid], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private var barGradient: LinearGradient {
+        switch CliContext.level(usage) {
+        case .full:
+            LinearGradient(colors: [Color(hex: 0xF87171), Color(hex: 0xDC2626)], startPoint: .leading, endPoint: .trailing)
+        default:
+            LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing)
         }
     }
 
@@ -499,15 +477,22 @@ struct AgentTelemetryPopover: View {
         return "\(tokens / 1000)k"
     }
 
+    private var hasMetricRows: Bool {
+        (modelName?.isEmpty == false)
+            || telemetry?.fiveHour != nil
+            || telemetry?.weekly != nil
+            || telemetry?.displayTps != nil
+            || telemetry?.ttftMs != nil
+            || telemetry?.cacheHitRate != nil
+    }
+
     var body: some View {
         let _ = nexAgentSkinRaw
         HStack(alignment: .top, spacing: 14) {
-            if tubeOn {
-                liquidTubeColumn
-                    .frame(width: 108)
-            }
+            liquidTubeColumn
+                .frame(width: 108)
             detailsColumn
-                .frame(width: 256)
+                .frame(width: 248)
         }
         .padding(14)
         .background(Theme.nexAgentSurface)
@@ -520,7 +505,7 @@ struct AgentTelemetryPopover: View {
 
     private var liquidTubeColumn: some View {
         let fillRatio = share.map { max(0.08, min(1.0, $0)) } ?? 0.06
-        let speed = telemetry?.recentTps ?? telemetry?.avgTps
+        let speed = telemetry?.displayTps
         return VStack(spacing: 8) {
             HStack {
                 Text("CTX").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.nexAgentMuted)
@@ -588,74 +573,62 @@ struct AgentTelemetryPopover: View {
 
     private var detailsColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("上下文窗口").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+            HStack(alignment: .firstTextBaseline) {
+                Text("上下文窗口")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
-                Button { tubeOn.toggle() } label: {
-                    HStack(spacing: 4) {
-                        Circle().fill(tubeOn ? Theme.nexAgentAccent : Theme.nexAgentMuted).frame(width: 6, height: 6)
-                        Text("实体试管").font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(tubeOn ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(tubeOn ? Theme.nexAgentSoft : Theme.nexAgentInset, in: Capsule())
+                if let usage {
+                    Text(share != nil ? "\(pct)%" : CliContext.tokens(usage.used))
+                        .font(.system(size: 13.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentInk)
                 }
-                .buttonStyle(.plain)
             }
 
             if let usage {
                 if let share {
-                    Text("\(pct)% 已用 · \(remainingPct)% 剩余")
-                        .font(.system(size: 14, weight: .bold).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentInk)
-                    Text("已用 \(CliContext.tokens(usage.used)) / \(CliContext.tokens(usage.window ?? 0)) tokens")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentMuted)
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Theme.nexAgentInset)
-                            Capsule().fill(liquidGradient).frame(width: max(4, geo.size.width * share))
+                            Capsule().fill(barGradient).frame(width: max(4, geo.size.width * share))
                         }
                     }
                     .frame(height: 6)
+                    Text("已用 \(CliContext.tokens(usage.used)) / \(CliContext.tokens(usage.window ?? 0)) tokens")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentMuted)
                 } else {
                     Text("已用 \(CliContext.tokens(usage.used)) tokens")
-                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentInk)
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentMuted)
                 }
             } else {
                 Text("暂无记录").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
 
-            if let telemetry, (telemetry.ttftMs != nil || telemetry.displayTps != nil) {
-                HStack {
-                    Text("TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry.ttftMs)) · TPS \(AgentComposerTelemetrySnapshot.formatTps(telemetry.recentTps ?? telemetry.avgTps)) tok/s")
-                    Spacer()
-                }
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(Theme.nexAgentMuted)
-            }
-
-            VStack(spacing: 5) {
-                if let modelName, !modelName.isEmpty {
-                    metricRow("当前模型", modelName)
-                }
-                if let five = telemetry?.fiveHour {
-                    metricRow("5h 配额", "\(five.remainingPercent)%\(five.resetsIn.map { " · \($0)" } ?? "")")
-                }
-                if let weekly = telemetry?.weekly {
-                    metricRow("周配额", "\(weekly.remainingPercent)%\(weekly.resetsIn.map { " · \($0)" } ?? "")")
-                }
-                if let telemetry, (telemetry.avgTps != nil || telemetry.ttftMs != nil) {
-                    let left = telemetry.avgTps.map { "\(AgentComposerTelemetrySnapshot.formatTps($0)) tok/s" } ?? "--"
-                    let right = telemetry.ttftMs.map { " · TTFT \(AgentComposerTelemetrySnapshot.formatTtft($0))" } ?? ""
-                    metricRow("吞吐速率", left + right)
-                }
-                if let cache = telemetry?.cacheHitRate {
-                    metricRow("缓存", String(format: "%.1f%%", cache))
+            if hasMetricRows {
+                Divider().overlay(Theme.nexAgentBorder)
+                VStack(spacing: 6) {
+                    if let modelName, !modelName.isEmpty {
+                        metricRow("当前模型", modelName)
+                    }
+                    if let five = telemetry?.fiveHour {
+                        metricRow("5h 配额", "\(five.remainingPercent)%\(five.resetsIn.map { " · \($0)" } ?? "")")
+                    }
+                    if let weekly = telemetry?.weekly {
+                        metricRow("周配额", "\(weekly.remainingPercent)%\(weekly.resetsIn.map { " · \($0)" } ?? "")")
+                    }
+                    if let tps = telemetry?.displayTps {
+                        metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
+                    }
+                    if let ttft = telemetry?.ttftMs {
+                        metricRow("TTFT", AgentComposerTelemetrySnapshot.formatTtft(ttft))
+                    }
+                    if let cache = telemetry?.cacheHitRate {
+                        metricRow("缓存", String(format: "%.1f%%", cache))
+                    }
                 }
             }
-            .padding(.top, 2)
 
             if let activeProvider {
                 Divider().overlay(Theme.nexAgentBorder)

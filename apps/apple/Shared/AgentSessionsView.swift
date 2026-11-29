@@ -643,9 +643,9 @@ struct AgentSessionList: View {
                             companionsEnabled.toggle()
                         } label: {
                             if companionsEnabled {
-                                Label("输入栏像素伙伴", systemImage: "checkmark")
+                                Label("Claude 玩宠", systemImage: "checkmark")
                             } else {
-                                Text("输入栏像素伙伴")
+                                Text("Claude 玩宠")
                             }
                         }
                     } label: {

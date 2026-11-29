@@ -93,11 +93,9 @@ export interface ComposerProps {
   companionsEnabled?: boolean;
   /** bumped on turn completion to play a celebration sparkle on companions */
   celebrateNonce?: number;
-  /** optional quick jump to full statistics dashboard from the context popover */
-  onOpenStats?(): void;
 }
 
-export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, celebrateNonce, onOpenStats }: ComposerProps) {
+export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -434,7 +432,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={launch?.model || model || undefined} telemetry={telemetry} onOpenStats={onOpenStats ? () => { setPanel(null); onOpenStats(); } : undefined}/>:null}
+        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={launch?.model || model || undefined} telemetry={telemetry}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");

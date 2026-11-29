@@ -30,7 +30,7 @@ export interface NewSessionComposerProps {
   onLaunch(request: NewSessionRequest): void;
   /** Narrow screens show the full-width session directory. */
   onShowDirectory(): void;
-  /** TokenDance daily activity calendar shown under the new-session composer. */
+  /** TokenDance daily activity calendar shown above the NexAgent hero in the new-session view. */
   calendarDays?: readonly CliStatsCalendarDay[];
   streakDays?: number;
   onOpenStats?(): void;
@@ -153,6 +153,16 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       </header>
       <div className="na-new-body" ref={body}>
         <div className="na-new-stack">
+          {calendarDays?.length ? (
+            <div className="na-new-heatmap">
+              <TokenActivityCalendar
+                compact
+                days={calendarDays}
+                streakDays={streakDays}
+                onOpenStats={onOpenStats}
+              />
+            </div>
+          ) : null}
           <div className="na-new-hero">
             <BrandMark agent size={38}/>
             <h2>NexAgent</h2>
@@ -178,16 +188,6 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           {status ? <span className="na-new-path" role="alert">{status}</span> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
             starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined}/>
-          {calendarDays?.length ? (
-            <div className="na-new-heatmap">
-              <TokenActivityCalendar
-                compact
-                days={calendarDays}
-                streakDays={streakDays}
-                onOpenStats={onOpenStats}
-              />
-            </div>
-          ) : null}
         </div>
       </div>
     </section>

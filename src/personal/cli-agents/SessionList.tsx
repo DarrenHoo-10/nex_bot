@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, GitFork, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Monitor, Plus, Search, X } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
-import { unwrapPastedContent, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { summarizeUserMessage, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, projectOf, forkParentKey, foldHistory, matchesTerms, moveProject, orderProjects, projectGroups, rememberProjects, sessionStatusLabel, sessionTone, sessionTitle, treeParents, type DeviceGroup } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { searchSessions } from "./api";
@@ -145,7 +145,7 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   const isWorker=(s:CliSessionView)=>meta(s.key)?.kind==="worker" || !!workerBinding(s.key);
   const label=(s:CliSessionView)=>{
     const own=meta(s.key);
-    const custom=own&&"title" in own&&own.title?unwrapPastedContent(own.title):"";
+    const custom=own&&"title" in own&&own.title?summarizeUserMessage(own.title):"";
     return custom || workerBinding(s.key)?.worker.title || sessionTitle(s);
   };
   const deviceOf=(deviceId:string)=>groups.find(group=>group.device.id===deviceId)?.device;

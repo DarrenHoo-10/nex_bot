@@ -98,7 +98,7 @@ export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChan
                       <i style={{ background: item.swatches[1] }} />
                       <i style={{ background: item.swatches[2] }} />
                     </span>
-                    <span>{item.label}</span>
+                    <span className="na-skin-label">{item.label}</span>
                     {selected ? <Check size={14} /> : null}
                   </button>
                 );
@@ -114,7 +114,7 @@ export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChan
                     onClick={() => onCompanionsChange(companionsEnabled === false)}
                   >
                     <span className="na-skin-pet-icon" aria-hidden="true">✦</span>
-                    <span>输入栏像素伙伴</span>
+                    <span className="na-skin-label">Claude 玩宠</span>
                     {companionsEnabled !== false ? <Check size={14} /> : null}
                   </button>
                 </>

@@ -6,6 +6,9 @@ export type CliStatsCoverage = "exact" | "partial" | "unavailable" | "unsupporte
 
 export interface CliStatsMetric<T> {
   value: T | null;
+  mean?: T | null;
+  p50?: T | null;
+  p99?: T | null;
   coverage: CliStatsCoverage;
   knownCount?: number;
   totalCount?: number;

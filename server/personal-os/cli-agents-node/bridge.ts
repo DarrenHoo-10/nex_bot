@@ -88,6 +88,7 @@ import { searchSessions, type SearchSource } from "./search.ts";
 import { cliModels } from "./models.ts";
 import { ensureDir, listDirs } from "./dirs.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
+import { StreamObserver } from "./stream-observer.ts";
 import type { ZcodeHostChannel, ZcodeLaunchSpec } from "./zcode.ts";
 import { ZcodeError, ZcodeRuntime } from "./zcode-runtime.ts";
 
@@ -290,6 +291,7 @@ export class CliAgentBridge {
   private readonly screens: ScreenPrompts;
   private screenTimer: NodeJS.Timeout | null = null;
   private readonly git: DeviceGit;
+  private readonly streamObserver: StreamObserver;
   private readonly drivers: Map<CliEngine, HarnessDriver>;
 
   constructor(private readonly options: CliAgentBridgeOptions) {
@@ -297,6 +299,14 @@ export class CliAgentBridge {
     this.store = new CliLocalStore(path.join(options.dir, "cli-agents.db"));
     this.turns = new TurnTracker((message) => this.sendJson(message));
     this.git = new DeviceGit({ platform: this.platform, ...(options.env ? { env: options.env } : {}) });
+    this.streamObserver = new StreamObserver({
+      platform: this.platform,
+      env: options.env ?? process.env,
+      homedir: options.homedir,
+      disabled: Boolean(options.claudeDirs),
+      onTelemetry: (ref, telemetry) => this.pushSessionTelemetry(ref, telemetry),
+      log: (level, message) => this.log(level, message),
+    });
     const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir);
     const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
     const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
@@ -310,10 +320,17 @@ export class CliAgentBridge {
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
       ended: (id, turn, reason, error) => {
+        this.streamObserver.finishExternalStream(cliRef("agy", id), { persistToDisk: true });
         this.sendJson({
           type: "cli.turn", ref: cliRef("agy", id), turn, reason, endedAt: Date.now(),
           ...(error ? { error: clipUnits(error, CLI_LIMITS.turnError) } : {}),
         });
+      },
+      onStreamChunk: (id, info) => {
+        this.streamObserver.noteExternalChunk(cliRef("agy", id), { engine: "agy", nativeId: id, ...info });
+      },
+      onStreamDone: (id, info) => {
+        this.streamObserver.finishExternalStream(cliRef("agy", id), { model: info.model, persistToDisk: true });
       },
       teamConfig: () => this.teamConfig,
       isActiveTeamLead: (ref) => this.isActiveTeamLead(ref),
@@ -334,10 +351,17 @@ export class CliAgentBridge {
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
       ended: (id, turn, reason, error) => {
+        this.streamObserver.finishExternalStream(cliRef("zcode", id), { persistToDisk: false });
         this.sendJson({
           type: "cli.turn", ref: cliRef("zcode", id), turn, reason, endedAt: Date.now(),
           ...(error ? { error: clipUnits(error, CLI_LIMITS.turnError) } : {}),
         });
+      },
+      onStreamChunk: (id, info) => {
+        this.streamObserver.noteExternalChunk(cliRef("zcode", id), { engine: "zcode", nativeId: id, ...info });
+      },
+      onStreamDone: (id, info) => {
+        this.streamObserver.finishExternalStream(cliRef("zcode", id), { model: info.model, persistToDisk: false });
       },
     });
     this.codexDaemons = new CodexDaemons({
@@ -558,6 +582,7 @@ export class CliAgentBridge {
       if (closing) this.track(closing);
     }
     this.discovery.closeZcode();
+    this.track(this.streamObserver.close());
     this.dropHc();
     await Promise.race([Promise.allSettled(this.tasks), new Promise((resolve) => setTimeout(resolve, 2000).unref?.())]);
     this.store.close();
@@ -771,9 +796,26 @@ export class CliAgentBridge {
     }
   }
 
+  private pushSessionTelemetry(ref: CliSessionRef, telemetry: NonNullable<CliSessionWire["telemetry"]>): void {
+    if (!this.link_ || this.detached) return;
+    const row = this.discovery.get(ref);
+    if (!row) return;
+    this.sendJson({
+      type: "cli.sessions",
+      full: false,
+      upserts: [{ ...row, telemetry }],
+      removes: [],
+      seq: ++this.seq,
+    });
+  }
+
   private onDiscovery(diff: SessionsDiff): void {
     if (this.link_) {
-      this.sendJson({ type: "cli.sessions", full: diff.full, upserts: diff.upserts, removes: diff.removes, seq: ++this.seq });
+      const upserts = diff.upserts.map((row) => {
+        const telemetry = this.streamObserver.snapshot(cliRef(row.engine, row.nativeId));
+        return telemetry ? { ...row, telemetry } : row;
+      });
+      this.sendJson({ type: "cli.sessions", full: diff.full, upserts, removes: diff.removes, seq: ++this.seq });
     }
     this.tryClaims();
     this.track(this.startWaitingWatches());
@@ -1883,6 +1925,10 @@ export class CliAgentBridge {
     }
     // the fork reads the parent from the config home the parent lives in
     if (fork) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
+    if (nativeId) {
+      const observerEnv = await this.streamObserver.sessionEnvFor(args.engine, nativeId, { ...(this.options.env ?? process.env), ...plan.env });
+      plan.env = { ...plan.env, ...observerEnv };
+    }
     const launchedAt = Date.now();
     const terminal = await this.runTerminal(hc, args.engine, plan, size);
     this.register(terminal, args.engine, nativeId ?? null, plan.cwd);
@@ -1944,6 +1990,8 @@ export class CliAgentBridge {
     );
     const teamEnv = await this.teamSessionEnv(args.ref);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, row.configDir), ...extraEnv, ...teamEnv };
+    const observerEnv = await this.streamObserver.sessionEnvFor(parsed.engine, parsed.nativeId, { ...(this.options.env ?? process.env), ...plan.env });
+    plan.env = { ...plan.env, ...observerEnv };
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
       const { mcpScript } = this.ensureTeamBinPaths();
       plan.argv.push(...codexMcpArgs({

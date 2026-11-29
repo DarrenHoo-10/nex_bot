@@ -268,7 +268,8 @@ struct AgentSessionDetail: View {
                     quotas: statsQuotas,
                     items: model.transcript(key).items,
                     engine: session.engine,
-                    deviceId: session.deviceId
+                    deviceId: session.deviceId,
+                    sessionTelemetry: session.telemetry
                 ),
                 celebrateNonce: celebrateNonce,
                 pending: $pending,
@@ -594,7 +595,7 @@ struct AgentSessionDetail: View {
                 .accessibilityLabel("Git 工作区")
             }
             .padding(.horizontal, 18).padding(.vertical, 10)
-            .background(Theme.nexAgentSurface)
+            .background(Theme.nexAgentCanvas)
             Divider().overlay(Theme.nexAgentBorder)
         }
     }

@@ -275,18 +275,20 @@ struct AgentNewSessionPage: View {
                 Spacer()
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
-            .background(Theme.nexAgentSurface)
+            .background(Theme.nexAgentCanvas)
             Divider().overlay(Theme.nexAgentBorder)
 
             ScrollView {
-                VStack(spacing: 18) {
-                    Spacer(minLength: 28)
-                    composerStage
+                VStack(spacing: 20) {
                     if !calendarDays.isEmpty {
                         AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
-                            .frame(maxWidth: 740)
-                            .padding(.horizontal, 24)
+                            .frame(maxWidth: 780)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 24)
+                    } else {
+                        Spacer(minLength: 28)
                     }
+                    composerStage
                     Spacer(minLength: 24)
                 }
                 .frame(maxWidth: .infinity)
@@ -304,12 +306,15 @@ struct AgentNewSessionPage: View {
         #else
         ScrollView {
             VStack(spacing: 16) {
-                Spacer(minLength: 24)
-                composerStage
                 if !calendarDays.isEmpty {
                     AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
+                        .frame(maxWidth: 780)
                         .padding(.horizontal, 14)
+                        .padding(.top, 12)
+                } else {
+                    Spacer(minLength: 24)
                 }
+                composerStage
             }
             .frame(maxWidth: .infinity)
             .padding(.bottom, 16)

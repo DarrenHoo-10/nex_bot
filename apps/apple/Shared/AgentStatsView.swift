@@ -362,11 +362,13 @@ struct AgentStatsView: View {
                 kpiCard(
                     p,
                     title: "输出速度 (TPS)",
+                    badge: summary.outputTps.p50 != nil ? "中位数" : nil,
                     icon: "bolt.fill",
                     value: formatTps(summary.outputTps),
                     unit: "tok/s",
-                    sub: tpsKnown > 0 ? "采样 \(tpsKnown) 次 · 输出 \(formatTokens(summary.outputTokens))" : "输出 \(formatTokens(summary.outputTokens))",
-                    highlight: Color(hex: 0x8B5CF6)
+                    sub: tpsKnown > 0 ? "流式采样 \(tpsKnown) 次 · 输出 \(formatTokens(summary.outputTokens))" : "输出 \(formatTokens(summary.outputTokens))",
+                    highlight: Color(hex: 0x8B5CF6),
+                    tpsDist: hasTpsDistribution(summary.outputTps) ? summary.outputTps : nil
                 )
                 kpiCard(
                     p,
@@ -648,17 +650,27 @@ struct AgentStatsView: View {
     private func kpiCard(
         _ p: NexAgentPalette,
         title: String,
+        badge: String? = nil,
         icon: String,
         value: String,
         unit: String?,
         sub: String,
         highlight: Color? = nil,
         iconColor: Color? = nil,
-        progress: Double? = nil
+        progress: Double? = nil,
+        tpsDist: CliStatsMetricDouble? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
+            HStack(spacing: 5) {
                 Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(p.muted)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(highlight ?? statsAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background((highlight ?? statsAccent).opacity(0.14), in: Capsule())
+                }
                 Spacer()
                 Image(systemName: icon).font(.system(size: 12)).foregroundStyle(highlight ?? iconColor ?? p.muted)
             }
@@ -672,6 +684,16 @@ struct AgentStatsView: View {
                 if let unit {
                     Text(unit).font(.system(size: 11.5, weight: .medium)).foregroundStyle(p.muted)
                 }
+            }
+            if let tpsDist {
+                HStack(spacing: 6) {
+                    tpsDistCell(p, label: "均值", value: formatTpsNumber(tpsDist.mean ?? tpsDist.value), accent: nil)
+                    tpsDistCell(p, label: "中位", value: formatTpsNumber(tpsDist.p50 ?? tpsDist.value), accent: highlight ?? statsAccent)
+                    tpsDistCell(p, label: "P99", value: formatTpsNumber(tpsDist.p99), accent: nil)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(p.inset.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if let progress {
                 GeometryReader { proxy in
@@ -830,7 +852,7 @@ struct AgentStatsView: View {
                 if data.models.isEmpty {
                     Text("暂无模型记录").font(.system(size: 12)).foregroundStyle(p.muted)
                 } else {
-                    let maxTps = max(1.0, data.models.compactMap(\.outputTps.value).max() ?? 1.0)
+                    let maxTps = max(1.0, data.models.compactMap { primaryTpsValue($0.outputTps) }.max() ?? 1.0)
                     VStack(spacing: 8) {
                         ForEach(data.models) { item in
                             modelEfficiencyRow(p, item: item, maxTps: maxTps)
@@ -859,7 +881,11 @@ struct AgentStatsView: View {
                                 }
                                 HStack(spacing: 10) {
                                     Text("\(formatTokens(agent.totalTokens)) tok")
-                                    Text("TPS \(formatTps(agent.outputTps))")
+                                    if let p99 = agent.outputTps.p99, p99.isFinite, p99 > 0 {
+                                        Text("TPS \(formatTps(agent.outputTps)) · P99 \(formatTpsNumber(p99))")
+                                    } else {
+                                        Text("TPS \(formatTps(agent.outputTps))")
+                                    }
                                     Text("缓存 \(formatRate(agent.cacheHitRate))")
                                 }
                                 .font(.system(size: 11, design: .monospaced))
@@ -882,43 +908,58 @@ struct AgentStatsView: View {
     private func trendChart(_ p: NexAgentPalette, points: [CliStatsTrendPoint]) -> some View {
         let values: [Double] = points.map { pt in
             switch trendView {
-            case .tps: pt.outputTps.value ?? 0
+            case .tps: primaryTpsValue(pt.outputTps) ?? 0
             case .cache: ratePercent(pt.cacheHitRate)
             case .byModel, .byHarness: Double(pt.totalTokens)
             }
         }
-        let maxVal = trendView == .cache ? 100.0 : max(1.0, (values.max() ?? 1.0) * 1.1)
+        let p99Values: [Double?] = trendView == .tps
+            ? points.map { pt in
+                guard let v = pt.outputTps.p99, v.isFinite, v > 0 else { return nil }
+                return v
+            }
+            : Array(repeating: nil, count: points.count)
+        let maxP99 = p99Values.compactMap { $0 }.max() ?? 0
+        let maxVal = trendView == .cache ? 100.0 : max(1.0, max(values.max() ?? 1.0, maxP99) * 1.1)
         let lineColor: Color = switch trendView {
         case .tps: Color(hex: 0x8B5CF6)
         case .cache: Color(hex: 0x0EA5E9)
         case .byModel, .byHarness: Color(hex: 0x6366F1)
         }
-        let activeIdx = points.isEmpty ? nil : min(max(0, selectedTrendIdx ?? (points.count - 1)), points.count - 1)
+        let activeIdx: Int? = selectedTrendIdx.flatMap { idx in
+            points.isEmpty ? nil : min(max(0, idx), points.count - 1)
+        }
 
         return Group {
             if points.isEmpty {
                 Text("暂无趋势数据").font(.system(size: 12)).foregroundStyle(p.muted)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    if let idx = activeIdx {
-                        let pt = points[idx]
-                        let valText: String = switch trendView {
-                        case .tps: "\(formatTps(pt.outputTps)) tok/s"
-                        case .cache: formatRate(pt.cacheHitRate)
-                        case .byModel, .byHarness: "\(formatTokens(pt.totalTokens)) Token"
-                        }
-                        HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if let idx = activeIdx {
+                            let pt = points[idx]
+                            let valText: String = switch trendView {
+                            case .tps:
+                                if hasTpsDistribution(pt.outputTps) {
+                                    "中位 \(formatTps(pt.outputTps)) · 均 \(formatTpsNumber(pt.outputTps.mean)) · P99 \(formatTpsNumber(pt.outputTps.p99)) tok/s"
+                                } else {
+                                    "\(formatTps(pt.outputTps)) tok/s"
+                                }
+                            case .cache: formatRate(pt.cacheHitRate)
+                            case .byModel, .byHarness: "\(formatTokens(pt.totalTokens)) Token"
+                            }
                             Text(shortBucket(pt.bucket))
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(p.ink)
                             Text(valText)
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .foregroundStyle(lineColor)
-                            Spacer()
-                            Text("拖动或悬停查看各点")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(p.muted)
+                                .lineLimit(1)
                         }
+                        Spacer()
+                        Text(trendView == .tps && maxP99 > 0 ? "实线 中位 · 虚线 P99" : "拖动或悬停查看各点")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.muted)
                     }
 
                     if trendView == .tps || trendView == .cache {
@@ -930,7 +971,33 @@ struct AgentStatsView: View {
                                 let y = h - CGFloat(max(0, min(1, val / maxVal))) * (h - 14) - 4
                                 return CGPoint(x: x, y: y)
                             }
+                            let p99Pairs: [(idx: Int, p50: CGPoint, p99: CGPoint)] = trendView == .tps
+                                ? p99Values.enumerated().compactMap { idx, raw in
+                                    guard let raw, idx < coords.count else { return nil }
+                                    let x = coords[idx].x
+                                    let y = h - CGFloat(max(0, min(1, raw / maxVal))) * (h - 14) - 4
+                                    return (idx: idx, p50: coords[idx], p99: CGPoint(x: x, y: y))
+                                }
+                                : []
                             ZStack {
+                                if p99Pairs.count > 1 {
+                                    Path { path in
+                                        for (i, entry) in p99Pairs.enumerated() {
+                                            if i == 0 { path.move(to: entry.p99) }
+                                            else {
+                                                let prev = p99Pairs[i - 1].p99
+                                                let mid = (prev.x + entry.p99.x) / 2
+                                                path.addCurve(to: entry.p99, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: entry.p99.y))
+                                            }
+                                        }
+                                        for entry in p99Pairs.reversed() {
+                                            path.addLine(to: entry.p50)
+                                        }
+                                        path.closeSubpath()
+                                    }
+                                    .fill(lineColor.opacity(0.11))
+                                }
+
                                 Path { path in
                                     for (i, pt) in coords.enumerated() {
                                         if i == 0 { path.move(to: pt) }
@@ -948,6 +1015,20 @@ struct AgentStatsView: View {
                                 }
                                 .fill(LinearGradient(colors: [lineColor.opacity(0.32), lineColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
 
+                                if p99Pairs.count > 1 {
+                                    Path { path in
+                                        for (i, entry) in p99Pairs.enumerated() {
+                                            if i == 0 { path.move(to: entry.p99) }
+                                            else {
+                                                let prev = p99Pairs[i - 1].p99
+                                                let mid = (prev.x + entry.p99.x) / 2
+                                                path.addCurve(to: entry.p99, control1: CGPoint(x: mid, y: prev.y), control2: CGPoint(x: mid, y: entry.p99.y))
+                                            }
+                                        }
+                                    }
+                                    .stroke(lineColor.opacity(0.55), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, dash: [3.5, 3.5]))
+                                }
+
                                 Path { path in
                                     for (i, pt) in coords.enumerated() {
                                         if i == 0 { path.move(to: pt) }
@@ -962,11 +1043,20 @@ struct AgentStatsView: View {
 
                                 if let idx = activeIdx, idx < coords.count {
                                     let c = coords[idx]
+                                    let p99Pt = p99Pairs.first(where: { $0.idx == idx })?.p99
+                                    let topY = min(c.y, p99Pt?.y ?? c.y)
                                     Path { path in
-                                        path.move(to: CGPoint(x: c.x, y: c.y))
+                                        path.move(to: CGPoint(x: c.x, y: topY))
                                         path.addLine(to: CGPoint(x: c.x, y: h))
                                     }
                                     .stroke(lineColor.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                    if let p99Pt {
+                                        Circle()
+                                            .fill(p.surface)
+                                            .overlay(Circle().stroke(lineColor, lineWidth: 1.8))
+                                            .frame(width: 7, height: 7)
+                                            .position(p99Pt)
+                                    }
                                     Circle()
                                         .fill(lineColor)
                                         .overlay(Circle().stroke(p.surface, lineWidth: 2))
@@ -975,11 +1065,24 @@ struct AgentStatsView: View {
                                 }
                             }
                             .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0).onChanged { g in
-                                    let frac = max(0, min(1, g.location.x / w))
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let location):
+                                    let frac = max(0, min(1, location.x / w))
                                     selectedTrendIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                                case .ended:
+                                    selectedTrendIdx = nil
                                 }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { g in
+                                        let frac = max(0, min(1, g.location.x / w))
+                                        selectedTrendIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                                    }
+                                    .onEnded { _ in
+                                        selectedTrendIdx = nil
+                                    }
                             )
                         }
                         .frame(height: 132)
@@ -1026,7 +1129,7 @@ struct AgentStatsView: View {
     }
 
     private func modelEfficiencyRow(_ p: NexAgentPalette, item: CliStatsBreakdownItem, maxTps: Double) -> some View {
-        let tpsRatio = min(1.0, max(0, (item.outputTps.value ?? 0) / maxTps))
+        let tpsRatio = min(1.0, max(0, (primaryTpsValue(item.outputTps) ?? 0) / maxTps))
         let cacheRatio = ratePercent(item.cacheHitRate) / 100.0
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -1046,8 +1149,15 @@ struct AgentStatsView: View {
                         .foregroundStyle(p.ink)
                 }
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 metricBar(p, label: "TPS \(formatTps(item.outputTps))", ratio: tpsRatio, color: Color(hex: 0x8B5CF6))
+                if hasTpsDistribution(item.outputTps) {
+                    Text("均 \(formatTpsNumber(item.outputTps.mean)) / P99 \(formatTpsNumber(item.outputTps.p99))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(p.muted)
+                        .lineLimit(1)
+                }
                 metricBar(p, label: "缓存 \(formatRate(item.cacheHitRate))", ratio: cacheRatio, color: Color(hex: 0x0EA5E9))
                 Text("\(item.requestCount) 次")
                     .font(.system(size: 11, design: .monospaced))
@@ -1461,9 +1571,38 @@ struct AgentStatsView: View {
         return "\(n)"
     }
 
-    private func formatTps(_ m: CliStatsMetricDouble) -> String {
-        guard let v = m.value, v.isFinite else { return "--" }
+    private func tpsDistCell(_ p: NexAgentPalette, label: String, value: String, accent: Color?) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 9.5))
+                .foregroundStyle(p.muted)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(accent ?? p.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func primaryTpsValue(_ m: CliStatsMetricDouble) -> Double? {
+        let raw = m.p50 ?? m.value
+        guard let raw, raw.isFinite, raw > 0 else { return nil }
+        return raw
+    }
+
+    private func hasTpsDistribution(_ m: CliStatsMetricDouble) -> Bool {
+        (m.p50.map { $0.isFinite && $0 > 0 } ?? false) || (m.p99.map { $0.isFinite && $0 > 0 } ?? false)
+    }
+
+    private func formatTpsNumber(_ v: Double?) -> String {
+        guard let v, v.isFinite, v > 0 else { return "--" }
         return v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
+
+    private func formatTps(_ m: CliStatsMetricDouble) -> String {
+        formatTpsNumber(primaryTpsValue(m))
     }
 
     private func formatDecimal(_ m: CliStatsMetricDouble?) -> String {
@@ -1638,7 +1777,9 @@ private struct AgentTrajectoryCard: View {
     var body: some View {
         let p = palette
         let maxTotal = max(1.0, Double(points.map(\.totalTokens).max() ?? 1) * 1.08)
-        let currentIdx = points.isEmpty ? nil : min(max(0, activeIdx ?? (points.count - 1)), points.count - 1)
+        let currentIdx: Int? = activeIdx.flatMap { idx in
+            points.isEmpty ? nil : min(max(0, idx), points.count - 1)
+        }
         let granLabel = granularity == "hour" || period == "today" ? "按小时" : granularity == "month" ? "按月" : "按天"
         let segSum = max(1, structureSegments.reduce(0) { $0 + $1.value })
 
@@ -1811,11 +1952,24 @@ private struct AgentTrajectoryCard: View {
                     }
                     .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
                     .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0).onChanged { g in
-                            let frac = max(0, min(1, (g.location.x - 8) / max(1, w - 16)))
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let frac = max(0, min(1, (location.x - 8) / max(1, w - 16)))
                             activeIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                        case .ended:
+                            activeIdx = nil
                         }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { g in
+                                let frac = max(0, min(1, (g.location.x - 8) / max(1, w - 16)))
+                                activeIdx = Int(round(frac * CGFloat(max(0, points.count - 1))))
+                            }
+                            .onEnded { _ in
+                                activeIdx = nil
+                            }
                     )
                 }
                 .frame(height: 185)
@@ -2153,9 +2307,20 @@ struct AgentTokenCalendarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var chosenMonth: String?
     @State private var selectedDate: String?
+    @State private var hoveredDate: String?
+
+    private struct HeatmapTone {
+        let fill: AnyShapeStyle
+        let text: Color
+        let border: Color
+    }
+
+    private var skin: NexAgentSkin {
+        NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism
+    }
 
     private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+        skin.palette
     }
 
     private var sortedDays: [CliStatsCalendarDay] {
@@ -2163,6 +2328,7 @@ struct AgentTokenCalendarView: View {
     }
 
     private static let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    private static let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
     private var todayString: String {
         let fmt = DateFormatter()
@@ -2211,61 +2377,273 @@ struct AgentTokenCalendarView: View {
         return (y, m, leading, range.count)
     }
 
+    private func parseYmd(_ date: String) -> (year: Int, month: Int, day: Int, weekday: String)? {
+        let parts = date.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Self.shanghaiTZ
+        var comps = DateComponents()
+        comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2]
+        guard let d = cal.date(from: comps) else { return nil }
+        let wdIndex = (cal.component(.weekday, from: d) - 1 + 7) % 7
+        return (parts[0], parts[1], parts[2], Self.weekdayNames[wdIndex])
+    }
+
+    private func formatFullDate(_ date: String, today: String) -> String {
+        guard let parts = parseYmd(date) else { return date }
+        let base = "\(parts.year)年\(parts.month)月\(parts.day)日 \(parts.weekday)"
+        return date == today ? "\(base) · 今天" : base
+    }
+
+    private func formatShortDate(_ date: String?, today: String) -> String {
+        guard let date else { return "暂无记录" }
+        if date == today { return "今天" }
+        guard let parts = parseYmd(date) else { return date }
+        return "\(parts.month)月\(parts.day)日 \(parts.weekday)"
+    }
+
     private func formatCompact(_ n: Int) -> String {
         guard n > 0 else { return "" }
         let d = Double(n)
-        if d >= 1e9 { return String(format: "%.1fB", d / 1e9).replacingOccurrences(of: ".0B", with: "B") }
+        if d >= 1e9 { return String(format: d >= 1e10 ? "%.1fB" : "%.2fB", d / 1e9).replacingOccurrences(of: ".00B", with: "B").replacingOccurrences(of: ".0B", with: "B") }
         if d >= 1e6 { return String(format: "%.1fM", d / 1e6).replacingOccurrences(of: ".0M", with: "M") }
         if d >= 1e3 { return String(format: "%.0fK", d / 1e3) }
         return "\(n)"
     }
 
-    private func cellFill(_ p: NexAgentPalette, level: Int) -> AnyShapeStyle {
-        switch level {
-        case 1: AnyShapeStyle(Color(hex: 0x0EA5E9).opacity(0.16))
-        case 2: AnyShapeStyle(Color(hex: 0x6366F1).opacity(0.22))
-        case 3: AnyShapeStyle(Color(hex: 0xA855F7).opacity(0.28))
-        case 4...: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xF43F5E).opacity(0.32), Color(hex: 0xF97316).opacity(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing))
-        default: AnyShapeStyle(p.inset)
+    private func computedLevel(for rec: CliStatsCalendarDay?, positives: [Int]) -> Int {
+        guard let rec, rec.totalTokens > 0, !positives.isEmpty else { return 0 }
+        let n = positives.count
+        let minVal = positives[0]
+        let maxVal = positives[n - 1]
+        if maxVal <= minVal {
+            return max(1, min(4, rec.level > 0 ? rec.level : 2))
+        }
+        if n < 4 {
+            let ratio = Double(rec.totalTokens) / Double(maxVal)
+            if ratio >= 0.8 { return 4 }
+            if ratio >= 0.5 { return 3 }
+            if ratio >= 0.25 { return 2 }
+            return 1
+        }
+        let q1 = positives[Int(Double(n - 1) * 0.25)]
+        let q2 = positives[Int(Double(n - 1) * 0.55)]
+        let q3 = positives[Int(Double(n - 1) * 0.82)]
+        if rec.totalTokens > q3 { return 4 }
+        if rec.totalTokens > q2 { return 3 }
+        if rec.totalTokens > q1 { return 2 }
+        return 1
+    }
+
+    private func tone(for level: Int) -> HeatmapTone {
+        let dark = colorScheme == .dark
+        switch skin {
+        case .prism:
+            if dark {
+                return switch level {
+                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7C6FFF).opacity(0.15)), text: Color(hex: 0xC4BFFF), border: Color(hex: 0x8C7FFF).opacity(0.16))
+                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7C6FFF).opacity(0.29)), text: Color(hex: 0xDCD9FF), border: Color(hex: 0x8C7FFF).opacity(0.25))
+                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7364F5).opacity(0.49)), text: Color(hex: 0xF4F3FF), border: Color(hex: 0xB2AAFF).opacity(0.30))
+                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x7464F5), Color(hex: 0x5649EB)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xD4D0FF).opacity(0.36))
+                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xB2BEF5).opacity(0.07)), text: palette.muted, border: Color(hex: 0xB2BEF5).opacity(0.06))
+                }
+            }
+            return switch level {
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECEEFF)), text: Color(hex: 0x4338CA), border: Color(hex: 0x5B4EF0).opacity(0.10))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD4D8FF)), text: Color(hex: 0x31289C), border: Color(hex: 0x5B4EF0).opacity(0.15))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xA4ABFB)), text: Color(hex: 0x1E1869), border: Color(hex: 0x5B4EF0).opacity(0.20))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x5649EB), Color(hex: 0x4338CA)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x4338CA).opacity(0.26))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F4FA)), text: palette.muted, border: Color(hex: 0x202848).opacity(0.045))
+            }
+        case .studio:
+            if dark {
+                return switch level {
+                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x2AB58A).opacity(0.14)), text: Color(hex: 0x86E4C4), border: Color(hex: 0x2AB58A).opacity(0.16))
+                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x2AB58A).opacity(0.28)), text: Color(hex: 0xBCF3DF), border: Color(hex: 0x2AB58A).opacity(0.25))
+                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x1D9E78).opacity(0.48)), text: Color(hex: 0xECFDF5), border: Color(hex: 0x6EE7B7).opacity(0.30))
+                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x219D76), Color(hex: 0x107659)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xA7F3D0).opacity(0.36))
+                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD4F0E5).opacity(0.06)), text: palette.muted, border: Color(hex: 0xD4F0E5).opacity(0.06))
+                }
+            }
+            return switch level {
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE4F4EC)), text: Color(hex: 0x0D624B), border: Color(hex: 0x0E7A5F).opacity(0.10))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xBCE5D4)), text: Color(hex: 0x084C3A), border: Color(hex: 0x0E7A5F).opacity(0.15))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x76C8AA)), text: Color(hex: 0x063529), border: Color(hex: 0x0E7A5F).opacity(0.20))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x0F7E60), Color(hex: 0x0A5F49)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x0A5F49).opacity(0.26))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF1F6F3)), text: palette.muted, border: Color(hex: 0x0F2A21).opacity(0.045))
+            }
+        case .amber:
+            if dark {
+                return switch level {
+                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE59D3C).opacity(0.14)), text: Color(hex: 0xF6CB82), border: Color(hex: 0xE59D3C).opacity(0.16))
+                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE59D3C).opacity(0.28)), text: Color(hex: 0xFCE2B4), border: Color(hex: 0xE59D3C).opacity(0.25))
+                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD48727).opacity(0.48)), text: Color(hex: 0xFFFBEB), border: Color(hex: 0xF6C97D).opacity(0.30))
+                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xCF8120), Color(hex: 0xA85E10)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xFDE68A).opacity(0.36))
+                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF0D6B2).opacity(0.07)), text: palette.muted, border: Color(hex: 0xF0D6B2).opacity(0.06))
+                }
+            }
+            return switch level {
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xFBF0DC)), text: Color(hex: 0x8C440B), border: Color(hex: 0xB45D14).opacity(0.11))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF5D5A4)), text: Color(hex: 0x6E3306), border: Color(hex: 0xB45D14).opacity(0.16))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE6AE5C)), text: Color(hex: 0x471F03), border: Color(hex: 0xB45D14).opacity(0.22))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xBC6215), Color(hex: 0x96490B)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x96490B).opacity(0.28))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF5EFE4)), text: palette.muted, border: Color(hex: 0x382A18).opacity(0.05))
+            }
+        case .cobalt:
+            if dark {
+                return switch level {
+                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.15)), text: Color(hex: 0x93C5FD), border: Color(hex: 0x60A5FA).opacity(0.16))
+                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.29)), text: Color(hex: 0xCDE2FE), border: Color(hex: 0x60A5FA).opacity(0.24))
+                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.48)), text: Color(hex: 0xF0F6FF), border: Color(hex: 0x93C5FD).opacity(0.30))
+                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x417AF5), Color(hex: 0x2563EB)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xBFDBFE).opacity(0.36))
+                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x94AFE0).opacity(0.07)), text: palette.muted, border: Color(hex: 0x94AFE0).opacity(0.06))
+                }
+            }
+            return switch level {
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE8F1FF)), text: Color(hex: 0x2956B8), border: Color(hex: 0x2563EB).opacity(0.10))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC7DDFE)), text: Color(hex: 0x19419E), border: Color(hex: 0x2563EB).opacity(0.14))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x8CB7FD)), text: Color(hex: 0x0F2D75), border: Color(hex: 0x2563EB).opacity(0.18))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x2E68EE), Color(hex: 0x1D4ED8)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x1D4ED8).opacity(0.25))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F6FB)), text: palette.muted, border: Color(hex: 0x0F172A).opacity(0.04))
+            }
         }
     }
 
-    private func cellTextColor(_ p: NexAgentPalette, level: Int) -> Color {
+    @ViewBuilder
+    private func tooltipPill(date: String, record: CliStatsCalendarDay?, today: String, align: HorizontalAlignment) -> some View {
+        let fullDate = formatFullDate(date, today: today)
+        let usageText: String = {
+            guard let record else { return "暂无记录" }
+            return record.totalTokens > 0 ? "\(record.totalTokens.formatted()) Token" : "0 Token"
+        }()
         let dark = colorScheme == .dark
-        return switch level {
-        case 1: dark ? Color(hex: 0x7DD3FC) : Color(hex: 0x0369A1)
-        case 2: dark ? Color(hex: 0xA5B4FC) : Color(hex: 0x4338CA)
-        case 3: dark ? Color(hex: 0xD8B4FE) : Color(hex: 0x7E22CE)
-        case 4...: dark ? Color(hex: 0xFDA4AF) : Color(hex: 0xBE123C)
-        default: p.muted
+        VStack(alignment: align, spacing: 1) {
+            Text(fullDate)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(hex: 0xF8FAFC))
+            Text(usageText)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Color(hex: 0xE2E8F0).opacity(0.82))
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(dark ? Color(hex: 0x181E30).opacity(0.96) : Color(hex: 0x0F172A).opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.white.opacity(dark ? 0.14 : 0.08), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(dark ? 0.45 : 0.22), radius: 10, y: 4)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func dayCell(
+        date: String,
+        colIdx: Int,
+        rec: CliStatsCalendarDay?,
+        positives: [Int],
+        activeSelected: String?,
+        today: String,
+        palette p: NexAgentPalette
+    ) -> some View {
+        let level = computedLevel(for: rec, positives: positives)
+        let cellTone = tone(for: level)
+        let tokens = rec?.totalTokens ?? 0
+        let label = formatCompact(tokens)
+        let isSel = activeSelected == date
+        let isHovered = hoveredDate == date
+        let isToday = date == today
+        let tipAlign: Alignment = colIdx == 0 ? .topLeading : (colIdx == 6 ? .topTrailing : .top)
+        let textAlign: HorizontalAlignment = colIdx == 0 ? .leading : (colIdx == 6 ? .trailing : .center)
+        let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
+        let usageSummary = rec != nil ? (label.isEmpty ? "0 Token" : "\(label) Token") : "暂无记录"
+        let fullDate = formatFullDate(date, today: today)
+
+        Button {
+            guard rec != nil else { return }
+            selectedDate = selectedDate == date ? nil : date
+        } label: {
+            ZStack {
+                if !label.isEmpty {
+                    Text(label)
+                        .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .padding(.horizontal, 2)
+                }
+            }
+            .foregroundStyle(cellTone.text)
+            .frame(maxWidth: .infinity)
+            .frame(height: compact ? 32 : 38)
+            .background(cellTone.fill, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSel || (isHovered && rec != nil) ? p.accent : cellTone.border,
+                    lineWidth: isSel ? 1.5 : 1
+                )
+            )
+            .overlay(alignment: .topTrailing) {
+                if isToday {
+                    Circle()
+                        .fill(level == 4 ? Color.white.opacity(0.92) : p.accent.opacity(0.85))
+                        .frame(width: 4.5, height: 4.5)
+                        .padding(4)
+                }
+            }
+            .opacity(rec == nil ? 0.44 : 1)
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(fullDate) · \(usageSummary)")
+        .onHover { hovering in
+            if hovering {
+                hoveredDate = date
+            } else if hoveredDate == date {
+                hoveredDate = nil
+            }
+        }
+        .overlay(alignment: tipAlign) {
+            if isHovered {
+                tooltipPill(date: date, record: rec, today: today, align: textAlign)
+                    .offset(y: -(compact ? 46 : 48))
+                    .allowsHitTesting(false)
+            }
+        }
+        .zIndex(isHovered ? 20 : 0)
     }
 
     var body: some View {
         let p = palette
+        let dark = colorScheme == .dark
+        let today = todayString
         let month = currentMonth
         let meta = monthMeta(month)
         let byDate = Dictionary(sortedDays.map { ($0.date, $0) }, uniquingKeysWith: { _, b in b })
+        let positives = sortedDays.map(\.totalTokens).filter { $0 > 0 }.sorted()
         let monthRecords = sortedDays.filter { $0.date.hasPrefix(month) }
         let litDays = monthRecords.filter { $0.totalTokens > 0 }.count
         let monthTotal = monthRecords.reduce(0) { $0 + $1.totalTokens }
-        let latestMonth = sortedDays.last?.date.prefix(7).description ?? String(todayString.prefix(7))
+        let latestMonth = sortedDays.last?.date.prefix(7).description ?? String(today.prefix(7))
         let firstMonth = sortedDays.first?.date.prefix(7).description ?? month
         let canPrev = month > firstMonth
         let canNext = month < latestMonth
-        let resolvedSelected = (selectedDate != nil && selectedDate!.hasPrefix(month) && byDate[selectedDate!] != nil)
-            ? selectedDate
-            : (monthRecords.last(where: { $0.totalTokens > 0 })?.date ?? monthRecords.last?.date)
-        let selectedTokens = resolvedSelected.flatMap { byDate[$0]?.totalTokens } ?? 0
+        let activeSelected = (selectedDate != nil && selectedDate!.hasPrefix(month) && byDate[selectedDate!] != nil) ? selectedDate : nil
+        let summaryDate = activeSelected ?? (monthRecords.last(where: { $0.totalTokens > 0 })?.date ?? monthRecords.last?.date)
+        let selectedTokens = summaryDate.flatMap { byDate[$0]?.totalTokens } ?? 0
         let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 5), count: 7)
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 6), count: 7)
 
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+        VStack(alignment: .leading, spacing: compact ? 9 : 10) {
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "calendar")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x6366F1))
+                        .foregroundStyle(p.accent)
                     Text("Token 活跃热力图")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(p.ink)
@@ -2276,9 +2654,10 @@ struct AgentTokenCalendarView: View {
                         Image(systemName: "flame.fill").font(.system(size: 10))
                         Text("连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
                     }
-                    .foregroundStyle(Color(hex: 0xE11D48))
+                    .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color(hex: 0xF43F5E).opacity(0.14), in: Capsule())
+                    .background(Color(hex: 0xF59E0B).opacity(dark ? 0.16 : 0.11), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(hex: 0xD97706).opacity(dark ? 0.28 : 0.20), lineWidth: 1))
                 }
                 if !compact, let activeDays, activeDays > 0 {
                     Text("累计活跃 \(activeDays) 天")
@@ -2300,7 +2679,7 @@ struct AgentTokenCalendarView: View {
                 }
                 Spacer()
                 HStack(spacing: 4) {
-                    Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil } label: {
+                    Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                             .frame(width: 24, height: 24)
                             .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -2308,7 +2687,7 @@ struct AgentTokenCalendarView: View {
                     .buttonStyle(.plain).foregroundStyle(canPrev ? p.ink : p.muted.opacity(0.4))
                     .disabled(!canPrev)
 
-                    Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil } label: {
+                    Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                             .frame(width: 24, height: 24)
                             .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -2318,50 +2697,26 @@ struct AgentTokenCalendarView: View {
                 }
             }
 
-            LazyVGrid(columns: cols, spacing: 5) {
+            LazyVGrid(columns: cols, spacing: 6) {
                 ForEach(weekdays, id: \.self) { w in
-                    Text(w).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(p.muted)
+                    Text(w).font(.system(size: 11, weight: .medium)).foregroundStyle(p.muted)
                 }
             }
 
-            LazyVGrid(columns: cols, spacing: 5) {
-                ForEach(0..<meta.leading, id: \.self) { _ in Color.clear.frame(height: compact ? 34 : 42) }
+            LazyVGrid(columns: cols, spacing: 6) {
+                ForEach(0..<meta.leading, id: \.self) { _ in Color.clear.frame(height: compact ? 32 : 38) }
                 ForEach(1...meta.count, id: \.self) { dayNum in
                     let date = String(format: "%@-%02d", month, dayNum)
-                    let rec = byDate[date]
-                    let level = max(0, min(4, rec?.level ?? 0))
-                    let tokens = rec?.totalTokens ?? 0
-                    let label = formatCompact(tokens)
-                    let isSel = date == resolvedSelected
-                    let isToday = date == todayString
-                    Button {
-                        selectedDate = date
-                    } label: {
-                        VStack(spacing: 2) {
-                            Text("\(dayNum)")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            if !label.isEmpty {
-                                Text(label)
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                            } else {
-                                Circle().fill(p.muted.opacity(0.22)).frame(width: 4, height: 4)
-                            }
-                        }
-                        .foregroundStyle(cellTextColor(p, level: level))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: compact ? 34 : 42)
-                        .background(cellFill(p, level: level), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(isSel ? Color(hex: 0x6366F1) : (isToday ? Color(hex: 0xF43F5E).opacity(0.55) : Color.clear), lineWidth: isSel ? 1.5 : 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(rec == nil)
-                    .opacity(rec == nil ? 0.45 : 1)
-                    .help(rec != nil ? "\(date) · \(tokens.formatted()) tokens" : "\(date) · 暂无记录")
+                    let colIdx = (meta.leading + dayNum - 1) % 7
+                    dayCell(
+                        date: date,
+                        colIdx: colIdx,
+                        rec: byDate[date],
+                        positives: positives,
+                        activeSelected: activeSelected,
+                        today: today,
+                        palette: p
+                    )
                 }
             }
 
@@ -2369,13 +2724,17 @@ struct AgentTokenCalendarView: View {
                 HStack(spacing: 4) {
                     Text("少").font(.system(size: 10.5)).foregroundStyle(p.muted)
                     ForEach(0..<5, id: \.self) { lv in
-                        RoundedRectangle(cornerRadius: 2.5).fill(cellFill(p, level: lv)).frame(width: 10, height: 10)
+                        let t = tone(for: lv)
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(t.fill)
+                            .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(t.border, lineWidth: 0.75))
+                            .frame(width: 11, height: 11)
                     }
                     Text("多").font(.system(size: 10.5)).foregroundStyle(p.muted)
                 }
                 Spacer()
                 HStack(spacing: 5) {
-                    Text(resolvedSelected == todayString ? "今天" : (resolvedSelected ?? "—"))
+                    Text(formatShortDate(summaryDate, today: today))
                         .foregroundStyle(p.muted)
                     Text(selectedTokens > 0 ? "\(formatCompact(selectedTokens)) Token" : "0 Token")
                         .fontWeight(.semibold).foregroundStyle(p.ink)
@@ -2384,11 +2743,11 @@ struct AgentTokenCalendarView: View {
                 }
                 .font(.system(size: 11).monospacedDigit())
             }
-            .padding(.top, 4)
+            .padding(.top, 5)
             .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
         }
-        .padding(compact ? 13 : 16)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
+        .padding(compact ? 14 : 16)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(p.border))
     }
 }
