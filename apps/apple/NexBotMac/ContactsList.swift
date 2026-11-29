@@ -11,6 +11,7 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
     private var query: String { ui.contactSearch }
@@ -25,12 +26,15 @@ struct ContactsList: View {
                 modeToggleCollapsed
             }
             if ui.agentsVisible && !collapsed {
+                let _ = nexAgentSkinRaw
                 AgentSessionList(
                     model: agents,
-                    selected: ui.agentComposing == nil ? agents.selectedKey : nil,
-                    onSelect: { key in ui.agentComposing = nil; agents.select(key) },
-                    onCreate: { ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId, cwd: agents.selected?.cwd) },
-                    onNew: { ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) }
+                    selected: (ui.agentComposing == nil && !ui.agentStatsVisible) ? agents.selectedKey : nil,
+                    statsOpen: ui.agentStatsVisible,
+                    onSelect: { key in ui.agentComposing = nil; ui.agentStatsVisible = false; agents.select(key) },
+                    onCreate: { ui.agentStatsVisible = false; ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId, cwd: agents.selected?.cwd) },
+                    onNew: { ui.agentStatsVisible = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
+                    onOpenStats: { ui.agentComposing = nil; ui.agentStatsVisible = true }
                 )
             } else {
                 searchField

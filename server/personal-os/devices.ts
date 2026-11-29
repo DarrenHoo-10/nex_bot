@@ -5,6 +5,7 @@ import type { Duplex } from "node:stream";
 import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
+import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
@@ -24,6 +25,8 @@ export class DeviceGateway {
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
+  /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
+  onCollectorBootstrap?: (deviceId: string, deviceName: string) => Promise<CollectorBootstrapPayload | null>;
   private readonly alive = new Set<WebSocket>();
   /** Calls to one device run one at a time; parallel tool calls wait their turn instead of failing. */
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -88,11 +91,36 @@ export class DeviceGateway {
           this.cli.fromDevice(deviceId, event);
           return;
         }
+        if (event.type === "collector.bootstrap") {
+          const handler = this.onCollectorBootstrap;
+          const deviceRow = this.store.get("SELECT name FROM devices WHERE id=?", deviceId);
+          const deviceName = typeof deviceRow?.name === "string" ? deviceRow.name : deviceId;
+          if (!handler) {
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "collector.bootstrap.result", ok: false, error: "not_configured" }));
+            return;
+          }
+          void handler(deviceId, deviceName).then(
+            (payload) => {
+              if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN) return;
+              if (payload) ws.send(JSON.stringify({ type: "collector.bootstrap.result", ok: true, payload }));
+              else ws.send(JSON.stringify({ type: "collector.bootstrap.result", ok: false, error: "not_configured" }));
+            },
+            (err: unknown) => {
+              if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN) return;
+              ws.send(JSON.stringify({ type: "collector.bootstrap.result", ok: false, error: err instanceof Error ? err.message : "bootstrap_failed" }));
+            },
+          );
+          return;
+        }
         if (event.type === "hello") {
           const version = Number(event.policyVersion);
           if (!Number.isSafeInteger(version) || version < 1) throw new Error("Invalid local policy");
           const supplied = event.identity && typeof event.identity === "object" ? event.identity as Record<string, unknown> : {};
-          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents"].includes(String(action))) : ["device.read", "device.list", "device.exec"] };
+          const rawInstId = typeof supplied.tokendanceInstallationId === "string" ? supplied.tokendanceInstallationId.trim() : "";
+          const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
+          const rawOwner = supplied.collectorOwner;
+          const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
+          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
           const cliAgents = event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           const scope = { root: "shared", info: identity.supported.includes("device.info"), read: true, exec: event.exec !== false, computer: event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity };
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);

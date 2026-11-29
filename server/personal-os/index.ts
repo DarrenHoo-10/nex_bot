@@ -14,6 +14,13 @@ import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts"
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
+import {
+  resolveOwnerNexIdentity,
+  TokenDanceClient,
+  tokendanceConfigFromEnv,
+  type CoreDeviceEntry,
+  type TokenDanceConfig,
+} from "./cli-agents/tokendance-client.ts";
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
 import { CliImages } from "./cli-agents/images.ts";
@@ -54,7 +61,7 @@ import type { RetrievalDefaults } from "./retrieval-config.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
+export interface AppOptions { /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -204,7 +211,26 @@ export async function createPersonalApp(options: AppOptions) {
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams });
+  const tokendance = new TokenDanceClient(options.tokendance ?? tokendanceConfigFromEnv());
+  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().map((device) => {
+    const ident = device.identity && typeof device.identity === "object" ? device.identity as Record<string, unknown> : null;
+    const rawOwner = ident?.collectorOwner;
+    return {
+      id: String(device.id),
+      name: String(device.name),
+      platform: String(device.platform),
+      online: Boolean(device.online),
+      tokendanceInstallationId: typeof ident?.tokendanceInstallationId === "string" ? ident.tokendanceInstallationId : undefined,
+      collectorOwner: rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined,
+    };
+  });
+  gateway.onCollectorBootstrap = async (_deviceId, deviceName) => {
+    if (!tokendance.configured) return null;
+    const ownerIdentity = resolveOwnerNexIdentity(store);
+    if (!ownerIdentity) return null;
+    return tokendance.bootstrapCollector(ownerIdentity, deviceName);
+  };
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;

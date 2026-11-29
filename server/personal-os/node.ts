@@ -8,8 +8,10 @@ import { hash, now, text, type CoreStore } from "./store.ts";
 import os from "node:os";
 import { ComputerExecutor } from "./computer.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
+import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
 import { DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
+import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
@@ -78,8 +80,21 @@ export class DeviceNode {
   readonly operations = new Set<Promise<void>>();
   readonly commands = new Set<ChildProcess>();
   readonly computer = new ComputerExecutor();
+  readonly collector = new CollectorSidecarManager({ onChange: () => this.changed() });
   bridge?: CliAgentBridge;
-  identity() { return { hostname: os.hostname(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux", os: os.type(), release: os.release(), architecture: os.arch(), supported: ["device.info", "device.list", "device.read", "device.exec", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])] }; }
+  identity() {
+    const instId = this.collector.installationId();
+    return {
+      hostname: os.hostname(),
+      platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
+      os: os.type(),
+      release: os.release(),
+      architecture: os.arch(),
+      supported: ["device.info", "device.list", "device.read", "device.exec", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
+      ...(instId ? { tokendanceInstallationId: instId } : {}),
+      collectorOwner: this.collector.owner(),
+    };
+  }
   /** Agent mode runs while this build supports it and the device setting is on (default on). */
   agentEnabled(config = this.config) { return !!this.agent && config?.cliAgents !== false; }
   /** Creates or drops the bridge to match the setting; a reconnect starts from an unlinked bridge. */
@@ -159,7 +174,22 @@ export class DeviceNode {
       } catch (e) { this.journal.exec("ROLLBACK"); throw e; }
       this.binding = { coreId, deviceId, ownerId }; this.status = "已连接"; this.changed();
       if (this.bridge && this.config) { this.bridge.setScope(this.config.origin, ownerId); this.bridge.link(this.bridgeLink(ws)); }
+      if (this.collector.needsBootstrap()) ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+      else void this.collector.ensureRunning();
       for (const row of this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND result_acknowledged_at IS NULL").all(bindingId)) this.deliver(ws, row);
+    }
+    if (event.type === "collector.bootstrap.result" && event.ok === true && event.payload && typeof event.payload === "object") {
+      const p = event.payload as Partial<CollectorBootstrapPayload>;
+      if (typeof p.apiBaseUrl === "string" && typeof p.sessionBearer === "string" && p.apiBaseUrl && p.sessionBearer) {
+        void this.collector.applyBootstrap({
+          apiBaseUrl: p.apiBaseUrl,
+          sessionBearer: p.sessionBearer,
+          deviceGrantToken: typeof p.deviceGrantToken === "string" ? p.deviceGrantToken : undefined,
+          bindingStatusVersion: typeof p.bindingStatusVersion === "number" ? p.bindingStatusVersion : 1,
+          expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : "",
+        });
+      }
+      return;
     }
     if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=? WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
     if (event.type === "reconcile" && this.binding && ws === this.socket && Array.isArray(event.calls)) {
@@ -317,6 +347,6 @@ export class DeviceNode {
     this.activeCall?.controller.abort();
     for (const child of this.commands) stopOwnedCommand(child);
     const bridge = this.bridge; this.bridge = undefined;
-    await Promise.allSettled([...this.operations, bridge?.detach()]); await this.computer.close(); this.journal.close();
+    await Promise.allSettled([...this.operations, bridge?.detach(), this.collector.stop()]); await this.computer.close(); this.journal.close();
   }
 }

@@ -40,6 +40,12 @@ import {
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
+import type {
+  CliStatsModelsResponse,
+  CliStatsOverviewResponse,
+  CliStatsQuotasResponse,
+  CliStatsSkillsResponse,
+} from "../../../shared/cli-stats";
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
 
@@ -558,4 +564,56 @@ export async function fetchTeamSettings(): Promise<CliTeamSettings> {
 export async function saveTeamSettings(patch: Partial<CliTeamSettings>): Promise<CliTeamSettings> {
   const data = await call<{ settings?: unknown }>("/team-settings", { settings: patch }, "PUT");
   return parseTeamSettings(data.settings ?? data);
+}
+
+// ---------------------------------------------------------------------------
+// Unified Statistics & Quota Monitoring (NexAgent × TokenDance)
+
+export interface CliStatsQuery {
+  range?: "today" | "7d" | "30d" | "90d" | "custom";
+  from?: string;
+  to?: string;
+  agent?: string;
+  model?: string;
+  deviceId?: string;
+  installationId?: string;
+  mode?: "by_model" | "by_harness" | "total";
+  tzOffsetMinutes?: number;
+}
+
+function statsQueryString(query?: CliStatsQuery): string {
+  if (!query) return "";
+  const params = new URLSearchParams();
+  if (query.range) params.set("range", query.range);
+  if (query.from) params.set("from", query.from);
+  if (query.to) params.set("to", query.to);
+  if (query.agent) params.set("agent", query.agent);
+  if (query.model) params.set("model", query.model);
+  if (query.deviceId) params.set("deviceId", query.deviceId);
+  if (query.installationId) params.set("installationId", query.installationId);
+  if (query.mode) params.set("mode", query.mode);
+  if (typeof query.tzOffsetMinutes === "number" && Number.isFinite(query.tzOffsetMinutes)) {
+    params.set("tzOffsetMinutes", String(Math.trunc(query.tzOffsetMinutes)));
+  }
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+export async function fetchStatsOverview(query?: CliStatsQuery, signal?: AbortSignal): Promise<CliStatsOverviewResponse> {
+  return call<CliStatsOverviewResponse>(`/stats/overview${statsQueryString(query)}`, undefined, "GET", signal);
+}
+
+export async function fetchStatsModels(query?: CliStatsQuery, signal?: AbortSignal): Promise<CliStatsModelsResponse> {
+  return call<CliStatsModelsResponse>(`/stats/models${statsQueryString(query)}`, undefined, "GET", signal);
+}
+
+export async function fetchStatsSkills(query?: CliStatsQuery, signal?: AbortSignal): Promise<CliStatsSkillsResponse> {
+  return call<CliStatsSkillsResponse>(`/stats/skills${statsQueryString(query)}`, undefined, "GET", signal);
+}
+
+export async function fetchStatsQuotas(
+  query?: Pick<CliStatsQuery, "deviceId" | "installationId">,
+  signal?: AbortSignal,
+): Promise<CliStatsQuotasResponse> {
+  return call<CliStatsQuotasResponse>(`/stats/quotas${statsQueryString(query)}`, undefined, "GET", signal);
 }

@@ -36,7 +36,9 @@ final class UIState {
     var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
     var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
-    var agentComposing: AgentNewTarget?
+    var agentComposing: AgentNewTarget? { didSet { if agentComposing != nil { agentStatsVisible = false } } }
+    /// Whether the NexAgent unified statistics dashboard is open in the detail pane.
+    var agentStatsVisible = false { didSet { if agentStatsVisible { agentComposing = nil } } }
     /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
     static let agentRailWidthKey = "nexagent.railWidth"
     var agentRailWidth: CGFloat = {

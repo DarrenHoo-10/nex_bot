@@ -6,12 +6,25 @@ struct WorkspaceSurface: View {
     enum Kind { case stage, sidebar, reading, nexAgent, login }
     var kind: Kind
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
 
     var body: some View {
+        let palette = (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
         Group {
             switch kind {
             case .stage: sky
-            case .nexAgent: Theme.nexAgentCanvas
+            case .nexAgent:
+                ZStack {
+                    palette.canvas
+                    if !reduceTransparency {
+                        RadialGradient(
+                            colors: [palette.accent.opacity(0.11), .clear],
+                            center: UnitPoint(x: 0.14, y: 0.0),
+                            startRadius: 0,
+                            endRadius: 460
+                        )
+                    }
+                }
             case .login: loginBackdrop
             case .sidebar, .reading: flat
             }

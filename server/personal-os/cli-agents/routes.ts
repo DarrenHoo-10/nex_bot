@@ -35,6 +35,12 @@ import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import {
+  resolveOwnerNexIdentity,
+  type CoreDeviceEntry,
+  type StatsQueryParams,
+  type TokenDanceClient,
+} from "./tokendance-client.ts";
 
 export interface CliRouteRequest {
   method: string;
@@ -95,6 +101,10 @@ export interface CliRouteExtras {
   images?: CliImages;
   /** multi-agent collaboration scheduler */
   teams?: CliAgentTeamScheduler;
+  /** TokenDance unified stats & quota client */
+  tokendance?: TokenDanceClient;
+  /** Core device inventory mapper for deviceId <-> installationId enrichment */
+  devices?: () => CoreDeviceEntry[];
 }
 
 export class CliAgentRoutes {
@@ -135,6 +145,10 @@ export class CliAgentRoutes {
           case "/api/cli-agents/models": return await this.models(request);
           case "/api/cli-agents/dirs": return await this.dirs(request);
           case "/api/cli-agents/branches": return await this.branches(request);
+          case "/api/cli-agents/stats/overview": return await this.statsOverview(request);
+          case "/api/cli-agents/stats/models": return await this.statsModels(request);
+          case "/api/cli-agents/stats/skills": return await this.statsSkills(request);
+          case "/api/cli-agents/stats/quotas": return await this.statsQuotas(request);
           default: return {
             status: 200,
             body: {
@@ -740,6 +754,95 @@ export class CliAgentRoutes {
     if (!key || typeof data.hidden !== "boolean") return cliErrorResult("invalid");
     return this.hub.hide(key, data.hidden) ? { status: 200, body: { ok: true } } : cliErrorResult("not_found");
   }
+
+  private parseStatsParams(search: URLSearchParams): StatsQueryParams {
+    const str = (key: string, max = 128) => {
+      const v = search.get(key)?.trim();
+      return v && v.length <= max ? v : undefined;
+    };
+    const tzRaw = search.get("tzOffsetMinutes")?.trim();
+    const tzParsed = tzRaw !== undefined && tzRaw !== "" ? Number(tzRaw) : NaN;
+    const tzOffsetMinutes = Number.isInteger(tzParsed) && tzParsed >= -720 && tzParsed <= 840 ? tzParsed : undefined;
+    return {
+      range: str("range", 24),
+      from: str("from", 24),
+      to: str("to", 24),
+      agent: str("agent", 64),
+      model: str("model", 160),
+      deviceId: str("deviceId", 128),
+      installationId: str("installationId", 128),
+      mode: str("mode", 32),
+      tzOffsetMinutes,
+    };
+  }
+
+  private async statsOverview(request: CliRouteRequest): Promise<CliRouteResult> {
+    const params = this.parseStatsParams(request.search);
+    const tokendance = this.extras.tokendance;
+    const devices = this.extras.devices?.() ?? [];
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!tokendance?.configured || !identity) {
+      return {
+        status: 200,
+        body: {
+          configured: false,
+          period: params.range || "30d",
+          calendar: [],
+          devices: [],
+          availableAgents: [],
+          availableModels: [],
+        },
+      };
+    }
+    return { status: 200, body: await tokendance.getOverview(identity, params, devices) };
+  }
+
+  private async statsModels(request: CliRouteRequest): Promise<CliRouteResult> {
+    const params = this.parseStatsParams(request.search);
+    const tokendance = this.extras.tokendance;
+    const devices = this.extras.devices?.() ?? [];
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!tokendance?.configured || !identity) {
+      return {
+        status: 200,
+        body: {
+          configured: false,
+          period: params.range || "30d",
+          models: [],
+          agents: [],
+          trendMode: params.mode || "by_model",
+          seriesKeys: [],
+          trendPoints: [],
+        },
+      };
+    }
+    return { status: 200, body: await tokendance.getModels(identity, params, devices) };
+  }
+
+  private async statsSkills(request: CliRouteRequest): Promise<CliRouteResult> {
+    const params = this.parseStatsParams(request.search);
+    const tokendance = this.extras.tokendance;
+    const devices = this.extras.devices?.() ?? [];
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!tokendance?.configured || !identity) {
+      return {
+        status: 200,
+        body: { configured: false, period: params.range || "30d", items: [] },
+      };
+    }
+    return { status: 200, body: await tokendance.getSkills(identity, params, devices) };
+  }
+
+  private async statsQuotas(request: CliRouteRequest): Promise<CliRouteResult> {
+    const params = this.parseStatsParams(request.search);
+    const tokendance = this.extras.tokendance;
+    const devices = this.extras.devices?.() ?? [];
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!tokendance?.configured || !identity) {
+      return { status: 200, body: { configured: false, devices: [] } };
+    }
+    return { status: 200, body: await tokendance.getQuotas(identity, params, devices) };
+  }
 }
 
 const POST_ROUTES = new Set([
@@ -787,6 +890,10 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/skills",
   "/api/cli-agents/dirs",
   "/api/cli-agents/branches",
+  "/api/cli-agents/stats/overview",
+  "/api/cli-agents/stats/models",
+  "/api/cli-agents/stats/skills",
+  "/api/cli-agents/stats/quotas",
 ]);
 
 const PUT_ROUTES = new Set([
