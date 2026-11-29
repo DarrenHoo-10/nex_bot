@@ -234,7 +234,7 @@ try {
     cases.push("new-account-empty-workspace", "second-account-restart", "account-switch-isolation", "legacy-owner-contacts-preserved");
   }
   console.log(JSON.stringify({ passed: true, cases, packaged: !!executable, accountWorkspaces }));
-} catch (error) { console.error("Completed shell checks:", cases); console.error(await instances.at(-1)?.evaluate("({text:document.body.innerText,model:document.querySelector('input[name=model]')?.value,endpoint:document.querySelector('input[name=endpoint]')?.value})").catch(()=>null)); throw error; } finally {
+} catch (error) { console.error("Completed shell checks:", cases, "instances:", instances.length, (instances.at(-1) ?? {}).logs ?? "(no logs)"); throw error; } finally {
   for (const instance of instances) { instance.ws?.close(); if (!instance.exited) { instance.child.kill("SIGTERM"); await until(() => instance.exited).catch(() => instance.child.kill("SIGKILL")); } }
   await core.close(); await provider.close(); await catalogModel.close(); try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { console.warn("Owned fixture retained for cleanup:", root); }
 }
