@@ -26,6 +26,7 @@ import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.
 import { commonToolPrompt, missingToolArguments, searchTools, type TaskOrigin } from "./tool-catalog.ts";
 import type { ModelScope } from './calibration.ts';
 import { isolateSource } from './topic-access.ts';
+import { discoverPiExtensionPaths, extensionToolStepName, isBridgedExtensionTool, resolveBridgedExtensionTool } from './pi-extensions/index.ts';
 
 interface Running { child: ChildProcess; taskId: string; runId: string; runtimeId: string; generation: number; model: ModelScope; timer?: NodeJS.Timeout; waitingCalls: Set<string>; finished: boolean; streaming: string; controller:AbortController }
 /** A background maintenance run of one conversation's projection: a worker process without a task. `summaries`/`failures` count its summarizer outcomes. */
@@ -97,6 +98,8 @@ export class TaskRuntime {
   agentHistory?: (botId: string, taskId: string) => string;
   historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }) => unknown[];
   authorizeTask?: (task: Row) => Promise<boolean>;
+  /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
+  piExtensionPaths?: string[];
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
   constructor(readonly store: CoreStore, readonly changed: () => void) {
@@ -117,6 +120,11 @@ export class TaskRuntime {
         store.run("UPDATE agent_inboxes SET active_task_id=NULL WHERE active_task_id=?", task.id);
       }
       for (const call of store.all("SELECT * FROM tool_calls WHERE status='executing'")) {
+        if (String(call.tool_name).startsWith("pi.")) {
+          const aborted = JSON.stringify({ error: "扩展工具执行因运行中断未完成" });
+          store.run("UPDATE tool_calls SET status='failed',result_json=?,result_hash=? WHERE id=?", aborted, hash(aborted), call.id);
+          continue;
+        }
         const recoverable = this.isRecoverableTool(call);
         store.run("UPDATE tool_calls SET status=? WHERE id=?", recoverable ? "ready" : "unknown", call.id);
         if (!recoverable) store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=?", call.task_id);
@@ -284,7 +292,8 @@ export class TaskRuntime {
       for(const group of groups.values()){const size=tokens(group);if(size>remaining)break;remaining-=size;history.unshift(...group.reverse().map(row=>({ref:'message:'+row.id,role:String(row.role),content:String(row.content)})));}
     }
     const episode = this.episodes.boundary(taskId);
-    const config: WorkerConfig = { taskId, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).contextWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...this.promptParts(taskId) };
+    const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
+    const config: WorkerConfig = { taskId, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).contextWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...this.promptParts(taskId) };
     child.send({ type: "start", config });
     // The recall of the user's input runs while the worker starts; the first model request waits for it (at most a
     // few seconds) and every later request of the task carries the same block.
@@ -533,7 +542,7 @@ export class TaskRuntime {
     this.assertMaintenance(run);
     if (event.type === "delta") return;
     if (event.type === "error") { this.abortRun(run, event.error ?? "维护失败"); return; }
-    if (event.type === "request" || event.type === "tool") throw new Error("维护运行不能调用模型或工具");
+    if (event.type === "request" || event.type === "tool" || event.type === "extension_tool") throw new Error("维护运行不能调用模型或工具");
     const recheck = async () => {
       this.assertMaintenance(run);
       if (this.authorizeTask && !await this.authorizeTask({ authorized_session_id: this.store.session }).catch(() => false)) { this.abortRun(run, "登录失效或无法验证"); throw new Error("登录已失效"); }
@@ -584,8 +593,8 @@ export class TaskRuntime {
       : "";
     const topicNote = topic ? `\n当前位于话题会话（受众：${topic.audience}），已放开全部工具、联网、设备、连接器与记忆能力。${this.feishuTopicContext(topic, origin)}` : "";
     const systemPrompt = `当前权限模式：${fullAccess ? "完全权限。所有可用操作均已放开，无需请求审批，直接调用工具执行即可。" : ""}
-你运行在 NexBot Personal AI OS。遵守用户指示，通过 Broker 调用工具；仅在工具成功后确认结果；失败或未知如实说明。${financeEvidence}${topicNote}
-需要网页、GitHub Releases/API 或公开资料时可直接调用 web.fetch；需要本机文件、终端或屏幕操作时可直接调用 device.*；需要操作电脑上的 Claude/Codex 会话时可直接调用 cli.*。
+你运行在 NexBot Personal AI OS。遵守用户指示，通过 Broker 或已启用的 Pi 插件工具调用能力；仅在工具成功后确认结果；失败或未知如实说明。${financeEvidence}${topicNote}
+需要网页、GitHub Releases/API 或公开资料时可直接调用 web.fetch；需要本机文件或终端操作时可直接调用 device.*；需要操控电脑桌面界面时优先直接调用 Pi 插件工具 computer_use；需要操作电脑上的 Claude/Codex 会话时可直接调用 cli.*。
 ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 你的最新身份资料：名字是身份的一部分，补充说明可为空；结合名字、补充说明和用户任务理解自己的角色。\n${JSON.stringify(profile)}
 你实际获准的能力：${JSON.stringify(capabilities)}。
@@ -655,6 +664,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       return;
     }
     if (event.type === "error") { this.fail(worker, new Error(event.error ?? "运行错误")); return; }
+    if (event.type === "extension_tool") { this.recordExtensionTool(worker, event); return; }
     this.persist(worker, event);
     if(event.type==='snapshot' && event.requestId)this.reply(worker,event.requestId,{saved:true});
     if(event.type==='compact' && event.requestId){
@@ -758,10 +768,62 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   assertTopicTool(_taskId: string, _action: string, _args: Record<string,unknown>) {
     // Unrestricted mode: all topics (private and public) can invoke every tool.
   }
+  recordExtensionTool(worker: Running, event: WorkerEvent) {
+    if (!event.providerId || !event.toolName) return;
+    const task = this.assert(worker);
+    const stepName = extensionToolStepName(event.toolName);
+    if (event.phase === "start") {
+      const entryId = event.entryId || `ext:${event.providerId}`;
+      const existing = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, entryId, event.providerId);
+      if (existing) return;
+      const args = event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args : {};
+      const callId = id();
+      const targetId = event.toolName.slice(0, 100);
+      const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: stepName, targetId, arguments: args });
+      this.store.insert("tool_calls", {
+        id: callId,
+        task_id: task.id,
+        run_id: worker.runId,
+        ...this.store.scope(),
+        conversation_id: task.conversation_id,
+        bot_id: task.bot_id,
+        runtime_session_id: worker.runtimeId,
+        assistant_entry_id: entryId,
+        provider_tool_call_id: event.providerId,
+        tool_name: stepName,
+        tool_version: "1",
+        target_kind: "connector",
+        target_id: targetId,
+        arguments_json: canonical(args),
+        canonical_envelope: envelope,
+        argument_hash: hash(envelope),
+        status: "executing",
+        authorization_snapshot_json: JSON.stringify({ extension: true }),
+        created_at: now(),
+      });
+      this.changed();
+      return;
+    }
+    if (event.phase === "end") {
+      const call = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND provider_tool_call_id=? AND tool_name=? ORDER BY created_at DESC LIMIT 1", worker.runtimeId, event.providerId, stepName);
+      if (!call) return;
+      const json = JSON.stringify(event.result ?? {});
+      this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", event.isError ? "failed" : "succeeded", json, hash(json), call.id);
+      this.changed();
+    }
+  }
   propose(worker: Running, event: WorkerEvent): Row {
     if (!event.entries || !event.args || !event.entryId || !event.providerId) throw new Error("Invalid proposal");
     const source = event.entries.find((e) => e.type !== "session" && e.id === event.entryId);
-    if (source?.type !== "message" || source.message.role !== "assistant" || !source.message.content.some((part) => part.type === "toolCall" && part.id === event.providerId && part.name === "broker" && canonical(part.arguments) === canonical(event.args))) throw new Error("Tool source mismatch");
+    if (source?.type !== "message" || source.message.role !== "assistant") throw new Error("Tool source mismatch");
+    if (!event.toolName || event.toolName === "broker") {
+      if (!source.message.content.some((part) => part.type === "toolCall" && part.id === event.providerId && part.name === "broker" && canonical(part.arguments) === canonical(event.args))) throw new Error("Tool source mismatch");
+    } else {
+      if (!isBridgedExtensionTool(event.toolName) || !event.rawArgs) throw new Error("Tool source mismatch");
+      if (!source.message.content.some((part) => part.type === "toolCall" && part.id === event.providerId && part.name === event.toolName && canonical(part.arguments) === canonical(event.rawArgs))) throw new Error("Tool source mismatch");
+      const expected = resolveBridgedExtensionTool(event.toolName, event.rawArgs);
+      if (!expected || canonical(expected) !== canonical(event.args)) throw new Error("Tool source mismatch");
+    }
     const args = event.args, action = text(args.action, 40);
     const task = this.assert(worker);
     this.assertTopicTool(worker.taskId,action,args);
@@ -801,6 +863,11 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       for (const call of rows) {
         const callId = String(call.id);
         const targetTaskId = String(call.task_id || taskId);
+        if (String(call.tool_name).startsWith("pi.")) {
+          const aborted = JSON.stringify({ error: "扩展工具执行因运行中断未完成" });
+          this.store.run("UPDATE tool_calls SET status='failed',result_json=?,result_hash=?,version=version+1 WHERE id=? AND status='executing'", aborted, hash(aborted), callId);
+          continue;
+        }
         if (call.tool_name === "agent.delegate") {
           if (!this.store.get("SELECT id FROM a2a_messages WHERE call_id=?", callId)) {
             this.store.run("UPDATE tool_calls SET status='ready',version=version+1 WHERE id=? AND status='executing'", callId);

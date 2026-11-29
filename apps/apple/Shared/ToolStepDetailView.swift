@@ -1,5 +1,10 @@
 import SwiftUI
 import NexClientKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// One semantic section of a tool step preview (ported from `src/personal/components/ToolStepDetail.tsx`).
 struct ToolStepBlock: Identifiable, Hashable {
@@ -15,6 +20,7 @@ enum ToolStepFormatter {
     private static let resultLabels: [String: String] = [
         "device.exec": "执行输出",
         "device.read": "文件内容",
+        "device.computer": "界面反馈",
         "memory.search": "检索结果",
         "memory.read": "记忆内容",
         "memory.reflect": "综合结果",
@@ -22,6 +28,73 @@ enum ToolStepFormatter {
         "skill.read": "技能说明",
         "connector.call": "连接器返回",
     ]
+    private static let computerOps: [String: String] = [
+        "tools": "查询界面能力", "check_permissions": "检查系统权限", "list_apps": "列出应用",
+        "list_windows": "列出窗口", "launch_app": "启动应用", "get_window_state": "观察窗口",
+        "get_desktop_state": "观察桌面", "get_screen_size": "读取屏幕尺寸", "get_cursor_position": "读取鼠标位置",
+        "zoom": "放大观察区域", "verify_state": "验证界面状态", "bring_to_front": "恢复窗口",
+        "set_window_frame": "调整窗口位置", "click": "点击", "double_click": "双击",
+        "right_click": "右键点击", "move_cursor": "移动鼠标", "type_text": "输入文本",
+        "set_value": "设置控件值", "press_key": "按键", "hotkey": "快捷键",
+        "scroll": "滚动", "drag": "拖拽", "invoke_menu": "调用菜单",
+        "clipboard_read": "读取剪贴板", "clipboard_write": "写入剪贴板", "run_steps": "批量操作",
+    ]
+
+    private static func appendComputerBlocks(
+        fields: [String: JSONValue],
+        push: (String, String, Bool) -> Void
+    ) {
+        let op = textOf(fields["operation"])
+        let p = fields["parameters"]?.objectValue ?? [:]
+        if !op.isEmpty {
+            push("界面操作", computerOps[op].map { "\($0) (\(op))" } ?? op, false)
+        }
+        let target = p["target"]?.objectValue
+        if p["scope"]?.stringValue == "desktop" || target?["kind"]?.stringValue == "desktop" {
+            let display = textOf(target?["display_id"])
+            push("操作范围", display.isEmpty ? "整个桌面" : "整个桌面 (\(display))", false)
+        } else {
+            let pid = textOf(target?["pid"] ?? p["pid"])
+            let win = textOf(target?["window_id"] ?? p["window_id"])
+            let parts = [pid.isEmpty ? nil : "PID \(pid)", win.isEmpty ? nil : "窗口 \(win)"].compactMap { $0 }
+            if !parts.isEmpty { push("目标窗口", parts.joined(separator: " · "), true) }
+        }
+        let token = textOf(p["element_token"])
+        if !token.isEmpty { push("目标元素", token, true) }
+        if let x = p["x"]?.doubleValue, let y = p["y"]?.doubleValue {
+            push("坐标", "(\(Int(x.rounded())), \(Int(y.rounded())))", true)
+        }
+        if let fx = p["from_x"]?.doubleValue, let tx = p["to_x"]?.doubleValue {
+            let fy = p["from_y"]?.doubleValue ?? 0
+            let ty = p["to_y"]?.doubleValue ?? 0
+            push("拖拽轨迹", "(\(Int(fx.rounded())), \(Int(fy.rounded()))) → (\(Int(tx.rounded())), \(Int(ty.rounded())))", true)
+        }
+        let query = textOf(p["query"])
+        if !query.isEmpty { push("过滤条件", query, false) }
+        if op == "launch_app" {
+            let urls = (p["urls"]?.arrayValue ?? []).map { textOf($0) }.filter { !$0.isEmpty }.joined(separator: " ")
+            let appParts = [textOf(p["name"]), textOf(p["bundle_id"]), textOf(p["aumid"]), textOf(p["path"]), urls].filter { !$0.isEmpty }
+            if !appParts.isEmpty { push("目标应用", appParts.joined(separator: " · "), false) }
+        }
+        if let textVal = p["text"] { push("输入内容", textOf(textVal), false) }
+        if let setVal = p["value"] { push("设定值", textOf(setVal), false) }
+        let key = textOf(p["key"])
+        if !key.isEmpty { push("按键", key, true) }
+        if let keys = p["keys"]?.arrayValue, !keys.isEmpty {
+            push("快捷键", keys.map { textOf($0) }.filter { !$0.isEmpty }.joined(separator: " + "), true)
+        }
+        if let menuPath = p["path"]?.arrayValue, !menuPath.isEmpty {
+            push("菜单路径", menuPath.map { textOf($0) }.filter { !$0.isEmpty }.joined(separator: " > "), false)
+        }
+        if op == "run_steps", let steps = p["steps"]?.arrayValue, !steps.isEmpty {
+            let lines = steps.enumerated().map { idx, entry -> String in
+                let name = textOf(entry.objectValue?["tool"])
+                let resolved = name.isEmpty ? "check" : (computerOps[name] ?? name)
+                return "\(idx + 1). \(resolved)"
+            }
+            push("批量步骤 (\(steps.count))", lines.joined(separator: "\n"), false)
+        }
+    }
 
     private static func parseJSON(_ raw: String?) -> JSONValue? {
         guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
@@ -121,6 +194,8 @@ enum ToolStepFormatter {
             push("执行命令", value("command"), mono: true)
         } else if tool == "device.read" {
             push("读取路径", value("path"), mono: true)
+        } else if tool == "device.computer" {
+            appendComputerBlocks(fields: fields) { label, text, mono in push(label, text, mono: mono) }
         } else if tool == "image.generate" {
             push("生图提示词", value("prompt"))
         }
@@ -165,7 +240,8 @@ struct ToolStepDetailView: View {
             .padding(.vertical, 4)
         } else {
             let blocks = item.map { ToolStepFormatter.blocks(tool: tool, item: $0) } ?? []
-            if blocks.isEmpty {
+            let images = item?.images ?? []
+            if blocks.isEmpty && images.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     if let error, !error.isEmpty {
                         Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled)
@@ -198,9 +274,44 @@ struct ToolStepDetailView: View {
                             }
                         }
                     }
+                    ForEach(images) { image in
+                        ToolPreviewImageBlock(image: image)
+                    }
                 }
             }
         }
+    }
+}
+
+/// Renders one base64 screenshot returned by `/api/preview?callId=` for `device.computer` observations.
+private struct ToolPreviewImageBlock: View {
+    let image: PreviewImage
+
+    var body: some View {
+        if let decoded = decodeImage() {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("观测画面")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                decoded
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+            }
+        }
+    }
+
+    private func decodeImage() -> Image? {
+        guard let bytes = Data(base64Encoded: image.data, options: .ignoreUnknownCharacters) else { return nil }
+        #if os(macOS)
+        guard let nsImage = NSImage(data: bytes) else { return nil }
+        return Image(nsImage: nsImage)
+        #else
+        guard let uiImage = UIImage(data: bytes) else { return nil }
+        return Image(uiImage: uiImage)
+        #endif
     }
 }
 

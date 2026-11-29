@@ -10,6 +10,7 @@ struct SettingsDevicesPane: View {
     @State private var localReconcile: UnknownCall?
     @State private var busy = false
     @State private var localPending = false
+    @State private var computerPending = false
     @State private var agentPending = false
     @State private var nodeError: String?
     @State private var listError = false
@@ -106,9 +107,48 @@ struct SettingsDevicesPane: View {
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 15)
+            if isCurrent && local.available && local.authorized && local.computerSupported { computerRow }
             if isCurrent && local.available && local.authorized && local.agentSessions.available { agentRow }
             if showDivider { Hairline().padding(.leading, 66) }
         }
+    }
+
+    /// This Mac's "电脑控制" switch with macOS Accessibility / Screen Recording permission status.
+    private var computerRow: some View {
+        let perms = device.permissions
+        let status = computerStatus
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("电脑控制").font(.system(size: 12, weight: .medium))
+                Text(status.text).font(.system(size: 12)).foregroundStyle(status.warning ? Theme.approval : Theme.muted).lineLimit(1)
+                Spacer()
+                if local.computer && !local.paused && !perms.allGranted {
+                    MBButton(title: "开启权限", enabled: !computerPending) { device.requestComputerPermissions() }
+                    if !perms.accessibility {
+                        MBButton(title: "辅助功能设置", enabled: !computerPending) { device.openPrivacySettings("Privacy_Accessibility") }
+                    }
+                    if !perms.screenRecording {
+                        MBButton(title: "录屏设置", enabled: !computerPending) { device.openPrivacySettings("Privacy_ScreenCapture") }
+                    }
+                } else if device.permissionsNeedRestart {
+                    MBButton(title: computerPending ? "重启中…" : "重启生效", enabled: !computerPending) { restartForPermissions() }
+                }
+                Toggle("", isOn: Binding(get: { local.computer }, set: { setComputer($0) }))
+                    .toggleStyle(.switch).tint(Theme.brand).labelsHidden().controlSize(.mini).disabled(computerPending || local.paused)
+            }
+        }
+        .padding(.leading, 66).padding(.trailing, 16).padding(.bottom, 12)
+    }
+
+    private var computerStatus: (text: String, warning: Bool) {
+        if !local.computer { return ("已关闭", false) }
+        if local.paused { return ("已暂停", false) }
+        let perms = device.permissions
+        if !perms.accessibility && !perms.screenRecording { return ("需要辅助功能与录屏权限", true) }
+        if !perms.accessibility { return ("需要辅助功能权限", true) }
+        if !perms.screenRecording { return ("需要录屏权限", true) }
+        if device.permissionsNeedRestart { return ("权限已授予，重启生效", true) }
+        return ("已就绪", false)
     }
 
     /// This Mac's "Agent 会话" switch with the herdr-core / CLI status in one line.
@@ -203,6 +243,7 @@ struct SettingsDevicesPane: View {
     /// Refreshes the signed-in devices every 2 s while the pane is on screen (like the web).
     private func poll() async {
         while !Task.isCancelled {
+            device.refreshPermissions()
             do { try await workspace.loadSessions(); listError = false }
             catch { listError = true }
             loaded = true; clock = Date()
@@ -215,6 +256,22 @@ struct SettingsDevicesPane: View {
         Task {
             defer { localPending = false }
             do { try await device.setPaused(!local.paused) } catch { actionError = mbFallbackMessage(error) }
+        }
+    }
+
+    private func setComputer(_ enabled: Bool) {
+        computerPending = true; actionError = nil
+        Task {
+            defer { computerPending = false }
+            do { try await device.setComputer(enabled: enabled) } catch { actionError = mbFallbackMessage(error) }
+        }
+    }
+
+    private func restartForPermissions() {
+        computerPending = true; actionError = nil
+        Task {
+            defer { computerPending = false }
+            await device.restartExecutor()
         }
     }
 

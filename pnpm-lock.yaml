@@ -27,8 +27,8 @@ importers:
         specifier: ^3.14.13
         version: 3.14.13(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@trycua/cua-driver':
-        specifier: 0.28.2
-        version: 0.28.2
+        specifier: 0.68.0
+        version: 0.68.0
       '@xterm/addon-clipboard':
         specifier: 0.2.0
         version: 0.2.0
@@ -2200,40 +2200,40 @@ packages:
   '@tanstack/virtual-core@3.17.11':
     resolution: {integrity: sha512-+ILjvtHup6Y2hzQ6YzwMgX1Q+oQpxEGOXCEsCNaPoIP0VxMbizIBTmYTDtkerkIQS8/CbP1BRuyt8V/8BCsy1g==}
 
-  '@trycua/cua-driver-darwin-arm64@0.28.2':
-    resolution: {integrity: sha512-Eeo62jJjxi67/XwSQKvxpJQMmJg7pjLqGa4vZTxLj3KUmjfGYjwt3wifLl82yU0AfJs6icB7V1uu6sYE+nm9mg==}
+  '@trycua/cua-driver-darwin-arm64@0.68.0':
+    resolution: {integrity: sha512-ZsshAJDkkcoj7C50Ln6SVfZX5lY5nNpK0NF3k9zvDyYg8tL7pLQC407vO+GYvCfvowwkC0+hqpKt9omS07n5Zg==}
     cpu: [arm64]
     os: [darwin]
 
-  '@trycua/cua-driver-darwin-x64@0.28.2':
-    resolution: {integrity: sha512-n7iWl2iqIyPoDpCJ3hyK2gKZqu0RTolabRptmZKYPzRSTbRbzO3mejOa+CXHsJjVbM4+FyDJDNn5NE2CZLMdXg==}
+  '@trycua/cua-driver-darwin-x64@0.68.0':
+    resolution: {integrity: sha512-XKfPS40OCFBMxTuGGv39V0ViTbNOuMHB+zqfO72hW78g2dQDJ7NIBRhGKnpVClwu/7G118dfHHTk3iHBTiRiTA==}
     cpu: [x64]
     os: [darwin]
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.28.2':
-    resolution: {integrity: sha512-ZFrYmA53ooEGyImEHo7cxYxgyXidP6Mkxc1KYiM8KoFmeHFSX3TmuKDsVV9dwZGKrhAOJBvQTvLvlb85RlccQg==}
+  '@trycua/cua-driver-linux-arm64-gnu@0.68.0':
+    resolution: {integrity: sha512-aFaWY2atH8qiSq1qJn9SOeVGcR36SSev3QkunRR4foP8YddW4C3WhGAduQy3tDX6uijnZF7Q08OzDIcgBBshgg==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-linux-x64-gnu@0.28.2':
-    resolution: {integrity: sha512-mZp8rRyaT0/gUXnHGAC53EKA6WHKvRbliacMVsiwf/EEUOLNtz6pRNfhYyF4GLT6jHbC/Xwu8V9kpntz9Tssdg==}
+  '@trycua/cua-driver-linux-x64-gnu@0.68.0':
+    resolution: {integrity: sha512-+6hX392SLhKGE20sLR3rU1myKXO1LoV6i/ABfBGCVQaLaXnD1R/khy6I7UQSOPuCteAHlE7JRsoo7FE4/XJCNg==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.28.2':
-    resolution: {integrity: sha512-prShQ7VSVXMkytMGj+d43u54/9H3K0nJT5OOAqT3S78XATw7dlu1ESdEacr/J2lNcmn5mxwEy+i+9HRmEt0DJw==}
+  '@trycua/cua-driver-win32-arm64-msvc@0.68.0':
+    resolution: {integrity: sha512-3LQuDrv6jvgmYWMkKE6z+KcBUqRJzL+HrWQRgAKOIwHg+3bDuiFWgTojZYxwpTshvXuwz6kYsCV2Hk43aYW9WA==}
     cpu: [arm64]
     os: [win32]
 
-  '@trycua/cua-driver-win32-x64-msvc@0.28.2':
-    resolution: {integrity: sha512-H7pUIwbrKCqkyDBcI4ovk1ggN+MOmFtATGl0fokPkD7dp1EHGn5I9vRJEPVvqjP0BTwdlBJ8NucIy0g2eFK86Q==}
+  '@trycua/cua-driver-win32-x64-msvc@0.68.0':
+    resolution: {integrity: sha512-pN1qeBo6hR9cWhjsSi/jHxLtDo51XQorEc3DL0JttxwRr1p9m/40IuipFbdQoiDBrESSx+nHQLFdUp7b5KgK4Q==}
     cpu: [x64]
     os: [win32]
 
-  '@trycua/cua-driver@0.28.2':
-    resolution: {integrity: sha512-18DHs68WpIdKtkAMecd5mLKwJtT854gXzie24Ag0QMxveRNgzKphAje51t0oeI7ZnHetyXKDAQUr5fQyZu7S6Q==}
+  '@trycua/cua-driver@0.68.0':
+    resolution: {integrity: sha512-yYyYF3A6nTbkP9o8uA2oxpJ0xa39MHAXSy/jlJKPg7+Z5fETGUirFiYOrSOAkIcODhxlJx1TO90nPFLCrhh3AA==}
 
   '@types/babel__core@7.20.5':
     resolution: {integrity: sha512-qoQprZvz5wQFJwMDqeseRXWv3rqMvhgpbXFfVyWhbx9X47POIA6i/+dXefEmZKoAgOaTdaIgNSMqMIU61yRyzA==}
@@ -7194,35 +7194,35 @@ snapshots:
 
   '@tanstack/virtual-core@3.17.11': {}
 
-  '@trycua/cua-driver-darwin-arm64@0.28.2':
+  '@trycua/cua-driver-darwin-arm64@0.68.0':
     optional: true
 
-  '@trycua/cua-driver-darwin-x64@0.28.2':
+  '@trycua/cua-driver-darwin-x64@0.68.0':
     optional: true
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.28.2':
+  '@trycua/cua-driver-linux-arm64-gnu@0.68.0':
     optional: true
 
-  '@trycua/cua-driver-linux-x64-gnu@0.28.2':
+  '@trycua/cua-driver-linux-x64-gnu@0.68.0':
     optional: true
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.28.2':
+  '@trycua/cua-driver-win32-arm64-msvc@0.68.0':
     optional: true
 
-  '@trycua/cua-driver-win32-x64-msvc@0.28.2':
+  '@trycua/cua-driver-win32-x64-msvc@0.68.0':
     optional: true
 
-  '@trycua/cua-driver@0.28.2':
+  '@trycua/cua-driver@0.68.0':
     dependencies:
       '@ubjs/core': 0.31.0-3
       '@ubjs/node': 0.31.0-3
     optionalDependencies:
-      '@trycua/cua-driver-darwin-arm64': 0.28.2
-      '@trycua/cua-driver-darwin-x64': 0.28.2
-      '@trycua/cua-driver-linux-arm64-gnu': 0.28.2
-      '@trycua/cua-driver-linux-x64-gnu': 0.28.2
-      '@trycua/cua-driver-win32-arm64-msvc': 0.28.2
-      '@trycua/cua-driver-win32-x64-msvc': 0.28.2
+      '@trycua/cua-driver-darwin-arm64': 0.68.0
+      '@trycua/cua-driver-darwin-x64': 0.68.0
+      '@trycua/cua-driver-linux-arm64-gnu': 0.68.0
+      '@trycua/cua-driver-linux-x64-gnu': 0.68.0
+      '@trycua/cua-driver-win32-arm64-msvc': 0.68.0
+      '@trycua/cua-driver-win32-x64-msvc': 0.68.0
 
   '@types/babel__core@7.20.5':
     dependencies:

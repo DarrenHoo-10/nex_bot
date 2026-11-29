@@ -36,7 +36,7 @@ export class ClientDevice {
       connected: !!local?.connected, deviceId: local?.deviceId || this.record?.deviceId || "",
       authorized: !!this.consent?.allowed, paused: !!this.consent?.paused,
       root: this.record?.root || "", exec: !!this.record?.exec, computer: !!this.record?.computer,
-      computerSupported: this.runtime?.node.computer.available() ?? process.platform === "win32",
+      computerSupported: this.runtime?.node.computer.available() ?? ["win32", "darwin", "linux"].includes(process.platform),
       cliAgents: { available: local ? !!local.cliAgents : true, enabled: this.record?.cliAgents !== false,
         hc: local?.cliAgents?.hc ?? "starting", engines: local?.cliAgents?.engines ?? [] },
       unknownCalls: local?.unknownCalls ?? [] };
@@ -110,9 +110,11 @@ export class ClientDevice {
     const key = existsSync(keyFile) ? Buffer.from(this.read(keyFile), "base64") : randomBytes(32);
     if (!existsSync(keyFile)) this.write(keyFile, key.toString("base64"));
     this.runtime = this.createNode(this.folder, key, this.changed, session.origin, { autoConnect: false, cliAgents: true });
-    this.record = { ...this.record, sessionId: session.sessionId, root: this.consent.allowed ? os.homedir() : "", exec: this.consent.allowed, computer: this.consent.allowed && this.runtime.node.computer.available() };
+    const computerReady = this.runtime.node.computer.available();
+    const computerAllowed = this.consent.allowed && computerReady && this.record.computerEnabled !== false;
+    this.record = { ...this.record, sessionId: session.sessionId, root: this.consent.allowed ? os.homedir() : "", exec: this.consent.allowed, computer: computerAllowed };
     this.write(this.recordFile, this.record);
-    this.runtime.node.configure({ ...this.record, origin: session.origin, computer: this.record.computer && this.runtime.node.computer.available(), cliAgents: this.record.cliAgents !== false });
+    this.runtime.node.configure({ ...this.record, origin: session.origin, computer: computerAllowed, cliAgents: this.record.cliAgents !== false });
     this.error = "";
   }
   /**
@@ -161,6 +163,19 @@ export class ClientDevice {
       if (this.runtime) return this.applyConfigure(epoch, { cliAgents: enabled === true });
       if (!this.valid(epoch) || !this.record) throw new Error("请等待此电脑完成登录");
       this.record = { ...this.record, cliAgents: enabled === true }; this.write(this.recordFile, this.record); this.changed(); return this.state();
+    });
+  }
+  /** The Computer Use switch for this device; on by default when runtime is available. */
+  setComputerEnabled(enabled) {
+    const epoch = this.generation;
+    return this.enqueue(async () => {
+      const want = enabled === true;
+      if (this.runtime) {
+        if (want && !this.runtime.node.computer.available()) throw new Error("本机 computer use 运行时不可用");
+        return this.applyConfigure(epoch, { computerEnabled: want, computer: want && this.runtime.node.computer.available() });
+      }
+      if (!this.valid(epoch) || !this.record) throw new Error("请等待此电脑完成登录");
+      this.record = { ...this.record, computerEnabled: want, computer: want }; this.write(this.recordFile, this.record); this.changed(); return this.state();
     });
   }
   async applyConfigure(epoch, update) {

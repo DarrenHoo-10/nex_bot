@@ -26,6 +26,10 @@
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>允许 NexBot 读取应用界面元素并代为点击与输入，以完成指定的电脑操作</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>允许 NexBot 截取应用窗口或屏幕画面，以便观察界面状态并完成电脑操作</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

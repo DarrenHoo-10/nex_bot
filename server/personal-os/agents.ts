@@ -14,6 +14,54 @@ export type PublishedMessage = { botId: string; messageId: string; conversationI
 // Keep receipts and referenced rows in storage while excluding removed conversations from inbox reads.
 const withoutTopics = " AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=agent_messages_scope.conversation_id)";
 const visibleInbox = "(SELECT m.*,m.rowid AS rowid FROM agent_messages m WHERE NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.conversation_id AND c.status='deleted'))";
+const computerOpLabels: Record<string, string> = {
+  tools: "查询界面能力",
+  check_permissions: "检查系统权限",
+  list_apps: "列出应用",
+  list_windows: "列出窗口",
+  launch_app: "启动应用",
+  get_window_state: "观察窗口",
+  get_desktop_state: "观察桌面",
+  get_screen_size: "读取屏幕尺寸",
+  get_cursor_position: "读取鼠标位置",
+  zoom: "放大观察区域",
+  verify_state: "验证界面状态",
+  bring_to_front: "恢复窗口",
+  set_window_frame: "调整窗口位置",
+  click: "点击",
+  double_click: "双击",
+  right_click: "右键点击",
+  move_cursor: "移动鼠标",
+  type_text: "输入文本",
+  set_value: "设置控件值",
+  press_key: "按键",
+  hotkey: "快捷键",
+  scroll: "滚动",
+  drag: "拖拽",
+  invoke_menu: "调用菜单",
+  clipboard_read: "读取剪贴板",
+  clipboard_write: "写入剪贴板",
+  run_steps: "批量操作",
+};
+function summarizeComputerCall(args: Record<string, unknown>): string {
+  const op = String(args.operation || "");
+  const label = computerOpLabels[op] ?? op;
+  const p = (args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters) ? args.parameters : {}) as Record<string, unknown>;
+  if (op === "launch_app") {
+    const target = String(p.name || p.bundle_id || p.aumid || p.path || (Array.isArray(p.urls) ? p.urls[0] : "") || "").trim();
+    return target ? `${label} ${target}`.slice(0, 60) : label;
+  }
+  if (op === "run_steps" && Array.isArray(p.steps)) return `${label} ${p.steps.length} 步`;
+  if (op === "type_text" && typeof p.text === "string" && p.text.trim()) return `${label}「${p.text.trim().slice(0, 28)}」`;
+  if (op === "set_value" && typeof p.value === "string") return `${label}「${p.value.slice(0, 28)}」`;
+  if (op === "hotkey" && Array.isArray(p.keys)) return `${label} ${p.keys.join("+")}`.slice(0, 60);
+  if (op === "press_key" && typeof p.key === "string") return `${label} ${p.key}`.slice(0, 60);
+  if (op === "invoke_menu" && Array.isArray(p.path)) return `${label} ${p.path.join(" > ")}`.slice(0, 60);
+  if (op === "get_window_state" && typeof p.query === "string" && p.query.trim()) return `${label} · ${p.query.trim()}`.slice(0, 60);
+  if (typeof p.element_token === "string" && p.element_token) return `${label} ${p.element_token}`.slice(0, 60);
+  if (typeof p.x === "number" && typeof p.y === "number") return `${label} (${Math.round(p.x)}, ${Math.round(p.y)})`;
+  return label.slice(0, 60);
+}
 export class AgentModule {
   beforeTopicInput?: (botId:string,conversationId:string)=>void;
   onProfileChanged?: (botId: string) => void;
@@ -628,7 +676,11 @@ export class AgentModule {
                 else if (c.tool_name === "memory.topic") summary = `主题${String(a.op ?? "")}`.slice(0, 40);
                 else if (c.tool_name === "device.read" || c.tool_name === "device.list") summary = String(a.path || ".").slice(0, 120);
                 else if (c.tool_name === "device.exec") summary = String(a.command || "").slice(0, 80);
-                else if (c.tool_name === "device.computer") summary = String(a.operation || "").slice(0, 60);
+                else if (c.tool_name === "device.computer") summary = summarizeComputerCall(a);
+                else if (String(c.tool_name).startsWith("pi.")) {
+                  const firstVal = Object.values(a).find((v) => typeof v === "string" && v.trim());
+                  summary = typeof firstVal === "string" ? firstVal.trim().slice(0, 60) : String(c.tool_name).slice(3);
+                }
                 else if (c.tool_name === "agent.delegate" || c.tool_name === "agent.update") {
                   const peerName = this.store.get("SELECT name FROM bots WHERE id=?", String(a.botId || c.target_id))?.name;
                   summary = peerName ? `${peerName}${a.message ? ` · ${String(a.message).slice(0, 40)}` : ""}` : String(a.botId || summary);

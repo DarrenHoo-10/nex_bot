@@ -58,6 +58,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
   expect(owner.title).not.toContain("仅后台任务");
   expect(searchTools(store, bot, { query: "web.fetch" }, "owner").items[0].action).toBe("web.fetch");
   expect(commonToolPrompt(policyTools(store.get("SELECT * FROM bot_policies WHERE bot_id=?", bot)!), "owner")).toContain("web.fetch(url");
+  expect(commonToolPrompt(policyTools(store.get("SELECT * FROM bot_policies WHERE bot_id=?", bot)!), "owner")).toContain("device.computer(deviceId");
   expect(commonToolPrompt(policyTools(store.get("SELECT * FROM bot_policies WHERE bot_id=?", bot)!), "owner")).toContain("job.start(title");
 });
 

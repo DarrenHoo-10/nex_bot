@@ -245,6 +245,18 @@ public struct ForgetResult: RowBacked {
     public var statusText: String { MemoryLabels.forgetStatus(status) }
 }
 
+/// Inline base64 preview image attached to a tool call preview (e.g. `device.computer` observation).
+public struct PreviewImage: Identifiable, Hashable, Sendable {
+    public let id: Int
+    public let mimeType: String
+    public let data: String
+    public init(id: Int, mimeType: String, data: String) {
+        self.id = id
+        self.mimeType = mimeType
+        self.data = data
+    }
+}
+
 /// `preview`: a file or a tool call shown in the 资料 tab.
 public struct PreviewItem: RowBacked {
     public let row: Row
@@ -266,6 +278,15 @@ public struct PreviewItem: RowBacked {
     public var arguments: String? { row.string("arguments").map(prettyJSON) }
     public var createdAt: Date? { dateFromMilliseconds(row.double("createdAt")) }
     public var content: String { row.string("content") ?? "" }
+    public var images: [PreviewImage] {
+        guard let list = row["images"]?.arrayValue else { return [] }
+        return list.enumerated().compactMap { index, entry in
+            guard let obj = entry.objectValue,
+                  let mime = obj.string("mimeType"), !mime.isEmpty,
+                  let data = obj.string("data"), !data.isEmpty else { return nil }
+            return PreviewImage(id: index, mimeType: mime, data: data)
+        }
+    }
     /// Card subtitle: `{path} · {size} B` for files, `{status} · {time}` for tools.
     public var subtitle: String {
         if isTool {

@@ -29,11 +29,21 @@ export interface WorkerConfig {
   calibration?: number;
   entries?: FileEntry[]; inputs: RuntimeInput[];
   history?: Array<{ref:string;role:string;content:string}>;
+  /** Explicit Pi extension paths (files or directories) managed by NexBot. */
+  extensionPaths?: string[];
 }
 export interface WorkerEvent {
-  type: "request" | "tool" | "snapshot" | "delta" | "done" | "error" | "compact";
+  type: "request" | "tool" | "extension_tool" | "snapshot" | "delta" | "done" | "error" | "compact";
   requestId?: string; entries?: FileEntry[]; inputs?: string[];
   providerId?: string; entryId?: string; args?: Record<string, unknown>;
+  /** Pi tool name for bridged or third-party extension tool calls. */
+  toolName?: string;
+  /** Raw model-proposed arguments for bridged extension tools before Core mapping. */
+  rawArgs?: Record<string, unknown>;
+  /** Lifecycle phase and result for third-party Pi extension tool tracing. */
+  phase?: "start" | "end";
+  result?: unknown;
+  isError?: boolean;
   text?: string; error?: string; inputTokens?: number; outputTokens?: number; invokeId?: string;
   /** Number of streamed UTF-16 units preceding the final assistant message. */
   progressLength?: number;

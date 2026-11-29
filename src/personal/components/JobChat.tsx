@@ -2,7 +2,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronLeft } from "lucide-react";
 import { MoreContent } from "./MoreContent";
-import { api, busyJob, jobStageLabels, statuses, str, toolLabels, type JobDetail, type RecordRow, type ToolStep } from "../api";
+import { api, busyJob, jobStageLabels, statuses, str, toolLabel, type JobDetail, type RecordRow, type ToolStep } from "../api";
 
 type Entry = {
   key: string;
@@ -183,7 +183,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
               <ul className="job-chat-step-list">
                 {(entry.steps ?? []).map((step) => (
                   <li key={step.id}>
-                    <span>{toolLabels[step.tool_name] ?? step.tool_name}</span>
+                    <span>{toolLabel(step.tool_name)}</span>
                     <span className={`job-chat-step-status ${step.status}`}>{statuses[step.status] ?? step.status}</span>
                   </li>
                 ))}

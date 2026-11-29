@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { htmlPreviewShell } from "../shared/html-preview-shell.mjs";
 import { prepareHerdrCore } from "./prepare-herdr-core.mjs";
 import { prepareTokenDanceCollector } from "./prepare-tokendance-collector.mjs";
+import { stagePersonalComputerRuntime } from "./build-personal-computer.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const output = path.join(root, "dist-personal/client-executor");
@@ -19,9 +20,11 @@ writeFileSync(path.join(output, "package.json"), JSON.stringify({ type: "module"
 // nex_bot's Claude Code plugin (hooks for approval cards and turn ends). The executor finds it at
 // ../cli-agents-plugin relative to client-node/, see locateHookPlugin in cli-agents-node/hooks.ts.
 cpSync(path.join(root, "server/personal-os/cli-agents-node/plugin"), path.join(output, "cli-agents-plugin"), { recursive: true });
+if (["win32", "darwin", "linux"].includes(process.platform)) {
+  const computerOut = await stagePersonalComputerRuntime({ platform: process.platform, arch: process.arch });
+  cpSync(computerOut, path.join(output, "computer-runtime"), { recursive: true });
+}
 if (process.platform === "win32") {
-  await import("./build-personal-computer.mjs");
-  cpSync(path.join(root, "dist-personal/server/computer-runtime"), path.join(output, "computer-runtime"), { recursive: true });
   // Agent mode terminals live in herdr-core so they outlive the client process.
   // Staging verifies the pinned digests and downloads only when it is missing.
   await prepareHerdrCore({ root });

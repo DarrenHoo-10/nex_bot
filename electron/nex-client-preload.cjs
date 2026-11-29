@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld("nex", {
   deviceState: () => ipcRenderer.invoke("client:device-state"),
   setDevicePaused: (paused) => ipcRenderer.invoke("client:device-paused", paused),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),
+  setComputerEnabled: (enabled) => ipcRenderer.invoke("client:computer-enabled", enabled),
   reconcileDevice: (id, version) => ipcRenderer.invoke("client:device-reconcile", id, version),
   stopDevice: () => ipcRenderer.invoke("client:device-stop"),
   listModels: (settings) => ipcRenderer.invoke("client:list-models", settings),

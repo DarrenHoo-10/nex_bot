@@ -9,7 +9,7 @@ import os from "node:os";
 import { ComputerExecutor } from "./computer.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
-import { DEVICE_LEASE_MS } from "./devices.ts";
+import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
@@ -259,6 +259,7 @@ export class DeviceNode {
     if (!Number.isSafeInteger(expires) || !Number.isSafeInteger(deadline) || !Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > DEVICE_LEASE_MS || deadline < expires || !Number.isSafeInteger(leaseSeq) || leaseSeq < 1) return this.refuse(ws, callId, digest, "执行租约无效，未启动操作");
     if (expires < received - CLOCK_SKEW_TOLERANCE_MS) return this.refuse(ws, callId, digest, "设备系统时钟与 Core 相差超过 5 分钟，请校准系统时间；未启动操作");
     const leaseEnd = received + leaseMs;
+    const execEnd = received + Math.min(DEVICE_DEADLINE_MS, leaseMs + Math.max(0, deadline - expires));
     const capability = text(source.capability, 50), args = source.arguments as Record<string, unknown>;
     if (!["device.info", "device.list", "device.read", "device.exec", "device.computer"].includes(capability)) return this.refuse(ws, callId, digest, "设备不支持该能力，未执行");
     this.journal.prepare("INSERT INTO node_calls(binding_id,call_id,local_grant_id,local_policy_version,capability,arguments_json,canonical_envelope,argument_hash,status,lease_seq,lease_expires_at,deadline_at,received_at) VALUES(?,?,'shared',?,?,?,?,?,'received',?,?,?,?)").run(bindingId, callId, this.config.policyVersion, capability, JSON.stringify(args), envelope, digest, leaseSeq, expires, deadline, received);
@@ -273,10 +274,10 @@ export class DeviceNode {
       if (capability === "device.info") result = { ...this.identity(), granted: { info: true, read: true, exec: this.config.exec, computer: this.config.computer === true } };
       else if (capability === "device.computer") {
         if (!this.config.computer) throw new Error("目标设备未提供屏幕控制执行器");
-        result = await this.computer.execute(text(args.operation, 80), args.parameters as Record<string, unknown> ?? {}, Math.min(110_000, leaseEnd - now()), controller.signal);
+        result = await this.computer.execute(text(args.operation, 80), args.parameters as Record<string, unknown> ?? {}, Math.min(110_000, execEnd - now()), controller.signal);
         failed = (result as { isError?: boolean }).isError === true;
       } else if (capability === "device.exec") {
-        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, leaseEnd - now()), controller.signal);
+        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal);
         failed = !!(result as { error?: string }).error;
       } else {
         const file = confined(root, typeof args.path === "string" ? args.path : ".");

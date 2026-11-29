@@ -62,7 +62,7 @@ import type { RetrievalDefaults } from "./retrieval-config.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
+export interface AppOptions { /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -116,6 +116,7 @@ export async function createPersonalApp(options: AppOptions) {
   };
   const changed = () => { sync.revision++; broadcast(); };
   const runtime = new TaskRuntime(store, changed);
+  runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
     if (closing) return;
     const isTopic = !!store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", conversationId);
@@ -758,14 +759,22 @@ export async function createPersonalApp(options: AppOptions) {
           const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
           if (!call || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
+          let previewImages: Array<{ mimeType: string; data: string }> | undefined;
           if (call.result_json) {
             try {
               const parsed = JSON.parse(String(call.result_json));
-              const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+              const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+              if (call.tool_name === "device.computer" && Array.isArray(images)) {
+                const imgs = images
+                  .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
+                  .slice(0, 1)
+                  .map((img) => ({ mimeType: img.mimeType, data: img.data }));
+                if (imgs.length) previewImages = imgs;
+              }
               resultPreview = JSON.stringify(rest, null, 2);
             } catch { resultPreview = String(call.result_json); }
           }
-          json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), createdAt: call.created_at }); return;
+          json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
         const targetPath = text(url.searchParams.get("path"), 1024);
         const rootDir = node.config?.root ? path.resolve(node.config.root) : "";

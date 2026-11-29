@@ -177,6 +177,7 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
         return device.state();
       }
       case "cliAgents": if (typeof message.enabled !== "boolean") throw new Error("invalid enabled"); return device.setCliAgentsEnabled(message.enabled);
+      case "computer": if (typeof message.enabled !== "boolean") throw new Error("invalid enabled"); return device.setComputerEnabled(message.enabled);
       case "stop": await device.stop({ revoke: message.revoke === true }); return device.state();
       case "pause": if (typeof message.paused !== "boolean") throw new Error("invalid paused"); return device.setPaused(message.paused);
       case "reconcile": return device.reconcile(text(message.callId, "callId"), Number(message.version));

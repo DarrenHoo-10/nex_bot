@@ -105,7 +105,7 @@
     "@larksuiteoapi/node-sdk": "1.76.0",
     "@novnc/novnc": "1.7.0",
     "@tanstack/react-virtual": "^3.14.13",
-    "@trycua/cua-driver": "0.28.2",
+    "@trycua/cua-driver": "0.68.0",
     "@xterm/addon-clipboard": "0.2.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-search": "0.16.0",

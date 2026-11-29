@@ -1,7 +1,17 @@
 import Foundation
+import AppKit
+import ApplicationServices
+import CoreGraphics
 import Observation
 import Security
 import NexClientKit
+
+/// macOS TCC permissions attributed to `NexBot.app` and inherited by the bundled Node executor.
+struct MacComputerPermissions: Equatable, Sendable {
+    var accessibility = false
+    var screenRecording = false
+    var allGranted: Bool { accessibility && screenRecording }
+}
 
 /// Public state of this Mac's device executor, mirroring `ClientDevice.state()` in
 /// `electron/nex-client-device.mjs` (the web reads it as `LocalDeviceState`).
@@ -13,6 +23,8 @@ struct LocalDeviceState: Equatable, Sendable {
     var connected = false
     var authorized = false
     var paused = false
+    var computer = false
+    var computerSupported = false
     var deviceID = ""
     var unknownCalls: [UnknownCall] = []
     var agentSessions = AgentSessions()
@@ -49,6 +61,8 @@ struct LocalDeviceState: Equatable, Sendable {
         connected = row.bool("connected") ?? false
         authorized = row.bool("authorized") ?? false
         paused = row.bool("paused") ?? false
+        computer = row.bool("computer") ?? false
+        computerSupported = row.bool("computerSupported") ?? false
         deviceID = row.string("deviceId") ?? ""
         unknownCalls = row["unknownCalls"]?.arrayValue?.compactMap(\.objectValue).map(UnknownCall.init) ?? []
         agentSessions = AgentSessions(json: row["cliAgents"])
@@ -68,6 +82,10 @@ final class LocalDeviceController {
     static let shared = LocalDeviceController()
 
     private(set) var state = LocalDeviceState()
+    private(set) var permissions = MacComputerPermissions()
+    /// True once a previously-missing TCC permission flipped to granted while the executor was running
+    /// (macOS caches TCC grants per child process, so restarting the executor picks them up cleanly).
+    private(set) var permissionsNeedRestart = false
 
     @ObservationIgnored private var session: StoredCredential?
     @ObservationIgnored private var host: ExecutorHost?
@@ -83,6 +101,7 @@ final class LocalDeviceController {
     init() {
         profile = LaunchOptions.current.profile ?? "default"
         signal(SIGPIPE, SIG_IGN) // a dead host must surface as a write error, not kill the app
+        refreshPermissions(trackUpgrade: false)
     }
 
     /// True while a host process exists (the quit handler waits for it).
@@ -131,6 +150,53 @@ final class LocalDeviceController {
     func setAgentSessions(enabled: Bool) async throws {
         guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
         apply(try await call(["op": "cliAgents", "enabled": enabled], timeout: 60))
+    }
+
+    /// The "电脑控制" switch: enables or disables GUI Computer Use on this Mac.
+    func setComputer(enabled: Bool) async throws {
+        guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
+        apply(try await call(["op": "computer", "enabled": enabled], timeout: 60))
+    }
+
+    /// Reads current macOS Accessibility and Screen Recording grants without prompting.
+    func refreshPermissions(trackUpgrade: Bool = true) {
+        let next = MacComputerPermissions(
+            accessibility: AXIsProcessTrusted(),
+            screenRecording: CGPreflightScreenCaptureAccess()
+        )
+        if trackUpgrade, isRunning, (!permissions.accessibility && next.accessibility) || (!permissions.screenRecording && next.screenRecording) {
+            permissionsNeedRestart = true
+        }
+        if next != permissions { permissions = next }
+    }
+
+    /// Prompts macOS for missing Accessibility / Screen Recording permissions attributed to NexBot.app.
+    func requestComputerPermissions() {
+        refreshPermissions(trackUpgrade: false)
+        if !permissions.accessibility {
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        if !permissions.screenRecording {
+            _ = CGRequestScreenCaptureAccess()
+        }
+        refreshPermissions()
+    }
+
+    /// Opens macOS System Settings directly to the requested Privacy pane (`Privacy_Accessibility` or `Privacy_ScreenCapture`).
+    func openPrivacySettings(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Restarts the bundled executor host so newly granted macOS TCC permissions take effect without logging out.
+    func restartExecutor() async {
+        guard let current = session else { return }
+        permissionsNeedRestart = false
+        await stop(revoke: false)
+        await start(credential: current)
+        refreshPermissions(trackUpgrade: false)
     }
 
     /// Clears an interrupted call after the user confirmed it stopped; never replays it.

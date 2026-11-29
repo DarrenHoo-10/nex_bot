@@ -1,4 +1,5 @@
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
+import type { TSchema } from 'typebox';
 import { isImagePart, tokens } from './token-estimate.ts';
 import { TARGET_SHARE, hardInputLimit, workingContextBudget } from './model-limits.ts';
 import { brokerDeclaration, brokerDescription, brokerParameters } from './broker-tool.ts';
@@ -191,9 +192,9 @@ export function reductionLimits(config: { contextWindow: number; maxOutputTokens
   return { hard, soft, target: Math.floor(soft * TARGET_SHARE), ceiling: Math.floor(config.contextWindow * .9), calibration: Number.isFinite(config.calibration) && config.calibration! > 0 ? config.calibration! : 1 };
 }
 /** Tokens a history compaction may keep as full recent turns. */
-export const tailBudgetFor = (limits: ReductionLimits, promptTokens: number) => Math.max(0, Math.floor(limits.soft * .3) - CONTEXT_OVERHEAD - promptTokens - tokens(brokerParameters) - tokens(brokerDescription) - 4096);
-/** The system message as it is counted: the prompt plus the broker declaration. */
-export const systemMessage = (prompt: string) => ({ role: 'system' as const, content: prompt, toolsAdded: brokerDeclaration, timestamp: Date.now() });
+export const tailBudgetFor = (limits: ReductionLimits, promptTokens: number, extraToolTokens = 0) => Math.max(0, Math.floor(limits.soft * .3) - CONTEXT_OVERHEAD - promptTokens - tokens(brokerParameters) - tokens(brokerDescription) - extraToolTokens - 4096);
+/** The system message as it is counted: the prompt plus the broker and active Pi extension tool declarations. */
+export const systemMessage = (prompt: string, extraTools: Array<{ name: string; description: string; parameters: TSchema }> = []) => ({ role: 'system' as const, content: prompt, toolsAdded: extraTools.length ? [...brokerDeclaration, ...extraTools] : brokerDeclaration, timestamp: Date.now() });
 
 /** Index in the context entries from which full turns are kept; everything before it is folded into the turn summary. Cuts fall on turn starts only. */
 export function tailCut(entries: FileEntry[], tailBudget: number): number {

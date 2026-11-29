@@ -7,13 +7,17 @@ import { MODEL_CONNECTION_FAILURE, modelConnectionError } from "./model-errors.t
 import { modelInputBudget } from "./model-limits.ts";
 import { brokerDescription, brokerParameters } from "./broker-tool.ts";
 import { Check, Errors } from "typebox/value";
+import type { TSchema } from "typebox";
 import { toolFields } from "./tool-fields.ts";
 import { isImagePart, tokens } from './token-estimate.ts';
 import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, digestCandidates, dropStaleSystemEntries, editedTargets, entryPage, entryTarget, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, type SourceItem } from './context-tools.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
+import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from './pi-extensions/index.ts';
 
 let session: AgentSession | undefined;
+let extraToolDeclarations: Array<{ name: string; description: string; parameters: TSchema }> = [];
+let extensionPrompt = "";
 const replies = new Map<string, { resolve: (value: unknown) => void; reject: (reason: Error) => void }>();
 const projected = new Set<string>();
 let activeInvoke: string | undefined;
@@ -59,13 +63,46 @@ function project(input: RuntimeInput, steering: boolean) {
   if (steering && session) session.agent.steer({ role: "custom", customType: "nex.input", content: input.text, display: false, details, timestamp: Date.now() });
   else manager.appendCustomMessageEntry("nex.input", input.text, false, details);
 }
-async function execute(providerId: string, entryId: string, args: Record<string, unknown>) {
-  return rpc({ type: "tool", providerId, entryId, args, entries: snapshot(), inputs: [...projected] });
+async function execute(
+  providerId: string,
+  entryId: string,
+  args: Record<string, unknown>,
+  toolName?: string,
+  rawArgs?: Record<string, unknown>,
+) {
+  return rpc({
+    type: "tool",
+    providerId,
+    entryId,
+    ...(toolName ? { toolName } : {}),
+    ...(rawArgs ? { rawArgs } : {}),
+    args,
+    entries: snapshot(),
+    inputs: [...projected],
+  });
 }
 function toolContent(result: unknown): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
   const value = result && typeof result === "object" ? result as { images?: { type: "image"; data: string; mimeType: string }[] } : {};
   const { images, ...metadata } = value;
   return [{ type: "text", text: JSON.stringify(images ? metadata : result) }, ...(images ?? []).filter((image) => ["image/png", "image/jpeg", "image/webp"].includes(image.mimeType) && typeof image.data === "string").map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }))];
+}
+function serializeExtensionResult(result: unknown, isError: boolean): Record<string, unknown> {
+  if (result && typeof result === "object" && Array.isArray((result as { content?: unknown }).content)) {
+    const parts = (result as { content: Array<{ type?: string; text?: string }> }).content;
+    const text = parts.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text!).join("\n").trim();
+    const details = (result as { details?: unknown }).details;
+    return {
+      ...(text ? { [isError ? "error" : "text"]: text } : {}),
+      ...(details !== undefined ? { details } : {}),
+      ...(isError ? { isError: true } : {}),
+    };
+  }
+  if (typeof result === "string") return isError ? { error: result, isError: true } : { text: result };
+  if (result && typeof result === "object") return { ...(result as Record<string, unknown>), ...(isError ? { isError: true } : {}) };
+  return { result: result ?? null, ...(isError ? { isError: true } : {}) };
+}
+function withExtensionPrompt(basePrompt: string): string {
+  return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
 }
 /**
  * The reduction pipeline of one model boundary. A request is reduced only when it does not fit (its count reaches
@@ -86,12 +123,13 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   const clean=(input:typeof messages)=>{
     // Capacity, not message age or individual result length, controls eviction.
     // Compaction omits old system entries; keep counting the current prompt.
-    return [systemMessage(config.systemPrompt),...input.filter(message=>message.role!=='system')];
+    return [systemMessage(withExtensionPrompt(config.systemPrompt),extraToolDeclarations),...input.filter(message=>message.role!=='system')];
   };
   messages=clean(messages);
   const overhead=CONTEXT_OVERHEAD;
+  const extraToolTokens=tokens(extraToolDeclarations);
   // The volatile block is injected at the request boundary but still takes window space.
-  const volatileTokens=tokens(config.volatilePrompt),promptTokens=tokens(config.systemPrompt)+volatileTokens;
+  const volatileTokens=tokens(config.volatilePrompt),promptTokens=tokens(withExtensionPrompt(config.systemPrompt))+volatileTokens;
   const count=()=>tokens(messages)+overhead+volatileTokens;
   // Lines: hard (H) is the real "does not fit" limit, soft S the compaction threshold, target T = 0.4 × S.
   const limits=reductionLimits(config),{hard,soft,target,calibration,ceiling}=limits;
@@ -200,7 +238,7 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   };
   // 0. A single oversized text result cannot be sent to the summarizer either: page it, keeping the raw entry.
   const pageOversized=async()=>{
-    const resultBudget=hard-overhead-promptTokens-tokens(brokerParameters)-tokens(brokerDescription)-4096;
+    const resultBudget=hard-overhead-promptTokens-tokens(brokerParameters)-tokens(brokerDescription)-extraToolTokens-4096;
     let paged=false;
     for(const {sourceEntry,messages:projectedMessages} of manager.buildSessionProjection().entries){
       const message=projectedMessages[0];
@@ -235,7 +273,7 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
     const entries=manager.buildContextEntries();
     // Use the same conservative estimator for both trigger and retained tail.
     // Cuts are only at user turns, never between a tool call and its result.
-    const index=tailCut(entries,tailBudgetFor(limits,promptTokens));
+    const index=tailCut(entries,tailBudgetFor(limits,promptTokens,extraToolTokens));
     const first=entries[index];
     const earlier=entries.slice(0,index);
     // A leading summary alone is not folded into a summary of itself.
@@ -343,9 +381,27 @@ async function main(value: WorkerConfig) {
       const next = later.findIndex((e) => e.type === "message" && e.message.role === "assistant" && e.message.content.some((p) => p.type === "toolCall" && p.id === part.id));
       const range = next < 0 ? later : later.slice(0, next);
       if (range.some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === part.id)) continue;
-      if (part.name !== "broker") throw new Error("Unrecognized recovered tool");
-      const result = await execute(part.id, source.id, part.arguments);
-      manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: "broker", content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
+      if (part.name === "broker") {
+        const result = await execute(part.id, source.id, part.arguments);
+        manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: "broker", content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
+      } else if (isBridgedExtensionTool(part.name)) {
+        const mapped = resolveBridgedExtensionTool(part.name, part.arguments);
+        if (!mapped) {
+          manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: [{ type: "text", text: JSON.stringify({ error: "上次运行恢复的插件工具参数无效" }) }], isError: true, timestamp: Date.now() });
+        } else {
+          const result = await execute(part.id, source.id, mapped, part.name, part.arguments);
+          manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
+        }
+      } else {
+        manager.appendMessage({
+          role: "toolResult",
+          toolCallId: part.id,
+          toolName: part.name,
+          content: [{ type: "text", text: JSON.stringify({ error: "上次运行在执行 Pi 插件工具时意外中断，执行结果未知，请确认后重试。" }) }],
+          isError: true,
+          timestamp: Date.now(),
+        });
+      }
     }
   }
   // Public projection API: structured system messages are replayed by the SDK.
@@ -379,13 +435,87 @@ async function main(value: WorkerConfig) {
       const result = await execute(providerId, source.id, args);
       return { content: toolContent(result), details: { source: "core" }, isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error };
     } });
+  const coreBridge: NexBotCoreToolBridge = {
+    async executeCoreAction({ providerId, toolName, validateArgs }) {
+      const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName));
+      if (!source || source.type !== "message" || source.message.role !== "assistant") throw new Error("Tool proposal source missing");
+      const proposal = source.message.content.find((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName);
+      if (!proposal || proposal.type !== "toolCall") throw new Error("Tool proposal source missing");
+      const rawArgs = proposal.arguments;
+      validateArgs?.(rawArgs);
+      const coreArgs = resolveBridgedExtensionTool(toolName, rawArgs);
+      if (!coreArgs) throw new Error(`${toolName} 工具参数无效`);
+      const result = await execute(providerId, source.id, coreArgs, toolName, rawArgs);
+      return {
+        content: toolContent(result),
+        details: { source: "core", extensionTool: toolName },
+        isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error,
+      };
+    },
+  };
   const inputBudget = modelInputBudget(config.contextWindow, config.maxOutputTokens);
   const settings = SettingsManager.inMemory({ defaultTools: [], cacheWarming: "off", defaultProjectTrust: "always", compaction: { enabled: false, reserveTokens: config.contextWindow - inputBudget, keepRecentTokens: Math.min(20_000, Math.floor(inputBudget / 3)) }, retry: { enabled: false, provider: { maxRetries: 0 } } });
-  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: config.systemPrompt });
+  // Keep noExtensions=true to prevent ambient ~/.pi or cwd/.pi auto-scanning,
+  // while explicitly loading first-party extensionFactories and NexBot-managed additionalExtensionPaths.
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager: settings,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: createBuiltinPiExtensions(coreBridge),
+    additionalExtensionPaths: config.extensionPaths ?? [],
+    systemPrompt: config.systemPrompt,
+  });
   await loader.reload();
-  session = (await createAgentSession({ cwd, agentDir, model, modelRuntime: runtime, sessionManager: manager, settingsManager: settings, resourceLoader: loader, noTools: "all", tools: ["broker"], customTools: [broker], thinkingLevel: config.reasoning ?? "off" })).session;
+  session = (await createAgentSession({
+    cwd,
+    agentDir,
+    model,
+    modelRuntime: runtime,
+    sessionManager: manager,
+    settingsManager: settings,
+    resourceLoader: loader,
+    noTools: "builtin",
+    customTools: [broker],
+    thinkingLevel: config.reasoning ?? "off",
+  })).session;
+  await session.bindExtensions({ mode: "rpc", onError: () => {} });
+  // Keep broker first so the provider prompt-cache tool prefix stays stable,
+  // followed by all active Pi extension tools.
+  const activeNames = session.getActiveToolNames();
+  if (activeNames.includes("broker") && activeNames[0] !== "broker") {
+    session.setActiveToolsByName(["broker", ...activeNames.filter((name) => name !== "broker")]);
+  }
+  const refreshExtensionState = () => {
+    const active = new Set(session!.getActiveToolNames());
+    const extraTools = session!.getAllTools().filter((tool) => tool.name !== "broker" && active.has(tool.name));
+    extraToolDeclarations = extraTools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+    const toolLines: string[] = [];
+    const guidelines = new Set<string>();
+    for (const tool of extraTools) {
+      const def = session!.getToolDefinition(tool.name);
+      const snippet = (def?.promptSnippet ?? tool.description.split(/\r?\n/)[0] ?? "").trim();
+      if (snippet) toolLines.push(`- ${tool.name}: ${snippet}`);
+      for (const rule of tool.promptGuidelines ?? []) {
+        const cleaned = rule.trim();
+        if (cleaned) guidelines.add(cleaned);
+      }
+    }
+    const appended = loader.getAppendSystemPrompt().map((part) => part.trim()).filter(Boolean);
+    const sections: string[] = [];
+    if (toolLines.length) sections.push(`已启用的 Pi 插件工具（可直接调用，无需经过 broker）：\n${toolLines.join("\n")}`);
+    if (guidelines.size) sections.push(`Pi 插件使用规范：\n${[...guidelines].map((rule) => `- ${rule}`).join("\n")}`);
+    if (appended.length) sections.push(appended.join("\n\n"));
+    extensionPrompt = sections.join("\n\n");
+  };
+  refreshExtensionState();
   const transform=session.agent.transformContext;
   session.agent.transformContext=async (_messages,signal)=>{
+    refreshExtensionState();
     const state=await reduceContext(signal,false);
     // Only a request that cannot fit the input budget is an error: after the reductions that could be made
     // (failed ones are skipped and leave their originals), or when there was nothing to reduce. Being above the
@@ -429,6 +559,27 @@ async function main(value: WorkerConfig) {
       startsParagraph = streamedLength > 0;
       send({ type: "snapshot", invokeId: activeInvoke, inputTokens: event.message.usage.input + event.message.usage.cacheRead + event.message.usage.cacheWrite, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
     }
+    if (event.type === "tool_execution_start" && !event.parentToolCallId && event.toolName !== "broker" && !isBridgedExtensionTool(event.toolName)) {
+      const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === event.toolCallId));
+      send({
+        type: "extension_tool",
+        phase: "start",
+        providerId: event.toolCallId,
+        entryId: source?.type === "message" ? source.id : undefined,
+        toolName: event.toolName,
+        args: event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args as Record<string, unknown> : {},
+      });
+    }
+    if (event.type === "tool_execution_end" && !event.parentToolCallId && event.toolName !== "broker" && !isBridgedExtensionTool(event.toolName)) {
+      send({
+        type: "extension_tool",
+        phase: "end",
+        providerId: event.toolCallId,
+        toolName: event.toolName,
+        result: serializeExtensionResult(event.result, event.isError),
+        isError: event.isError,
+      });
+    }
   });
   const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);
   let httpFailure: { status: number; address: string } | undefined;
@@ -450,10 +601,11 @@ async function main(value: WorkerConfig) {
       if (purpose === "answer") {
         if (typeof body !== "string") throw new Error("Unsupported model request body");
         const payload = JSON.parse(body);
+        refreshExtensionState();
         // Refresh at the final request boundary, including continuation after a
         // tool/approval. Replacing old Core system messages also prevents SDK
         // projections/compaction from restoring an obsolete contact identity.
-        applyRequestPrompt(config.provider, payload, permit);
+        applyRequestPrompt(config.provider, payload, { ...permit, systemPrompt: withExtensionPrompt(permit.systemPrompt) });
         const estimated=tokens(payload);
         requestEstimate=estimated;
         const available=Math.floor(config.contextWindow-estimated-256);

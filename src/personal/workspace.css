@@ -111,6 +111,7 @@
 .rk-workspace .step-detail .step-block-label { font-size: 10px; color: var(--muted-foreground); }
 .rk-workspace .step-detail p { margin: 0; font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rk-workspace .step-detail pre { box-sizing: border-box; margin: 0; padding: 8px 11px; background: var(--secondary); border-radius: 9px; font-size: 11px; line-height: 1.55; max-height: min(260px, 35vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rk-workspace .step-detail .step-block-image { display: block; max-width: 100%; max-height: 260px; border-radius: 9px; border: 1px solid var(--border); background: var(--secondary); object-fit: contain; }
 .rk-workspace .step-detail-empty { margin: 2px 0 8px 5px; font-size: 11px; color: var(--muted-foreground); }
 .rk-workspace .step-detail-empty p { margin: 0 0 4px; font-size: 11px; color: var(--muted-foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
 

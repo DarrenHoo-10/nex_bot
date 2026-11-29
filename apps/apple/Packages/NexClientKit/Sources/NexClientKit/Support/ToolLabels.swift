@@ -52,7 +52,7 @@ public enum ToolLabels {
         "device.exec": "执行终端命令",
         "device.inventory": "检查设备目录",
         "device.info": "读取设备信息",
-        "device.computer": "操作电脑窗口",
+        "device.computer": "操作电脑界面",
         "skill.list": "查看技能目录",
         "skill.read": "阅读技能说明",
         "job.start": "交给后台任务",
@@ -101,7 +101,7 @@ public enum ToolLabels {
         "device.exec": "正在执行终端命令",
         "device.inventory": "正在检查设备状态",
         "device.info": "正在读取设备信息",
-        "device.computer": "正在操作电脑窗口",
+        "device.computer": "正在操作电脑界面",
         "skill.list": "正在查看技能目录",
         "skill.read": "正在阅读技能说明",
         "job.start": "正在交给后台任务",
@@ -119,13 +119,21 @@ public enum ToolLabels {
     static let approvalTitles: [String: String] = [
         "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",
         "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "device.read": "读取设备文件",
-        "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具",
+        "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "connector.call": "调用连接器工具",
     ]
 
     /// Collapsed tool-step label; unknown tools show their name.
-    public static func label(for tool: String) -> String { labels[tool] ?? tool }
+    public static func label(for tool: String) -> String {
+        if let known = labels[tool] { return known }
+        if tool.hasPrefix("pi.") { return "Pi 插件 · \(tool.dropFirst(3))" }
+        return tool
+    }
     /// Present-tense phrase while a tool runs.
-    public static func phrase(for tool: String) -> String? { phrases[tool] }
+    public static func phrase(for tool: String) -> String? {
+        if let known = phrases[tool] { return known }
+        if tool.hasPrefix("pi.") { return "正在运行插件 \(tool.dropFirst(3))" }
+        return nil
+    }
     /// Task/call status text; unknown statuses return the raw value.
     public static func statusText(_ status: String) -> String { statuses[status] ?? status }
     /// Approval card title for a tool.
@@ -138,7 +146,7 @@ public enum ToolLabels {
         case "cancelling": return "正在停止…"
         case "awaiting_approval": return "等你批准"
         default:
-            if let tool = task.activeTool, !tool.isEmpty, let p = phrases[tool] { return p }
+            if let tool = task.activeTool, !tool.isEmpty, let p = phrase(for: tool) { return p }
             return statuses[task.status] ?? "执行中"
         }
     }
