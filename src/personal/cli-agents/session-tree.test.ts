@@ -141,7 +141,7 @@ describe("project grouping", () => {
     expect(project("未关联项目").querySelector(".na-folder-new")).toBeNull();
     expect(project("nex_bot").querySelector(".na-folder strong")?.getAttribute("title")).toBe(String.raw`D:\ProgrammingProjects\nex_bot`);
     expect(project("nex_stock").querySelector(".na-folder strong")?.getAttribute("title")).toBe(String.raw`D:\ProgrammingProjects\nex_stock`);
-    expect(project("nex_bot").querySelector(".na-folder small")?.textContent).toBe("3");
+    expect(project("nex_bot").querySelector(".na-project-more")).not.toBeNull();
   });
 
   it("finds a project by its name or a session by its title", async () => {
