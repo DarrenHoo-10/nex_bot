@@ -149,6 +149,7 @@ export class CliAgentRoutes {
           case "/api/cli-agents/stats/models": return await this.statsModels(request);
           case "/api/cli-agents/stats/skills": return await this.statsSkills(request);
           case "/api/cli-agents/stats/quotas": return await this.statsQuotas(request);
+          case "/api/cli-agents/stats/activity": return await this.statsActivity(request);
           default: return {
             status: 200,
             body: {
@@ -763,6 +764,9 @@ export class CliAgentRoutes {
     const tzRaw = search.get("tzOffsetMinutes")?.trim();
     const tzParsed = tzRaw !== undefined && tzRaw !== "" ? Number(tzRaw) : NaN;
     const tzOffsetMinutes = Number.isInteger(tzParsed) && tzParsed >= -720 && tzParsed <= 840 ? tzParsed : undefined;
+    const limitRaw = search.get("limit")?.trim();
+    const limitParsed = limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : NaN;
+    const limit = Number.isInteger(limitParsed) && limitParsed >= 1 && limitParsed <= 100 ? limitParsed : undefined;
     return {
       range: str("range", 24),
       from: str("from", 24),
@@ -773,6 +777,8 @@ export class CliAgentRoutes {
       installationId: str("installationId", 128),
       mode: str("mode", 32),
       tzOffsetMinutes,
+      cursor: str("cursor", 128),
+      limit,
     };
   }
 
@@ -843,6 +849,17 @@ export class CliAgentRoutes {
     }
     return { status: 200, body: await tokendance.getQuotas(identity, params, devices) };
   }
+
+  private async statsActivity(request: CliRouteRequest): Promise<CliRouteResult> {
+    const params = this.parseStatsParams(request.search);
+    const tokendance = this.extras.tokendance;
+    const devices = this.extras.devices?.() ?? [];
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!tokendance?.configured || !identity) {
+      return { status: 200, body: { configured: false, period: params.range || "30d", items: [] } };
+    }
+    return { status: 200, body: await tokendance.getActivity(identity, params, devices) };
+  }
 }
 
 const POST_ROUTES = new Set([
@@ -894,6 +911,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/stats/models",
   "/api/cli-agents/stats/skills",
   "/api/cli-agents/stats/quotas",
+  "/api/cli-agents/stats/activity",
 ]);
 
 const PUT_ROUTES = new Set([

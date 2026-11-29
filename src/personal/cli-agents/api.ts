@@ -41,6 +41,7 @@ import {
   type CliTeamSettings,
 } from "./team";
 import type {
+  CliStatsActivityResponse,
   CliStatsModelsResponse,
   CliStatsOverviewResponse,
   CliStatsQuotasResponse,
@@ -570,15 +571,17 @@ export async function saveTeamSettings(patch: Partial<CliTeamSettings>): Promise
 // Unified Statistics & Quota Monitoring (NexAgent × TokenDance)
 
 export interface CliStatsQuery {
-  range?: "today" | "7d" | "30d" | "90d" | "custom";
+  range?: "today" | "7d" | "30d" | "90d" | "all" | "custom";
   from?: string;
   to?: string;
   agent?: string;
   model?: string;
   deviceId?: string;
   installationId?: string;
-  mode?: "by_model" | "by_harness" | "total";
+  mode?: "by_model" | "by_harness" | "total" | "structure";
   tzOffsetMinutes?: number;
+  cursor?: string;
+  limit?: number;
 }
 
 function statsQueryString(query?: CliStatsQuery): string {
@@ -594,6 +597,10 @@ function statsQueryString(query?: CliStatsQuery): string {
   if (query.mode) params.set("mode", query.mode);
   if (typeof query.tzOffsetMinutes === "number" && Number.isFinite(query.tzOffsetMinutes)) {
     params.set("tzOffsetMinutes", String(Math.trunc(query.tzOffsetMinutes)));
+  }
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (typeof query.limit === "number" && Number.isFinite(query.limit) && query.limit > 0) {
+    params.set("limit", String(Math.trunc(query.limit)));
   }
   const text = params.toString();
   return text ? `?${text}` : "";
@@ -616,4 +623,8 @@ export async function fetchStatsQuotas(
   signal?: AbortSignal,
 ): Promise<CliStatsQuotasResponse> {
   return call<CliStatsQuotasResponse>(`/stats/quotas${statsQueryString(query)}`, undefined, "GET", signal);
+}
+
+export async function fetchStatsActivity(query?: CliStatsQuery, signal?: AbortSignal): Promise<CliStatsActivityResponse> {
+  return call<CliStatsActivityResponse>(`/stats/activity${statsQueryString(query)}`, undefined, "GET", signal);
 }

@@ -27,14 +27,33 @@ export interface CliStatsDeviceOption {
   deviceId?: string;
   deviceName?: string;
   osType: string;
+  osVersion?: string;
+  architecture?: string;
+  collectorVersion?: string;
+  installationStatus?: string;
   online?: boolean;
   collectorOwner?: "tokendance" | "nexbot" | "none";
   lastSeenAt?: string;
 }
 
+export interface CliStatsRanking {
+  rank: number | null;
+  delta: number | null;
+  percentile?: number | null;
+  visibility?: string;
+}
+
+export interface CliStatsSyncInfo {
+  lastCommittedAt: string | null;
+  pendingLocalCount: number | null;
+  status: "healthy" | "warning" | "unknown";
+  watermarkAt?: string | null;
+}
+
 export interface CliStatsSummary {
   totalTokens: number;
   inputTokens: number;
+  inputContextTokens?: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
@@ -48,10 +67,14 @@ export interface CliStatsSummary {
   sessionCount: number;
   childSessionCount: number;
   modelRequestCount: number;
+  messageCount?: number;
+  userMessageCount?: number;
   toolCallCount: number;
   skillUseCount: number;
   codeAddedLines: number;
   codeRemovedLines: number;
+  generatedCodeLines?: number;
+  tokensPerCodeLine?: CliStatsMetric<number>;
   codeFileTouchCount: number;
   estimatedCosts?: CliStatsEstimatedCost[];
   estimatedSavings?: CliStatsEstimatedCost[];
@@ -85,6 +108,13 @@ export interface CliStatsOverviewResponse {
   deviceId?: string;
   installationId?: string;
   summary?: CliStatsSummary;
+  ranking?: CliStatsRanking;
+  sync?: CliStatsSyncInfo;
+  trendGranularity?: string;
+  trendPoints?: CliStatsTrendPoint[];
+  agents?: CliStatsBreakdownItem[];
+  models?: CliStatsBreakdownItem[];
+  topSkills?: CliStatsSkillItem[];
   calendar: CliStatsCalendarDay[];
   hourlyDistribution?: CliStatsHourlyDistribution;
   devices: CliStatsDeviceOption[];
@@ -114,6 +144,8 @@ export interface CliStatsTrendPoint {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
   cacheHitRate: CliStatsMetric<number>;
   outputTps: CliStatsMetric<number>;
   series?: Record<string, number>;
@@ -135,6 +167,8 @@ export interface CliStatsSkillItem {
   skillKey: string;
   name: string;
   useCount: number;
+  activeDays?: number;
+  previousDeltaPct?: number | null;
   successRate: CliStatsMetric<number>;
   avgDurationMs: CliStatsMetric<number>;
 }
@@ -145,6 +179,27 @@ export interface CliStatsSkillsResponse {
   period: string;
   range?: CliStatsRange;
   items: CliStatsSkillItem[];
+}
+
+export interface CliStatsActivityItem {
+  date: string;
+  agentId: string;
+  providerId?: string;
+  modelId?: string;
+  totalTokens: number;
+  messageCount?: number;
+  activeDurationMs?: number;
+  generatedCodeLines: number;
+}
+
+export interface CliStatsActivityResponse {
+  configured: boolean;
+  supported?: boolean;
+  error?: string;
+  period: string;
+  range?: CliStatsRange;
+  items: CliStatsActivityItem[];
+  nextCursor?: string | null;
 }
 
 export type CliStatsQuotaPace = "idle" | "ok" | "tight" | "exhaust";

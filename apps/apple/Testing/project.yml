@@ -52,6 +52,8 @@ targetTemplates:
       - path: ../Shared/FinanceTopicsView.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
+      - path: ../Shared/AgentStatsView.swift
+      - path: ../Shared/AgentComposerTelemetry.swift
       - path: ../Shared/ComposerContextControl.swift
       - path: ../Shared/AgentNotifier.swift
       - path: ../Shared/CliTerminalView.swift

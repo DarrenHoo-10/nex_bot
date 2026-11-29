@@ -4,8 +4,13 @@
 
 import { createHash, createHmac } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { isIP } from "node:net";
 import type { CoreStore } from "../store.ts";
 import type {
+  CliStatsActivityItem,
+  CliStatsActivityResponse,
   CliStatsBreakdownItem,
   CliStatsDeviceOption,
   CliStatsMetric,
@@ -13,14 +18,21 @@ import type {
   CliStatsOverviewResponse,
   CliStatsQuotaDeviceGroup,
   CliStatsQuotasResponse,
+  CliStatsRanking,
+  CliStatsSkillItem,
   CliStatsSkillsResponse,
   CliStatsSummary,
+  CliStatsSyncInfo,
   CliStatsTrendPoint,
   CollectorBootstrapPayload,
 } from "../../../shared/cli-stats.ts";
 
 export interface TokenDanceConfig {
   baseUrl: string;
+  /** Optional ZeroTier / private IP override for TCP connect while preserving baseUrl Host & TLS SNI. */
+  connectHost?: string;
+  /** Optional public URL handed to remote desktop collectors during bootstrap (defaults to baseUrl). */
+  publicBaseUrl?: string;
   internalSecret: string;
   timeoutMs?: number;
   cacheTtlMs?: number;
@@ -45,6 +57,8 @@ export interface StatsQueryParams {
   installationId?: string;
   mode?: string;
   tzOffsetMinutes?: number;
+  cursor?: string;
+  limit?: number;
 }
 
 export interface OwnerNexIdentity {
@@ -56,8 +70,19 @@ const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
 const MAX_CACHE_ENTRIES = 200;
 
+class TokenDanceHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export function tokendanceConfigFromEnv(env: NodeJS.ProcessEnv = process.env): TokenDanceConfig | undefined {
   const rawBase = (env.NEX_TOKENDANCE_API_BASE_URL ?? env.TOKENDANCE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  const connectHost = (env.NEX_TOKENDANCE_CONNECT_HOST ?? env.TOKENDANCE_CONNECT_HOST ?? "").trim() || undefined;
+  const publicBaseUrl = (env.NEX_TOKENDANCE_PUBLIC_BASE_URL ?? env.TOKENDANCE_PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, "") || undefined;
   let secret = (env.NEX_TOKENDANCE_INTERNAL_SECRET ?? env.TOKENDANCE_NEX_INTERNAL_SECRET ?? "").trim();
   const secretFile = (env.NEX_TOKENDANCE_INTERNAL_SECRET_FILE ?? env.TOKENDANCE_NEX_INTERNAL_SECRET_FILE ?? "").trim();
   if (!secret && secretFile && existsSync(secretFile)) {
@@ -68,7 +93,66 @@ export function tokendanceConfigFromEnv(env: NodeJS.ProcessEnv = process.env): T
     }
   }
   if (!rawBase || !secret) return undefined;
-  return { baseUrl: rawBase, internalSecret: secret };
+  return { baseUrl: rawBase, connectHost, publicBaseUrl, internalSecret: secret };
+}
+
+async function requestViaConnectHost(
+  targetUrl: string,
+  connectHost: string,
+  method: "GET" | "POST",
+  headers: Record<string, string>,
+  body: string | undefined,
+  timeoutMs: number,
+): Promise<{ ok: boolean; status: number; json(): Promise<unknown> }> {
+  const parsed = new URL(targetUrl);
+  const isHttps = parsed.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const ipFamily = isIP(connectHost) === 6 ? 6 : 4;
+  return await new Promise((resolve, reject) => {
+    const req = mod.request(
+      parsed,
+      {
+        method,
+        headers,
+        timeout: timeoutMs,
+        ...(isHttps ? { servername: parsed.hostname } : {}),
+        lookup: ((_hostname: string, options: unknown, cb: (...args: unknown[]) => void) => {
+          if (typeof options === "function") {
+            (options as (err: null, address: string, family: number) => void)(null, connectHost, ipFamily);
+            return;
+          }
+          if (options && typeof options === "object" && "all" in options && (options as { all?: boolean }).all) {
+            cb(null, [{ address: connectHost, family: ipFamily }]);
+            return;
+          }
+          cb(null, connectHost, ipFamily);
+        }) as http.RequestOptions["lookup"],
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            json: async () => JSON.parse(raw),
+          });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`TokenDance 内网请求超时 (${timeoutMs}ms)`));
+    });
+    req.on("error", reject);
+    if (method === "POST" && body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
 }
 
 /** Resolves the workspace owner's authoritative nex_user subject ID from Core SQLite. */
@@ -171,13 +255,26 @@ export class TokenDanceClient {
     if (asciiName) headers["X-Nex-Display-Name"] = asciiName;
     if (body) headers["Content-Type"] = "application/json";
 
-    const init: RequestInit = {
-      method,
-      headers,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    };
-    if (method === "POST") init.body = rawBody;
-    const response = await fetch(`${this.config.baseUrl}${requestUri}`, init);
+    const targetUrl = `${this.config.baseUrl}${requestUri}`;
+    let response: { ok: boolean; status: number; json(): Promise<unknown> };
+    if (this.config.connectHost) {
+      response = await requestViaConnectHost(
+        targetUrl,
+        this.config.connectHost,
+        method,
+        headers,
+        method === "POST" ? rawBody : undefined,
+        this.timeoutMs,
+      );
+    } else {
+      const init: RequestInit = {
+        method,
+        headers,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      };
+      if (method === "POST") init.body = rawBody;
+      response = await fetch(targetUrl, init);
+    }
 
     if (!response.ok) {
       let detail = `TokenDance API 返回 ${response.status}`;
@@ -188,7 +285,7 @@ export class TokenDanceClient {
       } catch {
         // Ignore non-JSON error bodies.
       }
-      throw new Error(detail);
+      throw new TokenDanceHttpError(response.status, detail);
     }
 
     const parsed = (await response.json()) as T;
@@ -215,7 +312,7 @@ export class TokenDanceClient {
     }>("POST", "/api/internal/nex/collector-bootstrap", identity, { deviceLabel }, false);
 
     return {
-      apiBaseUrl: this.config.baseUrl,
+      apiBaseUrl: this.config.publicBaseUrl || this.config.baseUrl,
       sessionBearer: res.sessionToken,
       deviceGrantToken: res.grantToken,
       bindingStatusVersion: 1,
@@ -286,16 +383,34 @@ export class TokenDanceClient {
       { ...params, range: "custom", from: calWindow.from, to: calWindow.to },
       installationId,
     );
+    const trendQs = this.buildQuery(params, installationId, { mode: "structure" });
+    const modelsQs = this.buildQuery({ ...params, model: undefined }, installationId);
 
     try {
-      const [summaryRes, calendarRes, hourlyRes, filtersRes] = await Promise.all([
+      const [
+        summaryRes,
+        calendarRes,
+        hourlyRes,
+        filtersRes,
+        trendsRes,
+        agentsRes,
+        modelsRes,
+        skillsRes,
+        devicesRes,
+      ] = await Promise.all([
         this.requestJson<RawSummaryResponse>("GET", `/api/internal/nex/summary${baseQs}`, identity, undefined, true),
         this.requestJson<RawCalendarResponse>("GET", `/api/internal/nex/calendar${calQs}`, identity, undefined, true),
         this.requestJson<RawHourlyResponse>("GET", `/api/internal/nex/hourly-distribution${tzQs}`, identity, undefined, true),
         this.requestJson<RawFilterOptionsResponse>("GET", "/api/internal/nex/filter-options", identity, undefined, true),
+        this.requestJson<RawTrendResponse>("GET", `/api/internal/nex/trends/tokens${trendQs}`, identity, undefined, true).catch(() => null),
+        this.requestJson<RawBreakdownResponse>("GET", `/api/internal/nex/breakdowns/agents${baseQs}`, identity, undefined, true).catch(() => null),
+        this.requestJson<RawBreakdownResponse>("GET", `/api/internal/nex/breakdowns/models${modelsQs}`, identity, undefined, true).catch(() => null),
+        this.requestJson<RawSkillsResponse>("GET", `/api/internal/nex/skills${baseQs}`, identity, undefined, true).catch(() => null),
+        this.requestJson<RawDevicesResponse>("GET", "/api/internal/nex/devices", identity, undefined, true).catch(() => null),
       ]);
 
       const rawHours = hourlyRes.hours ?? hourlyRes.buckets ?? [];
+      const mergedDevices = mergeDevices(filtersRes.devices ?? [], coreDevices, devicesRes?.devices ?? []);
       return {
         configured: true,
         period: summaryRes.period ?? summaryRes.range?.key ?? period,
@@ -303,6 +418,13 @@ export class TokenDanceClient {
         deviceId: params.deviceId,
         installationId,
         summary: normalizeSummary(summaryRes.metrics, calendarRes),
+        ranking: normalizeRanking(summaryRes.ranking),
+        sync: normalizeSync(summaryRes.sync, summaryRes.dataWatermarkAt),
+        trendGranularity: trendsRes?.granularity,
+        trendPoints: (trendsRes?.points ?? []).map(normalizeTrendPoint),
+        agents: (agentsRes?.items ?? []).map(normalizeBreakdownItem),
+        models: (modelsRes?.items ?? []).map(normalizeBreakdownItem),
+        topSkills: (skillsRes?.skills ?? skillsRes?.items ?? []).slice(0, 6).map(normalizeSkillItem),
         calendar: (calendarRes.days ?? []).map((d) => ({
           date: d.date,
           totalTokens: parseIntLike(d.tokenTotal ?? d.totalTokens),
@@ -319,7 +441,7 @@ export class TokenDanceClient {
             outputTps: normalizeMetricDecimal(b.outputTps),
           })),
         },
-        devices: mergeDevices(filtersRes.devices ?? [], coreDevices),
+        devices: mergedDevices,
         availableAgents: (filtersRes.agents ?? []).map((a) => (typeof a === "string" ? a : a.id)),
         availableModels: (filtersRes.models ?? []).map((m) => (typeof m === "string" ? m : m.id)),
       };
@@ -408,26 +530,60 @@ export class TokenDanceClient {
         configured: true,
         period: res.period ?? res.range?.key ?? period,
         range: normalizeRange(res.range),
-        items: rawItems.map((item) => {
-          const skillKey = item.skillId ?? item.skillKey ?? "";
-          const name = item.skillPublicName ?? item.name ?? skillKey;
-          const successRate: CliStatsMetric<number> =
-            typeof item.successRate === "number"
-              ? { value: item.successRate > 1 ? item.successRate / 100 : item.successRate, coverage: "exact" }
-              : normalizeMetricDecimal(item.successRate);
-          return {
-            skillKey,
-            name,
-            useCount: parseIntLike(item.useCount),
-            successRate,
-            avgDurationMs: normalizeMetricDecimal(item.avgDurationMs),
-          };
-        }),
+        items: rawItems.map(normalizeSkillItem),
       };
     } catch (error) {
       return {
         configured: true,
         error: error instanceof Error ? error.message : "Skill 统计暂时不可用",
+        period,
+        items: [],
+      };
+    }
+  }
+
+  async getActivity(
+    identity: OwnerNexIdentity,
+    params: StatsQueryParams,
+    _coreDevices: CoreDeviceEntry[],
+  ): Promise<CliStatsActivityResponse> {
+    const period = params.range || "30d";
+    if (!this.configured) {
+      return { configured: false, period, items: [] };
+    }
+    const qs = this.buildQuery(params, undefined, {
+      cursor: params.cursor,
+      limit: params.limit ? String(params.limit) : "50",
+    });
+    try {
+      const res = await this.requestJson<RawActivityResponse>("GET", `/api/internal/nex/activity${qs}`, identity, undefined, true);
+      const rawItems = res.items ?? res.rows ?? [];
+      const items: CliStatsActivityItem[] = rawItems.map((row) => ({
+        date: row.date ?? row.occurredAt ?? "",
+        agentId: row.agentId ?? "unknown",
+        providerId: row.providerId ?? undefined,
+        modelId: row.modelId ?? undefined,
+        totalTokens: parseIntLike(row.tokenTotal ?? row.totalTokens),
+        messageCount: row.messageCount !== undefined && row.messageCount !== null ? parseIntLike(row.messageCount) : undefined,
+        activeDurationMs: row.activeDurationMs !== undefined && row.activeDurationMs !== null ? parseIntLike(row.activeDurationMs) : undefined,
+        generatedCodeLines: parseIntLike(row.generatedCodeLines),
+      }));
+      return {
+        configured: true,
+        supported: true,
+        period: res.range?.key ?? period,
+        range: normalizeRange(res.range),
+        items,
+        nextCursor: res.nextCursor ?? null,
+      };
+    } catch (error) {
+      if (error instanceof TokenDanceHttpError && error.status === 404) {
+        return { configured: true, supported: false, period, items: [] };
+      }
+      return {
+        configured: true,
+        supported: true,
+        error: error instanceof Error ? error.message : "活动明细暂时不可用",
         period,
         items: [],
       };
@@ -542,20 +698,75 @@ interface RawSummaryMetrics {
   sessionCount?: RawIntLike;
   childSessionCount?: RawIntLike;
   modelRequestCount?: RawIntLike;
+  messageCount?: RawIntLike;
+  userMessageCount?: RawIntLike;
   toolCallCount?: RawIntLike;
   skillUseCount?: RawIntLike;
   codeAddedLines?: RawIntLike;
   codeRemovedLines?: RawIntLike;
+  generatedCodeLines?: RawIntLike;
+  tokensPerCodeLine?: RawMetricDecimal;
   codeFileTouchCount?: RawIntLike;
   estimatedCost?: RawMetricCost;
   estimatedCosts?: RawMetricCost[];
   estimatedSavings?: RawMetricCost[];
 }
 
+interface RawSummaryRanking {
+  rank?: number | null;
+  delta?: number | null;
+  percentile?: number | null;
+  visibility?: string;
+}
+
+interface RawSummarySync {
+  lastCommittedAt?: string | null;
+  pendingLocalCount?: number | null;
+  status?: string;
+}
+
 interface RawSummaryResponse {
   period?: string;
   range?: RawTimeRange;
   metrics?: RawSummaryMetrics;
+  ranking?: RawSummaryRanking;
+  sync?: RawSummarySync;
+  dataWatermarkAt?: string | null;
+}
+
+interface RawDeviceItem {
+  installationId: string;
+  deviceName?: string | null;
+  osType: string;
+  osVersion?: string | null;
+  architecture?: string | null;
+  collectorVersion?: string | null;
+  installationStatus?: string | null;
+  lastSeenAt?: string | null;
+}
+
+interface RawDevicesResponse {
+  devices?: RawDeviceItem[];
+}
+
+interface RawActivityRow {
+  date?: string;
+  occurredAt?: string;
+  agentId?: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  tokenTotal?: RawIntLike;
+  totalTokens?: RawIntLike;
+  messageCount?: RawIntLike;
+  activeDurationMs?: RawIntLike;
+  generatedCodeLines?: RawIntLike;
+}
+
+interface RawActivityResponse {
+  range?: RawTimeRange;
+  items?: RawActivityRow[];
+  rows?: RawActivityRow[];
+  nextCursor?: string | null;
 }
 
 interface RawCalendarResponse {
@@ -619,6 +830,8 @@ interface RawTrendPoint {
   inputTokens?: RawIntLike;
   outputTokens?: RawIntLike;
   cacheReadTokens?: RawIntLike;
+  cacheWriteTokens?: RawIntLike;
+  reasoningTokens?: RawIntLike;
   cacheHitRate?: RawMetricDecimal;
   outputTps?: RawMetricDecimal;
   series?: Record<string, string | number>;
@@ -626,6 +839,7 @@ interface RawTrendPoint {
 
 interface RawTrendResponse {
   mode?: string;
+  granularity?: string;
   seriesKeys?: string[];
   points?: RawTrendPoint[];
 }
@@ -636,6 +850,8 @@ interface RawSkillItem {
   skillPublicName?: string;
   name?: string;
   useCount?: RawIntLike;
+  activeDays?: number;
+  previousDeltaPct?: number | null;
   successRate?: number | RawMetricDecimal | null;
   avgDurationMs?: RawMetricDecimal;
 }
@@ -749,10 +965,56 @@ function normalizeCosts(list?: RawMetricCost[], single?: RawMetricCost): CliStat
   return out.length ? out : undefined;
 }
 
+function normalizeRanking(r?: RawSummaryRanking): CliStatsRanking | undefined {
+  if (!r) return undefined;
+  return {
+    rank: typeof r.rank === "number" ? r.rank : null,
+    delta: typeof r.delta === "number" ? r.delta : null,
+    percentile: typeof r.percentile === "number" ? r.percentile : null,
+    visibility: r.visibility,
+  };
+}
+
+function normalizeSync(s?: RawSummarySync, watermarkAt?: string | null): CliStatsSyncInfo | undefined {
+  if (!s && !watermarkAt) return undefined;
+  const lastCommittedAt = s?.lastCommittedAt ?? null;
+  const pendingLocalCount = typeof s?.pendingLocalCount === "number" ? s.pendingLocalCount : null;
+  const rawStatus = s?.status;
+  const status: CliStatsSyncInfo["status"] =
+    rawStatus === "healthy" || rawStatus === "warning"
+      ? rawStatus
+      : lastCommittedAt
+        ? "healthy"
+        : "unknown";
+  return { lastCommittedAt, pendingLocalCount, status, watermarkAt: watermarkAt ?? null };
+}
+
+function normalizeSkillItem(item: RawSkillItem): CliStatsSkillItem {
+  const skillKey = item.skillId ?? item.skillKey ?? "";
+  const name = item.skillPublicName ?? item.name ?? skillKey;
+  const successRate: CliStatsMetric<number> =
+    typeof item.successRate === "number"
+      ? { value: item.successRate > 1 ? item.successRate / 100 : item.successRate, coverage: "exact" }
+      : normalizeMetricDecimal(item.successRate);
+  return {
+    skillKey,
+    name,
+    useCount: parseIntLike(item.useCount),
+    activeDays: typeof item.activeDays === "number" ? item.activeDays : undefined,
+    previousDeltaPct: typeof item.previousDeltaPct === "number" && Number.isFinite(item.previousDeltaPct) ? item.previousDeltaPct : null,
+    successRate,
+    avgDurationMs: normalizeMetricDecimal(item.avgDurationMs),
+  };
+}
+
 function normalizeSummary(m?: RawSummaryMetrics, cal?: RawCalendarResponse): CliStatsSummary {
+  const inputContextTokens = parseIntLike(m?.inputContextTokens ?? m?.inputTokens);
+  const generatedCodeLines = parseIntLike(m?.generatedCodeLines);
+  const codeAddedLines = parseIntLike(m?.codeAddedLines);
   return {
     totalTokens: parseIntLike(m?.totalTokens),
     inputTokens: parseIntLike(m?.inputTokens ?? m?.inputContextTokens),
+    inputContextTokens,
     outputTokens: parseIntLike(m?.outputTokens),
     cacheReadTokens: parseIntLike(m?.cacheReadTokens),
     cacheWriteTokens: parseIntLike(m?.cacheWriteTokens),
@@ -766,10 +1028,14 @@ function normalizeSummary(m?: RawSummaryMetrics, cal?: RawCalendarResponse): Cli
     sessionCount: parseIntLike(m?.sessionCount),
     childSessionCount: parseIntLike(m?.childSessionCount),
     modelRequestCount: parseIntLike(m?.modelRequestCount),
+    messageCount: parseIntLike(m?.messageCount),
+    userMessageCount: parseIntLike(m?.userMessageCount),
     toolCallCount: parseIntLike(m?.toolCallCount),
     skillUseCount: parseIntLike(m?.skillUseCount),
-    codeAddedLines: parseIntLike(m?.codeAddedLines),
+    codeAddedLines,
     codeRemovedLines: parseIntLike(m?.codeRemovedLines),
+    generatedCodeLines: generatedCodeLines || codeAddedLines,
+    tokensPerCodeLine: normalizeMetricDecimal(m?.tokensPerCodeLine),
     codeFileTouchCount: parseIntLike(m?.codeFileTouchCount),
     estimatedCosts: normalizeCosts(m?.estimatedCosts, m?.estimatedCost),
     estimatedSavings: normalizeCosts(m?.estimatedSavings),
@@ -815,6 +1081,8 @@ function normalizeTrendPoint(point: RawTrendPoint): CliStatsTrendPoint {
     inputTokens: parseIntLike(point.inputTokens),
     outputTokens: parseIntLike(point.outputTokens),
     cacheReadTokens: parseIntLike(point.cacheReadTokens),
+    cacheWriteTokens: parseIntLike(point.cacheWriteTokens),
+    reasoningTokens: parseIntLike(point.reasoningTokens),
     cacheHitRate: normalizeMetricDecimal(point.cacheHitRate),
     outputTps: normalizeMetricDecimal(point.outputTps),
     series,
@@ -837,25 +1105,42 @@ function mapOnlyCoreDevices(coreDevices: CoreDeviceEntry[]): CliStatsDeviceOptio
 function mergeDevices(
   tdDevices: Array<{ installationId: string; deviceName?: string | null; osType: string; lastSeenAt?: string }>,
   coreDevices: CoreDeviceEntry[],
+  detailedDevices: RawDeviceItem[] = [],
 ): CliStatsDeviceOption[] {
   const byInst = new Map<string, CoreDeviceEntry>();
   for (const d of coreDevices) {
     if (d.tokendanceInstallationId) byInst.set(d.tokendanceInstallationId, d);
   }
+  const detailByInst = new Map<string, RawDeviceItem>();
+  for (const d of detailedDevices) {
+    detailByInst.set(d.installationId, d);
+  }
   const seen = new Set<string>();
   const out: CliStatsDeviceOption[] = [];
-  for (const td of tdDevices) {
-    seen.add(td.installationId);
-    const core = byInst.get(td.installationId);
+  const pushFromTd = (installationId: string, deviceName?: string | null, osType?: string, lastSeenAt?: string | null) => {
+    if (seen.has(installationId)) return;
+    seen.add(installationId);
+    const core = byInst.get(installationId);
+    const detail = detailByInst.get(installationId);
     out.push({
-      installationId: td.installationId,
+      installationId,
       deviceId: core?.id,
-      deviceName: core?.name ?? td.deviceName ?? undefined,
-      osType: td.osType || core?.platform || "unknown",
+      deviceName: core?.name ?? detail?.deviceName ?? deviceName ?? undefined,
+      osType: detail?.osType || osType || core?.platform || "unknown",
+      osVersion: detail?.osVersion ?? undefined,
+      architecture: detail?.architecture ?? undefined,
+      collectorVersion: detail?.collectorVersion ?? undefined,
+      installationStatus: detail?.installationStatus ?? undefined,
       online: core?.online,
       collectorOwner: core?.collectorOwner,
-      lastSeenAt: td.lastSeenAt,
+      lastSeenAt: detail?.lastSeenAt ?? lastSeenAt ?? undefined,
     });
+  };
+  for (const td of tdDevices) {
+    pushFromTd(td.installationId, td.deviceName, td.osType, td.lastSeenAt);
+  }
+  for (const detail of detailedDevices) {
+    pushFromTd(detail.installationId, detail.deviceName, detail.osType, detail.lastSeenAt);
   }
   for (const core of coreDevices) {
     if (core.tokendanceInstallationId && !seen.has(core.tokendanceInstallationId)) {
