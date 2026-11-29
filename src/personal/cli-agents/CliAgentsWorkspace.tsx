@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { BarChart3, PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X } from "lucide-react";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
+import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
 import { StatsDashboard } from "./StatsDashboard";
 import type { CliAnswerDecision, CliDeviceView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
@@ -149,6 +150,12 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setSkin(next);
     writeNexAgentSkin(next);
   }, []);
+  const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
+  const handleCompanionsChange = useCallback((next: boolean) => {
+    setCompanionsEnabled(next);
+    writeCompanionsEnabled(next);
+  }, []);
+  const workspaceTelemetry = useWorkspaceTelemetry(!review);
   const [statsOpen, setStatsOpen] = useState(() => {
     try { return new URLSearchParams(location.search).get("stats") === "1"; } catch { return false; }
   });
@@ -381,6 +388,8 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
         onOpenStats={openStats}
         skin={skin}
         onSkinChange={handleSkinChange}
+        companionsEnabled={companionsEnabled}
+        onCompanionsChange={handleCompanionsChange}
       />
     </>
   );
@@ -460,6 +469,9 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onTeamResume={teams.resume}
                   onTeamCancel={teams.cancel}
                   onTeamStopWorker={teams.stopWorker}
+                  workspaceTelemetry={workspaceTelemetry}
+                  companionsEnabled={companionsEnabled}
+                  onOpenStats={openStats}
                 />
                 );
               })() : (

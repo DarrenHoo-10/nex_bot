@@ -1,214 +1,16 @@
 /* ============================================================================
-   NexAgent Skins & Unified Statistics Dashboard
-   Obsidian Prism aesthetic refinement + 4 studio skins + TPS / Cache / Quota UI
+   NexAgent Unified Statistics Dashboard, Skin Picker & Composer Telemetry UI
+   Skin palette tokens live in `src/personal/theme.css` (@layer components, 10b)
+   so they override the default NexAgent variables cleanly across all layers.
    ============================================================================ */
 
-/* ---------- 1. Skin Palettes ([data-na-skin]) ---------- */
+/* ---------- 1. NexAgent Shell Polish ---------- */
 
-/* Prism (Obsidian Prism) — Light */
-.workspace-stage.na-stage[data-na-skin="prism"] {
-  background: #eceff7;
-}
-.na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app {
-  --na-accent: #5b4ef0;
-  --na-accent-2: #0ea5e9;
-  --na-tps: #059669;
-  --na-cache: #0284c7;
-  --na-warn: #d97706;
-  --na-danger: #dc2626;
-  --na-soft: #e6e4fc;
-  --na-ink: #141625;
-  --na-nav: #eceff7;
-  --na-canvas: #f5f7fc;
-  --na-line: #d7dceb;
-  --na-paper: #ffffff;
-  --na-muted: #5a6178;
-  --na-inset: #eef1f9;
-  --na-hover: #e2e6f3;
-  --na-control: #e6e9f4;
-  --na-sheen: linear-gradient(135deg, rgba(91, 78, 240, 0.08), rgba(14, 165, 233, 0.05) 52%, transparent);
-  --na-card-shadow: 0 1px 2px rgba(15, 20, 45, 0.04), 0 4px 16px rgba(20, 26, 60, 0.045);
-}
-
-/* Prism (Obsidian Prism) — Dark */
-.workspace-stage.na-stage[data-na-skin="prism"][data-dark="1"] {
-  background: #08090d;
-}
-.na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app[data-dark="1"] {
-  --na-accent: #8275ff;
-  --na-accent-2: #38bdf8;
-  --na-tps: #34d399;
-  --na-cache: #38bdf8;
-  --na-warn: #fbbf24;
-  --na-danger: #fb7185;
-  --na-soft: rgba(130, 117, 255, 0.16);
-  --na-ink: #eef0f8;
-  --na-nav: #08090d;
-  --na-canvas: #0d0f15;
-  --na-line: rgba(178, 190, 245, 0.12);
-  --na-paper: #131620;
-  --na-muted: #8f96b0;
-  --na-inset: #191d2a;
-  --na-hover: #1f2434;
-  --na-control: #242a3c;
-  --na-sheen: radial-gradient(640px 220px at 14% 0%, rgba(130, 117, 255, 0.14), transparent 70%),
-    radial-gradient(480px 200px at 88% 0%, rgba(56, 189, 248, 0.09), transparent 72%);
-  --na-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 8px 24px rgba(0, 0, 0, 0.36);
-}
-
-/* Studio (Emerald Studio) — Light & Dark accents */
-.na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app {
-  --na-accent-2: #0d9488;
-  --na-tps: #15803d;
-  --na-cache: #0369a1;
-  --na-warn: #d97706;
-  --na-danger: #dc2626;
-  --na-sheen: linear-gradient(135deg, rgba(23, 102, 67, 0.06), transparent 60%);
-  --na-card-shadow: 0 1px 3px rgba(17, 26, 20, 0.05);
-}
-.workspace-stage.na-stage[data-na-skin="studio"][data-dark="1"] {
-  background: #151817;
-}
-.na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app[data-dark="1"] {
-  --na-accent-2: #2dd4bf;
-  --na-tps: #4ade80;
-  --na-cache: #38bdf8;
-  --na-warn: #fbbf24;
-  --na-danger: #f87171;
-  --na-sheen: radial-gradient(600px 200px at 15% 0%, rgba(38, 124, 80, 0.13), transparent 72%);
-  --na-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 6px 20px rgba(0, 0, 0, 0.28);
-}
-
-/* Amber (Warm Foundry) — Light & Dark */
-.workspace-stage.na-stage[data-na-skin="amber"] {
-  background: #efe9de;
-}
-.na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app {
-  --na-accent: #b4651c;
-  --na-accent-2: #d97706;
-  --na-tps: #15803d;
-  --na-cache: #0369a1;
-  --na-warn: #b45309;
-  --na-danger: #b91c1c;
-  --na-soft: #f5e2c6;
-  --na-ink: #221c15;
-  --na-nav: #efe9de;
-  --na-canvas: #f8f4ed;
-  --na-line: #ddd2c0;
-  --na-paper: #fffdf9;
-  --na-muted: #6c6152;
-  --na-inset: #f2ece0;
-  --na-hover: #e8dfd0;
-  --na-control: #e5dccb;
-  --na-sheen: linear-gradient(135deg, rgba(180, 101, 28, 0.07), transparent 60%);
-  --na-card-shadow: 0 1px 3px rgba(34, 24, 12, 0.05);
-}
-.workspace-stage.na-stage[data-na-skin="amber"][data-dark="1"] {
-  background: #0c0a08;
-}
-.na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app[data-dark="1"] {
-  --na-accent: #e09a3a;
-  --na-accent-2: #f59e0b;
-  --na-tps: #4ade80;
-  --na-cache: #38bdf8;
-  --na-warn: #fbbf24;
-  --na-danger: #f87171;
-  --na-soft: rgba(224, 154, 58, 0.16);
-  --na-ink: #f3ede4;
-  --na-nav: #0c0a08;
-  --na-canvas: #12100d;
-  --na-line: rgba(240, 214, 178, 0.12);
-  --na-paper: #1a1713;
-  --na-muted: #a69a8a;
-  --na-inset: #221d17;
-  --na-hover: #2a241c;
-  --na-control: #302920;
-  --na-sheen: radial-gradient(600px 210px at 14% 0%, rgba(224, 154, 58, 0.12), transparent 70%);
-  --na-card-shadow: inset 0 1px 0 rgba(255, 244, 224, 0.045), 0 8px 24px rgba(0, 0, 0, 0.34);
-}
-
-/* Cobalt (Deep Cobalt) — Light & Dark */
-.workspace-stage.na-stage[data-na-skin="cobalt"] {
-  background: #e9effa;
-}
-.na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app {
-  --na-accent: #2563eb;
-  --na-accent-2: #0ea5e9;
-  --na-tps: #059669;
-  --na-cache: #0284c7;
-  --na-warn: #d97706;
-  --na-danger: #dc2626;
-  --na-soft: #dbe8fe;
-  --na-ink: #121c2d;
-  --na-nav: #e9effa;
-  --na-canvas: #f4f7fd;
-  --na-line: #cfdbef;
-  --na-paper: #ffffff;
-  --na-muted: #55657f;
-  --na-inset: #edf2fb;
-  --na-hover: #e1eaf8;
-  --na-control: #e3ebf8;
-  --na-sheen: linear-gradient(135deg, rgba(37, 99, 235, 0.07), rgba(14, 165, 233, 0.04) 55%, transparent);
-  --na-card-shadow: 0 1px 3px rgba(16, 36, 76, 0.05);
-}
-.workspace-stage.na-stage[data-na-skin="cobalt"][data-dark="1"] {
-  background: #070b14;
-}
-.na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app[data-dark="1"] {
-  --na-accent: #4f86ff;
-  --na-accent-2: #38bdf8;
-  --na-tps: #34d399;
-  --na-cache: #38bdf8;
-  --na-warn: #fbbf24;
-  --na-danger: #fb7185;
-  --na-soft: rgba(79, 134, 255, 0.16);
-  --na-ink: #eaf0fb;
-  --na-nav: #070b14;
-  --na-canvas: #0c1220;
-  --na-line: rgba(166, 198, 255, 0.12);
-  --na-paper: #121b2e;
-  --na-muted: #8b9cb8;
-  --na-inset: #17233a;
-  --na-hover: #1e2c48;
-  --na-control: #233352;
-  --na-sheen: radial-gradient(620px 220px at 14% 0%, rgba(79, 134, 255, 0.14), transparent 72%);
-  --na-card-shadow: inset 0 1px 0 rgba(190, 218, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.36);
-}
-
-/* ---------- 2. NexAgent Shell Polish (Prism Depth & Specular Hairlines) ---------- */
-
-.na-stage .app.rk-workspace.cli-app .cli-main {
-  box-shadow: var(--na-card-shadow, 0 1px 3px #111a1410);
-}
-.na-stage .app.rk-workspace.cli-app .cli-content {
-  background-color: var(--na-canvas);
-  background-image: var(--na-sheen, none);
-  background-repeat: no-repeat;
-}
 .na-stage .app.rk-workspace.cli-app .cli-placeholder {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
-}
-.na-stage .app.rk-workspace.cli-app[data-dark="1"] form.na-message-box {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 6px 24px rgba(0, 0, 0, 0.34);
-}
-.na-stage .app.rk-workspace.cli-app[data-dark="1"] form.na-message-box:focus-within {
-  border-color: color-mix(in srgb, var(--na-accent) 55%, var(--na-line));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--na-accent) 18%, transparent), 0 8px 28px rgba(0, 0, 0, 0.40);
-}
-.na-stage .app.rk-workspace.cli-app .na-menu,
-.na-stage .app.rk-workspace.cli-app .na-note-editor,
-.na-stage .app.rk-workspace.cli-app .na-compose-pop {
-  background: var(--na-paper);
-  color: var(--na-ink);
-  border-color: var(--na-line);
-}
-.na-stage .app.rk-workspace.cli-app .na-menu button:hover,
-.na-stage .app.rk-workspace.cli-app .na-note-editor button:hover,
-.na-stage .app.rk-workspace.cli-app .na-compose-pop button:hover {
-  background: var(--na-hover);
 }
 
 /* ---------- 3. Sidebar Stats Entry & Skin Picker Popover ---------- */
@@ -303,6 +105,20 @@
 }
 .na-skin-swatches i:first-child {
   margin-left: 0;
+}
+.na-skin-divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--na-line);
+}
+.na-skin-pet-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 27px;
+  flex: none;
+  font-size: 13px;
+  color: var(--na-accent);
 }
 .na-skin-option span {
   flex: 1;

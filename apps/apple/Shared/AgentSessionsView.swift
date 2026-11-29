@@ -256,6 +256,7 @@ struct AgentSessionList: View {
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
 
     @State private var searchOpen = false
     @State private var filter = ""
@@ -687,6 +688,16 @@ struct AgentSessionList: View {
                                 } else {
                                     Text(skin.label)
                                 }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            companionsEnabled.toggle()
+                        } label: {
+                            if companionsEnabled {
+                                Label("输入栏像素伙伴", systemImage: "checkmark")
+                            } else {
+                                Text("输入栏像素伙伴")
                             }
                         }
                     } label: {

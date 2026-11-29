@@ -56,6 +56,8 @@ export interface SessionListProps {
   /** NexAgent visual skin */
   skin?: NexAgentSkinId;
   onSkinChange?(skin: NexAgentSkinId): void;
+  companionsEnabled?: boolean;
+  onCompanionsChange?(enabled: boolean): void;
   reloadSessions(): Promise<void>;
   /** Android's back gesture: the open search closes first, then the archive returns to the list */
   back?: BackStep;
@@ -85,7 +87,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onCreate,statsOpen,onOpenStats,skin,onSkinChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onCreate,statsOpen,onOpenStats,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -412,7 +414,7 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
     </div>:null}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">
-        {skin&&onSkinChange?<SkinPicker skin={skin} onChange={onSkinChange}/>:null}
+        {skin&&onSkinChange?<SkinPicker skin={skin} onChange={onSkinChange} companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
         <button type="button" className="icon-button na-nav-icon" aria-pressed={byTime} aria-label="按时间排序" title={byTime?"恢复项目目录":"按时间排序"} onClick={toggleTime}><Clock3 size={16}/></button>
         <button type="button" className="icon-button na-nav-icon" aria-pressed={searchOpen} aria-label="搜索会话" title="搜索会话" onClick={()=>{if(searchOpen)closeSearch();else{setSearchOpen(true);setTimeout(()=>searchRef.current?.focus())}}}><Search size={16}/></button>
       </span>

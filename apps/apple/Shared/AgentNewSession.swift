@@ -190,6 +190,7 @@ struct AgentNewSessionPage: View {
     let model: CliAgentsModel
     let target: AgentNewTarget
     let started: (CliSessionKey) -> Void
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
     @State private var dir: AgentDirChoice?
@@ -263,6 +264,7 @@ struct AgentNewSessionPage: View {
     }
 
     var body: some View {
+        let _ = nexAgentSkinRaw
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
