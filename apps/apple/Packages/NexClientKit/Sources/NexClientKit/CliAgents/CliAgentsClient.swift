@@ -304,7 +304,7 @@ extension CoreClient {
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let errData = (try? Data(contentsOf: tempURL, options: .mappedIfSafe).prefix(4096)).map(Data.init) ?? Data()
+            let errData = (try? Data(contentsOf: tempURL, options: .mappedIfSafe)).map { Data($0.prefix(4096)) } ?? Data()
             throw Self.httpError(status: status, data: errData)
         }
         var headers: [String: String] = [:]
