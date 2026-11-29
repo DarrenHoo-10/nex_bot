@@ -1,4 +1,4 @@
-// Isolated Core + synthetic identity + scripted fake model for native macOS/iOS client verification.
+// Isolated Core, identity and model for local web development and native client verification.
 // Foreground launcher: node --experimental-strip-types scripts/fixture-native-client.mjs [--port=N]
 // Never touches user data. Owns one temp root and removes only that on exit.
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
@@ -12,10 +12,14 @@ import { startFakeIdentity } from "../server/personal-os/testing/fake-identity.t
 import { startFakeModel } from "../server/runtime/pi/p0/fake-model.ts";
 import { startFakeMcp } from "../server/personal-os/testing/fake-mcp.ts";
 
-const coreEntry = path.resolve("dist-personal/server/core/index.js");
+const webDev = process.argv.includes("--web-dev");
+const web = webDev || process.argv.includes("--web-preview");
+const coreEntry = path.resolve(webDev ? "server/personal-os/index.ts" : "dist-personal/server/core/index.js");
 if (!existsSync(coreEntry)) { console.error("dist-personal/server/core/index.js is missing. Run `pnpm build:core` first."); process.exit(2); }
 const portArg = process.argv.find((a) => a.startsWith("--port="));
-const port = portArg ? Number(portArg.slice(7)) : 0;
+const portIndex = process.argv.indexOf("--port");
+const defaultPort = webDev ? 5199 : 0;
+const port = Number(portArg?.slice(7) ?? (portIndex >= 0 ? process.argv[portIndex + 1] : defaultPort));
 if (!Number.isInteger(port) || port < 0 || port > 65535) { console.error("Invalid --port"); process.exit(2); }
 
 const PASSWORD = " synthetic password ";
@@ -49,11 +53,11 @@ const proxy = createServer((req, res) => { void (async () => {
 await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
 
-let token = "synthetic-native-bootstrap", core;
+let token = "synthetic-native-bootstrap", core, ui;
 let closed = false;
 async function cleanup() {
   if (closed) return; closed = true;
-  for (const step of [() => core?.close(), () => mcp.close(), () => new Promise((r) => { proxy.close(r); proxy.closeAllConnections(); }), () => model.close(), () => identity.close()]) await Promise.resolve().then(step).catch(() => {});
+  for (const step of [() => ui?.close(), () => core?.close(), () => mcp.close(), () => new Promise((r) => { proxy.close(r); proxy.closeAllConnections(); }), () => model.close(), () => identity.close()]) await Promise.resolve().then(step).catch(() => {});
   if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith("nex-native-fixture-")) { console.error("Refusing unsafe cleanup of " + root); return; }
   rmSync(root, { recursive: true, force: true });
 }
@@ -61,7 +65,16 @@ const die = async (code) => { await cleanup(); process.exit(code); };
 process.on("SIGINT", () => void die(0)); process.on("SIGTERM", () => void die(0));
 
 try {
-  core = await createPersonalApp({ dir: path.join(root, "core"), key: randomBytes(32), token, uiDir: path.resolve("dist-personal/server/ui"), memoryRuntime: false, identity: { fixtureOrigin: identity.origin }, host: "127.0.0.1", port, ...(port ? { strictPort: true } : {}) });
+  core = await createPersonalApp({
+    dir: path.join(root, "core"), key: randomBytes(32), token,
+    uiDir: path.resolve("dist-personal/server/ui"), memoryRuntime: false,
+    identity: { fixtureOrigin: identity.origin }, host: "127.0.0.1", port, strictPort: Boolean(port),
+    ...(web ? { hostDevice: false, modelCatalog: { fetchDisabled: true } } : {}),
+  });
+  if (webDev) {
+    const { mountDevUi } = await import("./nexbot-dev-ui.mjs");
+    ui = await mountDevUi(core);
+  }
 } catch (error) { console.error("Core failed to start: " + (error instanceof Error ? error.message : error)); await die(1); }
 
 async function raw(route, data, auth = token, cookie) {
@@ -91,10 +104,14 @@ async function settle(timeout = 30_000) {
 }
 async function sendInput(name, text) { const bot = await botByName(name); return api("agents/input", { botId: bot.id, text, clientId: randomBytes(16).toString("hex") }); }
 
-try { await sendInput("工作助手", "你好，请做个自我介绍。"); await settle(); await sendInput("研究伙伴", "你好，今天有什么研究计划？"); await settle(); }
-catch (error) { console.error("Seed history failed: " + (error instanceof Error ? error.message : error)); }
+if (!web) {
+  try { await sendInput("工作助手", "你好，请做个自我介绍。"); await settle(); await sendInput("研究伙伴", "你好，今天有什么研究计划？"); await settle(); }
+  catch (error) { console.error("Seed history failed: " + (error instanceof Error ? error.message : error)); }
+}
 
-console.log(`
+if (web) {
+  console.log(`NexBot · ${core.origin}/#token=${encodeURIComponent(token)}\nLocal fixture account and model. Type quit to stop.`);
+} else console.log(`
 ==== NexBot native-client fixture ====
 Core origin : ${core.origin}
 Account     : owner@example.test

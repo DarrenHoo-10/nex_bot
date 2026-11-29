@@ -60,8 +60,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm check:electron
-      - name: production UI build
-        run: pnpm exec vite build
+      - name: Build NexBot Core and its production web UI
+        run: pnpm build:core
 
   android-core:
     # `:core` is a plain Kotlin/JVM module, so its suite runs without the
