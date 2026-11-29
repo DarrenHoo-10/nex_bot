@@ -1179,7 +1179,7 @@ export function AgentDesktop() {
     closeDialog(); void reload().then(() => select(id)).catch(cause => setError(userErrorText(cause)));
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null;
 
-  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} onSwitchMode={() => navigate("agent")} onOpenStats={() => openSettings("stats")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} onSwitchMode={() => navigate("agent")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   if (page === "todo") return <TodoWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
 

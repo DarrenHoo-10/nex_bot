@@ -130,8 +130,6 @@ export interface CliAgentsWorkspaceProps {
   collapsed: boolean;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
-  /** open the unified usage statistics panel inside Settings */
-  onOpenStats?(): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
@@ -143,7 +141,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, onOpenStats, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -416,7 +414,6 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   source={dirSource}
                   calendarDays={workspaceTelemetry.overview?.calendar}
                   streakDays={workspaceTelemetry.overview?.summary?.currentStreakDays}
-                  onOpenStats={onOpenStats}
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
