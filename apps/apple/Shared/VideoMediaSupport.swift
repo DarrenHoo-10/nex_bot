@@ -421,10 +421,16 @@ enum VideoMediaSave {
         try data.write(to: destination, options: .atomic)
         return true
         #else
-        try await PHPhotoLibrary.shared().performChanges {
-            _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: sourceURL)
-        }
+        try await Self.saveVideoToPhotoLibrary(at: sourceURL)
         return true
         #endif
     }
+
+    #if !os(macOS)
+    private nonisolated static func saveVideoToPhotoLibrary(at url: URL) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+        }
+    }
+    #endif
 }

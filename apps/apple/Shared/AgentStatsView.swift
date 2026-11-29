@@ -2232,7 +2232,7 @@ struct AgentTokenCalendarView: View {
 
     private func cellTextColor(_ p: NexAgentPalette, level: Int) -> Color {
         let dark = colorScheme == .dark
-        switch level {
+        return switch level {
         case 1: dark ? Color(hex: 0x7DD3FC) : Color(hex: 0x0369A1)
         case 2: dark ? Color(hex: 0xA5B4FC) : Color(hex: 0x4338CA)
         case 3: dark ? Color(hex: 0xD8B4FE) : Color(hex: 0x7E22CE)
