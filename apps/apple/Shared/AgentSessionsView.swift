@@ -1507,6 +1507,32 @@ struct ProjectManagerSheet: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("管理项目").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                Text(device?.name ?? "").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button { setHiddenProjects(true) } label: { Label("隐藏所选", systemImage: "eye.slash") }
+                    .disabled(picked.isEmpty || busy)
+                Button { setHiddenProjects(false) } label: { Label("显示所选", systemImage: "eye") }
+                    .disabled(picked.isEmpty || busy)
+                Button("完成") { dismiss() }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            if !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.bottom, 6)
+            }
+            List(managerProjects) { project in
+                managerRow(project)
+            }
+            .listStyle(.plain)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(minWidth: 420, minHeight: 380)
+        .background(Theme.nexAgentCanvas)
+        #else
         NavigationStack {
             VStack(spacing: 0) {
                 if !error.isEmpty {
@@ -1541,6 +1567,7 @@ struct ProjectManagerSheet: View {
             .overlay { if busy { ProgressView() } }
             .interactiveDismissDisabled(busy)
         }
+        #endif
     }
 
     @ViewBuilder
