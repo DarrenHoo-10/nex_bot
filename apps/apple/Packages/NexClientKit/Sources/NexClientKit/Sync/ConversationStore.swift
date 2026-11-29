@@ -7,6 +7,8 @@ public final class ConversationStore {
     public let botID: String
     /// Oldest first, strictly increasing `seq`.
     public private(set) var messages: [AgentMessage] = []
+    /// Compact topic cards (Feishu / forked / private topics) interleaved inline in the main timeline.
+    public private(set) var topics: [FinanceTopic] = []
     /// Live partial replies, one per running task.
     public private(set) var streaming: [StreamingText] = []
     /// Optimistic user messages currently in flight so sends appear immediately in the transcript.
@@ -22,6 +24,8 @@ public final class ConversationStore {
     public internal(set) var focusedMessageID: String?
     /// Earliest unread message captured when entering this conversation before read receipts advance.
     public private(set) var unreadAnchorID: String?
+    /// Earliest unread topic card when the earliest unread item in the merged timeline is a topic.
+    public private(set) var unreadTopicAnchorID: String?
     /// Increments whenever a fresh unread jump anchor is resolved, so views re-scroll even for cached conversations.
     public private(set) var unreadJumpRevision = 0
     /// Last send or load error text (Core's message).
@@ -53,6 +57,7 @@ public final class ConversationStore {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readPosition = 0
     @ObservationIgnored var pendingUnreadReadSeq: Int?
+    @ObservationIgnored var pendingUnreadTopicCount = 0
     @ObservationIgnored var awaitingFreshUnread = false
     /// Same text keeps the same clientId, so a retry after a network error is never a duplicate.
     @ObservationIgnored private(set) var pending: (text: String, attachmentIDs: [String], clientID: String)?
@@ -60,46 +65,94 @@ public final class ConversationStore {
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
-    /// The bot's newest unfinished task, if any.
-    public var activeTask: AgentTask? { workspace.state?.unfinishedTask(botID: botID) }
+    /// Main timeline merging regular messages with inline Feishu/private topic cards chronologically
+    /// (mirroring `topicTimeline()` in `src/personal/FinanceTopics.tsx`).
+    public var timelineItems: [ChatTimelineItem] {
+        guard focusedMessageID == nil, !topics.isEmpty else {
+            return messages.map { .message($0) }
+        }
+        let topicIDs = Set(topics.map(\.id))
+        var items: [ChatTimelineItem] = messages
+            .filter { msg in msg.conversationID.map { !topicIDs.contains($0) } ?? true }
+            .map { .message($0) }
+        items.append(contentsOf: topics.map { .topic($0) })
+        items.sort { $0.timestampMs < $1.timestampMs }
+        return items
+    }
+
+    /// Task IDs currently executing inside sub-conversations (topics), excluded from main-chat typing dots.
+    public var topicActiveTaskIDs: Set<String> {
+        Set(topics.compactMap { $0.activeTask?.string("id") })
+    }
+
+    /// The bot's newest unfinished main-chat task, if any.
+    public var activeTask: AgentTask? {
+        let excluded = topicActiveTaskIDs
+        return workspace.state?.unfinishedTasks(botID: botID).first { !excluded.contains($0.id) }
+    }
     public var canStop: Bool { activeTask.map { $0.status != "cancelling" } ?? false }
 
-    func prepareUnreadJump(readSeq: Int) {
+    func prepareUnreadJump(readSeq: Int, mainUnread: Int = 1, topicUnread: Int = 0) {
         guard focusedMessageID == nil else { return }
         awaitingFreshUnread = false
-        pendingUnreadReadSeq = readSeq
+        pendingUnreadReadSeq = mainUnread > 0 ? readSeq : nil
+        pendingUnreadTopicCount = max(0, topicUnread)
         unreadAnchorID = nil
+        unreadTopicAnchorID = nil
     }
 
     func prepareBottomEntry() {
         guard focusedMessageID == nil else { return }
         pendingUnreadReadSeq = nil
+        pendingUnreadTopicCount = 0
         unreadAnchorID = nil
+        unreadTopicAnchorID = nil
         awaitingFreshUnread = true
         unreadJumpRevision += 1
     }
 
     public func clearUnreadAnchor() {
         pendingUnreadReadSeq = nil
+        pendingUnreadTopicCount = 0
         unreadAnchorID = nil
+        unreadTopicAnchorID = nil
         awaitingFreshUnread = false
     }
 
-    func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?) {
+    func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
         messages = history; loadedSync = sync; isLoaded = true
-        if let readSeq = pendingUnreadReadSeq, focusedMessageID == nil {
+        if let nextTopics { topics = nextTopics }
+        if (pendingUnreadReadSeq != nil || pendingUnreadTopicCount > 0), focusedMessageID == nil {
+            let readSeq = pendingUnreadReadSeq
+            let topicUnread = pendingUnreadTopicCount
             pendingUnreadReadSeq = nil
+            pendingUnreadTopicCount = 0
             awaitingFreshUnread = false
-            let earliest = history.first {
-                $0.seq > readSeq && $0.role != "user" && !($0.row.string("source_key")?.hasPrefix("stock-history:") ?? false)
+            unreadAnchorID = nil
+            unreadTopicAnchorID = nil
+            for item in timelineItems {
+                switch item {
+                case .message(let m):
+                    if let readSeq, m.seq > readSeq, m.role != "user",
+                       !(m.row.string("source_key")?.hasPrefix("stock-history:") ?? false) {
+                        unreadAnchorID = m.id
+                    }
+                case .topic(let t):
+                    if topicUnread > 0, t.unread > 0 {
+                        unreadTopicAnchorID = t.id
+                    }
+                }
+                if unreadAnchorID != nil || unreadTopicAnchorID != nil { break }
             }
-            unreadAnchorID = earliest?.id
             unreadJumpRevision += 1
         } else {
             awaitingFreshUnread = false
         }
+        let excludedTaskIDs = topicActiveTaskIDs
         let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content)" })
-        self.streaming = streaming.filter { !$0.text.isEmpty && !committed.contains("\($0.taskId)\u{1}\($0.text)") }
+        self.streaming = streaming.filter {
+            !$0.text.isEmpty && !excludedTaskIDs.contains($0.taskId) && !committed.contains("\($0.taskId)\u{1}\($0.text)")
+        }
         if !optimisticMessages.isEmpty {
             let committedKeys = Set(history.compactMap { $0.row.string("source_key") })
             optimisticMessages.removeAll { item in
@@ -133,8 +186,8 @@ public final class ConversationStore {
 
     func reset() {
         generation += 1
-        messages = []; streaming = []; optimisticMessages = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
-        loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; unreadAnchorID = nil; awaitingFreshUnread = false
+        messages = []; topics = []; streaming = []; optimisticMessages = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
+        loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
     func discardDraft() {
@@ -329,6 +382,33 @@ public final class ConversationStore {
         catch {
             if gen == generation, readPosition == through { readPosition = 0 }
             workspace.report(error)
+        }
+    }
+}
+
+/// One entry in the main chat timeline: either a regular message or an inline Feishu/private topic card.
+public enum ChatTimelineItem: Identifiable, Sendable {
+    case message(AgentMessage)
+    case topic(FinanceTopic)
+
+    public var id: String {
+        switch self {
+        case .message(let m): return "msg:\(m.id)"
+        case .topic(let t): return "topic:\(t.id)"
+        }
+    }
+
+    public var timestampMs: Double {
+        switch self {
+        case .message(let m): return m.row.double("created_at") ?? 0
+        case .topic(let t): return t.lastActivityAtMs
+        }
+    }
+
+    public var createdAt: Date? {
+        switch self {
+        case .message(let m): return m.createdAt
+        case .topic(let t): return t.lastActivityAt
         }
     }
 }

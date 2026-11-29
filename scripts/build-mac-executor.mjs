@@ -11,6 +11,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, ren
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareHerdrCore } from "./prepare-herdr-core.mjs";
+import { prepareTokenDanceCollector } from "./prepare-tokendance-collector.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const apple = path.join(root, "apps/apple");
@@ -76,6 +77,16 @@ if (!existsSync(path.join(herdrCore, "herdr-core"))) throw new Error(`herdr-core
 rmSync(path.join(next, "client-executor/herdr-core"), { recursive: true, force: true });
 cpSync(herdrCore, path.join(next, "client-executor/herdr-core"), { recursive: true });
 chmodSync(path.join(next, "client-executor/herdr-core/herdr-core"), 0o755);
+// Bundled TokenDance headless collector sidecar (macOS desktop only; yields cleanly if standalone TokenDance runs).
+const tdCollector = await prepareTokenDanceCollector({ root, platform: "darwin", arch });
+if (tdCollector.staged && tdCollector.binaryPath) {
+  const tdDestDir = path.join(next, "client-executor/tokendance-collector");
+  rmSync(tdDestDir, { recursive: true, force: true });
+  mkdirSync(tdDestDir, { recursive: true });
+  const tdDest = path.join(tdDestDir, "tokendance-collector");
+  copyFileSync(tdCollector.binaryPath, tdDest);
+  chmodSync(tdDest, 0o755);
+}
 // pdf.js is only imported from legacy/build/pdf.mjs (with its worker); drop the browser bundles, viewer, types and source maps.
 const pdf = path.join(next, "client-executor/node_modules/pdfjs-dist");
 for (const sub of ["build", "web", "types", "image_decoders", "legacy/web", "legacy/image_decoders"]) rmSync(path.join(pdf, sub), { recursive: true, force: true });

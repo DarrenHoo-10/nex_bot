@@ -2,10 +2,10 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BarChart3, PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X } from "lucide-react";
+import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X } from "lucide-react";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
-import { StatsDashboard } from "./StatsDashboard";
+import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
 import type { CliAnswerDecision, CliDeviceView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
@@ -130,6 +130,8 @@ export interface CliAgentsWorkspaceProps {
   collapsed: boolean;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
+  /** open the unified usage statistics panel inside Settings */
+  onOpenStats?(): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
@@ -141,7 +143,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, onOpenStats, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -149,9 +151,12 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setSkin(next);
     writeNexAgentSkin(next);
   }, []);
-  const [statsOpen, setStatsOpen] = useState(() => {
-    try { return new URLSearchParams(location.search).get("stats") === "1"; } catch { return false; }
-  });
+  const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
+  const handleCompanionsChange = useCallback((next: boolean) => {
+    setCompanionsEnabled(next);
+    writeCompanionsEnabled(next);
+  }, []);
+  const workspaceTelemetry = useWorkspaceTelemetry(!review);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   useEffect(() => {
@@ -227,7 +232,6 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   const select = useCallback((key: CliSessionKey | null) => {
     didSelect.current=true;
     setCreating(null);
-    setStatsOpen(false);
     setSelectedKey(key);
     if (key) setMobileView("pane");
   }, []);
@@ -252,12 +256,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setStatsOpen(false); setMobileView("pane"); }, []);
-  const openStats = useCallback(() => {
-    setCreating(null);
-    setStatsOpen(true);
-    setMobileView("pane");
-  }, []);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); }, []);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -330,14 +329,13 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
       if (forking) { setForking(null); return; }
       if (sideChats.selected) { sideChats.select(null); return; }
       if (paneBack.current?.()) return;
-      if (statsOpen && !sidebarList && mobileView === "pane") { setStatsOpen(false); setMobileView("list"); return; }
       if (!sidebarList && mobileView === "pane") { setMobileView("list"); return; }
       if (listBack.current?.()) return;
       void desktop?.minimize?.();
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [forking, sideChats, sidebarList, mobileView, statsOpen]);
+  }, [forking, sideChats, sidebarList, mobileView]);
 
   const list = (
     <>
@@ -377,10 +375,10 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
         reloadSessions={reload}
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
         onCreate={openComposer}
-        statsOpen={statsOpen}
-        onOpenStats={openStats}
         skin={skin}
         onSkinChange={handleSkinChange}
+        companionsEnabled={companionsEnabled}
+        onCompanionsChange={handleCompanionsChange}
       />
     </>
   );
@@ -408,12 +406,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
           <div className="cli-body" data-side={sideChats.selected?"open":undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
             <div className="cli-content glass">
-              {statsOpen ? (
-                <StatsDashboard
-                  devices={devices}
-                  onBack={() => { setStatsOpen(false); setMobileView("list"); }}
-                />
-              ) : creating ? (
+              {creating ? (
                 <NewSessionComposer
                   key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
                   devices={devices}
@@ -421,6 +414,9 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   initialCwd={creating.cwd}
                   recents={recentFor}
                   source={dirSource}
+                  calendarDays={workspaceTelemetry.overview?.calendar}
+                  streakDays={workspaceTelemetry.overview?.summary?.currentStreakDays}
+                  onOpenStats={onOpenStats}
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
@@ -460,19 +456,16 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onTeamResume={teams.resume}
                   onTeamCancel={teams.cancel}
                   onTeamStopWorker={teams.stopWorker}
+                  workspaceTelemetry={workspaceTelemetry}
+                  companionsEnabled={companionsEnabled}
+                  onOpenStats={onOpenStats}
                 />
                 );
               })() : (
-                <div className="cli-placeholder">
-                  <span>选择一个会话</span>
-                  <button type="button" className="na-stats-trigger" onClick={openStats}>
-                    <BarChart3 size={15} />
-                    <span>用量统计</span>
-                  </button>
-                </div>
+                <div className="cli-placeholder">选择一个会话</div>
               )}
             </div>
-            {sideChats.selected && selected && !creating && !statsOpen && <aside className="na-side" aria-label="右侧工作区">
+            {sideChats.selected && selected && !creating && <aside className="na-side" aria-label="右侧工作区">
               <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
                 if(!(e.target instanceof HTMLButtonElement) || e.target.getAttribute("role")!=="tab")return;
                 if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;

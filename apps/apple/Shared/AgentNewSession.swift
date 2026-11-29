@@ -188,8 +188,12 @@ private enum NewSessionPicker: Hashable { case directory, options, model, skills
 
 struct AgentNewSessionPage: View {
     let model: CliAgentsModel
+    var client: CoreClient? = nil
     let target: AgentNewTarget
     let started: (CliSessionKey) -> Void
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @State private var calendarDays: [CliStatsCalendarDay] = []
+    @State private var streakDays = 0
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
     @State private var dir: AgentDirChoice?
@@ -263,6 +267,7 @@ struct AgentNewSessionPage: View {
     }
 
     var body: some View {
+        let _ = nexAgentSkinRaw
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -273,24 +278,50 @@ struct AgentNewSessionPage: View {
             .background(Theme.nexAgentSurface)
             Divider().overlay(Theme.nexAgentBorder)
 
-            Spacer(minLength: 24)
-            composerStage
-            Spacer(minLength: 32)
-            Spacer(minLength: 24)
+            ScrollView {
+                VStack(spacing: 18) {
+                    Spacer(minLength: 28)
+                    composerStage
+                    if !calendarDays.isEmpty {
+                        AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
+                            .frame(maxWidth: 740)
+                            .padding(.horizontal, 24)
+                    }
+                    Spacer(minLength: 24)
+                }
+                .frame(maxWidth: .infinity)
+            }
         }
         .background(Theme.nexAgentCanvas)
         .modifier(newSessionLifecycle)
+        .task {
+            guard let client else { return }
+            if let ov = try? await client.cliStatsOverview(range: "30d"), ov.configured {
+                calendarDays = ov.calendar
+                streakDays = ov.summary?.currentStreakDays ?? 0
+            }
+        }
         #else
         ScrollView {
             VStack(spacing: 16) {
-                Spacer(minLength: 36)
+                Spacer(minLength: 24)
                 composerStage
+                if !calendarDays.isEmpty {
+                    AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
+                        .padding(.horizontal, 14)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.bottom, 16)
         }
+        .task {
+            guard let client else { return }
+            if let ov = try? await client.cliStatsOverview(range: "30d"), ov.configured {
+                calendarDays = ov.calendar
+                streakDays = ov.summary?.currentStreakDays ?? 0
+            }
+        }
         .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(.bottom)
         .background(Theme.nexAgentCanvas)
         .navigationTitle("新建会话")
         .navigationBarTitleDisplayMode(.inline)

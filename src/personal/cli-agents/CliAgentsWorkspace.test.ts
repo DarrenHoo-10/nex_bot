@@ -34,6 +34,8 @@ const fixture = vi.hoisted(() => ({
   listDirs: vi.fn(),
   fetchBranches: vi.fn(),
   uploadAttachment: vi.fn(),
+  fetchStatsOverview: vi.fn(),
+  fetchStatsQuotas: vi.fn(),
 }));
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
@@ -102,6 +104,10 @@ beforeEach(() => {
   localStorage.clear();
   fixture.fetchModels.mockReset();
   fixture.fetchModels.mockResolvedValue({ models: [] });
+  fixture.fetchStatsOverview.mockReset();
+  fixture.fetchStatsOverview.mockResolvedValue({ configured: false, period: "today", calendar: [], devices: [], availableAgents: [], availableModels: [] });
+  fixture.fetchStatsQuotas.mockReset();
+  fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
   for (const key of ["fetchSnapshot", "fetchSnapshotWithWorkbench", "fetchItems", "fetchQueue", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });

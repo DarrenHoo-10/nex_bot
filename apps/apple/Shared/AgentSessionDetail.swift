@@ -68,7 +68,12 @@ struct AgentSessionDetail: View {
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
 
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var forking = false
+    @State private var statsOverview: CliStatsOverviewResponse?
+    @State private var statsQuotas: CliStatsQuotasResponse?
+    @State private var celebrateNonce = 0
+    @State private var prevSessionState: CliSessionState?
     @State private var forkItemId: String?
     @State private var branchedChat: CliForkResult?
     @State private var guides: [AgentGuide] = []
@@ -93,6 +98,7 @@ struct AgentSessionDetail: View {
     private var session: CliSession? { model.sessions.first { $0.key == key } }
 
     var body: some View {
+        let _ = nexAgentSkinRaw
         Group {
             if let session {
                 content(session)
@@ -107,6 +113,15 @@ struct AgentSessionDetail: View {
         .onDisappear { model.closeSession(key) }
         .task(id: key) {
             notes = (try? await model.notes(for: key)) ?? []
+            await refreshTelemetry()
+        }
+        .onChange(of: session?.state) { oldState, newState in
+            let previous = oldState ?? prevSessionState
+            prevSessionState = newState
+            if previous == .running && newState == .idle {
+                celebrateNonce += 1
+                Task { await refreshTelemetry() }
+            }
         }
         .onChange(of: key) { _, _ in
             pending = []
@@ -158,6 +173,23 @@ struct AgentSessionDetail: View {
         sidePaneMode = .inspector
         sidePaneOpen = true
         teamPanelOpen = false
+    }
+
+    private func refreshTelemetry() async {
+        let client = workspace.client
+        async let todayTask = try? client.cliStatsOverview(range: "today")
+        async let quotasTask = try? client.cliStatsQuotas()
+        let (today, quotas) = await (todayTask, quotasTask)
+        guard !Task.isCancelled else { return }
+        if let quotas { statsQuotas = quotas }
+        let hasToday = today?.configured == true && (today?.summary?.cacheHitRate.value != nil || today?.summary?.outputTps.value != nil)
+        if hasToday {
+            statsOverview = today
+        } else if today?.configured == true {
+            let fallback = try? await client.cliStatsOverview(range: "7d")
+            guard !Task.isCancelled else { return }
+            statsOverview = fallback ?? today
+        }
     }
 
     private func content(_ session: CliSession) -> some View {
@@ -231,6 +263,14 @@ struct AgentSessionDetail: View {
             AgentComposer(
                 model: model,
                 session: session,
+                telemetry: AgentComposerTelemetrySnapshot.build(
+                    overview: statsOverview,
+                    quotas: statsQuotas,
+                    items: model.transcript(key).items,
+                    engine: session.engine,
+                    deviceId: session.deviceId
+                ),
+                celebrateNonce: celebrateNonce,
                 pending: $pending,
                 guides: $guides,
                 notes: $notes,
@@ -1181,10 +1221,29 @@ private struct AgentTranscript: View {
     var onEdit: ((String, String) -> Void)?
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var lateReceipt: String?
     @State private var following = true
+    @State private var visibleTurnIDs: Set<String> = []
+    @State private var activeTurnID: String?
+    @State private var flashTurnID: String?
+    @State private var flashTask: Task<Void, Never>?
+    #if os(macOS)
+    private static let turnSpacing: CGFloat = 18
+    private static let padH: CGFloat = 24
+    private static let padV: CGFloat = 16
+    private static let timelineTrailingInset: CGFloat = 10
+    private static func trailingPad(hasTimeline: Bool) -> CGFloat { padH }
+    #else
+    private static let turnSpacing: CGFloat = 14
+    private static let padH: CGFloat = 16
+    private static let padV: CGFloat = 12
+    private static let timelineTrailingInset: CGFloat = 2
+    private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? 26 : padH }
+    #endif
 
     var body: some View {
+        let _ = nexAgentSkinRaw
         let t = model.transcript(key)
         let sent = pending.filter { $0.waiting(in: t.items) }
         let echo = t.items.contains { $0.kind == .user } ? nil : model.echoes[key]
@@ -1197,6 +1256,7 @@ private struct AgentTranscript: View {
         let timeline = AgentGuide.timeline(t.items, guides).filter { !hiddenIds.contains($0.id) }
         let blocks = CliTranscript.group(timeline)
         let rows = CliTranscript.rows(timeline, active: active)
+        let timelineTurns = AgentTimelineBuilder.turns(from: blocks)
         let completed = CliTranscript.completedReplies(t.items, active: active)
         let translatable = CliTranscript.translatableReplies(t.items, running: running)
         let conclusions = CliTranscript.replyTails(blocks).intersection(completed)
@@ -1205,7 +1265,7 @@ private struct AgentTranscript: View {
         Group {
             if blocks.isEmpty && (echo != nil || !sent.isEmpty) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: Self.turnSpacing) {
                         if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                         ForEach(sent) { AgentEchoBubble(text: $0.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                         if let delivery { Text(delivery).font(.caption).foregroundStyle(Theme.nexAgentMuted) }
@@ -1213,7 +1273,7 @@ private struct AgentTranscript: View {
                     }
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .padding(.horizontal, Self.padH).padding(.vertical, Self.padV)
                 }
             } else if let error = t.error, t.items.isEmpty {
                 VStack(spacing: 8) {
@@ -1229,7 +1289,7 @@ private struct AgentTranscript: View {
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottomTrailing) {
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
+                            LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
                                 if t.more {
                                     Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") { Task { await model.loadOlder(key) } }
                                         .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent).disabled(t.loadingOlder)
@@ -1241,20 +1301,46 @@ private struct AgentTranscript: View {
                                     }
                                 }
                                 ForEach(displayRows(from: rows)) { entry in
-                                    if entry.byline || entry.progress != nil {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
-                                            if let progress = entry.progress {
-                                                MoreContent(durationMs: progress.durationMs) {
-                                                    ForEach(progress.blocks) { block in rendered(block, conclusions: [], translatable: translatable, translate: t.translationEnabled, lastUserId: nil) }
+                                    let userTurnID: String? = {
+                                        if case .user = entry.block { return entry.id }
+                                        return nil
+                                    }()
+                                    Group {
+                                        if entry.byline || entry.progress != nil {
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
+                                                if let progress = entry.progress {
+                                                    MoreContent(durationMs: progress.durationMs) {
+                                                        ForEach(progress.blocks) { block in rendered(block, conclusions: [], translatable: translatable, translate: t.translationEnabled, lastUserId: nil) }
+                                                    }
+                                                }
+                                                if let block = entry.block {
+                                                    rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
                                                 }
                                             }
-                                            if let block = entry.block {
-                                                rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
-                                            }
+                                        } else if let block = entry.block {
+                                            rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
                                         }
-                                    } else if let block = entry.block {
-                                        rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
+                                    }
+                                    .overlay {
+                                        if let userTurnID, flashTurnID == userTurnID {
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(Theme.nexAgentAccent.opacity(0.65), lineWidth: 2)
+                                                .padding(-4)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .onAppear {
+                                        if let userTurnID {
+                                            visibleTurnIDs.insert(userTurnID)
+                                            updateActiveTurn(from: timelineTurns)
+                                        }
+                                    }
+                                    .onDisappear {
+                                        if let userTurnID {
+                                            visibleTurnIDs.remove(userTurnID)
+                                            updateActiveTurn(from: timelineTurns)
+                                        }
                                     }
                                 }
                                 if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
@@ -1267,7 +1353,7 @@ private struct AgentTranscript: View {
                             }
                             .frame(maxWidth: 820)
                             .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
                         }
                         #if os(iOS)
                         .scrollDismissesKeyboard(.interactively)
@@ -1296,14 +1382,52 @@ private struct AgentTranscript: View {
                             .accessibilityLabel("滚动到底部")
                         }
                     }
+                    .overlay(alignment: .trailing) {
+                        AgentMessageTimeline(
+                            sessionKey: key,
+                            turns: timelineTurns,
+                            activeTurnID: activeTurnID
+                        ) { turnID in
+                            jumpToTurn(turnID, proxy: proxy)
+                        }
+                        .padding(.trailing, Self.timelineTrailingInset)
+                    }
                 }
             }
         }
+        .onChange(of: key) { _, _ in
+            visibleTurnIDs.removeAll()
+            activeTurnID = nil
+            flashTurnID = nil
+            flashTask?.cancel()
+        }
+        .onDisappear { flashTask?.cancel() }
         .task(id: receiptID) {
             lateReceipt = nil
             guard let receiptID else { return }
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
             lateReceipt = receiptID
+        }
+    }
+
+    private func updateActiveTurn(from turns: [AgentTimelineTurn]) {
+        if let firstVisible = turns.first(where: { visibleTurnIDs.contains($0.id) }) {
+            activeTurnID = firstVisible.id
+        }
+    }
+
+    private func jumpToTurn(_ turnID: String, proxy: ScrollViewProxy) {
+        following = false
+        activeTurnID = turnID
+        withAnimation(.easeOut(duration: 0.24)) {
+            proxy.scrollTo(turnID, anchor: .top)
+        }
+        flashTask?.cancel()
+        flashTurnID = turnID
+        flashTask = Task {
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            if flashTurnID == turnID { flashTurnID = nil }
         }
     }
 
@@ -2127,6 +2251,8 @@ struct AgentRequestCard: View {
 private struct AgentComposer: View {
     let model: CliAgentsModel
     let session: CliSession
+    let telemetry: AgentComposerTelemetrySnapshot?
+    let celebrateNonce: Int
     @Binding var pending: [AgentPendingSend]
     @Binding var guides: [AgentGuide]
     @Binding var notes: [CliNote]
@@ -2135,6 +2261,9 @@ private struct AgentComposer: View {
     let onOpenNotes: () -> Void
     let onKeyChange: (CliSessionKey) -> Void
 
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
+    @State private var localCelebrate = 0
     @State private var editing: CliQueuedEntry?
     @State private var editedText = ""
     @State private var draft = ""
@@ -2222,6 +2351,7 @@ private struct AgentComposer: View {
     private var canSend: Bool { hasPayload && !goalBlocked && !tooLong && !sending }
 
     var body: some View {
+        let _ = nexAgentSkinRaw
         VStack(alignment: .leading, spacing: 6) {
             switch composerMode {
             case .blocked(let hint):
@@ -2248,9 +2378,9 @@ private struct AgentComposer: View {
         #if os(macOS)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 14)
+        .padding(.horizontal, 18).padding(.top, companionsEnabled ? 18 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 10)
+        .padding(.horizontal, 12).padding(.top, companionsEnabled ? 16 : 4).padding(.bottom, 10)
         #endif
         .onAppear {
             draft = AgentDrafts.texts[session.key] ?? ""
@@ -2416,7 +2546,12 @@ private struct AgentComposer: View {
                     effortButton
                 }
                 #endif
-                AgentContextRing(usage: session.context)
+                AgentTelemetryControl(
+                    usage: session.context,
+                    modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                    telemetry: telemetry,
+                    onPulse: { localCelebrate += 1 }
+                )
                 if running && !sending && !hasPayload {
                     Button { Task { await interrupt() } } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 26))
@@ -2432,11 +2567,30 @@ private struct AgentComposer: View {
             }
             .padding(.horizontal, 10).padding(.bottom, 8)
         }
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Theme.nexAgentAccent.opacity(composerFocused || running ? 0.16 : 0.08),
+                                 Theme.nexAgentAccent2.opacity(composerFocused || running ? 0.14 : 0.06)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .blur(radius: 16)
+                .padding(-6)
+        )
         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(composerFocused ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: composerFocused ? 1.5 : 1)
         )
+        .overlay(alignment: .topTrailing) {
+            if companionsEnabled {
+                AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
+                    .offset(x: -16, y: -22)
+            }
+        }
         .shadow(color: composerFocused ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: composerFocused ? 6 : 8, y: 2)
     }
 

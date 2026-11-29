@@ -144,6 +144,31 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(text).not.toContain("全部失败的历史协作");
   });
 
+  it("renders historical collaborations collapsed by default in TeamPanel", async () => {
+    const finishedRun: CliTeamRunView = {
+      ...sampleRun("finished"),
+      summary: "交付完成摘要",
+    };
+
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [finishedRun],
+        selectedKey: LEAD_KEY,
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+      }));
+    });
+
+    const details = container.querySelector("details.na-team-history-run") as HTMLDetailsElement | null;
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    expect(details?.querySelector("summary")?.textContent).toContain("测试协作模式");
+    expect(details?.querySelector("summary")?.textContent).toContain("2 人");
+  });
+
   it("hides failed collaborator sessions from SessionList", async () => {
     const now = Date.now();
     const sessions = [

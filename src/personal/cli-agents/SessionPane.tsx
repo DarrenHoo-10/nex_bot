@@ -12,6 +12,7 @@ import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type PermissionChoice} from "./composer-additions";
 import { Composer, NATIVE_QUEUED_NOTE, type LaunchChoice } from "./Composer";
+import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState } from "./composer-telemetry";
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
@@ -62,6 +63,9 @@ export interface SessionPaneProps {
   onTeamResume?(runId: string): Promise<void>;
   onTeamCancel?(runId: string): Promise<void>;
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
+  workspaceTelemetry?: WorkspaceTelemetryState;
+  companionsEnabled?: boolean;
+  onOpenStats?(): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
@@ -91,7 +95,7 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker }: SessionPaneProps) {
+export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, onOpenStats }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=unwrapPastedContent(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -124,6 +128,21 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   // Core keeps the notes; the isolated review fixture keeps them in the tab
   const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
   const [items,setItems]=useState<CliItem[]>([]);
+  const { metrics: turnMetrics, noteSend: noteTurnSend } = useSessionTurnMetrics(session.key, session.state, items);
+  const [celebrateNonce, setCelebrateNonce] = useState(0);
+  const prevStateRef = useRef(session.state);
+  useEffect(() => {
+    const prev = prevStateRef.current;
+    prevStateRef.current = session.state;
+    if (prev === "running" && session.state === "idle") {
+      setCelebrateNonce((n) => n + 1);
+      workspaceTelemetry?.refresh();
+    }
+  }, [session.state, workspaceTelemetry]);
+  const telemetry = useMemo(
+    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now)),
+    [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now],
+  );
   const [uploadPreview, setUploadPreview] = useState<string | null>(null);
   // handled cards show their outcome for a moment, then leave the space above the box
   const cards = shownCards(requests, now);
@@ -249,6 +268,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
+    noteTurnSend();
     const known = new Set(items.map((item) => item.id));
     // the message and the dots show before any request leaves
     const echoId = crypto.randomUUID();
@@ -404,7 +424,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
       {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView key={session.key} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} guides={guides} queueEntries={queue?.entries} pending={[...visibleEchoes.filter(row => !guides.some(guide => guide.id === row.queueId)), ...(uploadPreview ? [{ id: "upload", text: uploadPreview }] : [])]} deliveryLabel={deliveryLabel} working={working} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+        <TranscriptView key={session.key} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} guides={guides} queueEntries={queue?.entries} pending={[...visibleEchoes.filter(row => !guides.some(guide => guide.id === row.queueId)), ...(uploadPreview ? [{ id: "upload", text: uploadPreview }] : [])]} deliveryLabel={deliveryLabel} working={working} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -452,6 +472,10 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
         steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
         onQueueSteer={guideEntry} guided={new Set(guides.map(guide => guide.id))}
         onQueueResume={async () => { await resume(); }}
+        telemetry={telemetry}
+        companionsEnabled={companionsEnabled}
+        celebrateNonce={celebrateNonce}
+        onOpenStats={onOpenStats}
       />
       {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>

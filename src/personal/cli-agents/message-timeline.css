@@ -1,0 +1,132 @@
+/* Right-edge minimalist dot timeline for NexAgent (desktop hover + mobile touch-scrub).
+   Shows only user messages. */
+
+.na-timeline-rail {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  pointer-events: auto;
+}
+
+.na-timeline-dots {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 2px;
+  max-height: min(62vh, 380px);
+  overflow-y: auto;
+  scrollbar-width: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.na-timeline-dots::-webkit-scrollbar { display: none; }
+
+.na-stage .cli-app .na-timeline-dot-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  cursor: pointer;
+}
+.na-stage .cli-app .na-timeline-dot-btn:focus-visible {
+  outline: 2px solid var(--na-accent);
+  outline-offset: 0;
+}
+
+.na-timeline-dot {
+  display: block;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--na-muted) 30%, transparent);
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+.cli-app[data-dark="1"] .na-timeline-dot {
+  background: color-mix(in srgb, var(--na-muted) 42%, transparent);
+}
+
+.na-timeline-dot-btn[data-active="1"] .na-timeline-dot {
+  background: color-mix(in srgb, var(--na-ink) 74%, transparent);
+  transform: scale(1.16);
+}
+.na-timeline-dot-btn[data-hovered="1"] .na-timeline-dot,
+.na-timeline-dot-btn:hover .na-timeline-dot {
+  background: var(--na-ink);
+  transform: scale(1.3);
+}
+
+/* Compact user-message preview card floating to the LEFT of the hovered/scrubbed dot */
+.na-stage .cli-app .na-timeline-card {
+  position: absolute;
+  right: calc(100% + 10px);
+  transform: translateY(-50%);
+  width: max-content;
+  min-width: 112px;
+  max-width: min(256px, calc(100vw - 68px));
+  padding: 9px 12px;
+  border: 1px solid var(--na-line);
+  border-radius: 12px;
+  background: var(--na-paper);
+  color: var(--na-ink);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 10px 26px rgba(17, 32, 27, 0.11), 0 2px 6px rgba(17, 32, 27, 0.05);
+  animation: na-timeline-card-in 115ms ease-out;
+}
+.cli-app[data-dark="1"] .na-timeline-card {
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.24);
+}
+@keyframes na-timeline-card-in {
+  from { opacity: 0; transform: translate(4px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+
+.na-timeline-card strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.45;
+  color: var(--na-ink);
+}
+
+/* Brief target highlight when jumping from timeline */
+.cli-msg[data-timeline-flash="1"] .cli-bubble {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--na-accent) 48%, transparent);
+  transition: box-shadow 260ms ease;
+}
+
+@media (max-width: 720px) {
+  .na-timeline-rail {
+    right: 2px;
+  }
+  .na-stage .cli-app .na-timeline-dot-btn {
+    width: 20px;
+    height: 14px;
+  }
+  .na-timeline-dot {
+    width: 5.5px;
+    height: 5.5px;
+  }
+  .na-stage .cli-app .na-timeline-card {
+    right: calc(100% + 6px);
+    max-width: min(232px, calc(100vw - 48px));
+  }
+  /* Leave subtle right gutter for the dot rail so text and user bubbles stay clear */
+  .na-stage .cli-app .na-conversation-body .cli-transcript {
+    padding-right: 24px;
+  }
+}

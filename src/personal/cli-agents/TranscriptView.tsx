@@ -21,6 +21,7 @@ import type { CliQueueEntry } from "./api";
 import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, toolSummary, userTurns, type ActivityItem, type Block } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
+import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 
 type StoredTail = { marks: string[]; items: CliItem[]; translationEnabled?: boolean | null };
 
@@ -335,7 +336,7 @@ function progressTimestamp(blocks: readonly Block[]): number | undefined {
   return latest > 0 ? latest : undefined;
 }
 
-function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode }) {
+function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean }) {
   // onEdit is passed only for a message that may still be revised
   switch (block.kind) {
     case "user": {
@@ -343,7 +344,7 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       const teamCard = parseTeamCard(block.item.text);
       if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
       return (
-        <div className="cli-msg is-user" data-testid="cli-user">
+        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} data-timeline-flash={flash ? "1" : undefined}>
           <UserMessageContent text={[block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].join("\n")}/>
           {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, block.item.text)}>编辑并重发</button></div> : null}
           {guideStatus && <small>{guideStatus}</small>}
@@ -434,7 +435,7 @@ export function EchoMessage({ text }: { text: string }) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; hidden?:ReadonlySet<string>; echo?:{text:string;at:number}; pending?:readonly {id:string;text:string}[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:{text:string;at:number}; pending?:readonly {id:string;text:string}[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const [items, setItems] = useState<CliItem[]>([]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
@@ -658,13 +659,66 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }, [sessionKey]);
 
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [flashTurnId, setFlashTurnId] = useState<string | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+
+  const syncActiveTurn = useCallback(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const nodes = scroller.querySelectorAll<HTMLElement>("[data-turn-id]");
+    if (!nodes.length) return;
+    const scrollerTop = scroller.getBoundingClientRect().top;
+    const threshold = scrollerTop + Math.min(140, Math.max(72, scroller.clientHeight * 0.25));
+    let current = nodes[0]!.dataset.turnId ?? null;
+    for (const node of nodes) {
+      if (node.getBoundingClientRect().top <= threshold) {
+        current = node.dataset.turnId ?? current;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnId((prev) => (prev === current ? prev : current));
+  }, []);
+
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+  }, []);
+
   const onScroll = () => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     followingRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= BOTTOM_FOLLOW_THRESHOLD;
     // reading upwards loads earlier records without a click
     if (!loading && more && !error && !olderError && scroller.scrollTop < OLDER_SCROLL_PX) void loadOlder();
+    if (!compact && scrollRafRef.current === null) {
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        syncActiveTurn();
+      });
+    }
   };
+
+  const jumpToTurn = useCallback((turnId: string) => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    for (const node of scroller.querySelectorAll<HTMLElement>("[data-turn-id]")) {
+      if (node.dataset.turnId === turnId) {
+        followingRef.current = false;
+        setActiveTurnId(turnId);
+        node.scrollIntoView({ behavior: "smooth", block: "start" });
+        setFlashTurnId(turnId);
+        if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = window.setTimeout(() => {
+          setFlashTurnId((prev) => (prev === turnId ? null : prev));
+          flashTimerRef.current = null;
+        }, 1200);
+        break;
+      }
+    }
+  }, []);
 
   // A page is 40 items, which one busy turn can fill: earlier turns load until a few are in view.
   const autoLoads = useRef(0);
@@ -679,6 +733,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, items) : items, guides ?? []), [items, details?.history, guides]);
   const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
+  const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
+  useEffect(() => {
+    if (compact) return;
+    const id = requestAnimationFrame(syncActiveTurn);
+    return () => cancelAnimationFrame(id);
+  }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
   const rows = useMemo(() => transcriptRows(timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [timeline, active, hidden]);
   const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
@@ -711,7 +771,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const annotate = onNotes && !localOnly
             ? (node: ReactNode) => <AnnotatedMessage onSide={onSide} key={block.id} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
             : undefined;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined}/>;
+          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id}/>;
           // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
           return annotate && block.kind !== "assistant" ? annotate(message) : message;
   }
@@ -743,21 +803,24 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     renderedRows.push(renderBlock(row, false, attachedProgress));
   }
   return (
-    <div className="cli-transcript" ref={scrollRef} onScroll={onScroll} data-testid="cli-transcript">
-      <div className="cli-transcript-list" ref={listRef}>
-        {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>
-          {loadingOlder ? "正在读取…" : olderError ? "重试加载更早的记录" : "加载更早的记录"}
-        </button> : null}
-        {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
-        {renderedRows}
-        {echoShown && echo ? <EchoMessage text={echo.text}/> : null}
-        {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text}/>)}
-        {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-        {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || pending.length > 0 || !replying}/> : null}
-        {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-        {!loading && !error && !items.length && !echo && !pending.length ? <div className="cli-empty">暂无记录</div> : null}
-        {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
+    <>
+      <div className="cli-transcript" ref={scrollRef} onScroll={onScroll} data-testid="cli-transcript">
+        <div className="cli-transcript-list" ref={listRef}>
+          {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>
+            {loadingOlder ? "正在读取…" : olderError ? "重试加载更早的记录" : "加载更早的记录"}
+          </button> : null}
+          {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
+          {renderedRows}
+          {echoShown && echo ? <EchoMessage text={echo.text}/> : null}
+          {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text}/>)}
+          {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
+          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || pending.length > 0 || !replying}/> : null}
+          {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
+          {!loading && !error && !items.length && !echo && !pending.length ? <div className="cli-empty">暂无记录</div> : null}
+          {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
+        </div>
       </div>
-    </div>
+      {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
+    </>
   );
 });

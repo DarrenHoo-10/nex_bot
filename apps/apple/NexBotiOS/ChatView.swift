@@ -22,7 +22,7 @@ struct ChatView: View {
     @State private var knownMemories: [String: String]?
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
-    @State private var showTopics = false
+    @State private var openTopicID: String?
     private let bottomID = "bottom"
 
     /// The search hit being viewed; the window around it replaces the latest messages.
@@ -34,8 +34,12 @@ struct ChatView: View {
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
+    private var isMainChatActive: Bool { scenePhase == .active && openTopicID == nil }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] {
+        let excluded = conversation.topicActiveTaskIDs
+        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
+    }
     private var processing: Bool {
         workspace.connection == .connected && conversation.streaming.isEmpty && approvals.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
@@ -46,38 +50,16 @@ struct ChatView: View {
         Dictionary(uniqueKeysWithValues: (workspace.state?.memories(botID: botID) ?? []).map { ($0.id, "\($0.version):\($0.updatedAt?.timeIntervalSince1970 ?? 0)") })
     }
 
-    @ViewBuilder
-    private var topicsButton: some View {
-        if workspace.hasTopics(for: botID) {
-            let topicUnread = bot?.topicUnreadCount ?? 0
-            RoundGlassButton(symbol: "bubble.left.and.text.bubble.right", label: topicUnread > 0 ? "话题（\(topicUnread) 条未读）" : "话题", size: 32) {
-                showTopics = true
-            }
-            .overlay(alignment: .topTrailing) {
-                if topicUnread > 0 {
-                    Text(topicUnread > 99 ? "99+" : "\(topicUnread)")
-                        .font(.system(size: 9, weight: .bold)).monospacedDigit()
-                        .foregroundStyle(Theme.primaryForeground)
-                        .padding(.horizontal, 4).frame(minWidth: 16).frame(height: 16)
-                        .background(Theme.primary, in: Capsule())
-                        .offset(x: 4, y: -4)
-                        .allowsHitTesting(false)
-                }
-            }
-        }
-    }
-
     var body: some View {
         let conv = conversation
         chatShell(conv)
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
             .sheet(item: $jobSheet) { JobDetailView(workspace: workspace, jobID: $0.id) }
-            .sheet(isPresented: $showTopics) { FinanceTopicsView(workspace: workspace, botID: botID, onClose: { showTopics = false }) }
             .sheet(item: $inlineAttachment) { file in QuickLookSheet(url: file.url).ignoresSafeArea() }
             .onAppear {
                 workspace.select(botID)
-                conv.isActive = scenePhase == .active
+                conv.isActive = isMainChatActive
                 if knownMemories == nil && workspace.state != nil { knownMemories = memorySignature }
             }
             .onDisappear {
@@ -87,7 +69,7 @@ struct ChatView: View {
                     workspace.select(nil)
                 }
             }
-            .onChange(of: scenePhase) { conv.isActive = scenePhase == .active }
+            .onChange(of: isMainChatActive) { conv.isActive = isMainChatActive }
             .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
             .onChange(of: memorySignature) { _, signature in
                 guard workspace.state != nil else { return }
@@ -111,33 +93,45 @@ struct ChatView: View {
     }
 
     private func chatShell(_ conv: ConversationStore) -> some View {
-        transcriptReader(conv)
-            .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
-            .environment(\.openURL, OpenURLAction { url in
-                if let path = ChatLinks.path(from: url) {
-                    Task { await openFile(path) }
-                    return .handled
-                }
-                if let link = ChatLinks.attachment(from: url) {
-                    Task { await openInlineAttachment(link) }
-                    return .handled
-                }
-                return Markdown.isOpenable(url) ? .systemAction : .discarded
-            })
-            .background { WorkspaceSurface(kind: .stage) }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarRole(.editor)
-            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    topicsButton
-                    let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                    RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasOpenJobs, size: 32) { nav.openAgentDetail(botID) }
-                }
-                ToolbarItem(placement: .principal) { titleView }
+        Group {
+            if let topicID = openTopicID {
+                FinanceTopicsView(
+                    workspace: workspace,
+                    botID: botID,
+                    conversationID: topicID,
+                    embeddedInChat: true,
+                    onBackToChat: { openTopicID = nil }
+                )
+                .id(topicID)
+            } else {
+                transcriptReader(conv)
+                    .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
+                    .environment(\.openURL, OpenURLAction { url in
+                        if let path = ChatLinks.path(from: url) {
+                            Task { await openFile(path) }
+                            return .handled
+                        }
+                        if let link = ChatLinks.attachment(from: url) {
+                            Task { await openInlineAttachment(link) }
+                            return .handled
+                        }
+                        return Markdown.isOpenable(url) ? .systemAction : .discarded
+                    })
             }
+        }
+        .background { WorkspaceSurface(kind: .stage) }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarRole(.editor)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasOpenJobs, size: 32) { nav.openAgentDetail(botID) }
+            }
+            ToolbarItem(placement: .principal) { titleView }
+        }
     }
 
     private var topInsetBar: some View {
@@ -190,7 +184,7 @@ struct ChatView: View {
                 .task(id: focusKey) { await scrollToFocused(proxy) }
                 .debugCommand { command, arg in
                     switch command {
-                    case "scroll": if arg == "top", let first = conv.messages.first { proxy.scrollTo(conv.hasOlder ? "older" : first.id, anchor: .top) } else { scrollToBottom(proxy) }
+                    case "scroll": if arg == "top", let first = conv.messages.first { proxy.scrollTo(conv.hasOlder ? "older" : "msg:\(first.id)", anchor: .top) } else { scrollToBottom(proxy) }
                     case "loadolder": Task { await loadOlder(conv, proxy) }
                     case "latest": workspace.showLatest(botID: botID)
                     default: break
@@ -205,7 +199,7 @@ struct ChatView: View {
                 transcriptHeader(conv, proxy: proxy)
                 transcriptRows(conv)
                 optimisticRows(conv)
-                if conv.isLoaded && conv.messages.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && !processing { welcome }
+                if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && !processing { welcome }
                 ForEach(conv.streaming, id: \.taskId) { part in
                     StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot).padding(.top, 14)
                 }
@@ -256,23 +250,40 @@ struct ChatView: View {
 
     @ViewBuilder
     private func transcriptRows(_ conv: ConversationStore) -> some View {
-        ForEach(Array(conv.messages.enumerated()), id: \.element.id) { index, message in
-            let previous = index > 0 ? conv.messages[index - 1] : nil
-            let next = index + 1 < conv.messages.count ? conv.messages[index + 1] : nil
-            if let date = message.createdAt,
+        let items = conv.timelineItems
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+            let previous = index > 0 ? items[index - 1] : nil
+            let next = index + 1 < items.count ? items[index + 1] : nil
+            if let date = item.createdAt,
                index == 0 || !Calendar.current.isDate(date, inSameDayAs: previous?.createdAt ?? .distantPast) {
                 DateDivider(date: date)
             }
+            timelineRow(item, previous: previous, next: next, conv: conv)
+        }
+    }
+
+    @ViewBuilder
+    private func timelineRow(_ item: ChatTimelineItem, previous: ChatTimelineItem?, next: ChatTimelineItem?, conv: ConversationStore) -> some View {
+        switch item {
+        case .message(let message):
+            let previousMsg: AgentMessage? = {
+                if case .message(let m) = previous { return m }
+                return nil
+            }()
+            let nextMsg: AgentMessage? = {
+                if case .message(let m) = next { return m }
+                return nil
+            }()
             let hasJobReply: Bool = {
                 guard message.isJobReport, let jobID = message.jobID else { return false }
-                return conv.messages[(index + 1)...].contains { $0.isFromUser && $0.jobID == jobID }
+                return conv.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
             }()
             VStack(alignment: .leading, spacing: 0) {
                 if focusedID == nil && message.id == conv.unreadAnchorID {
                     UnreadDivider()
                 }
                 MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", bot: bot,
-                           groupEnd: MessageGrouping.ends(message, next: next),
+                           groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
@@ -286,9 +297,24 @@ struct ChatView: View {
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
-                    .padding(.top, MessageGrouping.joins(previous, message) ? 4 : 14)
+                    .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
             }
-            .id(message.id)
+            .id(item.id)
+        case .topic(let topic):
+            VStack(alignment: .leading, spacing: 0) {
+                if focusedID == nil && topic.id == conv.unreadTopicAnchorID {
+                    UnreadDivider()
+                }
+                InlineTopicBubble(
+                    topic: topic,
+                    fontSize: 15,
+                    highlighted: focusedID == nil && topic.id == conv.unreadTopicAnchorID
+                ) {
+                    openTopicID = topic.id
+                }
+                .padding(.top, 14)
+            }
+            .id(item.id)
         }
     }
 
@@ -313,7 +339,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (!atBottom && !conv.messages.isEmpty) || focusedID != nil {
+        if (!atBottom && !conv.timelineItems.isEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && unseenCount > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -346,7 +372,14 @@ struct ChatView: View {
             for delay in [0, 80, 260] {
                 if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
                 guard !Task.isCancelled else { return }
-                proxy.scrollTo(unreadID, anchor: .top)
+                proxy.scrollTo("msg:\(unreadID)", anchor: .top)
+            }
+        } else if let unreadTopicID = conv.unreadTopicAnchorID, conv.topics.contains(where: { $0.id == unreadTopicID }) {
+            atBottom = false
+            for delay in [0, 80, 260] {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
             }
         } else {
             atBottom = true
@@ -364,7 +397,7 @@ struct ChatView: View {
         for delay in [50, 300] {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, conversation.messages.contains(where: { $0.id == id }) else { return }
-            proxy.scrollTo(id, anchor: .center)
+            proxy.scrollTo("msg:\(id)", anchor: .center)
         }
     }
 
@@ -483,7 +516,7 @@ struct ChatView: View {
     }
 
     private func loadOlder(_ conv: ConversationStore, _ proxy: ScrollViewProxy) async {
-        let anchor = conv.messages.first?.id
+        let anchor = conv.messages.first.map { "msg:\($0.id)" }
         await conv.loadOlder()
         if let anchor { proxy.scrollTo(anchor, anchor: .top) }
     }

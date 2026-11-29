@@ -170,7 +170,10 @@
 }
 .na-team-panel {
   box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0;
   padding: 15px 16px 13px;
   font-size: 12.5px;
@@ -182,6 +185,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   padding-bottom: 11px;
   border-bottom: 1px solid color-mix(in srgb, var(--na-line) 80%, transparent);
 }
@@ -189,6 +193,7 @@
   flex: 1;
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 .na-team-panel-title strong {
@@ -209,6 +214,7 @@
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
   margin-top: 10px;
   padding: 7px 10px;
   border-radius: 8px;
@@ -216,30 +222,36 @@
   color: #8f580a;
   font-size: 12px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .cli-app[data-dark="1"] .na-team-panel-alert {
   color: #f2be63;
   background: color-mix(in srgb, #d68a12 20%, transparent);
 }
 .na-team-panel-error {
+  min-width: 0;
   margin-top: 10px;
   padding: 6px 10px;
   border-radius: 8px;
   background: color-mix(in srgb, #c93b34 10%, transparent);
   color: #a8322b;
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .cli-app[data-dark="1"] .na-team-panel-error { color: #f38a84; }
 
 /* Strictly aligned 2-column worker list: [open button (title + meta + status)] [28px fixed action/chevron slot] */
 .na-team-worker-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 2px;
   padding: 6px 0;
 }
 .na-team-worker-item {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 28px;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   margin: 0 -8px;
@@ -284,6 +296,7 @@
   flex: 1;
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
 }
 .na-team-worker-top {
@@ -435,6 +448,7 @@
 .na-stage .cli-app .na-team-panel-actions button:disabled { opacity: .5; cursor: default; }
 
 .na-team-history-block {
+  min-width: 0;
   margin-top: 10px;
   border-top: 1px solid color-mix(in srgb, var(--na-line) 70%, transparent);
   padding-top: 8px;
@@ -469,13 +483,15 @@
 }
 .na-team-history-runs {
   display: grid;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
   margin-top: 8px;
 }
 .na-team-history-run {
-  display: grid;
-  gap: 4px;
-  padding-top: 8px;
+  display: block;
+  min-width: 0;
+  padding-top: 4px;
   border-top: 1px solid color-mix(in srgb, var(--na-line) 55%, transparent);
 }
 .na-team-history-run:first-child {
@@ -485,22 +501,58 @@
 .na-team-history-run-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+  margin: 0 -8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  list-style: none;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.na-team-history-run-head:hover {
+  background: var(--na-inset);
+}
+.na-team-history-run-head::-webkit-details-marker { display: none; }
+.na-team-history-run-chevron {
+  flex: none;
+  color: var(--na-muted);
+  transition: transform 140ms ease;
+}
+.na-team-history-run[open] > .na-team-history-run-head > .na-team-history-run-chevron {
+  transform: rotate(90deg);
 }
 .na-team-history-run-head strong {
+  flex: 1;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 550;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.na-team-history-run-count {
+  flex: none;
+  color: var(--na-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.na-team-history-run-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
+  padding-top: 6px;
+}
 .na-team-history-summary {
   margin: 0;
+  min-width: 0;
   font-size: 11.5px;
   line-height: 1.55;
   color: var(--na-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* --- Worker session page breadcrumb banner --- */

@@ -86,7 +86,7 @@ struct MainView: View {
                     if ui.todosVisible {
                         TodosView(workspace: workspace) { id in ui.todosVisible = false; workspace.select(id) }
                     } else if ui.agentsVisible {
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, statsVisible: Bindable(ui).agentStatsVisible) { id in ui.agentsVisible = false; workspace.select(id) }
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing) { id in ui.agentsVisible = false; workspace.select(id) }
                     } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                         if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
                         else { ConversationView(workspace: workspace, botID: id).id(id) }
@@ -151,7 +151,6 @@ struct MainView: View {
                 ui.todosVisible = false
                 ui.agentsVisible = true
                 ui.agentComposing = nil
-                ui.agentStatsVisible = false
                 agents.start()
                 agents.select(key)
             }
@@ -281,7 +280,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "connectors": .connectors, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

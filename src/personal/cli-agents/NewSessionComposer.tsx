@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, GitBranch, PanelLeftOpen, Search, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { cliPermissionLabel, cliPermissionModes, type CliDeviceView, type CliEngine, type CliGitBranches, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { fetchBranches } from "./api";
@@ -15,6 +16,7 @@ import type { DirectorySource } from "./directory-source";
 import { deviceBlocker } from "./session-model";
 import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches";
 import { BrandMark } from "../components/BrandMark";
+import { TokenActivityCalendar } from "./TokenActivityCalendar";
 
 export type NewSessionRequest = LaunchRequest;
 
@@ -28,9 +30,13 @@ export interface NewSessionComposerProps {
   onLaunch(request: NewSessionRequest): void;
   /** Narrow screens show the full-width session directory. */
   onShowDirectory(): void;
+  /** TokenDance daily activity calendar shown under the new-session composer. */
+  calendarDays?: readonly CliStatsCalendarDay[];
+  streakDays?: number;
+  onOpenStats?(): void;
 }
 
-export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory }: NewSessionComposerProps) {
+export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStats }: NewSessionComposerProps) {
   const defaultDevice = devices.find((entry) => entry.id === initialDeviceId)
     ?? devices.find((entry) => !deviceBlocker(entry))
     ?? devices.find((entry) => entry.online)
@@ -172,6 +178,16 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           {status ? <span className="na-new-path" role="alert">{status}</span> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
             starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined}/>
+          {calendarDays?.length ? (
+            <div className="na-new-heatmap">
+              <TokenActivityCalendar
+                compact
+                days={calendarDays}
+                streakDays={streakDays}
+                onOpenStats={onOpenStats}
+              />
+            </div>
+          ) : null}
         </div>
       </div>
     </section>

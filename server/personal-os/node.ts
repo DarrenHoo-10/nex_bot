@@ -81,8 +81,23 @@ export class DeviceNode {
   readonly operations = new Set<Promise<void>>();
   readonly commands = new Set<ChildProcess>();
   readonly computer = new ComputerExecutor();
-  readonly collector = new CollectorSidecarManager({ onChange: () => this.changed() });
+  readonly collector = new CollectorSidecarManager({ onChange: () => { this.syncCollectorIdentity(); this.changed(); } });
+  private collectorBootstrappedFor?: string;
+  private lastReportedCollectorIdentity = "";
   bridge?: CliAgentBridge;
+  private sendHello(ws = this.socket) {
+    if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping || !this.config) return;
+    const cli = this.bridge;
+    const ident = this.identity();
+    this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}`;
+    ws.send(JSON.stringify({ type: "hello", policyVersion: this.config.policyVersion, read: true, exec: this.config.exec, computer: this.config.computer === true && this.computer.available(), identity: ident, platform: ident.platform, ...(cli ? { cliAgents: cli.capability() } : {}) }));
+  }
+  private syncCollectorIdentity() {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
+    const current = `${this.collector.installationId() ?? ""}|${this.collector.owner()}`;
+    if (current === this.lastReportedCollectorIdentity) return;
+    this.sendHello(this.socket);
+  }
   identity() {
     const instId = this.collector.installationId();
     return {
@@ -144,8 +159,8 @@ export class DeviceNode {
     const endpoint = new URL(this.config.origin); endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"; endpoint.pathname = "/dcp/v1/connect";
     // Core may send one Agent attachment (base64 of CLI_ATTACH_MAX_BYTES) in a single message
     const ws = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${this.config.token}` }, maxPayload: CLI_LINK_FRAME_MAX, handshakeTimeout: 10_000 });
-    this.socket = ws; this.status = "连接中"; this.syncBridge(); this.changed();
-    const hello = () => { if (this.socket !== ws || this.stopping) return; const cli = this.bridge; ws.send(JSON.stringify({ type: "hello", policyVersion: this.config!.policyVersion, read: true, exec: this.config!.exec, computer: this.config!.computer === true && this.computer.available(), identity: this.identity(), platform: this.identity().platform, ...(cli ? { cliAgents: cli.capability() } : {}) })); };
+    this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.status = "连接中"; this.syncBridge(); this.changed();
+    const hello = () => { this.sendHello(ws); };
     ws.on("open", () => { if (this.socket !== ws || this.stopping) return; const cli = this.bridge; if (cli) void cli.prepare().then(hello, hello); else hello(); });
     ws.on("message", (raw, isBinary) => {
       try {
@@ -175,20 +190,27 @@ export class DeviceNode {
       } catch (e) { this.journal.exec("ROLLBACK"); throw e; }
       this.binding = { coreId, deviceId, ownerId }; this.status = "已连接"; this.changed();
       if (this.bridge && this.config) { this.bridge.setScope(this.config.origin, ownerId); this.bridge.link(this.bridgeLink(ws)); }
-      if (this.collector.needsBootstrap()) ws.send(JSON.stringify({ type: "collector.bootstrap" }));
-      else void this.collector.ensureRunning();
+      if (this.collectorBootstrappedFor !== bindingId) {
+        this.collectorBootstrappedFor = bindingId;
+        if (this.collector.needsBootstrap(ownerId)) ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+        else void this.collector.ensureRunning();
+      }
       for (const row of this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND result_acknowledged_at IS NULL").all(bindingId)) this.deliver(ws, row);
     }
-    if (event.type === "collector.bootstrap.result" && event.ok === true && event.payload && typeof event.payload === "object") {
-      const p = event.payload as Partial<CollectorBootstrapPayload>;
-      if (typeof p.apiBaseUrl === "string" && typeof p.sessionBearer === "string" && p.apiBaseUrl && p.sessionBearer) {
-        void this.collector.applyBootstrap({
-          apiBaseUrl: p.apiBaseUrl,
-          sessionBearer: p.sessionBearer,
-          deviceGrantToken: typeof p.deviceGrantToken === "string" ? p.deviceGrantToken : undefined,
-          bindingStatusVersion: typeof p.bindingStatusVersion === "number" ? p.bindingStatusVersion : 1,
-          expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : "",
-        });
+    if (event.type === "collector.bootstrap.result") {
+      if (event.ok === true && event.payload && typeof event.payload === "object") {
+        const p = event.payload as Partial<CollectorBootstrapPayload>;
+        if (typeof p.apiBaseUrl === "string" && typeof p.sessionBearer === "string" && p.apiBaseUrl && p.sessionBearer) {
+          void this.collector.applyBootstrap({
+            apiBaseUrl: p.apiBaseUrl,
+            sessionBearer: p.sessionBearer,
+            deviceGrantToken: typeof p.deviceGrantToken === "string" ? p.deviceGrantToken : undefined,
+            bindingStatusVersion: typeof p.bindingStatusVersion === "number" ? p.bindingStatusVersion : 1,
+            expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : "",
+          }, this.binding?.ownerId);
+        }
+      } else if (this.collector.hasSavedSession()) {
+        void this.collector.ensureRunning();
       }
       return;
     }

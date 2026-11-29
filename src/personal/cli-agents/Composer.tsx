@@ -17,6 +17,9 @@ import { formatCompactTokens } from "../../lib/token-count";
 import type { CliQueue } from "./api";
 import { isVisibleQueueEntry } from "./use-queue";
 import { ImageLightbox } from "../components/ImageLightbox";
+import { PixelCompanions } from "./PixelCompanions";
+import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
+import type { ComposerTelemetryData } from "./composer-telemetry";
 
 // Drafts live as long as the page, one per session.
 const drafts = new Map<string, string>();
@@ -84,9 +87,17 @@ export interface ComposerProps {
   onQueueResume?(): Promise<void>;
   /** an open session's permission modes (its CLI's own), chosen from the + menu; `pending` until the CLI took the choice */
   permissions?: { modes: readonly CliPermissionMode[]; value?: CliPermissionMode; pending?: string; onChange(mode: CliPermissionMode): void };
+  /** live & historical quota / TPS / TTFT / cache metrics for the composer bar and popover */
+  telemetry?: ComposerTelemetryData;
+  /** show pixel companions perched on the composer top border (default true) */
+  companionsEnabled?: boolean;
+  /** bumped on turn completion to play a celebration sparkle on companions */
+  celebrateNonce?: number;
+  /** optional quick jump to full statistics dashboard from the context popover */
+  onOpenStats?(): void;
 }
 
-export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume }: ComposerProps) {
+export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, celebrateNonce, onOpenStats }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -108,6 +119,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const running=session.state==="running"&&!draft;
   const context=draft||starter?undefined:session.context;
   const [sentAt,setSentAt]=useState(0);
+  const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const realQueue = !draft ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
   const draftRef=useRef<HTMLTextAreaElement>(null);
@@ -120,7 +132,8 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     const dismiss=(e:Event)=>{
       if(panel==="model"&&!review)return;
       const form=formRef.current,target=e.target as Node;
-      const inside=[form?.querySelector(".na-compose-pop"),form?.querySelector(`[data-panel-trigger="${panel}"]`),panel==="skill"?draftRef.current:null];
+      const triggers=form?Array.from(form.querySelectorAll(`[data-panel-trigger="${panel}"]`)):[];
+      const inside=[form?.querySelector(".na-compose-pop"),...triggers,panel==="skill"?draftRef.current:null];
       if(!inside.some(node=>node?.contains(target)))setPanel(null);
     };
     const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setPanel(null);if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-trigger")?.focus();else draftRef.current?.focus()}};
@@ -332,7 +345,10 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     return <div className="cli-composer is-blocked" role="status">{mode.hint}</div>;
   }
   return (
-    <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
+    <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
+      {!draft && !starter && companionsEnabled !== false ? (
+        <PixelCompanions running={running} celebrateNonce={(celebrateNonce ?? 0) + localCelebrate} />
+      ) : null}
       <input type="file" hidden multiple ref={picker} aria-label="选择文件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
@@ -418,7 +434,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextDetail usage={context}/>:null}
+        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={launch?.model || model || undefined} telemetry={telemetry} onOpenStats={onOpenStats ? () => { setPanel(null); onOpenStats(); } : undefined}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");
@@ -430,14 +446,22 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
       <div className="cli-composer-actions">
         <>
           <button type="button" className="na-add-trigger" data-panel-trigger="add" disabled={busy || draft?.busy} aria-label="添加" title="添加" aria-expanded={panel==="add"} onClick={()=>setPanel(panel==="add"?null:"add")}><Plus size={20}/></button>
-          <span className="na-grow"/>
-          {/* the model sits left of the context ring on one line; a phone shows only its name */}
+          {/* the model sits beside +; a phone shows only its name */}
           {review ? <button type="button" className={modelTrigger} data-panel-trigger="model" aria-label="模型设置" aria-expanded={panel==="model"} title={model} onClick={()=>setPanel(panel==="model"?null:"model")}>
             <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
           </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={!!features?.includes("models")}
             triggerClassName={modelTrigger} open={panel === "model"} onOpenChange={open => setPanel(current => open ? "model" : current === "model" ? null : current)}
             choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}/>}
-          {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/></button>}
+          <span className="na-grow"/>
+          {draft || starter ? null : (
+            <ComposerTelemetryPills
+              telemetry={telemetry}
+              panelOpen={panel === "context"}
+              onTogglePanel={() => setPanel(panel === "context" ? null : "context")}
+              onPulse={() => setLocalCelebrate((n) => n + 1)}
+            />
+          )}
+          {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
         </>
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
@@ -475,16 +499,6 @@ function ContextRing({ usage }: { usage: CliContextUsage | undefined }) {
     <circle cx="8" cy="8" r={r} fill="none" strokeWidth="2" strokeLinecap="round" className="na-context-fill"
       strokeDasharray={`${Math.max(0.6, share * length)} ${length}`} transform="rotate(-90 8 8)"/>
   </svg>;
-}
-
-function ContextDetail({ usage }: { usage: CliContextUsage | undefined }) {
-  if (!usage) return <div className="na-context-detail"><b>上下文用量</b><small role="status">暂无记录</small></div>;
-  const share = contextShare(usage);
-  return <div className="na-context-detail" data-level={contextLevel(usage)}>
-    <div className="na-context-head"><b>上下文</b>{share === null ? null : <strong>{Math.round(share * 100)}%</strong>}</div>
-    {share === null ? null : <div className="na-context-bar"><span style={{ width: `${Math.max(2, share * 100)}%` }}/></div>}
-    <small>{share === null ? `已用 ${tokenText(usage.used)} tokens` : `已用 ${tokenText(usage.used)} / ${tokenText(usage.window!)} tokens`}</small>
-  </div>;
 }
 
 /** An image about to be sent: its thumbnail, which opens the full picture (closed from its top-right corner),

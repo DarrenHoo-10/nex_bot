@@ -6,11 +6,13 @@ import { NEXAGENT_SKINS, type NexAgentSkinId } from "./skins";
 export interface SkinPickerProps {
   skin: NexAgentSkinId;
   onChange(skin: NexAgentSkinId): void;
+  companionsEnabled?: boolean;
+  onCompanionsChange?(enabled: boolean): void;
 }
 
 const POPOVER_VARS = ["--na-paper", "--na-ink", "--na-line", "--na-hover", "--na-soft", "--na-accent"] as const;
 
-export function SkinPicker({ skin, onChange }: SkinPickerProps) {
+export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChange }: SkinPickerProps) {
   const [open, setOpen] = useState(false);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -22,7 +24,7 @@ export function SkinPicker({ skin, onChange }: SkinPickerProps) {
     const rect = button.getBoundingClientRect();
     const style: Record<string, string | number> = {
       left: Math.max(8, Math.min(rect.right - 196, window.innerWidth - 204)),
-      top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 190)),
+      top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 236)),
     };
     const host = button.closest(".cli-app");
     if (host) {
@@ -101,6 +103,22 @@ export function SkinPicker({ skin, onChange }: SkinPickerProps) {
                   </button>
                 );
               })}
+              {onCompanionsChange ? (
+                <>
+                  <div className="na-skin-divider" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={companionsEnabled !== false}
+                    className="na-skin-option"
+                    onClick={() => onCompanionsChange(companionsEnabled === false)}
+                  >
+                    <span className="na-skin-pet-icon" aria-hidden="true">✦</span>
+                    <span>输入栏像素伙伴</span>
+                    {companionsEnabled !== false ? <Check size={14} /> : null}
+                  </button>
+                </>
+              ) : null}
             </div>,
             document.body,
           )

@@ -179,8 +179,9 @@ public final class WorkspaceStore {
 
     private func armConversationEntry(_ botID: String) {
         let conv = conversation(for: botID)
-        if let bot = self.bot(botID), bot.unreadCount > bot.topicUnreadCount {
-            conv.prepareUnreadJump(readSeq: bot.readSeq)
+        if let bot = self.bot(botID), bot.unreadCount > 0 {
+            let mainUnread = max(0, bot.unreadCount - bot.topicUnreadCount)
+            conv.prepareUnreadJump(readSeq: bot.readSeq, mainUnread: mainUnread, topicUnread: bot.topicUnreadCount)
         } else {
             conv.prepareBottomEntry()
         }
@@ -202,7 +203,9 @@ public final class WorkspaceStore {
     public func setChatVisible(_ visible: Bool) {
         guard chatVisible != visible else { return }
         chatVisible = visible
-        if visible, let botID = selectedBotID, conversation(for: botID).pendingUnreadReadSeq == nil {
+        if visible, let botID = selectedBotID,
+           conversation(for: botID).pendingUnreadReadSeq == nil,
+           conversation(for: botID).pendingUnreadTopicCount == 0 {
             armConversationEntry(botID)
         }
         serial += 1
@@ -576,16 +579,37 @@ public final class WorkspaceStore {
                 feed = try await client.feed(bot: current, after: lastRow.seq, at: lastRow.row.int("created_at") ?? 0)
             }
             guard request == serial, selectedBotID == current else { return }
-            if target == nil, let nextBot = next.bots.first(where: { $0.id == current }) {
-                if let armedReadSeq = conv.pendingUnreadReadSeq {
-                    if nextBot.unreadCount <= nextBot.topicUnreadCount {
+            let nextBot = next.bots.first(where: { $0.id == current })
+            let needsTopics = target == nil && (
+                hasTopics(for: current)
+                || (nextBot?.topicCount ?? 0) > 0
+                || next.feishu?.apps.contains(where: { $0.botID == current }) == true
+            )
+            var nextTopics: [FinanceTopic] = []
+            if needsTopics {
+                if let fetched = try? await client.financeTopics(botID: current) {
+                    guard request == serial, selectedBotID == current else { return }
+                    nextTopics = fetched
+                } else {
+                    guard request == serial, selectedBotID == current else { return }
+                    nextTopics = conv.topics
+                }
+            }
+            if target == nil, let nextBot {
+                let mainUnread = max(0, nextBot.unreadCount - nextBot.topicUnreadCount)
+                let topicUnread = max(0, nextBot.topicUnreadCount)
+                if conv.pendingUnreadReadSeq != nil || conv.pendingUnreadTopicCount > 0 {
+                    if nextBot.unreadCount <= 0 {
                         conv.prepareBottomEntry()
-                    } else if nextBot.readSeq > armedReadSeq {
-                        conv.prepareUnreadJump(readSeq: nextBot.readSeq)
+                    } else if mainUnread > 0 && (conv.pendingUnreadReadSeq == nil || nextBot.readSeq > (conv.pendingUnreadReadSeq ?? 0)) {
+                        conv.prepareUnreadJump(readSeq: nextBot.readSeq, mainUnread: mainUnread, topicUnread: topicUnread)
+                    } else if mainUnread == 0 && conv.pendingUnreadReadSeq != nil {
+                        conv.prepareUnreadJump(readSeq: nextBot.readSeq, mainUnread: 0, topicUnread: topicUnread)
+                    } else if topicUnread != conv.pendingUnreadTopicCount {
+                        conv.prepareUnreadJump(readSeq: nextBot.readSeq, mainUnread: mainUnread, topicUnread: topicUnread)
                     }
-                } else if (!conv.isLoaded || conv.awaitingFreshUnread),
-                          nextBot.unreadCount > nextBot.topicUnreadCount {
-                    conv.prepareUnreadJump(readSeq: nextBot.readSeq)
+                } else if (!conv.isLoaded || conv.awaitingFreshUnread), nextBot.unreadCount > 0 {
+                    conv.prepareUnreadJump(readSeq: nextBot.readSeq, mainUnread: mainUnread, topicUnread: topicUnread)
                 }
             }
             if target == nil, let unreadReadSeq = conv.pendingUnreadReadSeq {
@@ -607,7 +631,7 @@ public final class WorkspaceStore {
                     conv.streaming.first(where: { $0.taskId == partial.taskId && $0.text.hasPrefix(partial.text) }) ?? partial
                 }
             } ?? conv.streaming
-            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older)
+            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: nextTopics)
             if target == nil, feed != nil, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }

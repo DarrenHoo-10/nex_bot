@@ -281,7 +281,7 @@ export class TokenDanceClient {
     const tzQs = this.buildQuery(params, installationId, {
       tzOffsetMinutes: params.tzOffsetMinutes !== undefined ? String(params.tzOffsetMinutes) : undefined,
     });
-    const calWindow = beijingDateRangeDays(98);
+    const calWindow = beijingDateRangeDays(180);
     const calQs = this.buildQuery(
       { ...params, range: "custom", from: calWindow.from, to: calWindow.to },
       installationId,
