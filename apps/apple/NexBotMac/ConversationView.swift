@@ -25,7 +25,7 @@ struct ConversationView: View {
     @State private var memoryBaseline: [String: String]?
     @State private var memoryNotice = ""
     @State private var imagePreview: ChatImagePreview?
-    @State private var topicsOpen = false
+    @State private var openTopicID: String?
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -36,6 +36,7 @@ struct ConversationView: View {
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
+    private var isMainChatActive: Bool { isActive && openTopicID == nil }
     private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
@@ -48,36 +49,49 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             header
             if workspace.state != nil && workspace.state?.config == nil { noModelBanner }
-            MessageList(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 })
-            VStack(spacing: 10) {
-                ForEach(pendingApprovals) { approval in
-                    let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                    ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
+            if let topicID = openTopicID {
+                FinanceTopicsView(
+                    workspace: workspace,
+                    botID: botID,
+                    conversationID: topicID,
+                    embeddedInChat: true,
+                    onBackToChat: { openTopicID = nil }
+                )
+                .id(topicID)
+            } else {
+                MessageList(
+                    workspace: workspace,
+                    conversation: conv,
+                    bot: bot,
+                    onOpenImage: { imagePreview = $0 },
+                    onOpenTopic: { openTopicID = $0 }
+                )
+                VStack(spacing: 10) {
+                    ForEach(pendingApprovals) { approval in
+                        let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
+                        ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
+                    }
+                    ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
+                    Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 })
                 }
-                ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
-                Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 })
+                .frame(maxWidth: Theme.readingWidth)
+                .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: Theme.readingWidth)
-            .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
-            .frame(maxWidth: .infinity)
         }
         .overlay { if dropTargeted { dropHighlight } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
-            guard bot != nil, !conv.isSending, workspace.connection == .connected else { return false }
+            guard openTopicID == nil, bot != nil, !conv.isSending, workspace.connection == .connected else { return false }
             Task { await conv.addFiles(urls.filter(\.isFileURL)) }
             return true
         } isTargeted: { dropTargeted = $0 }
-        // Read receipts: only while this chat is visible and the window is key.
-        .onChange(of: isActive, initial: true) { conv.isActive = isActive }
+        // Read receipts: only while this main chat is visible and the window is key.
+        .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
         .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
         .onDisappear { conv.isActive = false }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
-        .sheet(isPresented: $topicsOpen) {
-            FinanceTopicsView(workspace: workspace, botID: botID, onClose: { topicsOpen = false })
-                .frame(minWidth: 520, minHeight: 460)
-        }
     }
 
     private func trackMemory(_ new: [String: String]) {
@@ -122,23 +136,6 @@ struct ConversationView: View {
                     }
                     .foregroundStyle(Theme.identityAccent).padding(.horizontal, 12).frame(height: 28)
                     .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 240)
-                }
-                if workspace.hasTopics(for: botID) {
-                    let topicUnread = bot?.topicUnreadCount ?? 0
-                    RoundGlassButton(symbol: "bubble.left.and.text.bubble.right", label: topicUnread > 0 ? "话题（\(topicUnread) 条未读）" : "话题", selected: topicsOpen) {
-                        topicsOpen = true
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if topicUnread > 0 {
-                            Text(topicUnread > 99 ? "99+" : "\(topicUnread)")
-                                .font(.system(size: 9, weight: .bold)).monospacedDigit()
-                                .foregroundStyle(Theme.primaryForeground)
-                                .padding(.horizontal, 4).frame(minWidth: 16).frame(height: 16)
-                                .background(Theme.primary, in: Capsule())
-                                .offset(x: 4, y: -4)
-                                .allowsHitTesting(false)
-                        }
-                    }
                 }
                 let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
                 RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
@@ -218,6 +215,7 @@ private struct MessageList: View {
     let conversation: ConversationStore
     let bot: Bot?
     let onOpenImage: (ChatImagePreview) -> Void
+    let onOpenTopic: (String) -> Void
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
     @State private var atBottom = true
@@ -230,7 +228,10 @@ private struct MessageList: View {
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] {
+        let excluded = conversation.topicActiveTaskIDs
+        return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
+    }
     private var processing: Bool {
         workspace.connection == .connected && conversation.streaming.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
@@ -243,7 +244,7 @@ private struct MessageList: View {
     private var loadKey: String { "\(botID)|\(conversation.isLoaded)|\(conversation.unreadJumpRevision)" }
 
     private var tailKey: String {
-        "\(conversation.messages.last?.seq ?? 0)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(conversation.activeTask?.id ?? "")|\(processing)"
+        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(conversation.activeTask?.id ?? "")|\(processing)"
     }
 
     /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
@@ -251,23 +252,31 @@ private struct MessageList: View {
         guard let id = focusedID, conversation.isLoaded else { return }
         for delay in [50, 300] {
             try? await Task.sleep(for: .milliseconds(delay))
-            guard !Task.isCancelled, let seq = conversation.messages.first(where: { $0.id == id })?.seq else { return }
-            proxy.scrollTo(seq, anchor: .center)
+            guard !Task.isCancelled, conversation.messages.contains(where: { $0.id == id }) else { return }
+            proxy.scrollTo("msg:\(id)", anchor: .center)
         }
     }
 
-    /// Scrolls to the earliest unread message when entering an unread chat, otherwise to the end, then allows older pages.
+    /// Scrolls to the earliest unread message or unread topic card when entering an unread chat, otherwise to the end.
     private func settleAtBottom(_ proxy: ScrollViewProxy) async {
         settled = false
         guard conversation.isLoaded else { return }
         if focusedID == nil {
             if let unreadID = conversation.unreadAnchorID,
-               let seq = conversation.messages.first(where: { $0.id == unreadID })?.seq {
+               conversation.messages.contains(where: { $0.id == unreadID }) {
                 atBottom = false
                 for delay in [0, 60, 300] {
                     try? await Task.sleep(for: .milliseconds(delay))
                     guard !Task.isCancelled else { return }
-                    proxy.scrollTo(seq, anchor: .top)
+                    proxy.scrollTo("msg:\(unreadID)", anchor: .top)
+                }
+            } else if let unreadTopicID = conversation.unreadTopicAnchorID,
+                      conversation.topics.contains(where: { $0.id == unreadTopicID }) {
+                atBottom = false
+                for delay in [0, 60, 300] {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
                 }
             } else {
                 atBottom = true
@@ -302,34 +311,60 @@ private struct MessageList: View {
                         .onAppear { if settled { loadOlder(proxy) } }
                         .id("older")
                     }
-                    let messages = conversation.messages
-                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
-                        let previous = index > 0 ? messages[index - 1] : nil
-                        let next = index + 1 < messages.count ? messages[index + 1] : nil
-                        let day = Self.dayLabel(message.createdAt)
+                    let items = conversation.timelineItems
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        let previous = index > 0 ? items[index - 1] : nil
+                        let next = index + 1 < items.count ? items[index + 1] : nil
+                        let day = Self.dayLabel(item.createdAt)
                         if let day, day != Self.dayLabel(previous?.createdAt) {
                             DayDivider(label: day)
                         }
-                        let joined = MessageGrouping.joins(previous, message)
-                        let hasJobReply: Bool = {
-                            guard message.isJobReport, let jobID = message.jobID else { return false }
-                            return messages[(index + 1)...].contains { $0.isFromUser && $0.jobID == jobID }
-                        }()
-                        VStack(alignment: .leading, spacing: 0) {
-                            if focusedID == nil && message.id == conversation.unreadAnchorID {
-                                UnreadDivider()
-                            }
-                            MessageRow(message: message, bot: bot, workspace: workspace, joined: joined,
-                                       groupEnd: MessageGrouping.ends(message, next: next), hasJobReply: hasJobReply, onOpenImage: onOpenImage)
-                                .overlay {
-                                    if message.id == focusedID {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
-                                            .padding(-6).allowsHitTesting(false)
-                                    }
+                        switch item {
+                        case .message(let message):
+                            let previousMsg: AgentMessage? = {
+                                if case .message(let m) = previous { return m }
+                                return nil
+                            }()
+                            let nextMsg: AgentMessage? = {
+                                if case .message(let m) = next { return m }
+                                return nil
+                            }()
+                            let joined = MessageGrouping.joins(previousMsg, message)
+                            let hasJobReply: Bool = {
+                                guard message.isJobReport, let jobID = message.jobID else { return false }
+                                return conversation.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
+                            }()
+                            VStack(alignment: .leading, spacing: 0) {
+                                if focusedID == nil && message.id == conversation.unreadAnchorID {
+                                    UnreadDivider()
                                 }
-                                .padding(.top, joined ? 4 : 14)
+                                MessageRow(message: message, bot: bot, workspace: workspace, joined: joined,
+                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, onOpenImage: onOpenImage)
+                                    .overlay {
+                                        if message.id == focusedID {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
+                                                .padding(-6).allowsHitTesting(false)
+                                        }
+                                    }
+                                    .padding(.top, joined ? 4 : 14)
+                            }
+                            .id(item.id)
+                        case .topic(let topic):
+                            VStack(alignment: .leading, spacing: 0) {
+                                if focusedID == nil && topic.id == conversation.unreadTopicAnchorID {
+                                    UnreadDivider()
+                                }
+                                InlineTopicBubble(
+                                    topic: topic,
+                                    fontSize: 14,
+                                    highlighted: focusedID == nil && topic.id == conversation.unreadTopicAnchorID
+                                ) {
+                                    onOpenTopic(topic.id)
+                                }
+                                .padding(.top, 14)
+                            }
+                            .id(item.id)
                         }
-                        .id(message.seq)
                     }
                     ForEach(conversation.optimisticMessages) { optimistic in
                         VStack(alignment: .trailing, spacing: 4) {
@@ -387,12 +422,12 @@ private struct MessageList: View {
                         ProgressView().controlSize(.large)
                         Text("正在载入历史会话…").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     }
-                } else if conversation.messages.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && !processing {
+                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && !processing {
                     welcome
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if (!atBottom && !conversation.messages.isEmpty) || focusedID != nil {
+                if (!atBottom && !conversation.timelineItems.isEmpty) || focusedID != nil {
                     let showBadge = focusedID == nil && unseenCount > 0
                     Button {
                         if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -498,7 +533,8 @@ private struct MessageList: View {
     }
 
     private func loadOlder(_ proxy: ScrollViewProxy) {
-        guard conversation.hasOlder, !conversation.isLoadingOlder, let anchor = conversation.messages.first?.seq else { return }
+        guard conversation.hasOlder, !conversation.isLoadingOlder, let firstID = conversation.messages.first?.id else { return }
+        let anchor = "msg:\(firstID)"
         Task {
             await conversation.loadOlder()
             proxy.scrollTo(anchor, anchor: .top)
