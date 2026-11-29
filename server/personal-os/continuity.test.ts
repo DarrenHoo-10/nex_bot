@@ -249,7 +249,7 @@ describe('Continuous personal assistant and memory',()=>{
     }
     expect(app.store.all('SELECT DISTINCT conversation_id FROM tasks WHERE bot_id=?',bot)).toHaveLength(1);
     expect(JSON.stringify(fake.requests.at(-1))).toContain('INITIAL-REFERENCE');
-    expect((fake.requests.at(-1)?.tools as unknown[])?.length).toBe(1);
+    expect((fake.requests.at(-1)?.tools as Array<{ function?: { name?: string } }>)?.map(tool => tool.function?.name)).toEqual(['broker', 'computer_use']);
     expect(app.store.all('SELECT * FROM agent_messages WHERE bot_id=?',bot)).toHaveLength(30);
     expect(app.store.get('SELECT cache_read FROM model_invocations ORDER BY created_at DESC LIMIT 1')?.cache_read).toBe(100);
   },90000);
@@ -325,7 +325,7 @@ describe('Continuous personal assistant and memory',()=>{
     const task=app.agents.send(bot,'读取资料，遵守初始约束','tool-followup').taskId;
     await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);await wait(()=>!app.runtime.workers.size,app);
     const requests=fake.requests.filter(row=>row.stream);
-    const last=requests.at(-1)!;expect(last.tools).toHaveLength(1);
+    const last=requests.at(-1)!;expect((last.tools as Array<{ function?: { name?: string } }>).map(tool => tool.function?.name)).toEqual(['broker', 'computer_use']);
     const messages=last.messages as Array<{role:string;tool_call_id?:string;tool_calls?:Array<{id:string}>}>;
     const resultIndex=messages.findIndex(row=>row.role==='tool');expect(resultIndex).toBeGreaterThan(0);
     expect(messages.slice(0,resultIndex).some(row=>row.tool_calls?.some(call=>call.id===messages[resultIndex].tool_call_id))).toBe(true);

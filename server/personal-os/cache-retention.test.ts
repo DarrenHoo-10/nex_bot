@@ -32,11 +32,12 @@ it('asks Anthropic for the 1 h cache tier on the system prompt and the conversat
   const { bodies, prompt } = await send('anthropic');
   expect(bodies).toHaveLength(2);
   for (const body of bodies) {
-    // The system prompt is Core's stable prompt, in the block the SDK marked: the marker and its ttl survive the replacement.
+    // The system prompt is Core's stable prompt (plus stable Pi extension prompt sections), in the block the SDK marked: the marker and its ttl survive the replacement.
     expect(Array.isArray(body.system)).toBe(true);
     expect(body.system).toHaveLength(1);
     expect(body.system[0]).toMatchObject({ type: 'text', cache_control: { type: 'ephemeral', ttl: '1h' } });
-    expect(body.system[0].text).toBe(prompt.systemPrompt);
+    expect(body.system[0].text.startsWith(prompt.systemPrompt)).toBe(true);
+    expect(body.system[0].text).toContain('computer_use:');
     expect(body.system[0].text).not.toContain('当前 Core 时间');
     // The conversation breakpoint is on the last block before the volatile reminder, with the same ttl.
     const last = body.messages.at(-1), marked = last.content.filter((block: { cache_control?: unknown }) => block.cache_control);
