@@ -1,0 +1,297 @@
+import Foundation
+import SwiftUI
+import NexClientKit
+#if os(iOS)
+import UIKit
+#endif
+
+/// One user message anchor in the NexAgent message timeline (user messages only).
+struct AgentTimelineTurn: Identifiable, Equatable, Sendable {
+    let id: String
+    let index: Int
+    let question: String
+    let ts: Int
+}
+
+/// Extracts clean user-only message anchors (skipping interrupts and internal team cards).
+enum AgentTimelineBuilder {
+    private static let imageMarkdown = #"!\[[^\]]*\]\([^)]*\)"#
+    private static let linkMarkdown = #"\[([^\]]+)\]\([^)]*\)"#
+    private static let standaloneImage = #"(?m)^[ \t]*(?:https?://[^/\s()]+)?/api/cli-agents/images/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\?ticket=[^\s)]+)?[ \t]*$"#
+    private static let pastedWrapper = #"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>"#
+
+    static func turns(from blocks: [CliBlock]) -> [AgentTimelineTurn] {
+        var result: [AgentTimelineTurn] = []
+        for block in blocks {
+            guard case .user(let item) = block else { continue }
+            if isInterrupt(item.text) || CliTeamCard.parse(item.text) != nil { continue }
+            let hadImages = !item.images.isEmpty
+                || item.text.contains("/api/cli-agents/images/")
+                || item.text.range(of: Self.imageMarkdown, options: .regularExpression) != nil
+            let unwrapped = item.text.replacingOccurrences(of: Self.pastedWrapper, with: "$1", options: .regularExpression)
+            let withoutImages = unwrapped
+                .replacingOccurrences(of: Self.imageMarkdown, with: "", options: .regularExpression)
+                .replacingOccurrences(of: Self.standaloneImage, with: "", options: .regularExpression)
+            let question = cleanPreview(withoutImages, maxChars: 140)
+            let label = question.isEmpty ? (hadImages ? "图片消息" : "消息") : question
+            result.append(AgentTimelineTurn(
+                id: block.id,
+                index: result.count + 1,
+                question: label,
+                ts: item.ts
+            ))
+        }
+        return result
+    }
+
+    private static func isInterrupt(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "[Request interrupted by user]" || trimmed == "[Request interrupted by user for tool use]"
+    }
+
+    static func cleanPreview(_ raw: String, maxChars: Int) -> String {
+        var text = raw
+            .replacingOccurrences(of: Self.imageMarkdown, with: "[图片]", options: .regularExpression)
+            .replacingOccurrences(of: Self.linkMarkdown, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"```[\w-]*\n?"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s*>\s?"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s*[-*+]\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\*([^*\n]+)\*"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > maxChars {
+            text = String(text.prefix(maxChars - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return text
+    }
+}
+
+/// Minimalist right-edge dot timeline for both macOS (hover + click) and iOS (touch-scrub + tap).
+/// Displays only user messages.
+struct AgentMessageTimeline: View {
+    let sessionKey: CliSessionKey
+    let turns: [AgentTimelineTurn]
+    let activeTurnID: String?
+    let onJump: (String) -> Void
+
+    @State private var previewID: String?
+    @State private var hoveringCard = false
+    @State private var closeTask: Task<Void, Never>?
+
+    #if os(macOS)
+    private static let rowHeight: CGFloat = 17
+    private static let dotSize: CGFloat = 6.5
+    private static let railWidth: CGFloat = 22
+    private static let cardWidth: CGFloat = 240
+    #else
+    private static let rowHeight: CGFloat = 16
+    private static let dotSize: CGFloat = 5.5
+    private static let railWidth: CGFloat = 22
+    private static let cardWidth: CGFloat = 216
+    #endif
+
+    private var effectiveActiveID: String? {
+        activeTurnID ?? turns.last?.id
+    }
+
+    private var previewTurn: AgentTimelineTurn? {
+        guard let previewID else { return nil }
+        return turns.first { $0.id == previewID }
+    }
+
+    private var railHeight: CGFloat {
+        min(360, CGFloat(turns.count) * Self.rowHeight + 12)
+    }
+
+    var body: some View {
+        if turns.count >= 2 {
+            HStack(alignment: .top, spacing: 8) {
+                if let turn = previewTurn {
+                    previewCard(for: turn)
+                        .offset(y: cardOffset(for: turn))
+                        .transition(.opacity.combined(with: .offset(x: 4)))
+                }
+
+                dotRail
+            }
+            .animation(.easeOut(duration: 0.14), value: previewID)
+            .onChange(of: sessionKey) { _, _ in
+                previewID = nil
+                closeTask?.cancel()
+            }
+            .onDisappear { closeTask?.cancel() }
+        }
+    }
+
+    @ViewBuilder
+    private var dotRail: some View {
+        #if os(macOS)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 2) {
+                ForEach(turns) { turn in
+                    macDotRow(turn)
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .frame(width: Self.railWidth, height: railHeight)
+        #else
+        let visibleTurns = compactedTurns
+        let totalHeight = CGFloat(visibleTurns.count) * Self.rowHeight + 12
+        VStack(spacing: 2) {
+            ForEach(visibleTurns) { turn in
+                dotGlyph(turn)
+                    .frame(width: Self.railWidth, height: Self.rowHeight - 2)
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(width: Self.railWidth, height: totalHeight)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    closeTask?.cancel()
+                    let y = value.location.y - 6
+                    let idx = max(0, min(visibleTurns.count - 1, Int(y / Self.rowHeight)))
+                    let hit = visibleTurns[idx]
+                    if previewID != hit.id {
+                        previewID = hit.id
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+                .onEnded { _ in
+                    if let targetID = previewID {
+                        onJump(targetID)
+                        scheduleClose(milliseconds: 450)
+                    }
+                }
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("消息时间线，共 \(turns.count) 条用户消息")
+        #endif
+    }
+
+    #if os(iOS)
+    /// Keeps the mobile touch-scrub rail comfortably within ~22 dots without scrolling conflicts.
+    private var compactedTurns: [AgentTimelineTurn] {
+        guard turns.count > 22 else { return turns }
+        var picked: [AgentTimelineTurn] = []
+        let step = Double(turns.count - 1) / 21.0
+        var indices = Set<Int>()
+        for i in 0..<22 {
+            indices.insert(Int((Double(i) * step).rounded()))
+        }
+        if let activeID = effectiveActiveID, let activeIdx = turns.firstIndex(where: { $0.id == activeID }) {
+            indices.insert(activeIdx)
+        }
+        for idx in indices.sorted() {
+            picked.append(turns[idx])
+        }
+        return picked
+    }
+    #endif
+
+    #if os(macOS)
+    private func macDotRow(_ turn: AgentTimelineTurn) -> some View {
+        Button {
+            closeTask?.cancel()
+            previewID = nil
+            onJump(turn.id)
+        } label: {
+            dotGlyph(turn)
+                .frame(width: Self.railWidth, height: Self.rowHeight - 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("第 \(turn.index) 条用户消息：\(turn.question)")
+        .onHover { inside in
+            if inside {
+                closeTask?.cancel()
+                previewID = turn.id
+            } else {
+                scheduleClose(milliseconds: 150)
+            }
+        }
+    }
+    #endif
+
+    private func dotGlyph(_ turn: AgentTimelineTurn) -> some View {
+        let isActive = turn.id == effectiveActiveID
+        let isPreview = turn.id == previewID
+        let diameter: CGFloat = isPreview ? Self.dotSize * 1.32 : (isActive ? Self.dotSize * 1.18 : Self.dotSize)
+        let color: Color = if isPreview {
+            Theme.nexAgentInk
+        } else if isActive {
+            Theme.nexAgentInk.opacity(0.76)
+        } else {
+            Theme.nexAgentMuted.opacity(0.32)
+        }
+
+        return Circle()
+            .fill(color)
+            .frame(width: diameter, height: diameter)
+    }
+
+    private func previewCard(for turn: AgentTimelineTurn) -> some View {
+        Button {
+            closeTask?.cancel()
+            previewID = nil
+            onJump(turn.id)
+        } label: {
+            Text(turn.question)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineSpacing(2.5)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(width: Self.cardWidth, alignment: .leading)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.11), radius: 12, y: 4)
+        #if os(macOS)
+        .onHover { inside in
+            hoveringCard = inside
+            if inside {
+                closeTask?.cancel()
+            } else {
+                scheduleClose(milliseconds: 150)
+            }
+        }
+        #endif
+    }
+
+    private func cardOffset(for turn: AgentTimelineTurn) -> CGFloat {
+        #if os(macOS)
+        let idx = max(0, turn.index - 1)
+        let maxHeight = railHeight
+        #else
+        let visible = compactedTurns
+        let idx = visible.firstIndex(where: { $0.id == turn.id }) ?? 0
+        let maxHeight = CGFloat(visible.count) * Self.rowHeight + 12
+        #endif
+        let raw = CGFloat(idx) * Self.rowHeight
+        return min(max(0, raw - 14), max(0, maxHeight - 48))
+    }
+
+    private func scheduleClose(milliseconds: Int) {
+        closeTask?.cancel()
+        closeTask = Task {
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+            guard !Task.isCancelled, !hoveringCard else { return }
+            previewID = nil
+        }
+    }
+}

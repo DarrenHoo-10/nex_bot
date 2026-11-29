@@ -116,6 +116,50 @@ function WorkerRow({
   );
 }
 
+function HistoryRunItem({
+  run,
+  workers,
+  selectedKey,
+  busyKey,
+  onOpenSession,
+}: {
+  run: CliTeamRunView;
+  workers: readonly CliTeamWorkerView[];
+  selectedKey: CliSessionKey;
+  busyKey: string | null;
+  onOpenSession(key: CliSessionKey): void;
+}) {
+  return (
+    <details className="na-team-history-run">
+      <summary className="na-team-history-run-head">
+        <ChevronRight size={13} className="na-team-history-run-chevron" aria-hidden="true" />
+        <strong title={run.title}>{run.title}</strong>
+        <small className="na-team-history-run-count">{workers.length} 人</small>
+        <span className="na-team-status" data-tone={run.status === "finished" ? "reported" : "stopped"}>
+          {TEAM_RUN_STATUS_LABEL[run.status]}
+        </span>
+      </summary>
+      <div className="na-team-history-run-body">
+        {run.summary ? <p className="na-team-history-summary">{run.summary}</p> : null}
+        <div className="na-team-worker-list">
+          {workers.map((worker) => (
+            <WorkerRow
+              key={worker.id}
+              worker={worker}
+              runId={run.id}
+              selectedKey={selectedKey}
+              allowStop={false}
+              busyKey={busyKey}
+              onOpen={onOpenSession}
+              onStop={() => undefined}
+            />
+          ))}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 export function TeamPanel({
   runs,
   selectedKey,
@@ -261,58 +305,28 @@ export function TeamPanel({
               </summary>
               <div className="na-team-history-runs">
                 {historyRuns.map(({ run, workers }) => (
-                  <div key={run.id} className="na-team-history-run">
-                    <div className="na-team-history-run-head">
-                      <strong title={run.title}>{run.title}</strong>
-                      <span className="na-team-status" data-tone={run.status === "finished" ? "reported" : "stopped"}>
-                        {TEAM_RUN_STATUS_LABEL[run.status]}
-                      </span>
-                    </div>
-                    {run.summary ? <p className="na-team-history-summary">{run.summary}</p> : null}
-                    <div className="na-team-worker-list">
-                      {workers.map((worker) => (
-                        <WorkerRow
-                          key={worker.id}
-                          worker={worker}
-                          runId={run.id}
-                          selectedKey={selectedKey}
-                          allowStop={false}
-                          busyKey={busyKey}
-                          onOpen={onOpenSession}
-                          onStop={() => undefined}
-                        />
-                      ))}
-                    </div>
-                  </div>
+                  <HistoryRunItem
+                    key={run.id}
+                    run={run}
+                    workers={workers}
+                    selectedKey={selectedKey}
+                    busyKey={busyKey}
+                    onOpenSession={onOpenSession}
+                  />
                 ))}
               </div>
             </details>
           ) : (
             <div className="na-team-history-runs">
               {historyRuns.map(({ run, workers }) => (
-                <div key={run.id} className="na-team-history-run">
-                  <div className="na-team-history-run-head">
-                    <strong title={run.title}>{run.title}</strong>
-                    <span className="na-team-status" data-tone={run.status === "finished" ? "reported" : "stopped"}>
-                      {TEAM_RUN_STATUS_LABEL[run.status]}
-                    </span>
-                  </div>
-                  {run.summary ? <p className="na-team-history-summary">{run.summary}</p> : null}
-                  <div className="na-team-worker-list">
-                    {workers.map((worker) => (
-                      <WorkerRow
-                        key={worker.id}
-                        worker={worker}
-                        runId={run.id}
-                        selectedKey={selectedKey}
-                        allowStop={false}
-                        busyKey={busyKey}
-                        onOpen={onOpenSession}
-                        onStop={() => undefined}
-                      />
-                    ))}
-                  </div>
-                </div>
+                <HistoryRunItem
+                  key={run.id}
+                  run={run}
+                  workers={workers}
+                  selectedKey={selectedKey}
+                  busyKey={busyKey}
+                  onOpenSession={onOpenSession}
+                />
               ))}
             </div>
           )

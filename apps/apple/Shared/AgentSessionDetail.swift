@@ -1178,6 +1178,23 @@ private struct AgentTranscript: View {
     var onNote: ((CliItem) -> Void)?
     @State private var lateReceipt: String?
     @State private var following = true
+    @State private var visibleTurnIDs: Set<String> = []
+    @State private var activeTurnID: String?
+    @State private var flashTurnID: String?
+    @State private var flashTask: Task<Void, Never>?
+    #if os(macOS)
+    private static let turnSpacing: CGFloat = 18
+    private static let padH: CGFloat = 24
+    private static let padV: CGFloat = 16
+    private static let timelineTrailingInset: CGFloat = 10
+    private static func trailingPad(hasTimeline: Bool) -> CGFloat { padH }
+    #else
+    private static let turnSpacing: CGFloat = 14
+    private static let padH: CGFloat = 16
+    private static let padV: CGFloat = 12
+    private static let timelineTrailingInset: CGFloat = 2
+    private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? 26 : padH }
+    #endif
 
     var body: some View {
         let t = model.transcript(key)
@@ -1192,6 +1209,7 @@ private struct AgentTranscript: View {
         let timeline = AgentGuide.timeline(t.items, guides).filter { !hiddenIds.contains($0.id) }
         let blocks = CliTranscript.group(timeline)
         let rows = CliTranscript.rows(timeline, active: active)
+        let timelineTurns = AgentTimelineBuilder.turns(from: blocks)
         let completed = CliTranscript.completedReplies(t.items, active: active)
         let conclusions = CliTranscript.replyTails(blocks).intersection(completed)
         let lastUserId = timeline.last(where: { $0.kind == .user && !$0.queued })?.id
@@ -1199,7 +1217,7 @@ private struct AgentTranscript: View {
         Group {
             if blocks.isEmpty && (echo != nil || !sent.isEmpty) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: Self.turnSpacing) {
                         if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage) }
                         ForEach(sent) { AgentEchoBubble(text: $0.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage) }
                         if let delivery { Text(delivery).font(.caption).foregroundStyle(Theme.nexAgentMuted) }
@@ -1207,7 +1225,7 @@ private struct AgentTranscript: View {
                     }
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .padding(.horizontal, Self.padH).padding(.vertical, Self.padV)
                 }
             } else if let error = t.error, t.items.isEmpty {
                 VStack(spacing: 8) {
@@ -1223,7 +1241,7 @@ private struct AgentTranscript: View {
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottomTrailing) {
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
+                            LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
                                 if t.more {
                                     Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") { Task { await model.loadOlder(key) } }
                                         .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent).disabled(t.loadingOlder)
@@ -1235,20 +1253,46 @@ private struct AgentTranscript: View {
                                     }
                                 }
                                 ForEach(displayRows(from: rows)) { entry in
-                                    if entry.byline || entry.progress != nil {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
-                                            if let progress = entry.progress {
-                                                MoreContent(durationMs: progress.durationMs) {
-                                                    ForEach(progress.blocks) { block in rendered(block, conclusions: [], completed: [], translate: false, lastUserId: nil) }
+                                    let userTurnID: String? = {
+                                        if case .user = entry.block { return entry.id }
+                                        return nil
+                                    }()
+                                    Group {
+                                        if entry.byline || entry.progress != nil {
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
+                                                if let progress = entry.progress {
+                                                    MoreContent(durationMs: progress.durationMs) {
+                                                        ForEach(progress.blocks) { block in rendered(block, conclusions: [], completed: [], translate: false, lastUserId: nil) }
+                                                    }
+                                                }
+                                                if let block = entry.block {
+                                                    rendered(block, conclusions: conclusions, completed: completed, translate: t.translationEnabled, lastUserId: lastUserId)
                                                 }
                                             }
-                                            if let block = entry.block {
-                                                rendered(block, conclusions: conclusions, completed: completed, translate: t.translationEnabled, lastUserId: lastUserId)
-                                            }
+                                        } else if let block = entry.block {
+                                            rendered(block, conclusions: conclusions, completed: completed, translate: t.translationEnabled, lastUserId: lastUserId)
                                         }
-                                    } else if let block = entry.block {
-                                        rendered(block, conclusions: conclusions, completed: completed, translate: t.translationEnabled, lastUserId: lastUserId)
+                                    }
+                                    .overlay {
+                                        if let userTurnID, flashTurnID == userTurnID {
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(Theme.nexAgentAccent.opacity(0.65), lineWidth: 2)
+                                                .padding(-4)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .onAppear {
+                                        if let userTurnID {
+                                            visibleTurnIDs.insert(userTurnID)
+                                            updateActiveTurn(from: timelineTurns)
+                                        }
+                                    }
+                                    .onDisappear {
+                                        if let userTurnID {
+                                            visibleTurnIDs.remove(userTurnID)
+                                            updateActiveTurn(from: timelineTurns)
+                                        }
                                     }
                                 }
                                 if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage) }
@@ -1261,7 +1305,7 @@ private struct AgentTranscript: View {
                             }
                             .frame(maxWidth: 820)
                             .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
                         }
                         #if os(iOS)
                         .scrollDismissesKeyboard(.interactively)
@@ -1290,14 +1334,52 @@ private struct AgentTranscript: View {
                             .accessibilityLabel("滚动到底部")
                         }
                     }
+                    .overlay(alignment: .trailing) {
+                        AgentMessageTimeline(
+                            sessionKey: key,
+                            turns: timelineTurns,
+                            activeTurnID: activeTurnID
+                        ) { turnID in
+                            jumpToTurn(turnID, proxy: proxy)
+                        }
+                        .padding(.trailing, Self.timelineTrailingInset)
+                    }
                 }
             }
         }
+        .onChange(of: key) { _, _ in
+            visibleTurnIDs.removeAll()
+            activeTurnID = nil
+            flashTurnID = nil
+            flashTask?.cancel()
+        }
+        .onDisappear { flashTask?.cancel() }
         .task(id: receiptID) {
             lateReceipt = nil
             guard let receiptID else { return }
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
             lateReceipt = receiptID
+        }
+    }
+
+    private func updateActiveTurn(from turns: [AgentTimelineTurn]) {
+        if let firstVisible = turns.first(where: { visibleTurnIDs.contains($0.id) }) {
+            activeTurnID = firstVisible.id
+        }
+    }
+
+    private func jumpToTurn(_ turnID: String, proxy: ScrollViewProxy) {
+        following = false
+        activeTurnID = turnID
+        withAnimation(.easeOut(duration: 0.24)) {
+            proxy.scrollTo(turnID, anchor: .top)
+        }
+        flashTask?.cancel()
+        flashTurnID = turnID
+        flashTask = Task {
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            if flashTurnID == turnID { flashTurnID = nil }
         }
     }
 

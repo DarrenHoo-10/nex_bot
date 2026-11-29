@@ -7,6 +7,82 @@ import UIKit
 import QuickLook
 #endif
 
+/// Inline Feishu / private topic card rendered chronologically inside a chat transcript,
+/// matching Windows/Web `TopicBubble` (`src/personal/FinanceTopics.tsx`).
+struct InlineTopicBubble: View {
+    let topic: FinanceTopic
+    var fontSize: CGFloat = 14
+    var highlighted = false
+    let onOpen: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var previewText: String {
+        guard let last = topic.messages.last(where: { $0.role == "assistant" }) else { return "" }
+        let raw = AttachmentLink.preview(last.content)
+        return raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 56)
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(topic.title)
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .multilineTextAlignment(.leading)
+                    if !previewText.isEmpty {
+                        Text(previewText)
+                            .font(.system(size: max(12, fontSize - 1)))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    HStack(spacing: 6) {
+                        Text("\(topic.sourceLabel) · \(topic.replyCount) 条消息")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                            .lineLimit(1)
+                        if topic.unread > 0 {
+                            Text("\(topic.unread) 未读")
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7).padding(.vertical, 1.5)
+                                .background(Color.white.opacity(0.22), in: Capsule())
+                        }
+                        if topic.activeTask != nil {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.85))
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                #if os(macOS)
+                .frame(maxWidth: 460, alignment: .leading)
+                #else
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
+                .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                .overlay {
+                    if highlighted {
+                        Bubble.user.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Bubble.user)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(topic.title)，\(topic.sourceLabel)，\(topic.replyCount) 条消息\(topic.unread > 0 ? "，\(topic.unread) 条未读" : "")")
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
 /// Both Apple apps address the same Core topic; a late feed never replaces a different open topic.
 /// Mirrors `src/personal/FinanceTopics.tsx` & `AgentDesktop.tsx` topic mode: isolates the opened topic,
 /// supports GFM Markdown/charts/HTML previews/images/attachments/tool steps, pending-edit banner and glass composer.
@@ -15,23 +91,29 @@ struct FinanceTopicsView: View {
     let botID: String
     let conversationID: String?
     let focusedMessageID: String?
+    let embeddedInChat: Bool
     let onOpenDetail: (() -> Void)?
     let onClose: (() -> Void)?
+    let onBackToChat: (() -> Void)?
 
     init(
         workspace: WorkspaceStore,
         botID: String,
         conversationID: String? = nil,
         focusedMessageID: String? = nil,
+        embeddedInChat: Bool = false,
         onOpenDetail: (() -> Void)? = nil,
-        onClose: (() -> Void)? = nil
+        onClose: (() -> Void)? = nil,
+        onBackToChat: (() -> Void)? = nil
     ) {
         self.workspace = workspace
         self.botID = botID
         self.conversationID = conversationID
         self.focusedMessageID = focusedMessageID
+        self.embeddedInChat = embeddedInChat
         self.onOpenDetail = onOpenDetail
         self.onClose = onClose
+        self.onBackToChat = onBackToChat
         _selected = State(initialValue: conversationID)
         _pendingTopicScroll = State(initialValue: conversationID != nil)
     }
@@ -66,7 +148,10 @@ struct FinanceTopicsView: View {
     #endif
 
     private var bot: Bot? { workspace.bot(botID) }
-    private var current: FinanceTopic? { topics.first { $0.id == selected } }
+    private var current: FinanceTopic? {
+        topics.first { $0.id == selected }
+            ?? selected.flatMap { id in workspace.conversation(for: botID).topics.first { $0.id == id } }
+    }
     private var draft: Binding<String> {
         Binding(get: { drafts[selected ?? "new"] ?? "" }, set: { drafts[selected ?? "new"] = $0 })
     }
@@ -76,8 +161,12 @@ struct FinanceTopicsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topHeader
-            Divider().overlay(Theme.border)
+            if embeddedInChat {
+                embeddedContextBar
+            } else {
+                topHeader
+                Divider().overlay(Theme.border)
+            }
             if workspace.connection != .connected {
                 VStack(spacing: 10) {
                     Spacer()
@@ -221,16 +310,43 @@ struct FinanceTopicsView: View {
         .sheet(item: $previewFile) { file in
             TopicQuickLookSheet(url: file.url).ignoresSafeArea()
         }
-        .toolbar(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if let onOpenDetail {
-                    let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                    RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
-                }
-            }
-        }
+        .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
         #endif
+    }
+
+    /// Context strip matching Windows/Web `.topic-context` when a topic is opened in-place inside a chat.
+    private var embeddedContextBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                onBackToChat?()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    Text("返回聊天").font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(Theme.brand)
+                .padding(.horizontal, 10).frame(height: 28)
+                .background(Theme.brandSoft, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(sending || pending != nil)
+
+            if let current {
+                Text(current.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                Text(current.contextSubtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: Theme.readingWidth, alignment: .leading)
+        .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
     }
 
     private var topHeader: some View {
@@ -253,7 +369,7 @@ struct FinanceTopicsView: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(current.title).font(.system(size: 14.5, weight: .semibold)).lineLimit(1)
-                    Text(current.destinationLabel).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
+                    Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
                 if let bot {
@@ -290,49 +406,10 @@ struct FinanceTopicsView: View {
     }
 
     private func topicSummaryCard(_ topic: FinanceTopic) -> some View {
-        Button {
+        InlineTopicBubble(topic: topic, highlighted: topic.id == unreadTopicAnchor) {
             guard !sending && pending == nil else { return }
             selectTopic(topic.id)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(topic.title)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(Theme.foreground)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 4)
-                    if topic.unread > 0 {
-                        Text("\(topic.unread) 未读")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Theme.primary, in: Capsule())
-                    }
-                    if topic.activeTask != nil { ProgressView().controlSize(.small) }
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
-                }
-                if let lastAssistant = topic.messages.last(where: { $0.role == "assistant" }) {
-                    let snippet = AttachmentLink.preview(lastAssistant.content)
-                    if !snippet.isEmpty {
-                        Text(snippet).font(.system(size: 13)).foregroundStyle(Theme.muted).lineLimit(2)
-                    }
-                }
-                Text("\(topic.destinationLabel) · \(topic.replyCount) 条消息")
-                    .font(.caption).foregroundStyle(Theme.muted)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                if topic.id == unreadTopicAnchor {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Theme.brand.opacity(0.55), lineWidth: 1.5)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 
     @ViewBuilder private func openTopicThread(_ topic: FinanceTopic) -> some View {
@@ -737,6 +814,30 @@ private struct TopicImageThumbnail: View {
 }
 
 #if os(iOS)
+private struct StandaloneTopicToolbar: ViewModifier {
+    let enabled: Bool
+    let workspace: WorkspaceStore
+    let botID: String
+    let onOpenDetail: (() -> Void)?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content
+                .toolbar(.visible, for: .navigationBar)
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if let onOpenDetail {
+                            let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                            RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
+                        }
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct TopicPreviewFile: Identifiable {
     let id = UUID()
     let url: URL

@@ -19,6 +19,7 @@ struct AgentTeamPanel: View {
     @State private var busyKey: String?
     @State private var confirmCancel = false
     @State private var historyExpanded = false
+    @State private var expandedHistoryRuns: Set<String> = []
     @State private var error = ""
 
     private var activeRun: CliTeamRunView? { runs.first { $0.status.isLive } }
@@ -136,21 +137,48 @@ struct AgentTeamPanel: View {
     }
 
     private var historyList: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(historyRuns, id: \.run.id) { entry in
                 let run = entry.run
+                let expanded = expandedHistoryRuns.contains(run.id)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(run.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                        Spacer(minLength: 4)
-                        teamStatusPill(run.status.label, tone: run.status == .finished ? .reported : .stopped)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            if expanded { expandedHistoryRuns.remove(run.id) }
+                            else { expandedHistoryRuns.insert(run.id) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 12)
+                            Text(run.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("\(entry.workers.count) 人")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .monospacedDigit()
+                            teamStatusPill(run.status.label, tone: run.status == .finished ? .reported : .stopped)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    if let summary = run.summary, !summary.isEmpty {
-                        Text(summary).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(3)
-                    }
-                    VStack(spacing: 5) {
-                        ForEach(entry.workers) { worker in
-                            workerRow(worker, runId: run.id, allowStop: false)
+                    .buttonStyle(.plain)
+
+                    if expanded {
+                        if let summary = run.summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        VStack(spacing: 5) {
+                            ForEach(entry.workers) { worker in
+                                workerRow(worker, runId: run.id, allowStop: false)
+                            }
                         }
                     }
                 }
