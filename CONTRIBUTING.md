@@ -13,7 +13,7 @@ makes a PR easy to merge. Read it once before opening anything; it's short on pu
   will do. New runtime dependencies need a reason in the PR description.
 - **Keep it green.** `pnpm typecheck && pnpm test` must pass. Server changes need tests (see below).
 - **UI changes need screenshots.** Before/after images in the PR body; video for anything animated.
-  Match the existing palette and tone in [`src/styles.css`](src/styles.css).
+  Match the existing palette and tone in [`src/personal/theme.css`](src/personal/theme.css).
 
 ## Dev setup
 
@@ -38,7 +38,7 @@ For desktop and mobile installers see the [platform build instructions](README.m
 | Path | What lives there |
 |---|---|
 | `server/personal-os/` | NexBot Core, its API, workers and device executor. |
-| `personal.html`, `src/personal/` | The NexBot and NexAgent web interface. |
+| `index.html`, `src/personal/` | The NexBot and NexAgent web interface. |
 | `shared/` | Contracts shared by Core and clients. |
 | `electron/nex-client-main.mjs` | Windows desktop shell entry point. |
 | `android/`, `apps/apple/` | Android and native Apple clients. |

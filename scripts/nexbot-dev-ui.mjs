@@ -9,7 +9,7 @@ export async function mountDevUi(core) {
     configFile: false,
     appType: "mpa",
     plugins: [react(), tailwindcss()],
-    optimizeDeps: { entries: ["personal.html"] },
+    optimizeDeps: { entries: ["index.html"] },
     server: { middlewareMode: true, hmr: { server: core.server, path: hmrPath } },
   });
   core.server.removeListener("upgrade", core.handleUpgrade);
@@ -20,7 +20,7 @@ export async function mountDevUi(core) {
     const url = new URL(req.url, core.origin);
     if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/feishu/") ||
         url.pathname === "/health" || url.pathname === "/html-preview.html") return false;
-    if (url.pathname === "/" || url.pathname === "/index.html") req.url = "/personal.html" + url.search;
+    if (url.pathname === "/personal.html") req.url = "/index.html" + url.search;
     ui.middlewares(req, res, () => { res.writeHead(404); res.end(); });
     return true;
   });

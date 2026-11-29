@@ -77,7 +77,7 @@ describe("NexAgent MessageTimeline", () => {
 
     // Hover/focus first dot -> compact preview card shows user message only
     await act(async () => {
-      dots[0]!.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+      dots[0]!.focus();
     });
     const card = container.querySelector<HTMLButtonElement>(".na-timeline-card");
     expect(card?.textContent).toBe("第一个问题");

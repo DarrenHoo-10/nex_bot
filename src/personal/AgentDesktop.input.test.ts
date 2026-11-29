@@ -625,7 +625,7 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(container.querySelector(".reply-job-bar")).toBeNull();
     expect(cardButtons()).toEqual([]);
     // A saved reply hides the old controls even if the job snapshot still shows the previous round.
-    const clientId = fixture.api.mock.calls.findLast(([route]) => route === "jobs/input")?.[1].clientId;
+    const clientId = fixture.api.mock.calls.filter(([route]) => route === "jobs/input").at(-1)?.[1].clientId;
     const savedReply = { id: "reply", role: "user", job_id: "job-1", content: "保留", source_key: `job-input:job-1:${clientId}`, created_at: 3, seq: 3 };
     await show([job({ stage: "question", latestReport: latest })], [report("question"), savedReply]);
     expect(cardButtons()).toEqual([]);

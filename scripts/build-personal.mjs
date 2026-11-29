@@ -39,16 +39,16 @@ if (shellOnly) { console.log("Desktop client runtime prepared"); process.exit(0)
 const serverOutput = path.join(output, "server");
 mkdirSync(path.join(serverOutput, "core"), { recursive: true });
 if (["win32", "darwin", "linux"].includes(process.platform)) await stagePersonalComputerRuntime();
-await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true, rollupOptions: { input: path.join(root, "personal.html") } } });
+await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
 await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
 const webVersion = config.extraMetadata.version;
 if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");
-const personalHtml = path.join(serverOutput, "ui", "personal.html");
-const html = readFileSync(personalHtml, "utf8");
+const indexHtml = path.join(serverOutput, "ui", "index.html");
+const html = readFileSync(indexHtml, "utf8");
 const revision = createHash("sha256").update(webVersion).update(html).digest("hex").slice(0, 16);
 const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" content="${webVersion}"><meta name="nexbot-web-revision" content="${revision}"></head>`);
-writeFileSync(personalHtml, versionedHtml);
-writeFileSync(path.join(serverOutput, "ui", "index.html"), versionedHtml);
+writeFileSync(indexHtml, versionedHtml);
+writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
 writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
 // The Feishu SDK reads its own package.json relative to its CommonJS entry at load time.
 const larkPackage = realpathSync(path.join(root, "node_modules/@larksuiteoapi/node-sdk/package.json"));
