@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { htmlPreviewShell } from "../shared/html-preview-shell.mjs";
 import { prepareHerdrCore } from "./prepare-herdr-core.mjs";
+import { prepareTokenDanceCollector } from "./prepare-tokendance-collector.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const output = path.join(root, "dist-personal/client-executor");
@@ -27,6 +28,12 @@ if (process.platform === "win32") {
   const herdrCore = path.join(root, "dist-native/herdr-core/win32-x64");
   if (!existsSync(path.join(herdrCore, "herdr-core.exe"))) throw new Error(`herdr-core is not staged at ${herdrCore}`);
   cpSync(herdrCore, path.join(output, "herdr-core"), { recursive: true });
+  // Bundled TokenDance headless collector sidecar (Windows desktop only; yields cleanly if standalone TokenDance runs).
+  const tdCollector = await prepareTokenDanceCollector({ root, platform: "win32", arch: "x64" });
+  if (tdCollector.staged && tdCollector.binaryPath) {
+    mkdirSync(path.join(output, "tokendance-collector"), { recursive: true });
+    copyFileSync(tdCollector.binaryPath, path.join(output, "tokendance-collector", "tokendance-collector.exe"));
+  }
 }
 const pdfRoot = realpathSync(path.join(root, "node_modules/pdfjs-dist"));
 const pdfRequire = createRequire(path.join(pdfRoot, "package.json"));

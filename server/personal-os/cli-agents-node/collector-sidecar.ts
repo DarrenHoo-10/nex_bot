@@ -1,4 +1,5 @@
-// Embedded TokenDance collector sidecar manager for nex_bot desktop DeviceNode.
+// Embedded TokenDance collector sidecar manager for nex_bot desktop DeviceNode
+// (Windows & macOS desktop clients only — mobile clients never bundle it).
 //
 // Coexistence contract with standalone TokenDance Desktop:
 // - Shares TokenDance's exact data directory (`AppPaths::production()`), reading
@@ -10,9 +11,10 @@
 //   parks calmly instead of crash-looping.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CollectorBootstrapPayload, CollectorOwnerMode } from "../../../shared/cli-stats.ts";
 
 export const COLLECTOR_YIELD_EXIT_CODE = 75;
@@ -20,6 +22,8 @@ export const COLLECTOR_YIELD_EXIT_CODE = 75;
 const RECHECK_YIELD_MS = 60_000;
 const BASE_BACKOFF_MS = 10_000;
 const MAX_BACKOFF_MS = 60_000;
+/** Refresh the sidecar's session bearer on reconnect if older than 6 hours. */
+const SESSION_REFRESH_AGE_MS = 6 * 60 * 60 * 1000;
 
 interface OwnerRecordFile {
   owner?: string;
@@ -33,6 +37,9 @@ export interface CollectorSidecarOptions {
   binaryPath?: string;
   /** Override shared TokenDance collector directory (tests only). */
   collectorDir?: string;
+  /** Override platform/arch lookup (tests only). */
+  platform?: NodeJS.Platform;
+  arch?: string;
   /** Called whenever installationId or collectorOwner changes so DeviceNode can refresh hello/state. */
   onChange?: () => void;
 }
@@ -90,22 +97,72 @@ async function isPrimaryTokenDanceAlive(collectorDir: string): Promise<boolean> 
   }
 }
 
-export function resolveCollectorBinary(explicit?: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const candidates = [
-    explicit,
+export interface ResolveCollectorBinaryOptions {
+  explicit?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  moduleUrl?: string;
+}
+
+/**
+ * Locate the bundled `tokendance-collector` binary (Windows & macOS desktop clients only).
+ * Mirrors `locateHerdrCore` (`hc.ts`):
+ *  1. Explicit override / env (`NEX_TOKENDANCE_COLLECTOR_BIN`, `TOKENDANCE_COLLECTOR_BIN`)
+ *  2. Packaged `../tokendance-collector/<exe>` relative to `client-node/client-node.js`
+ *     (works identically in Windows Electron `Resources/client-executor/` and macOS
+ *     `NexBot.app/Contents/Resources/Executor/client-executor/`)
+ *  3. Dev staging `dist-native/tokendance-collector/<platform>-<arch>/<exe>`
+ *  4. Electron `process.resourcesPath` fallbacks
+ */
+export function resolveCollectorBinary(
+  explicitOrOptions?: string | ResolveCollectorBinaryOptions,
+  envArg: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const opts: ResolveCollectorBinaryOptions =
+    typeof explicitOrOptions === "string" || explicitOrOptions === undefined
+      ? { explicit: explicitOrOptions, env: envArg }
+      : explicitOrOptions;
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+
+  const overrides = [
+    opts.explicit,
     env.NEX_TOKENDANCE_COLLECTOR_BIN,
     env.TOKENDANCE_COLLECTOR_BIN,
   ].filter((p): p is string => Boolean(p && p.trim()));
+  for (const candidate of overrides) {
+    if (existsSync(candidate)) return path.resolve(candidate);
+  }
 
-  const exeName = process.platform === "win32" ? "tokendance-collector.exe" : "tokendance-collector";
+  // Only Windows and macOS desktop clients integrate the bundled collector sidecar.
+  if (platform !== "win32" && platform !== "darwin") return undefined;
+
+  const exeName = platform === "win32" ? "tokendance-collector.exe" : "tokendance-collector";
+  const here = path.dirname(fileURLToPath(opts.moduleUrl ?? import.meta.url));
+  const candidates: string[] = [
+    path.resolve(here, "..", "tokendance-collector", exeName),
+  ];
+
+  // Dev checkout lookup (walk up from source/built bundle to repo root).
+  let directory = here;
+  for (let depth = 0; depth < 8; depth += 1) {
+    candidates.push(path.join(directory, "dist-native", "tokendance-collector", `${platform}-${arch}`, exeName));
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, "client-executor", "tokendance-collector", exeName));
     candidates.push(path.join(resourcesPath, "bin", exeName));
     candidates.push(path.join(resourcesPath, exeName));
   }
 
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) return path.resolve(candidate);
   }
   return undefined;
 }
@@ -115,16 +172,26 @@ export class CollectorSidecarManager {
   private readonly binaryPath?: string;
   private child?: ChildProcess;
   private timer?: NodeJS.Timeout;
+  private identityTimers: NodeJS.Timeout[] = [];
   private stopping = false;
   private backoffMs = BASE_BACKOFF_MS;
-  private pendingBootstrapFile?: string;
   private apiBaseUrl?: string;
   private ownerState: CollectorOwnerMode = "none";
+  private lastBootstrappedOwner?: string;
 
   constructor(private readonly options: CollectorSidecarOptions = {}) {
     this.collectorDir = options.collectorDir ?? resolveTokenDanceCollectorDir();
-    this.binaryPath = resolveCollectorBinary(options.binaryPath);
+    this.binaryPath = resolveCollectorBinary({
+      explicit: options.binaryPath,
+      platform: options.platform,
+      arch: options.arch,
+    });
     this.refreshOwnerSnapshot();
+  }
+
+  /** True when a bundled `tokendance-collector` binary is present on this desktop client. */
+  available(): boolean {
+    return Boolean(this.binaryPath);
   }
 
   /** Returns the current shared installation ID (`ins_xxx`) if present on disk. */
@@ -138,12 +205,36 @@ export class CollectorSidecarManager {
     return this.ownerState;
   }
 
-  /** Whether an embedded `tokendance-collector` binary is available and not yielded to Desktop. */
-  needsBootstrap(): boolean {
+  /** Matches TokenDance Rust `AppPaths::sidecar_session_path()` (`collector-session.json`). */
+  private sessionFilePath(): string {
+    return path.join(this.collectorDir, "collector-session.json");
+  }
+
+  private bootstrapFilePath(): string {
+    return path.join(this.collectorDir, "nexbot-bootstrap.json");
+  }
+
+  hasSavedSession(): boolean {
+    return existsSync(this.sessionFilePath());
+  }
+
+  /**
+   * Whether an embedded `tokendance-collector` binary is available, not yielded to Desktop,
+   * and needs fresh credentials (no saved session, owner changed, or session older than 6h).
+   */
+  needsBootstrap(ownerId?: string): boolean {
     if (!this.binaryPath) return false;
     if (this.owner() === "tokendance") return false;
-    const sessionFile = path.join(this.collectorDir, "sidecar-session.json");
-    return !existsSync(sessionFile);
+    const sessionFile = this.sessionFilePath();
+    if (!existsSync(sessionFile)) return true;
+    if (ownerId && this.lastBootstrappedOwner && this.lastBootstrappedOwner !== ownerId) return true;
+    try {
+      const mtimeMs = statSync(sessionFile).mtimeMs;
+      if (Date.now() - mtimeMs >= SESSION_REFRESH_AGE_MS) return true;
+    } catch {
+      return true;
+    }
+    return false;
   }
 
   private refreshOwnerSnapshot() {
@@ -161,16 +252,32 @@ export class CollectorSidecarManager {
     }
   }
 
+  private scheduleIdentityRefresh() {
+    for (const t of this.identityTimers) clearTimeout(t);
+    this.identityTimers = [];
+    // On a fresh machine the sidecar writes `installation-id` within ~1s of start.
+    // Re-notify DeviceNode so Core immediately links deviceId <-> installationId.
+    for (const delayMs of [1500, 5000]) {
+      const t = setTimeout(() => {
+        if (this.stopping) return;
+        this.refreshOwnerSnapshot();
+        this.options.onChange?.();
+      }, delayMs);
+      t.unref();
+      this.identityTimers.push(t);
+    }
+  }
+
   /** Persist a one-time bootstrap payload to a 0600 file and launch/notify the sidecar. */
-  async applyBootstrap(payload: CollectorBootstrapPayload): Promise<void> {
-    if (this.stopping) return;
+  async applyBootstrap(payload: CollectorBootstrapPayload, ownerId?: string): Promise<void> {
+    if (this.stopping || !this.binaryPath) return;
     if (await isPrimaryTokenDanceAlive(this.collectorDir)) {
       this.ownerState = "tokendance";
       this.options.onChange?.();
       return;
     }
     mkdirSync(this.collectorDir, { recursive: true, mode: 0o700 });
-    const bootstrapPath = path.join(this.collectorDir, "nexbot-bootstrap.json");
+    const bootstrapPath = this.bootstrapFilePath();
     writeFileSync(
       bootstrapPath,
       JSON.stringify({
@@ -181,14 +288,17 @@ export class CollectorSidecarManager {
       }),
       { mode: 0o600 },
     );
-    this.pendingBootstrapFile = bootstrapPath;
     this.apiBaseUrl = payload.apiBaseUrl;
+    if (ownerId) this.lastBootstrappedOwner = ownerId;
     await this.ensureRunning();
   }
 
   async ensureRunning(): Promise<void> {
     if (this.stopping || !this.binaryPath) return;
-    if (this.child && this.child.exitCode === null && !this.child.killed) return;
+    if (this.child && this.child.exitCode === null && !this.child.killed) {
+      this.scheduleIdentityRefresh();
+      return;
+    }
 
     if (await isPrimaryTokenDanceAlive(this.collectorDir)) {
       this.ownerState = "tokendance";
@@ -197,10 +307,14 @@ export class CollectorSidecarManager {
       return;
     }
 
+    // Do not spawn without either a saved session or a pending bootstrap file.
+    const bootstrapPath = this.bootstrapFilePath();
+    if (!this.hasSavedSession() && !existsSync(bootstrapPath)) return;
+
     clearTimeout(this.timer);
-    const args = ["--owner=nexbot"];
+    // Always pass `--bootstrap-file` so credential refreshes written later are picked up on the next 5s tick.
+    const args = ["--owner=nexbot", `--bootstrap-file=${bootstrapPath}`];
     if (this.apiBaseUrl) args.push(`--api-base=${this.apiBaseUrl}`);
-    if (this.pendingBootstrapFile) args.push(`--bootstrap-file=${this.pendingBootstrapFile}`);
     if (this.options.collectorDir) args.push(`--data-root=${this.options.collectorDir}`);
 
     const child = spawn(this.binaryPath, args, {
@@ -210,6 +324,7 @@ export class CollectorSidecarManager {
     this.child = child;
     this.ownerState = "nexbot";
     this.options.onChange?.();
+    this.scheduleIdentityRefresh();
 
     child.once("error", () => {
       if (this.child === child) this.child = undefined;
@@ -252,9 +367,12 @@ export class CollectorSidecarManager {
   async stop(): Promise<void> {
     this.stopping = true;
     clearTimeout(this.timer);
-    if (this.pendingBootstrapFile && existsSync(this.pendingBootstrapFile)) {
+    for (const t of this.identityTimers) clearTimeout(t);
+    this.identityTimers = [];
+    const bootstrapPath = this.bootstrapFilePath();
+    if (existsSync(bootstrapPath)) {
       try {
-        unlinkSync(this.pendingBootstrapFile);
+        unlinkSync(bootstrapPath);
       } catch {
         // Ignore cleanup failure.
       }

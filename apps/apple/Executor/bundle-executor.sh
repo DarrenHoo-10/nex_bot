@@ -21,8 +21,8 @@ STAMP="--timestamp=none"
 ENTITLEMENTS="$SRCROOT/Executor/node.entitlements"
 find "$DEST" -type f ! -name '*.mjs' ! -name '*.js' ! -name '*.json' ! -name '*.txt' ! -name '*.sql' | while IFS= read -r file; do
   case "$file" in
-    # herdr-core is not node: it gets a plain hardened-runtime signature, without node's JIT/library entitlements.
-    "$DEST/client-executor/herdr-core/"*)
+    # herdr-core and tokendance-collector are Rust binaries, not node: sign with plain hardened runtime (no JIT entitlements).
+    "$DEST/client-executor/herdr-core/"*|"$DEST/client-executor/tokendance-collector/"*)
       case "$(file -b "$file")" in
         *Mach-O*) codesign --force --sign "$IDENTITY" --options runtime $STAMP "$file" ;;
       esac
