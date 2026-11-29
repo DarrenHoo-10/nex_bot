@@ -71,10 +71,32 @@
 /* a project's + shows while the pointer is on its row */
 .na-stage .cli-app .na-folder-new{width:22px;min-width:22px;height:24px;display:grid;place-items:center;padding:0;border:0;border-radius:5px;background:transparent;color:var(--na-muted)}
 .na-stage .cli-app .na-folder-new:hover,.na-stage .cli-app .na-folder-new:focus-visible{background:var(--na-soft);color:var(--na-accent)}
+/* a project's ⋮ opens the project actions (hide); the device's ☰ opens the manager */
+.na-stage .cli-app .na-project-more{width:22px;min-width:22px;height:24px;display:grid;place-items:center;padding:0;border:0;border-radius:5px;background:transparent;color:var(--na-muted)}
+.na-stage .cli-app .na-project-more:hover,.na-stage .cli-app .na-project-more:focus-visible{background:var(--na-soft);color:var(--na-accent)}
 .na-folder[draggable="true"]{cursor:grab}.na-folder[data-dragging]{opacity:.45}
 .na-project{border-radius:6px}
 .na-project[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
 .na-project[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
+/* device-level project manager */
+.na-project-manager{width:min(420px,calc(100vw - 32px))}
+.na-project-manager h3{display:flex;align-items:baseline;gap:8px}
+.na-project-manager h3 small{font-size:12px;font-weight:500;color:var(--na-muted)}
+.na-pm-list{display:grid;gap:2px;max-height:min(46vh,380px);overflow-y:auto}
+.na-pm-row{display:flex;align-items:center;gap:8px;min-height:34px;padding:2px 6px;border-radius:7px;position:relative}
+.na-pm-row:hover{background:var(--na-soft)}
+.na-pm-row[draggable="true"]{cursor:grab}
+.na-pm-row[data-dragging]{opacity:.45}
+.na-pm-row[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
+.na-pm-row[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
+.na-pm-row[data-hidden]{opacity:.62}
+.na-pm-grip{display:grid;place-items:center;width:22px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--na-muted);cursor:grab}
+.na-pm-row input[type="checkbox"]{width:15px;height:15px;margin:0;accent-color:var(--na-accent)}
+.na-pm-name{flex:1;min-width:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--na-ink)}
+.na-pm-flag{flex:none;font-size:10.5px;padding:1px 7px;border-radius:999px;background:var(--na-soft);color:var(--na-muted)}
+.na-pm-row small{flex:none;font-size:11px;color:var(--na-muted);font-variant-numeric:tabular-nums}
+.na-project-manager footer{display:flex;gap:8px;margin-top:12px}
+.na-project-manager footer button:first-child{margin-right:auto}
 .na-snippet{margin:-2px 6px 3px 40px;font-size:11.5px;line-height:16px;color:var(--na-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-flat{padding:0 2px}
 .na-branch{margin-left:8px;border-left:1px solid var(--na-line);padding-left:4px}

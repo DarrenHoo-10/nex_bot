@@ -372,6 +372,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
         onSelect={select}
         reloadSessions={reload}
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
+        onHideProjectSessions={async (_device, projectSessions, hidden) => { for (const session of projectSessions) await hide(session, hidden); }}
         onCreate={openComposer}
         skin={skin}
         onSkinChange={handleSkinChange}

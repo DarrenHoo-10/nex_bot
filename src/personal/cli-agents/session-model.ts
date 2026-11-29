@@ -173,6 +173,43 @@ export function moveProject(saved: readonly string[], key: string, target: strin
   return rest;
 }
 
+/** Projects whose sessions are hidden from the list per device; the device-level
+ * project manager and the archive view still list and restore them. */
+export type HiddenProjects = Record<string, string[]>;
+
+export function readHiddenProjects(storage: Pick<Storage, "getItem"|"setItem"> = localStorage): HiddenProjects {
+  try {
+    const value = JSON.parse(storage.getItem("nexagent.hiddenProjects") || "{}");
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value as HiddenProjects).map(([device, keys]) => [device, Array.isArray(keys) ? keys : []]))
+      : {};
+  } catch { return {}; }
+}
+
+export function writeHiddenProjects(hidden: HiddenProjects, storage: Pick<Storage, "getItem"|"setItem"> = localStorage): void {
+  try { storage.setItem("nexagent.hiddenProjects", JSON.stringify(hidden)); } catch { /* lasts for the page */ }
+}
+
+/** The hidden-project keys of one device, ordered like the saved order puts them. */
+export function hiddenProjectsOf(hidden: HiddenProjects, deviceId: string): readonly string[] {
+  return hidden[deviceId] ?? [];
+}
+
+/** `deviceId`'s hidden set with `keys` hidden (true) or shown (false). */
+export function setHiddenProjects(hidden: HiddenProjects, deviceId: string, keys: readonly string[], next: boolean): HiddenProjects {
+  const current = new Set(hidden[deviceId] ?? []);
+  let changed = false;
+  for (const key of keys) {
+    if (next && !current.has(key)) { current.add(key); changed = true; }
+    else if (!next && current.has(key)) { current.delete(key); changed = true; }
+  }
+  if (!changed) return hidden;
+  const all = { ...hidden };
+  if (current.size) all[deviceId] = [...current];
+  else delete all[deviceId];
+  return all;
+}
+
 /** Every whitespace-separated term of `query` occurs in `text`, ignoring case. An empty query matches. */
 export function matchesTerms(text: string, query: string): boolean {
   const haystack = text.toLocaleLowerCase();
