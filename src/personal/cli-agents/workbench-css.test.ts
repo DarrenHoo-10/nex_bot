@@ -1,4 +1,4 @@
-// The app-wide `button` rule (personal.css) centres flex content. Tree rows are
+// The app-wide `button` rule centres flex content. Tree rows are
 // buttons, so without an override a short title drifts right and the tree
 // looks indented at random. Vitest does not load CSS, so this reads the file.
 import { readFileSync } from "node:fs";
