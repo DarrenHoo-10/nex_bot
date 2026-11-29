@@ -162,7 +162,17 @@ Windows 和 Mac 客户端登录后自动启用本机控制，不需要手动配�
 
 ## 开发与自行部署
 
-普通使用者安装客户端即可。需要自行构建或部署时，请参考：
+本地开发使用 Node.js 24 和 pnpm。运行 `pnpm install --frozen-lockfile` 后，可使用以下命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm dev` | 启动本地 Core 和可热更新的 NexBot 网页。打开终端打印的链接即可使用演示账号和模拟模型，输入 `quit` 退出并清除临时数据。 |
+| `pnpm build` | 检查类型并构建 Core 与发布用网页，输出到 `dist-personal/server/`。 |
+| `pnpm preview` | 用临时账号和数据预览上一次构建的 Core 和网页。 |
+| `pnpm package` | 打包当前系统和架构的 NexBot Core，产物在 `release/core/`。 |
+| `pnpm package:client:win` | 在 Windows 上构建 NexBot 桌面客户端安装包。 |
+
+Mac 和 iPhone 使用原生 Apple 工程。各平台的构建与部署说明如下。
 
 - [服务端部署说明](deploy/core/README.md)
 - [Android 构建说明](android/README.md)

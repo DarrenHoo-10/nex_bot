@@ -1,5 +1,5 @@
 // Isolated local interactive preview for the NexAgent multi-agent collaboration ("协作") UI.
-// Serves the real personal.html frontend through Vite with an in-memory mock Core HTTP + WS API.
+// Serves the NexBot frontend through Vite with an in-memory mock Core HTTP + WS API.
 // Does not touch real databases, devices, or production Core.
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createViteServer } from "vite";
@@ -1006,6 +1006,7 @@ const server = createHttpServer((req, res) => {
     res.end();
     return;
   }
+  if (url.pathname === "/personal.html") req.url = "/index.html" + url.search;
   if (url.pathname.startsWith("/api/")) {
     void handleApi(req, res).catch((err) => {
       res.writeHead(500, { "Content-Type": "application/json" });

@@ -46,8 +46,7 @@ async function screenshot(name) {
 }
 try {
   const uiDir = path.join(root, "ui");
-  await build({ configFile: false, root: process.cwd(), plugins: [react()], build: { outDir: uiDir, emptyOutDir: true, rollupOptions: { input: path.resolve("personal.html") } } });
-  copyFileSync(path.join(uiDir, "personal.html"), path.join(uiDir, "index.html"));
+  await build({ configFile: false, root: process.cwd(), plugins: [react()], build: { outDir: uiDir, emptyOutDir: true } });
   const coreDir = path.join(root, "core-build");
   await bundle({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/worker.ts"], outdir: coreDir, bundle: true, platform: "node", target: "node22", format: "esm", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs"], banner: { js: `import {createRequire as nexCreateRequire} from 'node:module'; const require=nexCreateRequire(${JSON.stringify(path.resolve("package.json"))});` } });
   writeFileSync(path.join(coreDir, "package.json"), JSON.stringify({ type: "module" }));
