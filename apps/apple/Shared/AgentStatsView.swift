@@ -7,6 +7,7 @@ import NexClientKit
 struct AgentStatsView: View {
     let client: CoreClient
     let devices: [CliDevice]
+    var active: Bool = true
 
     private enum StatsTab: String, CaseIterable, Identifiable {
         case overview = "总览"
@@ -73,6 +74,7 @@ struct AgentStatsView: View {
     private var palette: NexAgentPalette {
         (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
     }
+    private var statsAccent: Color { Color(hex: 0x6366F1) }
 
     private var deviceOptions: [CliStatsDeviceOption] {
         if let list = overview?.devices, !list.isEmpty { return list }
@@ -140,7 +142,10 @@ struct AgentStatsView: View {
         }
         .background(p.canvas)
         .navigationTitle("用量统计")
-        .task(id: taskKey) { await loadActiveTab() }
+        .task(id: "\(active)|\(taskKey)") {
+            guard active else { return }
+            await loadActiveTab()
+        }
     }
 
     // MARK: - Header & Tabs
@@ -267,11 +272,11 @@ struct AgentStatsView: View {
                                 Image(systemName: item.icon).font(.system(size: 12))
                                 Text(item.rawValue).font(.system(size: 12.5, weight: active ? .semibold : .medium))
                             }
-                            .foregroundStyle(active ? p.accent : p.muted)
+                            .foregroundStyle(active ? statsAccent : p.muted)
                             .padding(.horizontal, 10)
                             .padding(.top, 8)
                             Rectangle()
-                                .fill(active ? p.accent : .clear)
+                                .fill(active ? statsAccent : .clear)
                                 .frame(height: 2)
                                 .clipShape(Capsule())
                         }
@@ -300,7 +305,7 @@ struct AgentStatsView: View {
                     value: formatTps(summary.outputTps),
                     unit: "tok/s",
                     sub: tpsKnown > 0 ? "采样 \(tpsKnown) 次 · 输出 \(formatTokens(summary.outputTokens))" : "输出 \(formatTokens(summary.outputTokens))",
-                    highlight: p.tps
+                    highlight: Color(hex: 0x8B5CF6)
                 )
                 kpiCard(
                     p,
@@ -309,7 +314,7 @@ struct AgentStatsView: View {
                     value: formatRate(summary.cacheHitRate),
                     unit: nil,
                     sub: "读 \(formatTokens(summary.cacheReadTokens)) · 写 \(formatTokens(summary.cacheWriteTokens))",
-                    highlight: p.cache,
+                    highlight: Color(hex: 0x0EA5E9),
                     progress: cachePct / 100.0
                 )
                 kpiCard(
@@ -347,7 +352,7 @@ struct AgentStatsView: View {
             }
 
             if let data = overview {
-                heatmapSection(p, days: data.calendar, streak: summary.currentStreakDays, activeDays: summary.activeDays)
+                AgentTokenCalendarView(days: data.calendar, streak: summary.currentStreakDays, activeDays: summary.activeDays)
                 hourlySection(p, distribution: data.hourlyDistribution)
             }
         } else {
@@ -387,7 +392,7 @@ struct AgentStatsView: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(p.inset)
                         Capsule()
-                            .fill(highlight ?? p.accent)
+                            .fill(highlight ?? statsAccent)
                             .frame(width: max(0, min(1, progress)) * proxy.size.width)
                     }
                 }
@@ -419,41 +424,19 @@ struct AgentStatsView: View {
         )
     }
 
-    private func heatmapSection(_ p: NexAgentPalette, days: [CliStatsCalendarDay], streak: Int, activeDays: Int) -> some View {
-        let recent = days.count > 98 ? Array(days.suffix(98)) : days
-        let columns = stride(from: 0, to: recent.count, by: 7).map { idx in
-            Array(recent[idx..<min(idx + 7, recent.count)])
+    private func hourlyGradient(hour: Int, isPeak: Bool) -> LinearGradient {
+        if isPeak {
+            return LinearGradient(colors: [Color(hex: 0xFB7185), Color(hex: 0xF43F5E), Color(hex: 0xF97316)], startPoint: .top, endPoint: .bottom)
         }
-        return sectionCard(p, title: "活跃热力图", badge: "连续 \(streak) 天 · 活跃 \(activeDays) 天") {
-            if columns.isEmpty {
-                Text("暂无日历数据").font(.system(size: 12)).foregroundStyle(p.muted)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 3) {
-                        ForEach(Array(columns.enumerated()), id: \.offset) { _, week in
-                            VStack(spacing: 3) {
-                                ForEach(week) { day in
-                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                        .fill(heatColor(p, level: day.level))
-                                        .frame(width: 11, height: 11)
-                                        .help("\(day.date) · \(formatTokens(day.totalTokens)) tokens")
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        }
-    }
-
-    private func heatColor(_ p: NexAgentPalette, level: Int) -> Color {
-        switch level {
-        case 1: p.accent.opacity(0.28)
-        case 2: p.accent.opacity(0.50)
-        case 3: p.accent.opacity(0.75)
-        case 4...: p.accent
-        default: p.inset
+        switch hour {
+        case 0..<6:
+            return LinearGradient(colors: [Color(hex: 0x818CF8), Color(hex: 0x4F46E5)], startPoint: .top, endPoint: .bottom)
+        case 6..<12:
+            return LinearGradient(colors: [Color(hex: 0x38BDF8), Color(hex: 0x0284C7)], startPoint: .top, endPoint: .bottom)
+        case 12..<18:
+            return LinearGradient(colors: [Color(hex: 0xC084FC), Color(hex: 0x7C3AED)], startPoint: .top, endPoint: .bottom)
+        default:
+            return LinearGradient(colors: [Color(hex: 0xFBBF24), Color(hex: 0xEA580C)], startPoint: .top, endPoint: .bottom)
         }
     }
 
@@ -466,26 +449,68 @@ struct AgentStatsView: View {
         let peakBadge = distribution?.peakHour.map { String(format: "高峰 %02d:00", $0) } ?? "暂无高峰"
 
         return sectionCard(p, title: "24 小时分布", badge: peakBadge) {
-            HStack(alignment: .bottom, spacing: 4) {
-                ForEach(buckets) { bucket in
-                    let ratio = bucket.totalTokens > 0 ? max(0.06, Double(bucket.totalTokens) / Double(maxTokens)) : 0.03
-                    let isPeak = distribution?.peakHour == bucket.hour && bucket.totalTokens > 0
-                    let tpsText = formatTps(bucket.outputTps)
-                    VStack(spacing: 4) {
-                        Spacer(minLength: 0)
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(isPeak ? p.accent : p.accent.opacity(0.48))
-                            .frame(height: max(3, CGFloat(ratio) * 76))
-                        Text(bucket.hour % 6 == 0 ? String(format: "%02d", bucket.hour) : " ")
-                            .font(.system(size: 9))
-                            .monospacedDigit()
-                            .foregroundStyle(p.muted)
+            VStack(spacing: 8) {
+                ZStack(alignment: .bottom) {
+                    VStack {
+                        ForEach(0..<3, id: \.self) { _ in
+                            Divider().overlay(p.border.opacity(0.6))
+                            Spacer()
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .help(String(format: "%02d:00 · %@ tokens%@", bucket.hour, formatTokens(bucket.totalTokens), tpsText == "--" ? "" : " · \(tpsText) tok/s"))
+                    HStack(alignment: .bottom, spacing: 4) {
+                        ForEach(buckets) { bucket in
+                            let ratio = bucket.totalTokens > 0 ? max(0.05, Double(bucket.totalTokens) / Double(maxTokens)) : 0.0
+                            let isPeak = distribution?.peakHour == bucket.hour && bucket.totalTokens > 0
+                            let tpsText = formatTps(bucket.outputTps)
+                            Group {
+                                if bucket.totalTokens > 0 {
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .fill(hourlyGradient(hour: bucket.hour, isPeak: isPeak))
+                                        .frame(height: max(4, CGFloat(ratio) * 116))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(p.inset)
+                                        .frame(height: 3)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .help(String(format: "%02d:00 · %@ tokens%@", bucket.hour, formatTokens(bucket.totalTokens), tpsText == "--" ? "" : " · \(tpsText) tok/s"))
+                        }
+                    }
+                    .frame(height: 120, alignment: .bottom)
+                }
+                .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+
+                HStack {
+                    Text("00:00")
+                    Spacer()
+                    Text("06:00")
+                    Spacer()
+                    Text("12:00")
+                    Spacer()
+                    Text("18:00")
+                    Spacer()
+                    Text("23:00")
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(p.muted)
+
+                HStack(spacing: 12) {
+                    legendDot(Color(hex: 0x6366F1), "深夜", p)
+                    legendDot(Color(hex: 0x0EA5E9), "上午", p)
+                    legendDot(Color(hex: 0xA855F7), "下午", p)
+                    legendDot(Color(hex: 0xF59E0B), "晚间", p)
+                    legendDot(Color(hex: 0xF43F5E), "高峰", p)
+                    Spacer()
                 }
             }
-            .frame(height: 98)
+        }
+    }
+
+    private func legendDot(_ color: Color, _ label: String, _ p: NexAgentPalette) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
+            Text(label).font(.system(size: 10.5)).foregroundStyle(p.muted)
         }
     }
 
@@ -577,9 +602,9 @@ struct AgentStatsView: View {
         }
         let maxVal = trendView == .cache ? 100.0 : max(1.0, values.max() ?? 1.0)
         let barColor: Color = switch trendView {
-        case .tps: p.tps
-        case .cache: p.cache
-        case .byModel, .byHarness: p.accent
+        case .tps: Color(hex: 0x8B5CF6)
+        case .cache: Color(hex: 0x0EA5E9)
+        case .byModel, .byHarness: Color(hex: 0x6366F1)
         }
 
         return Group {
@@ -643,8 +668,8 @@ struct AgentStatsView: View {
                 }
             }
             HStack(spacing: 14) {
-                metricBar(p, label: "TPS \(formatTps(item.outputTps))", ratio: tpsRatio, color: p.tps)
-                metricBar(p, label: "缓存 \(formatRate(item.cacheHitRate))", ratio: cacheRatio, color: p.cache)
+                metricBar(p, label: "TPS \(formatTps(item.outputTps))", ratio: tpsRatio, color: Color(hex: 0x8B5CF6))
+                metricBar(p, label: "缓存 \(formatRate(item.cacheHitRate))", ratio: cacheRatio, color: Color(hex: 0x0EA5E9))
                 Text("\(item.requestCount) 次")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(p.muted)
@@ -715,7 +740,7 @@ struct AgentStatsView: View {
         let color: Color = switch window.pace {
         case "exhaust": p.danger
         case "tight": p.warn
-        case "ok": p.tps
+        case "ok": Color(hex: 0x6366F1)
         default: p.muted
         }
         let paceText: String = switch window.pace {
@@ -788,7 +813,9 @@ struct AgentStatsView: View {
                                 GeometryReader { proxy in
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(p.surface)
-                                        Capsule().fill(p.accent).frame(width: max(0.04, ratio) * proxy.size.width)
+                                        Capsule()
+                                            .fill(LinearGradient(colors: [Color(hex: 0x6366F1), Color(hex: 0xEC4899)], startPoint: .leading, endPoint: .trailing))
+                                            .frame(width: max(0.04, ratio) * proxy.size.width)
                                     }
                                 }
                                 .frame(width: 84, height: 6)
@@ -925,9 +952,9 @@ struct AgentStatsView: View {
         } else {
             Text(String(harnessId.prefix(1)).uppercased())
                 .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(p.accent)
+                .foregroundStyle(statsAccent)
                 .frame(width: 18, height: 18)
-                .background(p.soft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .background(statsAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
     }
 
@@ -1010,5 +1037,257 @@ struct AgentStatsView: View {
 
     private func shortBucket(_ bucket: String) -> String {
         bucket.count >= 10 ? String(bucket.dropFirst(5).prefix(5)) : bucket
+    }
+}
+
+// MARK: - TokenDance-Style Monthly Token Activity Calendar (Non-Green Prism Spectrum)
+
+struct AgentTokenCalendarView: View {
+    let days: [CliStatsCalendarDay]
+    var streak: Int = 0
+    var activeDays: Int? = nil
+    var compact: Bool = false
+
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var chosenMonth: String?
+    @State private var selectedDate: String?
+
+    private var palette: NexAgentPalette {
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+    }
+
+    private var sortedDays: [CliStatsCalendarDay] {
+        days.filter { $0.date.count == 10 }.sorted { $0.date < $1.date }
+    }
+
+    private static let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai") ?? .current
+
+    private var todayString: String {
+        let fmt = DateFormatter()
+        fmt.timeZone = Self.shanghaiTZ
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: Date())
+    }
+
+    private var currentMonth: String {
+        let first = sortedDays.first?.date.prefix(7).description
+        let latest = sortedDays.last?.date.prefix(7).description ?? String(todayString.prefix(7))
+        if let chosen = chosenMonth, let first, chosen >= first, chosen <= latest {
+            return chosen
+        }
+        return latest
+    }
+
+    private func shiftMonth(_ month: String, by delta: Int) -> String {
+        let parts = month.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2 else { return month }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Self.shanghaiTZ
+        var comps = DateComponents()
+        comps.year = parts[0]
+        comps.month = parts[1] + delta
+        comps.day = 1
+        guard let date = cal.date(from: comps) else { return month }
+        let out = cal.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", out.year ?? parts[0], out.month ?? parts[1])
+    }
+
+    private func monthMeta(_ month: String) -> (year: Int, monthNum: Int, leading: Int, count: Int) {
+        let parts = month.split(separator: "-").compactMap { Int($0) }
+        let y = parts.count == 2 ? parts[0] : 2026
+        let m = parts.count == 2 ? parts[1] : 1
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Self.shanghaiTZ
+        var comps = DateComponents()
+        comps.year = y; comps.month = m; comps.day = 1
+        guard let start = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: start) else {
+            return (y, m, 0, 30)
+        }
+        let weekday = cal.component(.weekday, from: start) // 1=Sun, 2=Mon...
+        let leading = (weekday + 5) % 7
+        return (y, m, leading, range.count)
+    }
+
+    private func formatCompact(_ n: Int) -> String {
+        guard n > 0 else { return "" }
+        let d = Double(n)
+        if d >= 1e9 { return String(format: "%.1fB", d / 1e9).replacingOccurrences(of: ".0B", with: "B") }
+        if d >= 1e6 { return String(format: "%.1fM", d / 1e6).replacingOccurrences(of: ".0M", with: "M") }
+        if d >= 1e3 { return String(format: "%.0fK", d / 1e3) }
+        return "\(n)"
+    }
+
+    private func cellFill(_ p: NexAgentPalette, level: Int) -> AnyShapeStyle {
+        switch level {
+        case 1: AnyShapeStyle(Color(hex: 0x0EA5E9).opacity(0.16))
+        case 2: AnyShapeStyle(Color(hex: 0x6366F1).opacity(0.22))
+        case 3: AnyShapeStyle(Color(hex: 0xA855F7).opacity(0.28))
+        case 4...: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xF43F5E).opacity(0.32), Color(hex: 0xF97316).opacity(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing))
+        default: AnyShapeStyle(p.inset)
+        }
+    }
+
+    private func cellTextColor(_ p: NexAgentPalette, level: Int) -> Color {
+        let dark = colorScheme == .dark
+        switch level {
+        case 1: dark ? Color(hex: 0x7DD3FC) : Color(hex: 0x0369A1)
+        case 2: dark ? Color(hex: 0xA5B4FC) : Color(hex: 0x4338CA)
+        case 3: dark ? Color(hex: 0xD8B4FE) : Color(hex: 0x7E22CE)
+        case 4...: dark ? Color(hex: 0xFDA4AF) : Color(hex: 0xBE123C)
+        default: p.muted
+        }
+    }
+
+    var body: some View {
+        let p = palette
+        let month = currentMonth
+        let meta = monthMeta(month)
+        let byDate = Dictionary(sortedDays.map { ($0.date, $0) }, uniquingKeysWith: { _, b in b })
+        let monthRecords = sortedDays.filter { $0.date.hasPrefix(month) }
+        let litDays = monthRecords.filter { $0.totalTokens > 0 }.count
+        let monthTotal = monthRecords.reduce(0) { $0 + $1.totalTokens }
+        let latestMonth = sortedDays.last?.date.prefix(7).description ?? String(todayString.prefix(7))
+        let firstMonth = sortedDays.first?.date.prefix(7).description ?? month
+        let canPrev = month > firstMonth
+        let canNext = month < latestMonth
+        let resolvedSelected = (selectedDate != nil && selectedDate!.hasPrefix(month) && byDate[selectedDate!] != nil)
+            ? selectedDate
+            : (monthRecords.last(where: { $0.totalTokens > 0 })?.date ?? monthRecords.last?.date)
+        let selectedTokens = resolvedSelected.flatMap { byDate[$0]?.totalTokens } ?? 0
+        let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 5), count: 7)
+
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0x6366F1))
+                    Text("Token 活跃热力图")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                }
+                Spacer()
+                if streak > 0 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "flame.fill").font(.system(size: 10))
+                        Text("连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    }
+                    .foregroundStyle(Color(hex: 0xE11D48))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color(hex: 0xF43F5E).opacity(0.14), in: Capsule())
+                }
+                if !compact, let activeDays, activeDays > 0 {
+                    Text("累计活跃 \(activeDays) 天")
+                        .font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(p.muted)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(p.inset, in: Capsule())
+                }
+            }
+
+            HStack {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("\(meta.year) 年 \(meta.monthNum) 月")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(p.ink)
+                    Text("已点亮 \(litDays) 天")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.muted)
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(canPrev ? p.ink : p.muted.opacity(0.4))
+                    .disabled(!canPrev)
+
+                    Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil } label: {
+                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(canNext ? p.ink : p.muted.opacity(0.4))
+                    .disabled(!canNext)
+                }
+            }
+
+            LazyVGrid(columns: cols, spacing: 5) {
+                ForEach(weekdays, id: \.self) { w in
+                    Text(w).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(p.muted)
+                }
+            }
+
+            LazyVGrid(columns: cols, spacing: 5) {
+                ForEach(0..<meta.leading, id: \.self) { _ in Color.clear.frame(height: compact ? 34 : 42) }
+                ForEach(1...meta.count, id: \.self) { dayNum in
+                    let date = String(format: "%@-%02d", month, dayNum)
+                    let rec = byDate[date]
+                    let level = max(0, min(4, rec?.level ?? 0))
+                    let tokens = rec?.totalTokens ?? 0
+                    let label = formatCompact(tokens)
+                    let isSel = date == resolvedSelected
+                    let isToday = date == todayString
+                    Button {
+                        selectedDate = date
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text("\(dayNum)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            if !label.isEmpty {
+                                Text(label)
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            } else {
+                                Circle().fill(p.muted.opacity(0.22)).frame(width: 4, height: 4)
+                            }
+                        }
+                        .foregroundStyle(cellTextColor(p, level: level))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: compact ? 34 : 42)
+                        .background(cellFill(p, level: level), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(isSel ? Color(hex: 0x6366F1) : (isToday ? Color(hex: 0xF43F5E).opacity(0.55) : Color.clear), lineWidth: isSel ? 1.5 : 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(rec == nil)
+                    .opacity(rec == nil ? 0.45 : 1)
+                    .help(rec != nil ? "\(date) · \(tokens.formatted()) tokens" : "\(date) · 暂无记录")
+                }
+            }
+
+            HStack {
+                HStack(spacing: 4) {
+                    Text("少").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                    ForEach(0..<5, id: \.self) { lv in
+                        RoundedRectangle(cornerRadius: 2.5).fill(cellFill(p, level: lv)).frame(width: 10, height: 10)
+                    }
+                    Text("多").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                }
+                Spacer()
+                HStack(spacing: 5) {
+                    Text(resolvedSelected == todayString ? "今天" : (resolvedSelected ?? "—"))
+                        .foregroundStyle(p.muted)
+                    Text(selectedTokens > 0 ? "\(formatCompact(selectedTokens)) Token" : "0 Token")
+                        .fontWeight(.semibold).foregroundStyle(p.ink)
+                    Text("· 本月 \(monthTotal > 0 ? formatCompact(monthTotal) : "—")")
+                        .foregroundStyle(p.muted)
+                }
+                .font(.system(size: 11).monospacedDigit())
+            }
+            .padding(.top, 4)
+            .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+        }
+        .padding(compact ? 13 : 16)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
     }
 }

@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case account = "账号与登录设备", model = "模型", memory = "长期记忆", team = "协作", connectors = "连接器", devices = "设备", about = "关于"
+    case account = "账号与登录设备", model = "模型", memory = "长期记忆", team = "协作", stats = "用量统计", connectors = "连接器", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .account: "person"; case .model: "key"; case .memory: "sparkles"; case .team: "network"; case .connectors: "powerplug"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .account: "person"; case .model: "key"; case .memory: "sparkles"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 

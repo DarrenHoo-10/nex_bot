@@ -29,12 +29,10 @@ struct ContactsList: View {
                 let _ = nexAgentSkinRaw
                 AgentSessionList(
                     model: agents,
-                    selected: (ui.agentComposing == nil && !ui.agentStatsVisible) ? agents.selectedKey : nil,
-                    statsOpen: ui.agentStatsVisible,
-                    onSelect: { key in ui.agentComposing = nil; ui.agentStatsVisible = false; agents.select(key) },
-                    onCreate: { ui.agentStatsVisible = false; ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId, cwd: agents.selected?.cwd) },
-                    onNew: { ui.agentStatsVisible = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onOpenStats: { ui.agentComposing = nil; ui.agentStatsVisible = true }
+                    selected: ui.agentComposing == nil ? agents.selectedKey : nil,
+                    onSelect: { key in ui.agentComposing = nil; agents.select(key) },
+                    onCreate: { ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId, cwd: agents.selected?.cwd) },
+                    onNew: { ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) }
                 )
             } else {
                 searchField

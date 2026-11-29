@@ -16,7 +16,6 @@ import {
 import type { CliDeviceView } from "../../../shared/cli-agents";
 import type {
   CliStatsBreakdownItem,
-  CliStatsCalendarDay,
   CliStatsDeviceOption,
   CliStatsEstimatedCost,
   CliStatsHourlyDistribution,
@@ -37,6 +36,7 @@ import {
   type CliStatsQuery,
 } from "./api";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { TokenActivityCalendar } from "./TokenActivityCalendar";
 
 type StatsTab = "overview" | "models" | "quotas" | "skills";
 type StatsRange = "today" | "7d" | "30d" | "90d";
@@ -44,7 +44,9 @@ type TrendView = "by_model" | "by_harness" | "tps" | "cache";
 
 export interface StatsDashboardProps {
   devices?: readonly CliDeviceView[];
-  onBack(): void;
+  embedded?: boolean;
+  active?: boolean;
+  onBack?(): void;
 }
 
 const RANGES: readonly { id: StatsRange; label: string }[] = [
@@ -55,12 +57,12 @@ const RANGES: readonly { id: StatsRange; label: string }[] = [
 ];
 
 const SERIES_COLORS = [
-  "var(--na-accent)",
-  "var(--na-tps, #34d399)",
-  "var(--na-cache, #38bdf8)",
+  "#6366f1",
+  "#0ea5e9",
+  "#a855f7",
+  "#f43f5e",
   "#f59e0b",
   "#ec4899",
-  "#a855f7",
 ];
 
 function formatTokens(n: number): string {
@@ -160,7 +162,7 @@ function deviceLabel(dev: CliStatsDeviceOption): string {
   return dev.online === false ? `${base} · 离线` : base;
 }
 
-export function StatsDashboard({ devices: coreDevices, onBack }: StatsDashboardProps) {
+export function StatsDashboard({ devices: coreDevices, embedded = false, active = true, onBack }: StatsDashboardProps) {
   const [tab, setTab] = useState<StatsTab>("overview");
   const [range, setRange] = useState<StatsRange>("30d");
   const [deviceFilter, setDeviceFilter] = useState("");
@@ -209,6 +211,7 @@ export function StatsDashboard({ devices: coreDevices, onBack }: StatsDashboardP
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     setLoading(true);
     setError("");
@@ -241,7 +244,7 @@ export function StatsDashboard({ devices: coreDevices, onBack }: StatsDashboardP
 
     void run();
     return () => controller.abort();
-  }, [tab, queryFilter, modelsTrendMode, refreshTick]);
+  }, [active, tab, queryFilter, modelsTrendMode, refreshTick]);
 
   const activeConfigured =
     tab === "overview"
@@ -264,17 +267,19 @@ export function StatsDashboard({ devices: coreDevices, onBack }: StatsDashboardP
     "";
 
   return (
-    <section className="na-stats" aria-label="用量统计">
+    <section className={`na-stats${embedded ? " is-embedded" : ""}`} aria-label="用量统计">
       <header className="na-stats-head">
         <div className="na-stats-title-row">
-          <button
-            type="button"
-            className="icon-button na-stats-back"
-            aria-label="返回会话目录"
-            onClick={onBack}
-          >
-            <ArrowLeft size={16} />
-          </button>
+          {!embedded && onBack ? (
+            <button
+              type="button"
+              className="icon-button na-stats-back"
+              aria-label="返回会话目录"
+              onClick={onBack}
+            >
+              <ArrowLeft size={16} />
+            </button>
+          ) : null}
           <h2>用量统计</h2>
         </div>
         <div className="na-stats-controls">
@@ -392,7 +397,7 @@ function OverviewTab({ data, loading }: { data: CliStatsOverviewResponse | null;
         <article className="na-kpi-card" data-highlight="tps">
           <div className="na-kpi-label">
             <span>输出速度 (TPS)</span>
-            <Zap size={14} style={{ color: "var(--na-tps, #34d399)" }} />
+            <Zap size={14} style={{ color: "var(--na-chart-tps, #8b5cf6)" }} />
           </div>
           <div className="na-kpi-value">
             {formatTps(summary.outputTps)}
@@ -406,7 +411,7 @@ function OverviewTab({ data, loading }: { data: CliStatsOverviewResponse | null;
         <article className="na-kpi-card" data-highlight="cache">
           <div className="na-kpi-label">
             <span>缓存命中率</span>
-            <Database size={14} style={{ color: "var(--na-cache, #38bdf8)" }} />
+            <Database size={14} style={{ color: "var(--na-chart-cache, #0ea5e9)" }} />
           </div>
           <div className="na-kpi-value">{formatRatePercent(summary.cacheHitRate)}</div>
           <div className="na-kpi-bar">
@@ -470,9 +475,9 @@ function OverviewTab({ data, loading }: { data: CliStatsOverviewResponse | null;
       </div>
 
       <div className="na-stats-row">
-        <HeatmapCard
+        <TokenActivityCalendar
           days={data.calendar}
-          streak={summary.currentStreakDays}
+          streakDays={summary.currentStreakDays}
           activeDays={summary.activeDays}
         />
         <HourlyCard distribution={data.hourlyDistribution} />
@@ -481,45 +486,15 @@ function OverviewTab({ data, loading }: { data: CliStatsOverviewResponse | null;
   );
 }
 
-function HeatmapCard({
-  days,
-  streak,
-  activeDays,
-}: {
-  days: readonly CliStatsCalendarDay[];
-  streak: number;
-  activeDays: number;
-}) {
-  const recent = days.length > 98 ? days.slice(-98) : days;
-  return (
-    <section className="na-stats-card">
-      <div className="na-stats-card-head">
-        <h3>活跃热力图</h3>
-        <span className="na-stats-badge">
-          连续 {streak} 天 · 活跃 {activeDays} 天
-        </span>
-      </div>
-      {recent.length ? (
-        <div className="na-heatmap-wrap">
-          <div className="na-heatmap">
-            {recent.map((day) => (
-              <div
-                key={day.date}
-                className="na-heat-cell"
-                data-level={Math.max(0, Math.min(4, day.level))}
-                title={`${day.date} · ${formatTokens(day.totalTokens)} tokens`}
-              />
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="na-kpi-sub">暂无日历数据</div>
-      )}
-    </section>
-  );
+function hourSlot(hour: number): "night" | "morning" | "afternoon" | "evening" {
+  if (hour < 6) return "night";
+  if (hour < 12) return "morning";
+  if (hour < 18) return "afternoon";
+  return "evening";
 }
 
 function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistribution }) {
+  const [hoveredHour, setHoveredHour] = useState<number | null>(null);
   const buckets = useMemo(() => {
     const byHour = new Map((distribution?.buckets ?? []).map((b) => [b.hour, b]));
     return Array.from({ length: 24 }, (_, hour) => {
@@ -537,29 +512,86 @@ function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistributio
   }, [distribution]);
 
   const maxTokens = Math.max(1, ...buckets.map((b) => b.totalTokens));
+  const totalTokens = buckets.reduce((sum, b) => sum + b.totalTokens, 0);
   const peak = distribution?.peakHour;
+  const inspected = hoveredHour !== null ? buckets[hoveredHour] : peak !== null && peak !== undefined ? buckets[peak] : undefined;
 
   return (
-    <section className="na-stats-card">
+    <section className="na-stats-card na-hourly-card">
       <div className="na-stats-card-head">
         <h3>24 小时分布</h3>
-        <span className="na-stats-badge">
+        <span className="na-stats-badge na-hourly-peak-badge">
           {peak !== null && peak !== undefined ? `高峰 ${String(peak).padStart(2, "0")}:00` : "暂无高峰"}
         </span>
       </div>
-      <div className="na-hourly">
-        {buckets.map((bucket) => {
-          const pct = bucket.totalTokens > 0 ? Math.max(6, Math.round((bucket.totalTokens / maxTokens) * 100)) : 3;
-          const isPeak = peak === bucket.hour && bucket.totalTokens > 0;
-          const tps = formatTps(bucket.outputTps);
-          const tip = `${String(bucket.hour).padStart(2, "0")}:00 · ${formatTokens(bucket.totalTokens)} tokens${tps !== "--" ? ` · ${tps} tok/s` : ""}`;
-          return (
-            <div key={bucket.hour} className="na-hour-col" data-peak={isPeak ? "1" : undefined} title={tip}>
-              <div className="na-hour-bar" style={{ height: `${pct}%` }} />
-              <span className="na-hour-label">{bucket.hour % 6 === 0 ? String(bucket.hour).padStart(2, "0") : ""}</span>
-            </div>
-          );
-        })}
+
+      <div className="na-hourly-readout" aria-live="polite">
+        {inspected && inspected.totalTokens > 0 ? (
+          <>
+            <span className="na-hourly-readout-time">
+              {String(inspected.hour).padStart(2, "0")}:00–{String((inspected.hour + 1) % 24).padStart(2, "0")}:00
+            </span>
+            <strong>{formatTokens(inspected.totalTokens)} Token</strong>
+            {inspected.requestCount > 0 ? <span>· {inspected.requestCount} 次请求</span> : null}
+            {formatTps(inspected.outputTps) !== "--" ? <span>· {formatTps(inspected.outputTps)} tok/s</span> : null}
+          </>
+        ) : (
+          <span>共 {formatTokens(totalTokens)} Token · 悬停柱条查看时段明细</span>
+        )}
+      </div>
+
+      <div className="na-hourly-chart">
+        <div className="na-hourly-plot">
+          <div className="na-hourly-guides" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className="na-hourly-bars">
+            {buckets.map((bucket) => {
+              const pct = bucket.totalTokens > 0 ? Math.max(5, Math.round((bucket.totalTokens / maxTokens) * 100)) : 0;
+              const isPeak = peak === bucket.hour && bucket.totalTokens > 0;
+              const isHovered = hoveredHour === bucket.hour;
+              const tps = formatTps(bucket.outputTps);
+              const tip = `${String(bucket.hour).padStart(2, "0")}:00 · ${formatTokens(bucket.totalTokens)} tokens${tps !== "--" ? ` · ${tps} tok/s` : ""}`;
+              return (
+                <button
+                  key={bucket.hour}
+                  type="button"
+                  className="na-hour-col"
+                  data-slot={hourSlot(bucket.hour)}
+                  data-peak={isPeak ? "1" : undefined}
+                  data-active={isHovered ? "1" : undefined}
+                  aria-label={tip}
+                  title={tip}
+                  onMouseEnter={() => setHoveredHour(bucket.hour)}
+                  onMouseLeave={() => setHoveredHour((cur) => (cur === bucket.hour ? null : cur))}
+                  onFocus={() => setHoveredHour(bucket.hour)}
+                  onBlur={() => setHoveredHour((cur) => (cur === bucket.hour ? null : cur))}
+                >
+                  <span
+                    className={`na-hour-bar${bucket.totalTokens === 0 ? " is-empty" : ""}`}
+                    style={{ height: bucket.totalTokens > 0 ? `${pct}%` : "3px" }}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="na-hourly-axis" aria-hidden="true">
+          <span>00:00</span>
+          <span>06:00</span>
+          <span>12:00</span>
+          <span>18:00</span>
+          <span>23:00</span>
+        </div>
+        <div className="na-hourly-legend" aria-hidden="true">
+          <span><i data-slot="night" />深夜</span>
+          <span><i data-slot="morning" />上午</span>
+          <span><i data-slot="afternoon" />下午</span>
+          <span><i data-slot="evening" />晚间</span>
+          <span><i data-peak="1" />高峰</span>
+        </div>
       </div>
     </section>
   );
@@ -695,7 +727,7 @@ function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: numbe
         <span className="na-mini-bar">
           <span>{formatTps(item.outputTps)}</span>
           <span className="na-mini-track">
-            <span style={{ width: `${tpsWidth}%`, background: "var(--na-tps, #34d399)" }} />
+            <span style={{ width: `${tpsWidth}%`, background: "var(--na-chart-tps, #8b5cf6)" }} />
           </span>
         </span>
       </td>
@@ -703,7 +735,7 @@ function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: numbe
         <span className="na-mini-bar">
           <span>{formatRatePercent(item.cacheHitRate)}</span>
           <span className="na-mini-track">
-            <span style={{ width: `${cachePct}%`, background: "var(--na-cache, #38bdf8)" }} />
+            <span style={{ width: `${cachePct}%`, background: "var(--na-chart-cache, #0ea5e9)" }} />
           </span>
         </span>
       </td>
@@ -748,7 +780,7 @@ function TrendChart({
       return <div className="na-kpi-sub">{view === "tps" ? "暂无 TPS 采样数据" : "暂无缓存命中采样数据"}</div>;
     }
     const maxVal = view === "cache" ? 100 : Math.max(10, Math.ceil(Math.max(...defined) * 1.15));
-    const strokeColor = view === "tps" ? "var(--na-tps, #34d399)" : "var(--na-cache, #38bdf8)";
+    const strokeColor = view === "tps" ? "var(--na-chart-tps, #8b5cf6)" : "var(--na-chart-cache, #0ea5e9)";
     const coords = points
       .map((pt, i) => {
         const val = values[i];

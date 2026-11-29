@@ -1,7 +1,7 @@
 ﻿import { useEffect, useId, useState, type ReactNode } from "react";
 import { userErrorText } from "../lib/http-errors";
 import { AccountControls, useAccount } from "./auth";
-import { ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
+import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, desktop, str, type State, type LocalDeviceState } from "./api";
 import { ConnectorsPage } from "./ConnectorsPage";
@@ -11,6 +11,7 @@ import { ImageModelSettings } from './ImageModelSettings';
 import { TranslationSettings } from './TranslationSettings';
 import { RetrievalSettings } from './RetrievalSettings';
 import { TeamSettings } from './cli-agents/TeamSettings';
+import { StatsDashboard } from './cli-agents/StatsDashboard';
 interface Field { name: string; label: string; value?: string; required?: boolean; multiline?: boolean; hint?: string; choices?: Array<{ value: string; label: string }> }
 export function Editor({ title, fields, onClose, onSubmit }: { title: string; fields: Field[]; onClose: () => void; onSubmit: (data: Record<string, string>) => Promise<unknown> }) {
   const [pending, setPending] = useState(false);
@@ -30,7 +31,7 @@ function deviceIcon(name: string) {
   return Laptop;
 }
 
-export type SettingsCategory = "account" | "model" | "memory" | "connectors" | "devices" | "team" | "about";
+export type SettingsCategory = "account" | "model" | "memory" | "connectors" | "devices" | "team" | "stats" | "about";
 export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   account: "账号与登录设备",
   model: "模型",
@@ -38,6 +39,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   connectors: "连接器",
   devices: "设备",
   team: "协作",
+  stats: "用量统计",
   about: "关于",
 };
 export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
@@ -49,6 +51,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
     { id: "team", label: SETTINGS_CATEGORY_LABELS.team, icon: Network },
+    { id: "stats", label: SETTINGS_CATEGORY_LABELS.stats, icon: BarChart3 },
     { id: "about", label: SETTINGS_CATEGORY_LABELS.about, icon: Info },
   ];
   return <div className="preferences-page" data-mobile-view={mobileDetail ? "detail" : "index"}>
@@ -87,6 +90,9 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         </section>
         <section id={`${sectionId}-team`} hidden={category !== "team"} aria-label="协作" className="preferences-panel">
           <TeamSettings active={category === "team"}/>
+        </section>
+        <section id={`${sectionId}-stats`} hidden={category !== "stats"} aria-label="用量统计" className="preferences-panel preferences-panel-stats">
+          <StatsDashboard embedded active={category === "stats"}/>
         </section>
         <section id={`${sectionId}-about`} hidden={category !== "about"} aria-label="关于" className="preferences-panel">
           <AboutSettings/>

@@ -44,19 +44,16 @@ struct AgentSessionsView: View {
     @State private var errorText = ""
     #if os(macOS)
     @Binding var composing: AgentNewTarget?
-    @Binding var statsVisible: Bool
-    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, statsVisible: Binding<Bool>, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, openAssistant: @escaping (String) -> Void) {
         self.model = model
         self.workspace = workspace
         self._composing = composing
-        self._statsVisible = statsVisible
         self.openAssistant = openAssistant
     }
     #else
     /// the new-session page, while it is open
     @State private var composing: AgentNewTarget?
     @State private var pushed: CliSessionKey?
-    @State private var showingStats = false
     init(model: CliAgentsModel, workspace: WorkspaceStore, openAssistant: @escaping (String) -> Void) {
         self.model = model
         self.workspace = workspace
@@ -120,11 +117,9 @@ struct AgentSessionsView: View {
         AgentSessionList(
             model: model,
             selected: composing == nil ? model.selectedKey : nil,
-            statsOpen: showingStats,
-            onSelect: { key in composing = nil; showingStats = false; onSelect(key) },
-            onCreate: { showingStats = false; composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
-            onNew: { showingStats = false; composing = AgentNewTarget(deviceId: $0, cwd: $1) },
-            onOpenStats: { composing = nil; showingStats = true }
+            onSelect: { key in composing = nil; onSelect(key) },
+            onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
+            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) }
         )
     }
     #endif
@@ -134,10 +129,8 @@ struct AgentSessionsView: View {
         VStack(spacing: 0) {
             banner
             Group {
-                if statsVisible {
-                    AgentStatsView(client: workspace.client, devices: model.devices)
-                } else if let target = composing {
-                    AgentNewSessionPage(model: model, target: target) { _ in composing = nil }.id(target.id)
+                if let target = composing {
+                    AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
                 } else if let launch = model.selectedLaunch {
                     AgentLaunchDetail(model: model, launch: launch).id(launch.id)
                 } else if let key = model.selectedKey, model.selected != nil {
@@ -153,32 +146,17 @@ struct AgentSessionsView: View {
                         BrandMark(size: 40, agent: true)
                         Text("NexAgent").font(.system(size: 18, weight: .bold)).foregroundStyle(Theme.nexAgentInk)
                         Text("选择一个会话或新建会话").font(.system(size: 13.5)).foregroundStyle(Theme.nexAgentMuted)
-                        HStack(spacing: 10) {
-                            Button {
-                                composing = AgentNewTarget(deviceId: model.devices.first(where: \.online)?.id ?? model.devices.first?.id, cwd: nil)
-                            } label: {
-                                Label("新建会话", systemImage: "plus")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .padding(.horizontal, 16).padding(.vertical, 8)
-                                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(model.devices.isEmpty)
-
-                            Button {
-                                composing = nil
-                                statsVisible = true
-                            } label: {
-                                Label("用量统计", systemImage: "chart.bar.xaxis")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .padding(.horizontal, 14).padding(.vertical, 8)
-                                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                                    .foregroundStyle(Theme.nexAgentInk)
-                            }
-                            .buttonStyle(.plain)
+                        Button {
+                            composing = AgentNewTarget(deviceId: model.devices.first(where: \.online)?.id ?? model.devices.first?.id, cwd: nil)
+                        } label: {
+                            Label("新建会话", systemImage: "plus")
+                                .font(.system(size: 13, weight: .semibold))
+                                .padding(.horizontal, 16).padding(.vertical, 8)
+                                .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(.white)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(model.devices.isEmpty)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -194,11 +172,6 @@ struct AgentSessionsView: View {
             list { key in model.select(key); pushed = key }
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
-        .navigationDestination(isPresented: $showingStats) {
-            AgentStatsView(client: workspace.client, devices: model.devices)
-                .background { WorkspaceSurface(kind: .nexAgent) }
-                .toolbar(.visible, for: .navigationBar)
-        }
         .navigationDestination(item: $pushed) { key in
             Group {
                 if let launch = model.launches.first(where: { $0.key == key }) {
@@ -215,7 +188,7 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $composing) { target in
-            AgentNewSessionPage(model: model, target: target) { key in
+            AgentNewSessionPage(model: model, client: workspace.client, target: target) { key in
                 composing = nil
                 DispatchQueue.main.async { pushed = key }
             }
@@ -246,11 +219,9 @@ struct AgentSessionsView: View {
 struct AgentSessionList: View {
     let model: CliAgentsModel
     let selected: CliSessionKey?
-    var statsOpen: Bool = false
     let onSelect: (CliSessionKey) -> Void
     let onCreate: () -> Void
     let onNew: (String, String?) -> Void
-    var onOpenStats: (() -> Void)? = nil
 
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
@@ -639,37 +610,14 @@ struct AgentSessionList: View {
             let _ = nexAgentSkinRaw
             LazyVStack(alignment: .leading, spacing: 10) {
                 if !archivedMode {
-                    HStack(spacing: 6) {
-                        Button(action: onCreate) {
-                            Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
-                                .frame(maxWidth: .infinity).frame(height: 36)
-                                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                        }
-                        .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
-                        .disabled(model.devices.isEmpty)
-
-                        if let onOpenStats {
-                            Button(action: onOpenStats) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "chart.bar.xaxis")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Theme.nexAgentAccent)
-                                    Text("统计").font(.system(size: 12.5, weight: .semibold))
-                                }
-                                .padding(.horizontal, 11)
-                                .frame(height: 36)
-                                .background(statsOpen ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(statsOpen ? Theme.nexAgentAccent.opacity(0.45) : Theme.nexAgentBorderStrong)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(statsOpen ? Theme.nexAgentAccent : Theme.nexAgentInk)
-                            .help("用量统计")
-                        }
+                    Button(action: onCreate) {
+                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                            .frame(maxWidth: .infinity).frame(height: 36)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
                     }
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
+                    .disabled(model.devices.isEmpty)
                 }
 
                 // Toolbar: title + skin picker + timeline toggle + notification bell + search toggle

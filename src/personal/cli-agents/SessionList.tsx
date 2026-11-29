@@ -1,7 +1,7 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, BarChart3, GitFork, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Monitor, Plus, Search, X } from "lucide-react";
+import { Archive, ArchiveRestore, GitFork, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Monitor, Plus, Search, X } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
 import { unwrapPastedContent, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
@@ -50,9 +50,6 @@ export interface SessionListProps {
   onNew(deviceId: string, cwd?: string): void;
   /** the list's own 新建会话 button: a new session on the computer and folder in view */
   onCreate?(): void;
-  /** unified stats dashboard toggle */
-  statsOpen?: boolean;
-  onOpenStats?(): void;
   /** NexAgent visual skin */
   skin?: NexAgentSkinId;
   onSkinChange?(skin: NexAgentSkinId): void;
@@ -87,7 +84,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onCreate,statsOpen,onOpenStats,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -408,10 +405,7 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
-    {!archived&&(onCreate||onOpenStats)?<div className="na-sidebar-top-actions">
-      {onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:<span/>}
-      {onOpenStats?<button type="button" className="na-stats-trigger" aria-pressed={!!statsOpen} title="用量统计" onClick={onOpenStats}><BarChart3 size={15}/><span>统计</span></button>:null}
-    </div>:null}
+    {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">
         {skin&&onSkinChange?<SkinPicker skin={skin} onChange={onSkinChange} companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
