@@ -1,6 +1,12 @@
+import Foundation
 import SwiftUI
 import NexClientKit
 import NexMarkdown
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// URL schemes used by native Markdown blocks for previewable file paths and inline Core attachments.
 enum ChatLinks {
@@ -46,11 +52,24 @@ enum ChatLinks {
 struct ChatMarkdownBlocks: View {
     let blocks: [ChatBlock]
     let fontSize: CGFloat
+    var listDepth: Int = 0
+    var unorderedDepth: Int = 0
+    var inList: Bool = false
+
+    private var blockSpacing: CGFloat {
+        inList ? max(5, fontSize * 0.42) : max(8, fontSize * 0.66)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: fontSize * 0.6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                ChatMarkdownBlock(block: block, fontSize: fontSize)
+        VStack(alignment: .leading, spacing: blockSpacing) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                ChatMarkdownBlock(
+                    block: block,
+                    fontSize: fontSize,
+                    index: index,
+                    listDepth: listDepth,
+                    unorderedDepth: unorderedDepth
+                )
             }
         }
     }
@@ -59,50 +78,410 @@ struct ChatMarkdownBlocks: View {
 private struct ChatMarkdownBlock: View {
     let block: ChatBlock
     let fontSize: CGFloat
+    let index: Int
+    let listDepth: Int
+    let unorderedDepth: Int
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
 
     @ViewBuilder var body: some View {
         switch block {
-        case .paragraph(let content): ChatMarkdownInline(content: content, fontSize: fontSize)
+        case .paragraph(let content):
+            ChatMarkdownInline(content: content, fontSize: fontSize)
         case .heading(let level, let content):
-            ChatMarkdownInline(content: content, fontSize: fontSize + CGFloat(max(0, 4 - level)) * 2, strong: true)
-        case .code(_, let text):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(text).font(.system(size: fontSize - 1, design: .monospaced))
-                    .foregroundStyle(onAccent ? .white : Theme.foreground)
-                    .padding(10)
-            }
-            .background(onAccent ? Color.white.opacity(0.14) : Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            headingView(level: level, content: content)
+        case .code(let language, let text):
+            ChatMarkdownCodeBlock(language: language, text: text, fontSize: fontSize)
+                .padding(.vertical, 3)
         case .quote(let blocks):
-            ChatMarkdownBlocks(blocks: blocks, fontSize: fontSize)
-                .foregroundStyle(onAccent ? ink.opacity(0.88) : Theme.muted)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(onAccent ? ink.opacity(0.55) : Theme.borderStrong).frame(width: 3)
-                }
+            ChatMarkdownBlocks(
+                blocks: blocks,
+                fontSize: fontSize,
+                listDepth: listDepth,
+                unorderedDepth: unorderedDepth
+            )
+            .environment(\.chatInk, onAccent ? ink.opacity(0.9) : Theme.muted)
+            .padding(.leading, 13)
+            .padding(.trailing, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
+            .background(
+                onAccent ? Color.white.opacity(0.08) : Theme.wash,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(onAccent ? ink.opacity(0.55) : Theme.borderStrong)
+                    .frame(width: 3)
+            }
+            .padding(.vertical, 2)
         case .list(let start, let items):
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    HStack(alignment: .top, spacing: 8) {
-                        if let checked = item.checked {
-                            Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                .foregroundStyle(onAccent ? .white : (checked ? Theme.brand : Theme.muted))
-                                .font(.system(size: fontSize)).frame(width: fontSize + 2, height: fontSize * 1.4)
-                                .accessibilityLabel(checked ? "已完成" : "未完成")
-                        } else {
-                            Text(start.map { "\($0 + index)." } ?? "•")
-                                .font(.system(size: fontSize)).foregroundStyle(ink)
-                                .frame(minWidth: fontSize + 2, alignment: .trailing)
-                        }
-                        ChatMarkdownBlocks(blocks: item.blocks, fontSize: fontSize)
+            listView(start: start, items: items)
+        case .table(let table):
+            ChatMarkdownTable(table: table, fontSize: fontSize)
+                .padding(.vertical, 4)
+        case .rule:
+            Rectangle()
+                .fill(onAccent ? ink.opacity(0.32) : Theme.border)
+                .frame(height: 1)
+                .padding(.vertical, 6)
+        case .literal(let text):
+            Text(text)
+                .font(.system(size: fontSize))
+                .foregroundStyle(ink)
+                .lineSpacing(fontSize * 0.46)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder private func headingView(level: Int, content: [ChatInline]) -> some View {
+        let clamped = max(1, min(6, level))
+        let scale: CGFloat = switch clamped {
+        case 1: 1.28
+        case 2: 1.15
+        case 3: 1.05
+        default: 1.0
+        }
+        let topPad: CGFloat = if index == 0 {
+            0
+        } else {
+            switch clamped {
+            case 1: fontSize * 0.9
+            case 2: fontSize * 0.8
+            default: fontSize * 0.6
+            }
+        }
+        VStack(alignment: .leading, spacing: clamped == 1 && !onAccent ? 6 : 0) {
+            ChatMarkdownInline(
+                content: content,
+                fontSize: fontSize * scale,
+                strong: true,
+                boldWeight: clamped == 1 ? .bold : .semibold,
+                lineSpacingFactor: 0.22
+            )
+            .tracking(clamped <= 2 ? -0.2 : -0.1)
+            if clamped == 1 && !onAccent {
+                Rectangle()
+                    .fill(Theme.border)
+                    .frame(height: 1)
+            }
+        }
+        .padding(.top, topPad)
+        .padding(.bottom, clamped <= 2 ? 1 : 0)
+    }
+
+    @ViewBuilder private func listView(start: Int?, items: [ChatListItem]) -> some View {
+        let isOrdered = start != nil
+        let nextUnorderedDepth = isOrdered ? unorderedDepth : unorderedDepth + 1
+        let itemSpacing: CGFloat = listDepth == 0 ? (isOrdered ? 9 : 7) : 5
+        let markerColor = onAccent ? ink.opacity(0.78) : Theme.muted
+        let bulletGlyph: String = switch unorderedDepth {
+        case 0: "•"
+        case 1: "◦"
+        default: "▪"
+        }
+        let bulletSize: CGFloat = unorderedDepth >= 2 ? fontSize * 0.72 : fontSize * 0.95
+
+        VStack(alignment: .leading, spacing: itemSpacing) {
+            ForEach(Array(items.enumerated()), id: \.offset) { itemIndex, item in
+                let alignBaseline = item.checked == nil && startsWithTextBlock(item.blocks.first)
+                HStack(alignment: alignBaseline ? .firstTextBaseline : .top, spacing: 8) {
+                    if let checked = item.checked {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .foregroundStyle(onAccent ? .white : (checked ? Theme.brand : Theme.muted))
+                            .font(.system(size: fontSize))
+                            .frame(width: fontSize + 2, height: fontSize * 1.45)
+                            .accessibilityLabel(checked ? "已完成" : "未完成")
+                    } else if let start {
+                        Text("\(start + itemIndex).")
+                            .font(.system(size: fontSize * 0.94, weight: .medium).monospacedDigit())
+                            .foregroundStyle(markerColor)
+                            .frame(minWidth: max(fontSize * 1.25, 18), alignment: .trailing)
+                    } else {
+                        Text(bulletGlyph)
+                            .font(.system(size: bulletSize, weight: .medium))
+                            .foregroundStyle(markerColor)
+                            .frame(width: 12, alignment: .center)
+                    }
+                    ChatMarkdownBlocks(
+                        blocks: item.blocks,
+                        fontSize: fontSize,
+                        listDepth: listDepth + 1,
+                        unorderedDepth: nextUnorderedDepth,
+                        inList: true
+                    )
+                }
+            }
+        }
+        .padding(.leading, listDepth == 0 ? 4 : 2)
+        .padding(.top, listDepth > 0 ? 2 : 0)
+    }
+
+    private func startsWithTextBlock(_ block: ChatBlock?) -> Bool {
+        switch block {
+        case .paragraph, .heading, .literal: true
+        default: false
+        }
+    }
+}
+
+private struct ChatMarkdownCodeBlock: View {
+    let language: String?
+    let text: String
+    let fontSize: CGFloat
+    @Environment(\.chatOnAccent) private var onAccent
+    @State private var copied = false
+
+    private var langLabel: String {
+        (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var showHeader: Bool {
+        !onAccent && (!langLabel.isEmpty || text.contains("\n"))
+    }
+
+    var body: some View {
+        let codeSize = max(11.5, fontSize - 1.5)
+        let cardFill = onAccent ? Color.white.opacity(0.14) : Theme.secondary
+        let cardBorder = onAccent ? Color.white.opacity(0.22) : Theme.border
+
+        VStack(alignment: .leading, spacing: 0) {
+            if showHeader {
+                HStack(spacing: 8) {
+                    if !langLabel.isEmpty {
+                        Text(langLabel)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Spacer(minLength: 8)
+                    copyButton
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Rectangle()
+                    .fill(Theme.border)
+                    .frame(height: 1)
+            }
+
+            HStack(alignment: .top, spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(text)
+                        .font(.system(size: codeSize, design: .monospaced))
+                        .foregroundStyle(onAccent ? .white : Theme.foreground)
+                        .lineSpacing(4.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                }
+                if !onAccent && !showHeader {
+                    copyButton
+                        .padding(.trailing, 10)
+                        .padding(.top, 9)
+                }
+            }
+        }
+        .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+    }
+
+    private var copyButton: some View {
+        Button {
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            #else
+            UIPasteboard.general.string = text
+            #endif
+            copied = true
+            Task {
+                try? await Task.sleep(for: .milliseconds(1400))
+                copied = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11))
+                Text(copied ? "已复制" : "复制")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(copied ? Theme.success : Theme.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "已复制代码" : "复制代码")
+    }
+}
+
+/// Deterministic content-aware table column sizing.
+/// Giving every cell a concrete width guarantees SwiftUI wraps text cleanly and sizes each row
+/// to its tallest cell, preventing vertical row overlap inside horizontal scroll views.
+private enum ChatTableLayout {
+    static let cellPaddingH: CGFloat = 12
+    private static let minNarrowWidth: CGFloat = 42
+    #if os(macOS)
+    static let defaultContainerWidth: CGFloat = 760
+    private static let minProseWidth: CGFloat = 104
+    private static let maxUnconstrainedColWidth: CGFloat = 320
+    private static let maxScrollColWidth: CGFloat = 260
+    #else
+    static let defaultContainerWidth: CGFloat = 340
+    private static let minProseWidth: CGFloat = 116
+    private static let maxUnconstrainedColWidth: CGFloat = 240
+    private static let maxScrollColWidth: CGFloat = 220
+    #endif
+
+    static func columnCount(for table: ChatTable) -> Int {
+        max(table.header.count, table.rows.map(\.count).max() ?? 0)
+    }
+
+    static func columnWidths(table: ChatTable, fontSize: CGFloat, availableWidth: CGFloat) -> [CGFloat] {
+        let count = columnCount(for: table)
+        guard count > 0 else { return [] }
+
+        let targetWidth = max(200, floor(availableWidth) - 2)
+        var natural = Array(repeating: minNarrowWidth, count: count)
+        var headerFloor = Array(repeating: minNarrowWidth, count: count)
+
+        for col in 0..<count {
+            let headerW: CGFloat
+            if col < table.header.count {
+                headerW = estimateCellWidth(table.header[col], fontSize: fontSize, strong: true) + cellPaddingH * 2
+            } else {
+                headerW = minNarrowWidth
+            }
+            headerFloor[col] = max(minNarrowWidth, min(ceil(headerW), 160))
+
+            var maxW = headerW
+            for row in table.rows where col < row.count {
+                let w = estimateCellWidth(row[col], fontSize: fontSize, strong: false) + cellPaddingH * 2
+                if w > maxW { maxW = w }
+            }
+            natural[col] = max(minNarrowWidth, ceil(maxW))
+        }
+
+        let minCol: [CGFloat] = (0..<count).map { col in
+            if natural[col] <= 80 {
+                return natural[col]
+            }
+            if natural[col] <= 130 {
+                return max(headerFloor[col], min(natural[col], 96))
+            }
+            return max(headerFloor[col], minProseWidth)
+        }
+
+        let preferred: [CGFloat] = (0..<count).map { col in
+            min(max(minCol[col], natural[col]), maxUnconstrainedColWidth)
+        }
+
+        let sumPreferred = preferred.reduce(0, +)
+        if sumPreferred <= targetWidth {
+            var widths = preferred
+            var spare = targetWidth - sumPreferred
+            if spare > 4 {
+                let needs = (0..<count).map { max(CGFloat(0), natural[$0] - widths[$0]) }
+                let totalNeed = needs.reduce(0, +)
+                if totalNeed > 0 {
+                    for col in 0..<count where needs[col] > 0 {
+                        let share = min(needs[col], floor(spare * (needs[col] / totalNeed)))
+                        widths[col] += share
+                    }
+                    spare = targetWidth - widths.reduce(0, +)
+                    if spare > 0, let widest = (0..<count).max(by: { needs[$0] < needs[$1] }), needs[widest] > 0 {
+                        widths[widest] += min(spare, max(0, natural[widest] - widths[widest]))
                     }
                 }
             }
-            .padding(.leading, 4)
-        case .table(let table): ChatMarkdownTable(table: table, fontSize: fontSize)
-        case .rule: Rectangle().fill(onAccent ? ink.opacity(0.35) : Theme.border).frame(height: 1)
-        case .literal(let text): Text(text).font(.system(size: fontSize)).foregroundStyle(ink).textSelection(.enabled)
+            return widths
+        }
+
+        let sumMin = minCol.reduce(0, +)
+        if sumMin <= targetWidth {
+            let extra = targetWidth - sumMin
+            let weights: [Double] = (0..<count).map { col in
+                let demand = max(0, min(natural[col], 480) - minCol[col])
+                return demand > 0 ? pow(Double(demand), 0.85) : 0
+            }
+            let totalWeight = weights.reduce(0, +)
+            var widths = minCol
+            if totalWeight > 0 {
+                for col in 0..<count {
+                    widths[col] += floor(extra * CGFloat(weights[col] / totalWeight))
+                }
+            } else {
+                let each = floor(extra / CGFloat(count))
+                for col in 0..<count { widths[col] += each }
+            }
+            let remainder = targetWidth - widths.reduce(0, +)
+            if remainder > 0, let targetCol = (0..<count).max(by: { natural[$0] < natural[$1] }) {
+                widths[targetCol] += remainder
+            }
+            return widths
+        }
+
+        return (0..<count).map { col in
+            min(max(minCol[col], natural[col]), maxScrollColWidth)
+        }
+    }
+
+    private static func estimateCellWidth(_ nodes: [ChatInline], fontSize: CGFloat, strong: Bool) -> CGFloat {
+        let plain = ChatMarkdownInline.plainText(nodes)
+        guard !plain.isEmpty else { return 0 }
+        let codeSpans = countCodeSpans(nodes)
+        var maxLine: CGFloat = 0
+        for line in plain.split(separator: "\n", omittingEmptySubsequences: false) {
+            var width: CGFloat = 0
+            for scalar in line.unicodeScalars {
+                switch scalar {
+                case " ", ".", ",", ":", ";", "i", "l", "1", "'", "\"", "|":
+                    width += fontSize * 0.36
+                case "A"..."Z", "@", "%", "#", "w", "m":
+                    width += fontSize * 0.72
+                default:
+                    width += isWideScalar(scalar) ? fontSize * 1.03 : fontSize * 0.58
+                }
+            }
+            if width > maxLine { maxLine = width }
+        }
+        let weightFactor: CGFloat = strong ? 1.06 : 1.0
+        return maxLine * weightFactor + CGFloat(codeSpans) * 4 + 4
+    }
+
+    private static func countCodeSpans(_ nodes: [ChatInline]) -> Int {
+        nodes.reduce(0) { sum, node in
+            switch node {
+            case .code: return sum + 1
+            case .emphasis(let c), .strong(let c), .strikethrough(let c), .link(_, let c):
+                return sum + countCodeSpans(c)
+            case .text, .image:
+                return sum
+            }
+        }
+    }
+
+    private static func isWideScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x1100...0x115F,
+             0x2018...0x201F,
+             0x2E80...0x303F,
+             0x3040...0x9FFF,
+             0xAC00...0xD7AF,
+             0xF900...0xFAFF,
+             0xFE10...0xFE6F,
+             0xFF00...0xFF60,
+             0xFFE0...0xFFE6,
+             0x1F300...0x1FAFF,
+             0x20000...0x2FA1F:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -110,43 +489,145 @@ private struct ChatMarkdownBlock: View {
 private struct ChatMarkdownTable: View {
     let table: ChatTable
     let fontSize: CGFloat
+    @Environment(\.chatOnAccent) private var onAccent
+    @State private var availableWidth: CGFloat = 0
+
+    private var tableFontSize: CGFloat {
+        max(11.5, fontSize - 1)
+    }
+
+    private var effectiveWidth: CGFloat {
+        availableWidth > 120 ? availableWidth : ChatTableLayout.defaultContainerWidth
+    }
 
     var body: some View {
-        // A Grid shares widths between rows; horizontal scrolling confines wide
-        // tables to the transcript instead of widening the entire window.
-        ScrollView(.horizontal) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                row(table.header, header: true)
-                ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
-                    row(cells, header: false)
+        let widths = ChatTableLayout.columnWidths(table: table, fontSize: tableFontSize, availableWidth: effectiveWidth)
+        let totalWidth = widths.reduce(0, +)
+        let needsScroll = totalWidth > effectiveWidth + 1
+
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear
+                .frame(height: 0)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { recordWidth(proxy.size.width) }
+                            .onChange(of: proxy.size.width) { _, width in recordWidth(width) }
+                    }
+                )
+
+            if !widths.isEmpty {
+                let card = tableCard(columnWidths: widths, totalWidth: totalWidth)
+                if needsScroll {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        card
+                            .padding(.bottom, 2)
+                    }
+                } else {
+                    card
                 }
             }
-            .overlay(Rectangle().strokeBorder(Theme.border, lineWidth: 1))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityLabel("表格")
+    }
+
+    private func recordWidth(_ width: CGFloat) {
+        let rounded = floor(width)
+        guard rounded > 120, abs(rounded - availableWidth) >= 2 else { return }
+        availableWidth = rounded
+    }
+
+    private func tableCard(columnWidths: [CGFloat], totalWidth: CGFloat) -> some View {
+        let borderColor = onAccent ? Color.white.opacity(0.28) : Theme.borderStrong
+        let headerDivider = onAccent ? Color.white.opacity(0.26) : Theme.borderStrong
+        let rowDivider = onAccent ? Color.white.opacity(0.14) : Theme.border
+        let cardBackground = onAccent ? Color.white.opacity(0.08) : Theme.card
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if !table.header.isEmpty {
+                tableRow(table.header, columnWidths: columnWidths, isHeader: true, rowIndex: -1)
+            }
+            ForEach(Array(table.rows.enumerated()), id: \.offset) { rowIndex, cells in
+                if rowIndex > 0 || !table.header.isEmpty {
+                    Rectangle()
+                        .fill(rowIndex == 0 && !table.header.isEmpty ? headerDivider : rowDivider)
+                        .frame(width: totalWidth, height: rowIndex == 0 && !table.header.isEmpty ? 1 : 0.5)
+                }
+                tableRow(cells, columnWidths: columnWidths, isHeader: false, rowIndex: rowIndex)
+            }
+        }
+        .frame(width: totalWidth, alignment: .leading)
+        .background(cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+    }
+
+    private func tableRow(_ cells: [[ChatInline]], columnWidths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
+        let padH = ChatTableLayout.cellPaddingH
+        let padV: CGFloat = isHeader ? 10 : 9
+        let columnDivider = onAccent ? Color.white.opacity(0.14) : Theme.border
+        let rowFill: Color = if isHeader {
+            onAccent ? Color.white.opacity(0.16) : Theme.secondary
+        } else if rowIndex % 2 == 1 {
+            onAccent ? Color.white.opacity(0.05) : Theme.secondary.opacity(0.38)
+        } else {
+            .clear
+        }
+
+        return HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(columnWidths.enumerated()), id: \.offset) { column, colWidth in
+                let content = column < cells.count ? cells[column] : []
+                ChatMarkdownInline(
+                    content: content,
+                    fontSize: tableFontSize,
+                    strong: isHeader,
+                    boldWeight: .semibold,
+                    lineSpacingFactor: 0.36
+                )
+                .multilineTextAlignment(textAlignment(column))
+                .frame(width: max(1, colWidth - padH * 2), alignment: alignment(column))
+                .padding(.horizontal, padH)
+                .padding(.vertical, padV)
+            }
+        }
+        .background(rowFill)
+        .overlay(alignment: .topLeading) {
+            if columnWidths.count > 1 {
+                GeometryReader { geo in
+                    Path { path in
+                        var x: CGFloat = 0
+                        for idx in 0..<(columnWidths.count - 1) {
+                            x += columnWidths[idx]
+                            path.move(to: CGPoint(x: x, y: 0))
+                            path.addLine(to: CGPoint(x: x, y: geo.size.height))
+                        }
+                    }
+                    .stroke(columnDivider, lineWidth: 0.5)
+                }
+                .allowsHitTesting(false)
+            }
+        }
     }
 
     private func alignment(_ column: Int) -> Alignment {
         guard table.alignments.indices.contains(column) else { return .leading }
-        switch table.alignments[column] { case .left: return .leading; case .center: return .center; case .right: return .trailing }
+        switch table.alignments[column] {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
     }
 
     private func textAlignment(_ column: Int) -> TextAlignment {
         guard table.alignments.indices.contains(column) else { return .leading }
-        switch table.alignments[column] { case .left: return .leading; case .center: return .center; case .right: return .trailing }
-    }
-
-    private func row(_ cells: [[ChatInline]], header: Bool) -> some View {
-        GridRow(alignment: .top) {
-            ForEach(Array(cells.enumerated()), id: \.offset) { column, content in
-                ChatMarkdownInline(content: content, fontSize: fontSize, strong: header)
-                    .multilineTextAlignment(textAlignment(column))
-                    .frame(minWidth: 64, maxWidth: 320, alignment: alignment(column))
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(header ? Theme.secondary : Theme.card)
-                    .overlay(Rectangle().strokeBorder(Theme.border, lineWidth: 0.5))
-                    .gridColumnAlignment(textAlignment(column) == .center ? .center : (textAlignment(column) == .trailing ? .trailing : .leading))
-            }
+        switch table.alignments[column] {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
         }
     }
 }
@@ -155,17 +636,21 @@ private struct ChatMarkdownInline: View {
     let content: [ChatInline]
     let fontSize: CGFloat
     var strong = false
+    var boldWeight: Font.Weight = .semibold
+    var lineSpacingFactor: CGFloat = 0.46
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
 
     var body: some View {
-        Text(Self.attributed(content, size: fontSize, bold: strong, onAccent: onAccent))
-            .font(.system(size: fontSize)).foregroundStyle(ink)
-            .lineSpacing(fontSize * 0.35).fixedSize(horizontal: false, vertical: true)
+        Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent))
+            .font(.system(size: fontSize))
+            .foregroundStyle(ink)
+            .lineSpacing(fontSize * lineSpacingFactor)
+            .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
     }
 
-    private static func plainText(_ nodes: [ChatInline]) -> String {
+    static func plainText(_ nodes: [ChatInline]) -> String {
         nodes.map { node in
             switch node {
             case .text(let s), .code(let s): return s
@@ -177,44 +662,62 @@ private struct ChatMarkdownInline: View {
 
     /// Render the parser's inline tree directly: no second parser can lose GFM
     /// strikethrough, reference links, escaping or formatting inside table cells.
-    private static func attributed(_ nodes: [ChatInline], size: CGFloat, bold: Bool = false, italic: Bool = false, onAccent: Bool = false) -> AttributedString {
+    private static func attributed(
+        _ nodes: [ChatInline],
+        size: CGFloat,
+        bold: Bool = false,
+        boldWeight: Font.Weight = .semibold,
+        italic: Bool = false,
+        onAccent: Bool = false
+    ) -> AttributedString {
         var result = AttributedString()
         for node in nodes {
             var part: AttributedString
             switch node {
-            case .text(let text): part = AttributedString(text)
-            case .image(_, let alt): part = AttributedString(alt.isEmpty ? "图片" : alt)
+            case .text(let text):
+                part = AttributedString(text)
+            case .image(_, let alt):
+                part = AttributedString(alt.isEmpty ? "图片" : alt)
             case .code(let text):
                 part = AttributedString(text)
-                part.font = .system(size: size - 1, weight: bold ? .bold : .regular, design: .monospaced)
-                part.backgroundColor = onAccent ? Color.white.opacity(0.2) : Theme.secondary
+                part.font = .system(size: max(11, size * 0.87), weight: bold ? boldWeight : .regular, design: .monospaced)
                 if FilePathMatcher.isFilePath(text), let url = ChatLinks.url(forPath: text) {
-                    part.link = url; part.foregroundColor = onAccent ? .white : Theme.brand
+                    part.link = url
+                    part.foregroundColor = onAccent ? .white : Theme.brandInk
+                    part.backgroundColor = onAccent ? Color.white.opacity(0.22) : Theme.brandSoft
+                } else {
+                    part.backgroundColor = onAccent ? Color.white.opacity(0.20) : Theme.wash
                 }
-            case .emphasis(let children): part = attributed(children, size: size, bold: bold, italic: true, onAccent: onAccent)
-            case .strong(let children): part = attributed(children, size: size, bold: true, italic: italic, onAccent: onAccent)
+            case .emphasis(let children):
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent)
+            case .strong(let children):
+                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
             case .strikethrough(let children):
-                part = attributed(children, size: size, bold: bold, italic: italic, onAccent: onAccent)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
                 part.strikethroughStyle = .single
             case .link(let destination, let children):
-                part = attributed(children, size: size, bold: bold, italic: italic, onAccent: onAccent)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
                 // Preserve the URL policy; generated links from model text cannot acquire
                 // the app's private file-preview scheme, except validated Core attachments.
                 part.link = nil
                 if let destination, let attachmentID = AttachmentLink.inlineID(from: destination),
                    let url = ChatLinks.url(forAttachment: attachmentID, name: plainText(children)) {
                     part.link = url
-                    part.foregroundColor = onAccent ? .white : Theme.brand
+                    part.foregroundColor = onAccent ? .white : Theme.brandInk
                     part.underlineStyle = .single
                 } else if let destination, let url = URL(string: destination), Markdown.isOpenable(url) {
-                    part.link = url; part.foregroundColor = onAccent ? .white : Theme.brand
-                    if onAccent { part.underlineStyle = .single }
+                    part.link = url
+                    part.foregroundColor = onAccent ? .white : Theme.brandInk
+                    part.underlineStyle = .single
                 }
             }
-            if case .text = node {
-                var font = Font.system(size: size, weight: bold ? .bold : .regular)
+            switch node {
+            case .text, .image:
+                var font = Font.system(size: size, weight: bold ? boldWeight : .regular)
                 if italic { font = font.italic() }
                 part.font = font
+            default:
+                break
             }
             result.append(part)
         }

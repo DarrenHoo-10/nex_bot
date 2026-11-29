@@ -375,9 +375,9 @@ struct AgentImageMessage: View {
         let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         // with words, the pictures sit in the bubble's top-left corner above them; without, they stand on their own
         if markdown {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(images, id: \.path) { image in AgentImagePreview(name: image.name, path: image.path, load: load, loadOriginal: loadOriginal) }
-                if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14) }
+                if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14.5) }
             }
         } else if caption.isEmpty {
             OutlineFlow(spacing: 6, trailing: true) {
@@ -394,7 +394,7 @@ struct AgentImageMessage: View {
                         }
                     }
                 }
-                Text(caption).font(.system(size: 14)).foregroundStyle(Color.white).textSelection(.enabled)
+                Text(caption).font(.system(size: 14.5)).lineSpacing(4).foregroundStyle(Color.white).textSelection(.enabled)
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
             .background(

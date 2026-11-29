@@ -9,9 +9,38 @@ public struct FinanceTopic: RowBacked, Identifiable {
     public var readSeq: Int { row.int("read_seq") ?? 0 }
     public var unread: Int { row.int("unread_count") ?? 0 }
     public var replyCount: Int { row.int("message_count") ?? 0 }
+    public var lastActivityAtMs: Double { row.double("last_activity_at") ?? 0 }
+    public var lastActivityAt: Date? { dateFromMilliseconds(row.double("last_activity_at")) }
     public var messages: [AgentMessage] { row["messages"]?.arrayValue?.compactMap(\.objectValue).map(AgentMessage.init) ?? [] }
     public var activeTask: Row? { row["activeTask"]?.objectValue }
     public var source: Row { row["sourceContext"]?.objectValue ?? [:] }
+    /// Compact source label aligned with Web `topicSource()` (`飞书 · <群名>` / `飞书私聊` / `飞书话题` / `私人话题`).
+    public var sourceLabel: String {
+        if source.string("channel") == "feishu" {
+            if let name = source.string("chatName"), !name.isEmpty { return "飞书 · \(name)" }
+            if source.string("chatType") == "p2p" { return "飞书私聊" }
+            return "飞书话题"
+        }
+        return audience == "public" ? "飞书话题" : "私人话题"
+    }
+    /// Subtitle shown in the in-place topic context bar (`回复到飞书话题 · <群名>` / `私人话题`).
+    public var contextSubtitle: String {
+        if audience == "public" {
+            if let name = source.string("chatName"), !name.isEmpty { return "回复到飞书话题 · \(name)" }
+            return "回复到飞书话题"
+        }
+        return "私人话题"
+    }
+    /// Single-line plain preview of the newest assistant reply in this topic.
+    public var lastAssistantPreview: String {
+        guard let raw = messages.last(where: { $0.role == "assistant" })?.content else { return "" }
+        let singleLine = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return "" }
+        if singleLine.count <= 140 { return singleLine }
+        return String(singleLine.prefix(139)) + "…"
+    }
     public var destinationLabel: String {
         if source.string("chatType") == "group" { return "飞书 · \(source.string("chatName") ?? source.string("chatId") ?? "群聊")" }
         if source.string("channel") == "feishu" { return "飞书私聊" }

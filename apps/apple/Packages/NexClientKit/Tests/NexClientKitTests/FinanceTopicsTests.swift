@@ -72,4 +72,62 @@ final class FinanceTopicsTests:XCTestCase {
         store.stop()
     }
 
+    @MainActor func testInlineTopicTimelineAndUnreadTopicAnchor() async throws {
+        let core = StubCore()
+        core.handle { request in
+            if request.path == "/api/state" {
+                return .json([
+                    "sync": syncJSON(cursor: 3),
+                    "bots": [
+                        ["id": "feishu-bot", "name": "飞书助手", "unread_count": 2, "read_seq": 1, "topic_count": 1, "topic_unread_count": 2],
+                    ],
+                    "feishu": [
+                        "apps": [
+                            ["id": "f1", "appId": "cli_1", "brand": "feishu", "status": "connected", "ownerBound": true, "botId": "feishu-bot", "botName": "飞书助手", "enabled": true, "version": 1],
+                        ],
+                    ],
+                    "approvals": [], "tasks": [], "routines": [], "devices": [], "conversations": [], "onlineDevices": [], "memories": [],
+                ])
+            }
+            if request.path == "/api/agents/messages" {
+                return .json([
+                    "sync": syncJSON(cursor: 3),
+                    "messages": [
+                        ["id": "m1", "bot_id": "feishu-bot", "seq": 1, "role": "assistant", "kind": "message", "content": "主聊天旧消息", "created_at": 1000],
+                        ["id": "m2", "bot_id": "feishu-bot", "seq": 2, "role": "assistant", "kind": "message", "content": "主聊天新消息", "created_at": 3000],
+                    ],
+                    "hasMore": false,
+                    "streaming": [],
+                ])
+            }
+            if request.path == "/api/agents/topics" {
+                return .json([
+                    "topics": [
+                        [
+                            "conversationId": "feishu-topic-1",
+                            "title": "反馈群讨论",
+                            "audience": "public",
+                            "last_activity_at": 2000,
+                            "message_count": 3,
+                            "unread_count": 2,
+                            "sourceContext": ["channel": "feishu", "chatType": "group", "chatName": "反馈群"],
+                            "messages": [["id": "tm1", "seq": 10, "role": "assistant", "content": "已定位并修复"]],
+                        ],
+                    ],
+                ])
+            }
+            return .json(["ok": true])
+        }
+        let store = WorkspaceStore(client: core.client())
+        store.select("feishu-bot")
+        await store.refresh()
+        let conv = store.conversation(for: "feishu-bot")
+        XCTAssertEqual(conv.topics.count, 1)
+        XCTAssertEqual(conv.topics[0].sourceLabel, "飞书 · 反馈群")
+        XCTAssertEqual(conv.topics[0].contextSubtitle, "回复到飞书话题 · 反馈群")
+        XCTAssertEqual(conv.timelineItems.map(\.id), ["msg:m1", "topic:feishu-topic-1", "msg:m2"])
+        XCTAssertEqual(conv.unreadTopicAnchorID, "feishu-topic-1")
+        XCTAssertNil(conv.unreadAnchorID)
+        store.stop()
+    }
 }
