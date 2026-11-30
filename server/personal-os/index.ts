@@ -728,7 +728,9 @@ export async function createPersonalApp(options: AppOptions) {
             }
             if (!sub && request.method === "DELETE") {
               const payload = await readOptionalSecretBody();
-              const item = vault.softDelete(itemId, payload.expectedVersion, `user:${session.id}`);
+              const versionParam = url.searchParams.get("expectedVersion");
+              const expectedVersion = payload.expectedVersion !== undefined ? payload.expectedVersion : (versionParam !== null ? Number(versionParam) : undefined);
+              const item = vault.softDelete(itemId, expectedVersion, `user:${session.id}`);
               json(response, 200, item); return;
             }
             if (sub === "restore" && request.method === "POST") {

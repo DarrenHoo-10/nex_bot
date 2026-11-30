@@ -2,14 +2,18 @@ package com.nexorai.nexbot.ui
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -120,6 +124,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var bridgePort: WebMessagePort? = null
     private data class Save(val id: String, val bytes: ByteArray)
     private var save: Save? = null
+    private var sensitiveClipboardJob: Job? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -359,6 +364,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 when (name) {
                     "forget" -> repository.forgetWorkspace()
                     "copy" -> (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
+                    "copySensitive" -> copySensitive(value)
+                    "contentProtection" -> setContentProtection(value == "1")
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
@@ -403,6 +410,32 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
         }
     }
+    private fun copySensitive(value: String) {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText("NexBot", value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        manager.setPrimaryClip(clip)
+        sensitiveClipboardJob?.cancel()
+        sensitiveClipboardJob = scope.launch {
+            delay(30_000)
+            runCatching {
+                val current = manager.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (current == value) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) manager.clearPrimaryClip()
+                    else manager.setPrimaryClip(ClipData.newPlainText("NexBot", ""))
+                }
+            }
+        }
+    }
+    private fun setContentProtection(on: Boolean) {
+        val window = (context as? ComponentActivity)?.window ?: return
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
     private fun external(url: String) {
         openWorkspaceExternal(context, url)
     }
@@ -446,7 +479,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; setContentProtection(false); sensitiveClipboardJob?.cancel(); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
 }
 
 internal fun openWorkspaceExternal(context: Context, url: String) {

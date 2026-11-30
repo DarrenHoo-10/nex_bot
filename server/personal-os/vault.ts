@@ -59,7 +59,7 @@ export interface CreateRevealInput {
 }
 
 export interface PutDirectInput {
-  requester: string;
+  requester?: string;
   actor: string;
   scene?: unknown;
   form?: unknown;
