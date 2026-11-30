@@ -63,6 +63,7 @@ import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, t
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
+import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
@@ -158,6 +159,8 @@ export interface CliAgentBridgeOptions {
   codexInputReadyMs?: number;
   codexReceiptMs?: number;
   codexHasNoDaemonFlag?: typeof codexHasNoDaemonFlag;
+  /** Test seam: the system proxy read for each launch ("网络 · 跟随系统代理"). */
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
   managedCodexQueue?: typeof tryManagedCodexQueue;
   codexDesktopQueue?: Pick<CodexDesktopQueue, "refresh" | "supports" | "send">;
   /** After continuing a Codex session without a lock file: how long an immediate exit counts as "open elsewhere". Default 5 s. */
@@ -1706,6 +1709,22 @@ export class CliAgentBridge {
     return file;
   }
 
+  /** "网络 · 跟随系统代理" (default): every terminal launch gets this computer's system proxy, read at launch time.
+   * Claude Code applies its user settings "env" (e.g. `NO_PROXY=*`) over the process environment, so it also gets
+   * the same variables as `--settings`, which outranks user settings. "不干预" leaves every CLI as configured. */
+  private async applyNetwork(engine: CliEngine, plan: { argv: string[]; env: Record<string, string> }): Promise<void> {
+    if (this.teamConfig.networkProxy === "off") return;
+    const proxyEnv = await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, this.options.env ?? process.env).catch(() => ({}));
+    if (!Object.keys(proxyEnv).length) return;
+    plan.env = { ...plan.env, ...proxyEnv };
+    const settings = engine === "claude" ? claudeNetworkSettings(proxyEnv) : null;
+    if (!settings) return;
+    const file = path.join(this.options.dir, "claude-network-settings.json");
+    await mkdir(this.options.dir, { recursive: true });
+    await writeFile(file, settings, { mode: 0o600 });
+    plan.argv.push("--settings", file);
+  }
+
   private launchEnvironment(engine: CliEngine, configDir: string | undefined): Record<string, string> {
     const homedir = this.options.homedir ?? os.homedir();
     const env = launchEnv(engine, { platform: this.platform, homedir, ...(this.options.env ? { env: this.options.env } : {}) });
@@ -1900,6 +1919,7 @@ export class CliAgentBridge {
     if (newCodex) plan.labels[FIRST_CODEX_INPUT] = "1";
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
+    await this.applyNetwork(args.engine, plan);
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const teamEnv = await this.teamSessionEnv(ref);
@@ -1990,6 +2010,7 @@ export class CliAgentBridge {
     );
     const teamEnv = await this.teamSessionEnv(args.ref);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, row.configDir), ...extraEnv, ...teamEnv };
+    await this.applyNetwork(parsed.engine, plan);
     const observerEnv = await this.streamObserver.sessionEnvFor(parsed.engine, parsed.nativeId, { ...(this.options.env ?? process.env), ...plan.env });
     plan.env = { ...plan.env, ...observerEnv };
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {

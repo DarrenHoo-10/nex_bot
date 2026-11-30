@@ -614,6 +614,23 @@ struct AgentTeamSettingsView: View {
                 }
                 .tint(Theme.brand)
                 .disabled(saving)
+
+                Divider().overlay(Theme.border)
+
+                HStack {
+                    Text("网络").font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    Picker("网络", selection: Binding(
+                        get: { settings.networkProxy },
+                        set: { update(CliTeamSettingsPatch(networkProxy: $0)) }
+                    )) {
+                        ForEach(CliNetworkProxyMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(saving)
+                }
             }
             .padding(16)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -704,6 +721,7 @@ struct AgentTeamSettingsView: View {
         if let m = patch.dispatchMode { settings.dispatchMode = m }
         if let w = patch.maxWorkers { settings.maxWorkers = w }
         if let a = patch.allowNexInAsk { settings.allowNexInAsk = a }
+        if let n = patch.networkProxy { settings.networkProxy = n }
         if let e = patch.enabledEngines { settings.enabledEngines = e }
         saving = true; saved = false; error = ""
         Task {

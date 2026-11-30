@@ -50,6 +50,9 @@ export interface CliTeamWorkerView {
   permissions: CliPermissionMode;
   model?: string;
   status: CliTeamWorkerStatus;
+  /** Ended without ever receiving its task or reporting (e.g. a held-then-cancelled start, a session lost before
+   * delivery). It neither takes a place under the worker limit nor appears in any list. */
+  unused?: boolean;
   summary?: string;
   findingsCount?: number;
   unreadCount?: number;
@@ -73,10 +76,17 @@ export interface CliTeamRunView {
   finishedAt?: number;
 }
 
+/** How NexAgent sessions reach the network: follow the computer's system proxy (default), or leave each CLI's own
+ * environment and settings untouched. */
+export type CliNetworkProxyMode = "system" | "off";
+export const CLI_NETWORK_PROXY_MODES: readonly CliNetworkProxyMode[] = ["system", "off"];
+export const CLI_NETWORK_PROXY_LABEL: Record<CliNetworkProxyMode, string> = { system: "跟随系统代理", off: "不干预" };
+
 export interface CliTeamSettings {
   dispatchMode: CliTeamDispatchMode;
   maxWorkers: number;
   allowNexInAsk: boolean;
+  networkProxy: CliNetworkProxyMode;
   enabledEngines: CliEngine[];
   installedEngines: CliEngine[];
   defaultPermissions: Partial<Record<CliEngine, CliPermissionMode | "default">>;
@@ -92,6 +102,8 @@ export interface CliTeamSettings {
 export interface CliTeamDeviceConfig {
   dispatchMode: CliTeamDispatchMode;
   allowNexInAsk: boolean;
+  /** Absent from older Cores: treated as "system". */
+  networkProxy?: CliNetworkProxyMode;
   /** Lead session refs currently owning an active or paused collaboration run on this device. */
   activeLeadRefs?: CliSessionRef[];
 }
@@ -109,6 +121,7 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   dispatchMode: "prompt",
   maxWorkers: 5,
   allowNexInAsk: true,
+  networkProxy: "system",
   enabledEngines: ["claude", "codex", "agy"],
   installedEngines: ["claude", "codex", "agy"],
   defaultPermissions: { claude: "default", codex: "default", agy: "default" },
@@ -122,6 +135,7 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
 export const DEFAULT_TEAM_DEVICE_CONFIG: CliTeamDeviceConfig = {
   dispatchMode: DEFAULT_TEAM_SETTINGS.dispatchMode,
   allowNexInAsk: DEFAULT_TEAM_SETTINGS.allowNexInAsk,
+  networkProxy: DEFAULT_TEAM_SETTINGS.networkProxy,
 };
 
 export const TEAM_RUN_STATUS_LABEL: Record<CliTeamRunStatus, string> = {
@@ -176,11 +190,11 @@ export function isWorkerWorking(status: CliTeamWorkerStatus): boolean {
 }
 
 /** Failed collaborators are hidden from UI lists/panels while kept in the ledger for auditing. */
-export function isWorkerVisible(worker: Pick<CliTeamWorkerView, "status">): boolean {
-  return worker.status !== "failed";
+export function isWorkerVisible(worker: Pick<CliTeamWorkerView, "status"> & { unused?: boolean }): boolean {
+  return worker.status !== "failed" && worker.unused !== true;
 }
 
-export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status">>(workers: readonly T[]): T[] {
+export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status"> & { unused?: boolean }>(workers: readonly T[]): T[] {
   return workers.filter(isWorkerVisible);
 }
 
@@ -547,6 +561,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     permissions,
     ...(typeof row.model === "string" && row.model.trim() ? { model: row.model.trim().slice(0, 200) } : {}),
     status,
+    ...(row.unused === true ? { unused: true } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 2000) } : {}),
     ...(typeof row.findingsCount === "number" && Number.isFinite(row.findingsCount) && row.findingsCount >= 0 ? { findingsCount: Math.round(row.findingsCount) } : {}),
     ...(typeof row.unreadCount === "number" && Number.isFinite(row.unreadCount) && row.unreadCount >= 0 ? { unreadCount: Math.round(row.unreadCount) } : {}),
@@ -599,6 +614,9 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
     : typeof row.allowNexagentInAsk === "boolean"
       ? row.allowNexagentInAsk
       : DEFAULT_TEAM_SETTINGS.allowNexInAsk;
+  const networkProxy = typeof row.networkProxy === "string" && (CLI_NETWORK_PROXY_MODES as readonly string[]).includes(row.networkProxy)
+    ? row.networkProxy as CliNetworkProxyMode
+    : DEFAULT_TEAM_SETTINGS.networkProxy;
   const parseEngineList = (input: unknown, fallback: CliEngine[]) =>
     Array.isArray(input) ? [...new Set(input.filter((item): item is CliEngine => isEngine(item)))] : [...fallback];
   const installedEngines = parseEngineList(row.installedEngines, DEFAULT_TEAM_SETTINGS.installedEngines);
@@ -616,6 +634,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
     dispatchMode,
     maxWorkers,
     allowNexInAsk,
+    networkProxy,
     enabledEngines,
     installedEngines,
     defaultPermissions,
@@ -652,9 +671,13 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const activeLeadRefs = Array.isArray(row.activeLeadRefs)
     ? [...new Set(row.activeLeadRefs.slice(0, 100).filter(isRef))]
     : undefined;
+  const networkProxy = typeof row.networkProxy === "string" && (CLI_NETWORK_PROXY_MODES as readonly string[]).includes(row.networkProxy)
+    ? row.networkProxy as CliNetworkProxyMode
+    : undefined;
   return {
     dispatchMode: row.dispatchMode as CliTeamDispatchMode,
     allowNexInAsk: row.allowNexInAsk,
+    ...(networkProxy ? { networkProxy } : {}),
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
   };
 }

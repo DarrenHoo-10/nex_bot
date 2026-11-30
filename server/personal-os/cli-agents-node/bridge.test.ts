@@ -108,6 +108,8 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
     coalesceMs: 5,
     // the exact-argv tests below run without the Claude plugin; the hook tests turn it on
     pluginDir: null,
+    // hermetic: never read this machine's system proxy; the network tests pass their own
+    systemProxy: async () => ({}),
     ...extra,
   });
   bridges.push(bridge);
@@ -139,6 +141,37 @@ function claudeWritesTranscript(): void {
     if (terminal.argv.includes("--session-id")) claudeTranscript(id, "new session", 0, terminal.cwd);
   };
 }
+
+describe("network: follow the system proxy", () => {
+  const proxyEnv = {
+    HTTP_PROXY: "http://127.0.0.1:12012", http_proxy: "http://127.0.0.1:12012",
+    HTTPS_PROXY: "http://127.0.0.1:12012", https_proxy: "http://127.0.0.1:12012",
+    NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1",
+  };
+
+  it("hands a new session the system proxy, and Claude also as command-line settings over its user settings", async () => {
+    const t = setup({ systemProxy: async () => proxyEnv });
+    claudeWritesTranscript();
+    await t.start();
+    expect(await t.call("start", { engine: "claude", cwd: workDir })).toMatchObject({ ok: true });
+    const run = hc.runs.at(-1)!;
+    expect(run.env).toMatchObject(proxyEnv);
+    const index = run.argv.indexOf("--settings");
+    expect(index).toBeGreaterThan(0);
+    expect(JSON.parse(readFileSync(run.argv[index + 1], "utf8"))).toEqual({ env: proxyEnv });
+  });
+
+  it("leaves every launch as configured when the setting is 不干预", async () => {
+    const t = setup({ systemProxy: async () => proxyEnv });
+    claudeWritesTranscript();
+    await t.start();
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "prompt", allowNexInAsk: true, networkProxy: "off" } });
+    expect(await t.call("start", { engine: "claude", cwd: workDir })).toMatchObject({ ok: true });
+    const run = hc.runs.at(-1)!;
+    expect(run.env?.HTTP_PROXY).toBeUndefined();
+    expect(run.argv).not.toContain("--settings");
+  });
+});
 
 describe("history image transfer", () => {
   it("keeps embedded pixels off the transcript and only serves a compressed preview for its own message", async () => {

@@ -61,6 +61,8 @@ export interface TeamSchedulerTuning {
   deliveryRetryMs?: number;
   /** Max time a mail stays retrying before becoming `held` (default 10 min). */
   maxHoldMs?: number;
+  /** Waits before re-sending after the device definitively refused a delivery; one retry per entry (default 30 s, 2 min, 5 min). */
+  deliveryBackoffMs?: number[];
   /** Grace period after a worker turn ends without reporting before nudging (default 10s). */
   nudgeDelayMs?: number;
   /** Grace period before treating a `stopped` session state as worker crash (survives reconnect resync; default 5s). */
@@ -80,7 +82,27 @@ const BOUNDARY_REQUEST_TTL_MS = 30 * 60_000;
 
 /** Narrow boundary-action filter for lead -> worker instructions (design §10).
  * Deliberately excludes generic collaboration words like "回复" / "发送" / "评论". */
-const TEAM_BOUNDARY_RE = /推送到远程|推送分支|推送代码|部署到|上线部署|正式发布|合并到主分支|删除分支|生产环境|付款|支付|\bgit\s+push\b|\bgh\s+pr\s+merge\b|\bnpm\s+publish\b/iu;
+const TEAM_BOUNDARY_RE = /推送到远程|推送分支|推送代码|部署到|上线部署|正式发布|合并到主分支|删除分支|生产环境|付款|支付|\bgit\s+push\b|\bgh\s+pr\s+merge\b|\bnpm\s+publish\b/giu;
+/** Commas and sentence ends split clauses; "、" keeps a prohibition list ("不推送、部署、删除分支") in one clause. */
+const BOUNDARY_CLAUSE_BREAK_RE = /[。；;！!？?\n\r，,]/u;
+/** A prohibition anywhere earlier in the clause ("严禁……推送到远程", "do not … git push"). */
+const BOUNDARY_NEGATION_RE = /不要|不得|不能|不准|不可|不许|不应|不允许|禁止|严禁|切勿|请勿|勿|别|\bnever\b|\bdo\s+not\b|\bdon['’]t\b|\bmust\s+not\b|\bmustn['’]t\b/iu;
+/** A bare "不" counts only when it opens the clause ("不推送、合并到主分支"); "测试不通过就删除分支" still asks for it. */
+const BOUNDARY_LEADING_NOT_RE = /^\s*(?:请|也|均|都|一律|绝对|千万)?\s*不/u;
+/** Reminders read as instructions: "别忘了删除分支", "不要忘记推送分支". */
+const BOUNDARY_REMINDER_RE = /(?:别|不要|勿|切勿)\s*忘/u;
+
+/** True when the text asks for a boundary action. A match is ignored when its own clause negates it, so
+ * restating the collaboration rules ("不要推送、删除分支") no longer holds the message for confirmation. */
+export function teamBoundaryHit(text: string): boolean {
+  for (const match of text.matchAll(TEAM_BOUNDARY_RE)) {
+    const before = text.slice(Math.max(0, (match.index ?? 0) - 80), match.index);
+    const clause = before.split(BOUNDARY_CLAUSE_BREAK_RE).pop() ?? "";
+    const negated = !BOUNDARY_REMINDER_RE.test(clause) && (BOUNDARY_NEGATION_RE.test(clause) || BOUNDARY_LEADING_NOT_RE.test(clause));
+    if (!negated) return true;
+  }
+  return false;
+}
 
 const WORKER_TERMINAL_TASK_LINE = "[NexAgent] The lead assigned you a task. Run `nex task` and follow it.";
 const WORKER_NUDGE_LINE = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
@@ -222,6 +244,9 @@ export class CliAgentTeamScheduler {
   private readonly userInputGuardMs: number;
   private readonly deliveryRetryMs: number;
   private readonly maxHoldMs: number;
+  private readonly deliveryBackoffMs: number[];
+  /** Mail id -> definitive delivery failures so far (in memory: a restart leaves held mail held, the lead was told). */
+  private readonly deliveryFailures = new Map<string, number>();
   private readonly nudgeDelayMs: number;
   private readonly stoppedGraceMs: number;
   private readonly detach = new Set<() => void>();
@@ -247,6 +272,7 @@ export class CliAgentTeamScheduler {
     this.userInputGuardMs = tuning.userInputGuardMs ?? 120_000;
     this.deliveryRetryMs = tuning.deliveryRetryMs ?? 2000;
     this.maxHoldMs = tuning.maxHoldMs ?? 10 * 60_000;
+    this.deliveryBackoffMs = tuning.deliveryBackoffMs ?? [30_000, 120_000, 300_000];
     this.nudgeDelayMs = tuning.nudgeDelayMs ?? 10_000;
     this.stoppedGraceMs = tuning.stoppedGraceMs ?? 5000;
 
@@ -468,6 +494,7 @@ export class CliAgentTeamScheduler {
       ...(rec.dispatchMode !== undefined ? { dispatchMode: rec.dispatchMode } : {}),
       ...(rec.maxWorkers !== undefined ? { maxWorkers: rec.maxWorkers } : {}),
       ...(rec.allowNexInAsk !== undefined ? { allowNexInAsk: rec.allowNexInAsk } : {}),
+      ...(rec.networkProxy !== undefined ? { networkProxy: rec.networkProxy } : {}),
       ...(rec.enabledEngines !== undefined ? { enabledEngines: rec.enabledEngines } : {}),
       ...(rec.defaultPermissions !== undefined ? { defaultPermissions: rec.defaultPermissions } : {}),
       limits: DEFAULT_TEAM_SETTINGS.limits,
@@ -476,6 +503,7 @@ export class CliAgentTeamScheduler {
       dispatchMode: merged.dispatchMode,
       maxWorkers: merged.maxWorkers,
       allowNexInAsk: merged.allowNexInAsk,
+      networkProxy: merged.networkProxy,
       enabledEngines: merged.enabledEngines.filter((engine) => (SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)),
       defaultPermissions: merged.defaultPermissions,
     };
@@ -508,6 +536,7 @@ export class CliAgentTeamScheduler {
     return {
       dispatchMode: current.dispatchMode,
       allowNexInAsk: current.allowNexInAsk,
+      networkProxy: current.networkProxy,
       ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
     };
   }
@@ -600,6 +629,7 @@ export class CliAgentTeamScheduler {
       status = latestTask?.status === "failed" ? "failed" : "reported";
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
+    const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
 
     return {
       id: workerId,
@@ -613,6 +643,7 @@ export class CliAgentTeamScheduler {
       permissions: (CLI_PERMISSION_MODES.includes(String(row.permissions) as CliPermissionMode) ? String(row.permissions) : "full") as CliPermissionMode,
       ...(row.model ? { model: String(row.model) } : {}),
       status,
+      ...(unused ? { unused: true } : {}),
       ...(result?.brief || result?.summary ? { summary: result.brief || result.summary } : {}),
       ...(findingsCount > 0 ? { findingsCount } : {}),
       ...(unreadCount > 0 ? { unreadCount } : {}),
@@ -620,6 +651,34 @@ export class CliAgentTeamScheduler {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+  }
+
+  /** Marks a worker whose mail the device refused: retrying now, or held after the retries ran out. */
+  private deliveryIssue(runId: string, workerId: string): string {
+    const recipient = `worker:${workerId}`;
+    const held = this.store.get(
+      "SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND status='held' AND hold_reason NOT IN ('boundary','denied','cancelled','uncertain','timeout') LIMIT 1",
+      runId, recipient,
+    );
+    if (held) return "（投递失败）";
+    const pending = this.store.all("SELECT id FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, recipient);
+    return pending.some((row) => this.deliveryFailures.has(String(row.id))) ? "（投递失败，重试中）" : "";
+  }
+
+  /** A worker counts as used once any message reached it (`delivered_at` is set only on real delivery, never on a
+   * held-then-cancelled task), it sent the lead anything, or one of its dispatches reported. */
+  private workerEngaged(runId: string, workerId: string): boolean {
+    return Boolean(
+      this.store.get(
+        `SELECT 1 FROM cli_team_mail WHERE run_id=? AND ((recipient=? AND delivered_at IS NOT NULL) OR sender=?) LIMIT 1`,
+        runId, `worker:${workerId}`, `worker:${workerId}`,
+      ) ?? this.store.get("SELECT 1 FROM cli_team_dispatches WHERE worker_id=? AND status='reported' LIMIT 1", workerId),
+    );
+  }
+
+  /** Ended without ever being used: takes no place under the worker limit and is hidden everywhere. */
+  private workerUnused(row: Row): boolean {
+    return String(row.status) === "stopped" && !this.workerEngaged(String(row.run_id), String(row.id));
   }
 
   private notifyRun(runId: string): void {
@@ -1054,8 +1113,9 @@ export class CliAgentTeamScheduler {
 
     this.store.transaction(() => {
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
-      const liveOrSettledWorkers = existingWorkers.filter((w) => String(w.status) !== "failed");
-      const failedWorkers = existingWorkers.length - liveOrSettledWorkers.length;
+      const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
+      // Failed starts and workers that ended without ever being used do not take a place under the limit.
+      const liveOrSettledWorkers = existingWorkers.filter((w) => String(w.status) !== "failed" && !this.workerUnused(w));
       if (liveOrSettledWorkers.length >= limits.maxWorkers) {
         limitHitReason = `已达到单次协作工人上限（${limits.maxWorkers} 个）`;
         this.store.run("UPDATE cli_team_runs SET limit_hit=?, updated_at=? WHERE id=?", limitHitReason, ts, runId);
@@ -1462,7 +1522,7 @@ export class CliAgentTeamScheduler {
         return { ok: false, error: `工人 ${workerName} 在启动期间已被停止` };
       }
 
-      const boundaryHit = TEAM_BOUNDARY_RE.test(spec);
+      const boundaryHit = teamBoundaryHit(spec);
       const leadEngine = this.hub.session(leadKey)?.engine;
       let mailId = "";
       this.store.transaction(() => {
@@ -1571,7 +1631,7 @@ export class CliAgentTeamScheduler {
     const visibleWorkers = view.workers.filter(isWorkerVisible);
     const failedCount = view.workers.length - visibleWorkers.length;
     const lines = [
-      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 次失败尝试已隐藏` : ""}）`,
+      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
       ...(view.limitHit ? [`限制提示：${view.limitHit}`] : []),
       ...(view.heldCount ? [`待投递/待确认消息：${view.heldCount} 条`] : []),
       ...visibleWorkers.map((worker) => {
@@ -1579,7 +1639,7 @@ export class CliAgentTeamScheduler {
           `- ${worker.name} (${worker.engine})`,
           worker.role ? `[${worker.role}]` : "",
           worker.title,
-          `状态=${worker.status}`,
+          `状态=${worker.status}${this.deliveryIssue(view.id, worker.id)}`,
           `权限=${worker.permissions}`,
           worker.findingsCount ? `问题=${worker.findingsCount}` : "",
           worker.summary ? `摘要=${firstLine(worker.summary, 80)}` : "",
@@ -1677,7 +1737,7 @@ export class CliAgentTeamScheduler {
     const needsFollowUp = Boolean(
       latestTask && (!latestDispatch || ["reported", "stopped", "failed"].includes(String(latestDispatch.status))),
     );
-    const boundaryHit = TEAM_BOUNDARY_RE.test(body);
+    const boundaryHit = teamBoundaryHit(body);
     let followUp = false;
     // Only reopen a settled/stopped worker immediately when the message is NOT held for boundary confirmation;
     // otherwise wait until the user approves so a rejected follow-up never leaves the worker stuck in `running`.
@@ -1721,7 +1781,7 @@ export class CliAgentTeamScheduler {
     this.scheduleDeliveryScan();
     return {
       ok: true,
-      text: `已向 ${workerName} 发送${followUp ? "跟进任务" : "消息"}。请结束本轮等待对方汇报，不要轮询。`,
+      text: `已把${followUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
       data: { mailId, worker: workerName, followUp },
     };
   }
@@ -1751,7 +1811,7 @@ export class CliAgentTeamScheduler {
 
     const ts = this.clock();
     this.leadDispatchedAt.set(leadKey, ts);
-    const boundaryHit = TEAM_BOUNDARY_RE.test(body);
+    const boundaryHit = teamBoundaryHit(body);
     this.store.run("UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at, ?) WHERE id=?", ts, mailId);
     const leadEngine = this.hub.session(leadKey)?.engine;
     const answerId = this.enqueueMail({
@@ -2490,11 +2550,15 @@ export class CliAgentTeamScheduler {
   }
 
   private scheduleRetryFor(targetKey: string): void {
+    this.scheduleRetryAfter(targetKey, this.deliveryRetryMs);
+  }
+
+  private scheduleRetryAfter(targetKey: string, delayMs: number): void {
     if (this.closed || this.deliveryTimers.has(targetKey)) return;
     const timer = setTimeout(() => {
       this.deliveryTimers.delete(targetKey);
       void this.deliverForTarget(targetKey);
-    }, this.deliveryRetryMs);
+    }, delayMs);
     timer.unref?.();
     this.deliveryTimers.set(targetKey, timer);
   }
@@ -2625,6 +2689,7 @@ export class CliAgentTeamScheduler {
         });
         const deliveredAt = this.clock();
         if (submitted.status === "sent" || submitted.status === "confirmed") {
+          for (const idItem of claimedIds) this.deliveryFailures.delete(idItem);
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
               this.store.run(
@@ -2658,17 +2723,8 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          this.store.transaction(() => {
-            for (const idItem of claimedIds) {
-              this.store.run(
-                "UPDATE cli_team_mail SET status='held', hold_reason=?, outbox_id=? WHERE id=? AND status='queued'",
-                submitted.status,
-                submitted.messageId,
-                idItem,
-              );
-            }
-          });
-          this.notifyRun(runId);
+          const code = String(this.store.get("SELECT error_code FROM cli_agent_outbox WHERE id=?", submitted.messageId)?.error_code ?? submitted.status);
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId);
         }
       } catch (error) {
         // Put back to pending on transient busy/offline/turn_changed; retry on timer
@@ -2681,17 +2737,59 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          this.store.transaction(() => {
-            for (const idItem of claimedIds) {
-              this.store.run("UPDATE cli_team_mail SET status='held', hold_reason=? WHERE id=? AND status='queued'", code, idItem);
-            }
-          });
-          this.notifyRun(runId);
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, null, error instanceof Error ? error.message : undefined);
         }
       }
     } finally {
       this.delivering.delete(targetKey);
     }
+  }
+
+  /** The device definitively refused a delivery (e.g. an AGY session that could not be reopened). Retries with backoff,
+   * tells the lead every time a worker's mail fails, and holds the mail once the retries are spent. */
+  private deliveryFailed(
+    runId: string, targetKey: string, mails: Row[], claimedIds: string[], isLead: boolean,
+    code: string, outboxId: string | null, detail?: string,
+  ): void {
+    const attempts = Math.max(...claimedIds.map((mailId) => this.deliveryFailures.get(mailId) ?? 0)) + 1;
+    const retryIn = this.deliveryBackoffMs[attempts - 1];
+    const recipient = String(mails[0]!.recipient);
+    const workerName = recipient.startsWith("worker:")
+      ? String(this.store.get("SELECT name FROM cli_team_workers WHERE id=?", recipient.slice("worker:".length))?.name ?? "工人")
+      : "主控";
+    const subject = firstLine(String(mails[0]!.subject ?? ""), 60);
+    const reason = detail ? `${code}（${firstLine(detail, 120)}）` : code;
+    this.store.transaction(() => {
+      for (const mailId of claimedIds) {
+        if (retryIn !== undefined) {
+          this.deliveryFailures.set(mailId, attempts);
+          this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
+        } else {
+          this.deliveryFailures.delete(mailId);
+          this.store.run("UPDATE cli_team_mail SET status='held', hold_reason=?, outbox_id=? WHERE id=? AND status='queued'", code, outboxId, mailId);
+        }
+      }
+      if (!isLead) {
+        this.enqueueMail({
+          runId,
+          sender: "nex",
+          recipient: "lead",
+          type: "notice",
+          subject: retryIn !== undefined ? `投递给 ${workerName} 失败` : `投递给 ${workerName} 失败，已停止重试`,
+          body: retryIn !== undefined
+            ? `「${subject}」第 ${attempts} 次投递给 ${workerName} 失败：${reason}。${Math.max(1, Math.round(retryIn / 1000))} 秒后自动重试。`
+            : `「${subject}」投递给 ${workerName} 已失败 ${attempts} 次：${reason}。已停止重试；可以 \`nex stop ${workerName}\` 后用 \`nex start ... --in ${workerName}\` 改派新工人。`,
+        });
+      }
+    });
+    if (retryIn !== undefined) {
+      // The workbench pauses a session's queue after a failed send; this failure was our own team mail, so lift
+      // that pause or every retry would wait behind it until the mail times out.
+      const queue = this.workbench.queueForSessionKey(targetKey);
+      if (queue?.paused && queue.pauseReason === "failed") this.workbench.resume(`team:${runId}:retry`, targetKey);
+      this.scheduleRetryAfter(targetKey, retryIn);
+    }
+    this.notifyRun(runId);
   }
 
   /** Reconciles queued (or held-uncertain) team mails that already have an outbox entry. Returns true if an entry is still awaiting resolution. */
@@ -3028,7 +3126,7 @@ export class CliAgentTeamScheduler {
       if (row.dispatch_status !== "unknown" && row.dispatch_status !== "starting") return;
 
       const spec = this.decryptText(row.task_spec);
-      const boundaryHit = TEAM_BOUNDARY_RE.test(spec);
+      const boundaryHit = teamBoundaryHit(spec);
       const leadEngine = this.hub.session(leadKey)?.engine;
       let createdMailId: string | null = null;
       this.store.transaction(() => {

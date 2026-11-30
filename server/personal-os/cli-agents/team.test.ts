@@ -821,6 +821,14 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(taskAfterDeny.ok).toBe(false);
     expect(taskAfterDeny.text ?? "").not.toContain("git push");
 
+    // The denied worker never received its task: it takes no place under the limit and is listed nowhere.
+    const afterDeny = (await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`)).data.runs[0];
+    const deniedWorker = afterDeny.workers.find((w: { sessionKey: string | null }) => w.sessionKey === `${dev.id}:${boundaryWorkerRef}`);
+    expect(deniedWorker).toMatchObject({ status: "stopped", unused: true });
+    const statusAfterDeny = await dev.teamCall(leadRef, "status");
+    expect(statusAfterDeny.text).toMatch(/有效工人 0\//);
+    expect(statusAfterDeny.text).toContain("另有 1 个未生效的工人已隐藏");
+
     // 2. Paused run MUST NOT launch downstream --after worker when upstream reports; resume launches it
     const upstream = await dev.teamCall(leadRef, "start", { agent: "agy", title: "上游", body: "上游实现" });
     expect(upstream.ok).toBe(true);
@@ -1347,5 +1355,58 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       () => dev.msgs.filter((m) => m.type === "cli.team.config").at(-1)?.config?.activeLeadRefs?.length === 0,
       "activeLeadRefs cleared after nex done",
     );
+  });
+
+  it("retries a delivery the device refused, tells the lead each time, and holds the mail once retries run out", async () => {
+    const f = await fixture();
+    (f.app.cliTeams as unknown as { deliveryBackoffMs: number[] }).deliveryBackoffMs = [40, 80];
+    const dev = await connectDevice(f);
+    const leadRef: CliSessionRef = "claude:lead-df";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "lead-df", configDir: "C:/cfg", cwd: "C:/repo", title: "投递失败回归",
+      state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://lead-df", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(leadKey), "lead registered");
+
+    const started = await dev.teamCall(leadRef, "start", { agent: "agy", title: "实现", body: "实现密钥服务" });
+    expect(started.ok).toBe(true);
+    const agyRef = dev.started[0]!.ref;
+    await until(() => dev.sentTexts.find((t) => t.ref === agyRef), "initial task delivered");
+
+    // The device refuses sends to the worker, as when an AGY session could not be reopened in time (2026-12-01).
+    const original = dev.onOp;
+    let refusals = 0;
+    let refuseUpTo = 1;
+    dev.onOp = (message) => {
+      if (message.op === "send" && String(message.args.ref) === agyRef && refusals < refuseUpTo) {
+        refusals++;
+        return { ok: false, error: { code: "invalid", message: "Antigravity CLI 响应超时" } };
+      }
+      return original(message);
+    };
+    const notices = () => f.app.store.all("SELECT subject FROM cli_team_mail WHERE recipient='lead' AND type='notice' ORDER BY seq")
+      .map((row) => String(row.subject));
+
+    const sent = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "请修复审查问题" });
+    expect(sent.ok).toBe(true);
+    expect(sent.text).toContain("投递失败会通知你");
+    await until(() => notices().includes("投递给 agy-1 失败"), "first failure notice");
+    await until(() => dev.sentTexts.find((t) => t.ref === agyRef && t.text.includes("请修复审查问题")), "retried delivery");
+    // Bodies are encrypted at rest: the worker's follow-ups are the `message` mails, oldest first.
+    const followUps = () => f.app.store.all("SELECT status, hold_reason FROM cli_team_mail WHERE recipient LIKE 'worker:%' AND type='message' ORDER BY seq");
+    await until(() => followUps()[0]?.status === "delivered", "first follow-up marked delivered");
+
+    // Retries run out: the mail is held, the lead is told to re-dispatch, and nex status marks the worker.
+    refusals = 0;
+    refuseUpTo = Number.POSITIVE_INFINITY;
+    expect((await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "请再复查一遍" })).ok).toBe(true);
+    await until(() => notices().includes("投递给 agy-1 失败，已停止重试"), "final failure notice");
+    expect(refusals).toBe(3);
+    const inbox = (await dev.teamCall(leadRef, "inbox")).text ?? "";
+    expect(inbox).toContain("第 1 次投递给 agy-1 失败：invalid");
+    expect(inbox).toContain("已停止重试；可以 `nex stop agy-1`");
+    expect(followUps()[1]).toMatchObject({ status: "held", hold_reason: "invalid" });
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("（投递失败）");
   });
 });
