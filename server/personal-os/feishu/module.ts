@@ -3,9 +3,11 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
+import { maskDeep } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
+import type { Vault } from "../vault.ts";
 import { connectorAccess } from "../connectors.ts";
 import { feishuOrigins, FeishuApi, FeishuApiError, missingScope, type Brand, type UserTokenGrant } from "./api.ts";
 import { wsTransportFactory, type FeishuTransport, type TransportFactory, type RegisterAppFn, normalizeFeishuEvent } from "./transport.ts";
@@ -235,6 +237,7 @@ export class FeishuModule {
   private readonly recovery: ReturnType<typeof setInterval>;
   private readonly connecting = new Set<string>();
   private syncingProfiles = false;
+  vault?: Vault;
 
   constructor(private readonly store: CoreStore, readonly changed: () => void, private readonly agents: AgentModule, private readonly runtime: TaskRuntime, private readonly options: FeishuModuleOptions) {
     ensureFeishuDeliverySchema(store);
@@ -266,6 +269,24 @@ export class FeishuModule {
 
   /** 飞书来源的任务以连接为授权锚点：连接开启即允许执行。主对话派出的后台任务沿用派发它的那条飞书消息。 */
   hasSource(taskId:string) {return !!this.mappingFor(taskId);}
+
+  /** 判断任务（含后台任务或委派子任务）是否源自飞书外部渠道。 */
+  isExternalTask(taskId: string): boolean {
+    if (!taskId) return false;
+    if (this.mappingFor(taskId)) return true;
+    const root = this.runtime.taskRoot(taskId);
+    return root !== taskId && !!this.mappingFor(root);
+  }
+
+  /** 对发往飞书的载荷统一做外部渠道脱敏，命中时只记审计次数，不记内容。 */
+  private redactOutbound<T>(appId: string, body: T): T {
+    if (body === undefined || !this.vault) return body;
+    const entries = this.vault.allMaskEntries();
+    if (!entries.length) return body;
+    const { value, count } = maskDeep(body, entries, { external: true });
+    if (count > 0) this.store.audit("vault.feishu.mask", "feishu", appId, { count });
+    return value;
+  }
 
   async channelAuthorize(task: Row): Promise<boolean> {
     const mapping = this.mappingFor(String(task.id));
@@ -557,11 +578,12 @@ export class FeishuModule {
     if (!app) throw new Error("飞书应用不存在");
     const credentials = this.credentials(app);
     const path = request.path + queryString(request.query);
-    if (request.as === "bot") return await this.api.request(credentials, request.method, path, request.body, beforeSend);
+    const maskedBody = this.redactOutbound(String(app.app_id), request.body);
+    if (request.as === "bot") return await this.api.request(credentials, request.method, path, maskedBody, beforeSend);
     const attempt = async () => {
       const fresh = this.store.get("SELECT * FROM personal_feishu_apps WHERE connector_id=?", String(row.id))!;
       const token = await this.userAccessToken(fresh);
-      return await this.api.userRequest(credentials, token, request.method, path, request.body, beforeSend);
+      return await this.api.userRequest(credentials, token, request.method, path, maskedBody, beforeSend);
     };
     try { return await attempt(); }
     catch (error) {
@@ -1256,7 +1278,7 @@ export class FeishuModule {
     if (this.closed) return;
     const rows = publication ? this.store.all("SELECT * FROM agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
     for (const message of rows) {
-      if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:"))continue;
+      if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
       const mapping = this.mappingFor(String(message.task_id ?? ""));
       if (!mapping || this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", mapping.conversation_id)) continue;
       this.queueReply(mapping, message);
@@ -1265,8 +1287,9 @@ export class FeishuModule {
   }
 
   private enqueuePart(input: { source: string; appId: string; chatId: string; conversationId: string; rootId?: string; content: string; actor: string; audience: string; part: number; jobId?: string; targetId?: string; subscriptionId?: string; subscriptionVersion?: number; contentKind?: string; scenario?:string; inline?: boolean }) {
+    const content = this.redactOutbound(input.appId, input.content);
     const key = hash(`${input.source}:${input.appId}:${input.chatId}:${input.part}`);
-    this.store.run("INSERT OR IGNORE INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)", key, input.source, input.appId, input.chatId, input.conversationId, input.rootId ?? null, input.jobId ?? null, input.content, input.part, input.targetId ? "patch" : "send", input.targetId ?? null, key.slice(0,32), input.actor, input.audience, input.subscriptionId ?? null, input.subscriptionVersion ?? null, input.contentKind ?? null, input.scenario ?? (input.subscriptionId ? "proactive" : "conversation"), now(), input.inline ? 1 : 0);
+    this.store.run("INSERT OR IGNORE INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)", key, input.source, input.appId, input.chatId, input.conversationId, input.rootId ?? null, input.jobId ?? null, content, input.part, input.targetId ? "patch" : "send", input.targetId ?? null, key.slice(0,32), input.actor, input.audience, input.subscriptionId ?? null, input.subscriptionVersion ?? null, input.contentKind ?? null, input.scenario ?? (input.subscriptionId ? "proactive" : "conversation"), now(), input.inline ? 1 : 0);
   }
 
   private queueReply(mapping: Row, message: Row) {
@@ -1317,7 +1340,8 @@ export class FeishuModule {
   async requestWithCredentials(appId:string,method:"GET"|"POST"|"PUT"|"PATCH",path:string,body?:unknown,beforeSend?:()=>void):Promise<Record<string,unknown>> {
     const app=this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE app_id=?",appId);
     if(!app||app.enabled!==1||!await this.channelAvailable(appId,"send"))throw new Error("应用已停用或通道正在移交");
-    return this.api.request(this.credentials(app),method,path,body,()=>{
+    const maskedBody = this.redactOutbound(appId, body);
+    return this.api.request(this.credentials(app),method,path,maskedBody,()=>{
       const current=this.store.get("SELECT c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?",appId);
       if(this.closed||this.quiesced.has(appId)||current?.enabled!==1)throw new DeliveryCancelled("channel_changed");
       beforeSend?.();
@@ -1345,8 +1369,9 @@ export class FeishuModule {
   async requestForApp(appId: string, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown,beforeSend?:()=>void): Promise<Record<string, unknown>> {
     const app = this.app(appId);
     if (!app || app.enabled !== 1 || !await this.channelAvailable(appId,"send")) throw new Error("应用已停用或通道未移交");
-    if (!app.app_secret && this.options.sendRequest) return this.options.sendRequest(appId, method, path, body,beforeSend);
-    return this.api.request(this.credentials(app), method, path, body,()=>{
+    const maskedBody = this.redactOutbound(appId, body);
+    if (!app.app_secret && this.options.sendRequest) return this.options.sendRequest(appId, method, path, maskedBody,beforeSend);
+    return this.api.request(this.credentials(app), method, path, maskedBody,()=>{
       if(this.closed||this.quiesced.has(appId))throw new DeliveryCancelled("channel_changed");
       beforeSend?.();
     });
@@ -1513,9 +1538,13 @@ export class FeishuModule {
   /** Sends one card and returns the Feishu message id ('' when the response carries none). */
   private async sendRaw(app: Row, chatId: string, content: string, replyMessageId?: string) {
     const credentials = this.credentials(app);
+    const body = this.redactOutbound(
+      credentials.appId,
+      replyMessageId ? { msg_type: "interactive", content } : { receive_id: chatId, msg_type: "interactive", content },
+    );
     const result = replyMessageId
-      ? await this.api.request(credentials, "POST", `/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`, { msg_type: "interactive", content })
-      : await this.api.request(credentials, "POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", { receive_id: chatId, msg_type: "interactive", content });
+      ? await this.api.request(credentials, "POST", `/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`, body)
+      : await this.api.request(credentials, "POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", body);
     return pick(record(record(result).data), ["message_id"]) ?? "";
   }
 

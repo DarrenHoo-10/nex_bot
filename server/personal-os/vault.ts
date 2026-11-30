@@ -748,7 +748,7 @@ export class Vault {
         scene,
         form_json: JSON.stringify(form),
         secret_ref: ref,
-        created_by: input.requester,
+        created_by: input.requester ?? input.actor,
         version: 1,
         created_at: ts,
         updated_at: ts,

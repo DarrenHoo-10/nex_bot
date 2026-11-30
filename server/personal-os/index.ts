@@ -190,6 +190,8 @@ export async function createPersonalApp(options: AppOptions) {
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
   });
+  feishu.vault = vault;
+  runtime.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
   runtime.onTaskProgress = ({ taskId, text }) => { if (!closing) feishu.onTaskProgress(taskId, text); };
   finance.startReports(report => feishu.ingestReport(report));
@@ -209,6 +211,7 @@ export async function createPersonalApp(options: AppOptions) {
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   gateway.leases = leases;
   gateway.vault = vault;
+  gateway.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
