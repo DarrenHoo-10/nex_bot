@@ -666,3 +666,51 @@ extension WorkspaceStore {
         }
     }
 }
+
+// MARK: - Secrets
+
+extension WorkspaceStore {
+    public func listSecrets(query: String? = nil) async throws -> SecretListResponse {
+        try await act(refresh: false) { try await client.listSecrets(query: query) }
+    }
+
+    public func getSecret(id: String) async throws -> SecretDetailResponse {
+        try await act(refresh: false) { try await client.getSecret(id: id) }
+    }
+
+    public func patchSecret(
+        id: String,
+        expectedVersion: Int,
+        scene: String? = nil,
+        form: SecretForm? = nil,
+        values: [String: String]? = nil
+    ) async throws -> SecretItemSummary {
+        try await act(refresh: false) {
+            try await client.patchSecret(id: id, expectedVersion: expectedVersion, scene: scene, form: form, values: values)
+        }
+    }
+
+    public func deleteSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await act(refresh: false) { try await client.deleteSecret(id: id, expectedVersion: expectedVersion) }
+    }
+
+    public func restoreSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await act(refresh: false) { try await client.restoreSecret(id: id, expectedVersion: expectedVersion) }
+    }
+
+    public func createRevealTicket(id: String) async throws -> SecretTicketResponse {
+        try await act(refresh: false) { try await client.createRevealTicket(id: id) }
+    }
+
+    public func submitSecretRequest(requestId: String, values: [String: String]) async throws -> SecretSubmitResponse {
+        try await act { try await client.submitSecretRequest(requestId: requestId, values: values) }
+    }
+
+    public func dismissSecretRequest(requestId: String) async throws {
+        try await act { try await client.dismissSecretRequest(requestId: requestId) }
+    }
+
+    public func revealSecretRequest(requestId: String) async throws -> SecretRevealResponse {
+        try await act(refresh: false) { try await client.revealSecretRequest(requestId: requestId) }
+    }
+}

@@ -280,7 +280,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

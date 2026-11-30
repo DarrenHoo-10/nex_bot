@@ -399,7 +399,12 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
 
 // MARK: Requests
 
-public enum CliRequestKind: String, Sendable, Hashable, Decodable { case permission, question }
+public enum CliRequestKind: String, Sendable, Hashable, Decodable {
+    case permission
+    case question
+    case secretFill = "secret-fill"
+    case secretReveal = "secret-reveal"
+}
 /// Who closed a request: the CLI in the terminal, the CLI's own timeout, nex_bot's answer, or the session went away.
 public enum CliResolvedBy: String, Sendable, Hashable, Decodable { case terminal, timeout, nexbot, gone }
 public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny }
@@ -440,13 +445,15 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var questions: [CliQuestion]?
     /// The computer can allow this kind of call for the rest of the session (answer with `always`).
     public var always: Bool?
+    /// Secret fill or reveal card payload for `secret-fill` / `secret-reveal` requests.
+    public var secret: SecretCardView?
     /// Epoch milliseconds.
     public var createdAt: Int
     public var expiresAt: Int
     public init(id: String, key: CliSessionKey, kind: CliRequestKind = .permission, tool: String = "", summary: String = "", detail: String? = nil, options: [String]? = nil,
-                questions: [CliQuestion]? = nil, always: Bool? = nil, createdAt: Int = 0, expiresAt: Int) {
+                questions: [CliQuestion]? = nil, always: Bool? = nil, secret: SecretCardView? = nil, createdAt: Int = 0, expiresAt: Int) {
         self.id = id; self.key = key; self.kind = kind; self.tool = tool; self.summary = summary; self.detail = detail; self.options = options
-        self.questions = questions; self.always = always; self.createdAt = createdAt; self.expiresAt = expiresAt
+        self.questions = questions; self.always = always; self.secret = secret; self.createdAt = createdAt; self.expiresAt = expiresAt
     }
     /// Offers "本会话总是允许".
     public var offersAlways: Bool { kind == .permission && always == true }

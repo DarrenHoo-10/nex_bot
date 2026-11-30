@@ -13,6 +13,7 @@ import { DeviceGateway } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
+import { CliSecretService } from "./cli-agents/secrets.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
 import {
   resolveOwnerNexIdentity,
@@ -57,7 +58,8 @@ import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
-import { approvalRuleLabel, approvalRuleScope, approvalRules, revokeApprovalRule } from "./approval-rules.ts";
+import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
+import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import {StockHistory} from "./stock-history.ts";
@@ -86,6 +88,8 @@ export async function createPersonalApp(options: AppOptions) {
   let closing = false;
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
+  let secretEventHook: { onSubmit: (res: SubmitResult) => void; onDismiss: (res: DismissResult) => void; onReveal: (requestId: string) => void } | undefined;
+  let scheduleVaultWakeups: (() => void) | undefined;
   const endEventStream = (response: ServerResponse, revoked: boolean) => {
     streams.delete(response);
     incrementalStreams.delete(response);
@@ -115,8 +119,10 @@ export async function createPersonalApp(options: AppOptions) {
     }
     feishu?.scanApprovals();
   };
-  const changed = () => { sync.revision++; broadcast(); };
+  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
+  const vault = new Vault(store, changed);
   const runtime = new TaskRuntime(store, changed);
+  runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
     if (closing) return;
@@ -186,6 +192,8 @@ export async function createPersonalApp(options: AppOptions) {
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
   });
+  feishu.vault = vault;
+  runtime.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
   runtime.onTaskProgress = ({ taskId, text }) => { if (!closing) feishu.onTaskProgress(taskId, text); };
   finance.startReports(report => feishu.ingestReport(report));
@@ -204,6 +212,8 @@ export async function createPersonalApp(options: AppOptions) {
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   gateway.leases = leases;
+  gateway.vault = vault;
+  gateway.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
@@ -214,6 +224,109 @@ export async function createPersonalApp(options: AppOptions) {
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
+  const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
+  const inFlightWakeups = new Set<string>();
+  let wakeupScheduled = false;
+  const wakeupPage = 50;
+  const drainVaultWakeups = async () => {
+    if (closing) return;
+    const rows = vault.pendingWakeups(wakeupPage);
+    let postponed = false;
+    for (const row of rows) {
+      if (closing) break;
+      const requestId = String(row.request_id);
+      if (inFlightWakeups.has(requestId)) continue;
+      const kind = String(row.target_kind);
+      const targetId = String(row.target_id);
+      const content = String(row.content);
+      const sourceKey = String(row.source_key);
+      const attempts = Number(row.attempts ?? 0);
+
+      if (kind === "bot") {
+        const activeBot = store.get(
+          "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'",
+          targetId,
+          store.workspace,
+          store.owner,
+        );
+        if (!activeBot) {
+          vault.markWakeupDead(requestId);
+          continue;
+        }
+        const rawConv = row.conversation_id ? String(row.conversation_id) : null;
+        const targetConv = rawConv && (
+          store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", rawConv, targetId) ||
+          store.get("SELECT id FROM conversations WHERE id=? AND bot_id=? AND status='open'", rawConv, targetId)
+        )
+          ? rawConv
+          : String(store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", targetId)?.conversation_id ?? "");
+        if (!targetConv) {
+          vault.markWakeupDead(requestId);
+          continue;
+        }
+        if (
+          store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey) ||
+          store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)
+        ) {
+          vault.markWakeupDelivered(requestId);
+          continue;
+        }
+        // Deliver only when the target conversation is idle (no unfinished task / live worker). A busy one is
+        // postponed with backoff so it moves behind other due rows instead of starving other sessions.
+        const busyTask = store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", targetConv);
+        if (busyTask) {
+          vault.rescheduleWakeup(requestId, attempts);
+          postponed = true;
+          continue;
+        }
+        try {
+          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
+          if (delivered) vault.markWakeupDelivered(requestId);
+          else vault.markWakeupDead(requestId);
+        } catch {
+          vault.rescheduleWakeup(requestId, attempts);
+        }
+        continue;
+      }
+
+      if (kind === "cli") {
+        if (cliSecrets.hasFillWaiter(requestId)) continue;
+        inFlightWakeups.add(requestId);
+        void cliSecrets
+          .deliverWakeup(requestId, targetId, content, sourceKey)
+          .then((delivered) => {
+            if (delivered) vault.markWakeupDelivered(requestId);
+          })
+          .catch(() => {
+            vault.rescheduleWakeup(requestId, attempts);
+          })
+          .finally(() => {
+            inFlightWakeups.delete(requestId);
+          });
+      }
+    }
+    // A full page may hide due rows behind the postponed ones: take the next page right away.
+    if (postponed && rows.length >= wakeupPage) scheduleVaultWakeups?.();
+  };
+  scheduleVaultWakeups = () => {
+    if (closing || wakeupScheduled || !vault.hasPendingWakeups()) return;
+    wakeupScheduled = true;
+    setImmediate(() => {
+      wakeupScheduled = false;
+      void drainVaultWakeups();
+    });
+  };
+  runtime.onIdle = () => {
+    if (closing || !vault.hasPendingWakeups()) return;
+    // A task ended: conversations postponed as busy may be idle now.
+    vault.expediteBotWakeups();
+    void drainVaultWakeups();
+  };
+  secretEventHook = {
+    onSubmit: (submitted) => cliSecrets.onSubmit(submitted),
+    onDismiss: (dismissed) => cliSecrets.onDismiss(dismissed),
+    onReveal: (requestId) => cliSecrets.onReveal(requestId),
+  };
   const tokendance = new TokenDanceClient(options.tokendance ?? tokendanceConfigFromEnv());
   const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().map((device) => {
     const ident = device.identity && typeof device.identity === "object" ? device.identity as Record<string, unknown> : null;
@@ -297,7 +410,17 @@ export async function createPersonalApp(options: AppOptions) {
       memoryPlugin: memoryPlugin.status(),
       bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => ({ ...approval, remember_label: approvalRuleLabel(store, approvalRuleScope(JSON.parse(String(approval.arguments_json)))) })),
+      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+        const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
+        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[] };
+        const mismatch = snapshot.secretOriginMismatch === true;
+        return {
+          ...approval,
+          remember_disabled: mismatch,
+          remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
+          display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
+        };
+      }),
       ...(settings ? { directory: directory(store) } : {}),
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
@@ -659,6 +782,105 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
         if (result) { json(response, result.status, result.body); return; }
+      }
+      if (url.pathname.startsWith("/api/secrets") || url.pathname.startsWith("/api/secret-requests/")) {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) {
+          json(response, 403, { error: "此账号没有访问密钥的权限" }); return;
+        }
+        if (mutating && request.headers["sec-fetch-site"] === "cross-site") {
+          json(response, 403, { error: "无效的跨站请求" }); return;
+        }
+        const readOptionalSecretBody = async (): Promise<Record<string, unknown>> => {
+          let size = 0;
+          const chunks: Buffer[] = [];
+          for await (const raw of request) {
+            const buf = Buffer.from(raw as Uint8Array);
+            size += buf.length;
+            if (size > 64_000) throw new VaultError(413, "请求体过大");
+            chunks.push(buf);
+          }
+          const rawText = Buffer.concat(chunks).toString("utf8").trim();
+          if (!rawText) return {};
+          let parsed: unknown;
+          try { parsed = JSON.parse(rawText); } catch { throw new VaultError(400, "请求格式无效"); }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new VaultError(400, "请求格式无效");
+          return parsed as Record<string, unknown>;
+        };
+        const deviceName = String(store.get("SELECT name FROM client_sessions WHERE session_id=?", session.id)?.name ?? "").trim() || undefined;
+        const vaultSession = { sessionId: String(session.id), ...(deviceName ? { deviceName } : {}) };
+        try {
+          if (url.pathname === "/api/secrets" && request.method === "GET") {
+            const query = url.searchParams.get("q") ?? url.searchParams.get("query") ?? undefined;
+            json(response, 200, { items: vault.list(query), deleted: vault.listDeleted() }); return;
+          }
+          const itemActionMatch = /^\/api\/secrets\/([^/]+)(?:\/(restore|reveal-ticket))?$/.exec(url.pathname);
+          if (itemActionMatch) {
+            const itemId = decodeURIComponent(itemActionMatch[1]!);
+            const sub = itemActionMatch[2];
+            if (!sub && request.method === "GET") {
+              json(response, 200, vault.get(itemId)); return;
+            }
+            if (mutating && !await authenticate(token)) { json(response, 401, { error: "登录已失效，请重新登录" }); return; }
+            if (!sub && request.method === "PATCH") {
+              const payload = await readOptionalSecretBody();
+              const item = vault.patch(itemId, {
+                expectedVersion: payload.expectedVersion,
+                ...(payload.scene !== undefined ? { scene: payload.scene } : {}),
+                ...(payload.form !== undefined ? { form: payload.form } : {}),
+                ...(payload.values !== undefined ? { values: payload.values } : {}),
+              }, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (!sub && request.method === "DELETE") {
+              const payload = await readOptionalSecretBody();
+              const versionParam = url.searchParams.get("expectedVersion");
+              const expectedVersion = payload.expectedVersion !== undefined ? payload.expectedVersion : (versionParam !== null ? Number(versionParam) : undefined);
+              const item = vault.softDelete(itemId, expectedVersion, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (sub === "restore" && request.method === "POST") {
+              const payload = await readOptionalSecretBody();
+              const item = vault.restore(itemId, payload.expectedVersion, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (sub === "reveal-ticket" && request.method === "POST") {
+              const ticket = vault.ticket(itemId, vaultSession);
+              json(response, 200, ticket); return;
+            }
+          }
+          const reqMatch = /^\/api\/secret-requests\/([^/]+)\/(submit|dismiss|reveal)$/.exec(url.pathname);
+          if (reqMatch && request.method === "POST") {
+            const rid = decodeURIComponent(reqMatch[1]!);
+            const action = reqMatch[2]!;
+            const payload = await readOptionalSecretBody();
+            if (!await authenticate(token)) { json(response, 401, { error: "登录已失效，请重新登录" }); return; }
+            if (action === "submit") {
+              const submitted = vault.submit(rid, payload.values, vaultSession);
+              secretEventHook?.onSubmit(submitted);
+              void drainVaultWakeups();
+              json(response, 200, { ok: true, requestId: submitted.requestId, itemId: submitted.itemId, scene: submitted.scene, version: submitted.version }); return;
+            }
+            if (action === "dismiss") {
+              const dismissed = vault.dismiss(rid, vaultSession);
+              secretEventHook?.onDismiss(dismissed);
+              void drainVaultWakeups();
+              json(response, 200, { ok: true, requestId: dismissed.requestId }); return;
+            }
+            if (action === "reveal") {
+              const revealed = vault.revealOnce(rid, vaultSession);
+              secretEventHook?.onReveal(rid);
+              json(response, 200, revealed); return;
+            }
+          }
+          json(response, 404, { error: "Not found" }); return;
+        } catch (error) {
+          if (error instanceof VaultError) {
+            json(response, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
+            return;
+          }
+          json(response, 400, { error: "密钥操作失败" });
+          return;
+        }
       }
       if (url.pathname.startsWith("/api/todos")) {
         if (session.user_id !== store.owner) { json(response,403,{error:"此账号没有管理待办的权限"});return; }
@@ -1035,7 +1257,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1061,7 +1283,11 @@ export async function createPersonalApp(options: AppOptions) {
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) jobs.recover(); }, 60_000); jobRecovery.unref();
+  const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
+  const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
+  vault.purge();
   runtime.startRecovered();
+  void drainVaultWakeups();
   runtime.scheduleStartupMaintenance();
   routines.start();
   monitors.start();
@@ -1073,9 +1299,9 @@ export async function createPersonalApp(options: AppOptions) {
   const archiveTimer = options.attachmentObjects ? setInterval(archive, 60000) : undefined;
   archiveTimer?.unref(); archive();
   if(!options.accountWorkspaces) feishu.start();
-  return { server, store, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, vault, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); await archiveJob; await lifecycle.close();
+    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await heartbeatJob;
     routines.close();
@@ -1083,7 +1309,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
+    cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values()); store.close();
   } };

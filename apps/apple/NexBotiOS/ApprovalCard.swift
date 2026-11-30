@@ -37,7 +37,7 @@ struct ApprovalCard: View {
             }
             HStack(spacing: 8) {
                 Button("允许一次") { run(true) }.buttonStyle(ConversationActionButtonStyle())
-                if approval.rememberLabel != nil {
+                if approval.canRemember {
                     Button("始终允许") { run(true, remember: true) }.buttonStyle(ConversationActionButtonStyle())
                 }
                 Button("拒绝") { run(false) }.buttonStyle(ConversationActionButtonStyle(tone: .dark))

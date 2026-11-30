@@ -1,7 +1,7 @@
 ﻿import { useEffect, useId, useState, type ReactNode } from "react";
 import { userErrorText } from "../lib/http-errors";
 import { AccountControls, useAccount } from "./auth";
-import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
+import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, desktop, str, type State, type LocalDeviceState } from "./api";
 import { ConnectorsPage } from "./ConnectorsPage";
@@ -10,6 +10,7 @@ import { MemoryDashboard } from './MemoryDashboard';
 import { ImageModelSettings } from './ImageModelSettings';
 import { TranslationSettings } from './TranslationSettings';
 import { RetrievalSettings } from './RetrievalSettings';
+import { SecretsSettings } from './SecretsSettings';
 import { TeamSettings } from './cli-agents/TeamSettings';
 import { StatsDashboard } from './cli-agents/StatsDashboard';
 interface Field { name: string; label: string; value?: string; required?: boolean; multiline?: boolean; hint?: string; choices?: Array<{ value: string; label: string }> }
@@ -31,11 +32,12 @@ function deviceIcon(name: string) {
   return Laptop;
 }
 
-export type SettingsCategory = "account" | "model" | "memory" | "connectors" | "devices" | "team" | "stats" | "about";
+export type SettingsCategory = "account" | "model" | "memory" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
 export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   account: "账号与登录设备",
   model: "模型",
   memory: "长期记忆",
+  secrets: "密钥",
   connectors: "连接器",
   devices: "设备",
   team: "协作",
@@ -48,6 +50,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
     { id: "model", label: SETTINGS_CATEGORY_LABELS.model, icon: KeyRound },
     { id: "memory", label: SETTINGS_CATEGORY_LABELS.memory, icon: Sparkles },
+    { id: "secrets", label: SETTINGS_CATEGORY_LABELS.secrets, icon: Lock },
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
     { id: "team", label: SETTINGS_CATEGORY_LABELS.team, icon: Network },
@@ -81,6 +84,10 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>长期记忆</h2></div>
           <MemoryDashboard state={state} active={category==='memory'}/>
+        </section>
+        <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
+          <div className="preferences-panel-heading"><h2>密钥</h2></div>
+          <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
         <section id={`${sectionId}-connectors`} hidden={category !== "connectors"} aria-label="连接器" className="preferences-panel">
           <ConnectorsPage state={state} refresh={refresh}/>

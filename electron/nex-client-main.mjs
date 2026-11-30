@@ -21,6 +21,14 @@ if (process.platform === "win32") app.setAppUserModelId("com.nexbot.client");
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
+let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
+function clearSensitiveClipboard() {
+  if (sensitiveClipboardTimer) { clearTimeout(sensitiveClipboardTimer); sensitiveClipboardTimer = null; }
+  if (sensitiveClipboardValue) {
+    try { if (clipboard.readText() === sensitiveClipboardValue) clipboard.clear(); } catch { /* ignore */ }
+    sensitiveClipboardValue = "";
+  }
+}
 const quitApp = () => { quitting = true; app.quit(); };
 const cancelled = Object.assign(new Error("已取消"), { cancelled: true });
 const credentials = path.join(app.getPath("userData"), "connection.bin");
@@ -117,6 +125,7 @@ else {
   });
   app.on("window-all-closed", () => { if (quitting || !tray) app.quit(); });
   app.on("before-quit", (event) => {
+    clearSensitiveClipboard();
     quitting = true;
     tray?.destroy();
     tray = undefined;
@@ -273,6 +282,20 @@ else {
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = new URL(value); if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid URL"); await shell.openExternal(url.href); });
+    ipcMain.handle("client:copy-sensitive", (event, value) => {
+      validate(event);
+      if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");
+      clipboard.writeText(value);
+      sensitiveClipboardValue = value;
+      if (sensitiveClipboardTimer) clearTimeout(sensitiveClipboardTimer);
+      sensitiveClipboardTimer = setTimeout(() => { clearSensitiveClipboard(); }, 30_000);
+      sensitiveClipboardTimer.unref?.();
+    });
+    ipcMain.handle("client:content-protection", (event, on) => {
+      validate(event);
+      if (typeof on !== "boolean") throw new Error("无效的保护状态");
+      window.setContentProtection(on);
+    });
     ipcMain.handle("client:quit", (event) => { validate(event); setTimeout(() => quitApp(), 50); });
     const unsupportedUpdate = () => ({ status: "unsupported", current: app.isPackaged ? app.getVersion() : "开发版" });
     ipcMain.handle("client:update-state", (event) => { validate(event); return updater?.state() ?? unsupportedUpdate(); });

@@ -3,6 +3,7 @@
 // closed islands collapse into a compact centered status pill.
 import { useState } from "react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
+import { SecretCard } from "../components/SecretCards";
 import type { CliAnswerDecision } from "../../../shared/cli-agents";
 import { cliErrorText, CliApiError } from "./api";
 import {
@@ -43,6 +44,13 @@ function toolVerb(tool: string): string {
 export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
   const { view } = record;
   const state = cardState(record, now);
+  if ((view.kind === "secret-fill" || view.kind === "secret-reveal") && view.secret) {
+    return (
+      <article className="cli-request na-island is-secret" data-kind={view.kind} data-state={state} aria-label={view.summary || "密钥卡片"}>
+        <SecretCard card={view.secret} compact />
+      </article>
+    );
+  }
   const pending = state === "pending";
   const question = view.kind === "question";
   const [selection, setSelection] = useState<Selection>({});

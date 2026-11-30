@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [NexBot 密钥功能（M0–M8）：开发隔离验证记录（2026-11-30）](nexbot-secrets-dev-20261130.md)
+
 - [NexAgent 项目管理/飞书回复/额度优先权/翻译打标与编辑重发 · 0.9.72 四端与生产 Core 发布记录（2026-11-30）](nexagent-0972-release-20261130.md)
 
 - [NexAgent 会话目录项目管理与项目隐藏 · 0.9.71 四端与生产 Core 发布记录（2026-11-30）](nexagent-0971-release-20261130.md)

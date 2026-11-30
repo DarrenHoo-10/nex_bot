@@ -9,6 +9,9 @@ export const EXPIRY_GRACE_MS = 5000;
 export const CLOSED_KEEP = 10;
 /** How long a card stays above the box after it closed, so the answer is seen; then it leaves. */
 export const CLOSED_SHOW_MS = 4000;
+/** Keep a revealed secret card mounted for its 30s self-destruct countdown even after Core resolves the one-time ticket. */
+const REVEAL_CLOSED_SHOW_MS = 35_000;
+const closedShowMs = (record: RequestRecord) => (record.view.kind === "secret-reveal" ? REVEAL_CLOSED_SHOW_MS : CLOSED_SHOW_MS);
 
 export interface RequestRecord {
   view: CliRequestView;
@@ -121,7 +124,7 @@ export const CARD_STATE_TEXT: Record<CardState, string> = {
 
 /** The cards shown above the box: open ones, and closed ones for CLOSED_SHOW_MS after they closed. Open cards first. */
 export function shownCards(records: readonly RequestRecord[], now: number): RequestRecord[] {
-  return records.filter((record) => !record.closed || now < (record.closedAt ?? 0) + CLOSED_SHOW_MS)
+  return records.filter((record) => !record.closed || now < (record.closedAt ?? 0) + closedShowMs(record))
     .sort((a, b) => Number(a.closed) - Number(b.closed));
 }
 
@@ -150,7 +153,7 @@ export function nextExpiry(store: RequestStore, now: number): number | null {
   let next: number | null = null;
   for (const records of store.values()) {
     for (const record of records) {
-      const at = record.closed ? (record.closedAt ?? 0) + CLOSED_SHOW_MS + 1 : record.view.expiresAt + EXPIRY_GRACE_MS + 1;
+      const at = record.closed ? (record.closedAt ?? 0) + closedShowMs(record) + 1 : record.view.expiresAt + EXPIRY_GRACE_MS + 1;
       if (at <= now) continue;
       if (next === null || at < next) next = at;
     }

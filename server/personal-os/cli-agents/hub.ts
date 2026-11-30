@@ -86,6 +86,8 @@ export interface CliHubTuning {
   streamOpenMs: number;
   /** How often pending requests past their expiry are closed. */
   requestSweepMs: number;
+  /** How long a `nex secret` call waits for the device's first full session list after a (re)connect. */
+  secretSyncMs?: number;
 }
 
 /** A turn that ended on a device, as the supervisor and other listeners see it. */
@@ -178,6 +180,8 @@ interface StreamEntry {
 export const MAX_STREAMS_PER_SINK = 8;
 const OPS_RETENTION_MS = 7 * 86_400_000;
 const START_DEDUP_MS = 10 * 60_000;
+const SECRET_SYNC_MS = 15_000;
+const SECRET_HELD_MAX = 32;
 /** A request never stays pending longer than this, whatever the device claims. */
 const MAX_REQUEST_MS = 2 * 3_600_000;
 const SESSION_COLUMNS = [
@@ -197,6 +201,14 @@ export type TeamCallHandler = (
   command: string,
   args: Record<string, unknown>,
 ) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
+/** Answers `nex secret`; `undelivered` runs when the answer could not go back on the link the call came from. */
+export type SecretCallHandler = (
+  deviceId: string,
+  ref: CliSessionRef,
+  command: string,
+  args: Record<string, unknown>,
+) => Promise<Awaited<ReturnType<TeamCallHandler>> & { undelivered?: () => void }>;
+type SecretCallMessage = Extract<DeviceCliMessage, { type: "cli.secret.call" }>;
 
 /** The workbench module answers this for the hub: which outbox belongs to a
  * native session key, so a browser that just subscribed gets the queue too. */
@@ -235,6 +247,15 @@ export class CliAgentHub {
   private readonly telemetries = new Map<string, CliSessionTelemetry>();
   /** sessions reported as natively archived by their harness; kept across brief disconnects and cleared on revoke/remove */
   private readonly archivedKeys = new Set<string>();
+  /** NexBot-launched sessions reported live on their device's connection, with that connection's generation; cleared on disconnect/stop/remove. */
+  private readonly liveNexbotSessions = new Map<string, number>();
+  /** Bumped on every device (re)connect, so a `nex secret` answer never crosses to a newer connection. */
+  private readonly linkGens = new Map<string, number>();
+  private nextLinkGen = 1;
+  /** Devices whose first full session list on the current connection has arrived. */
+  private readonly sessionsSynced = new Set<string>();
+  /** `cli.secret.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
+  private readonly heldSecretCalls = new Map<string, Array<{ message: SecretCallMessage; timer: NodeJS.Timeout }>>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
@@ -254,8 +275,11 @@ export class CliAgentHub {
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
+  /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
+  secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
+  private secretCallHandler: SecretCallHandler | null = null;
   private readonly queueListeners = new Set<(message: ServerMessage) => void>();
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
@@ -290,7 +314,11 @@ export class CliAgentHub {
   }
 
   private prune() {
-    this.store.run("DELETE FROM cli_agent_ops WHERE created_at<?", now() - OPS_RETENTION_MS);
+    // A start or continue stays while Core still lists its session: it is what lets that session use `nex secret`.
+    this.store.run(
+      "DELETE FROM cli_agent_ops WHERE created_at<? AND NOT (op IN ('start','continue') AND status='succeeded' AND session_key IN (SELECT key FROM cli_agent_sessions))",
+      now() - OPS_RETENTION_MS,
+    );
     this.store.run("DELETE FROM cli_agent_requests WHERE status!='pending' AND created_at<?", now() - OPS_RETENTION_MS);
   }
 
@@ -311,8 +339,12 @@ export class CliAgentHub {
     this.teamListeners.clear();
     this.opSettledListeners.clear();
     this.startRequests.clear();
+    this.liveNexbotSessions.clear();
+    for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
     this.coreAnswerHandlers.clear();
     this.teamCallHandler = null;
+    this.secretCallHandler = null;
+    this.secretRequestsProvider = null;
     this.teamSnapshot = null;
   }
 
@@ -322,6 +354,9 @@ export class CliAgentHub {
   deviceOnline(deviceId: string, cap: CliAgentsCapability | null) {
     if (this.closed) return;
     if (!cap) { this.deviceOffline(deviceId); return; }
+    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
+    this.linkGens.set(deviceId, this.nextLinkGen++);
+    this.sessionsSynced.delete(deviceId);
     this.caps.set(deviceId, cap);
     this.lastCaps.set(deviceId, cap);
     this.seqs.delete(deviceId);
@@ -346,6 +381,11 @@ export class CliAgentHub {
     if (this.closed) return;
     const wasOnline = this.caps.delete(deviceId);
     this.seqs.delete(deviceId);
+    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
+    this.linkGens.delete(deviceId);
+    this.sessionsSynced.delete(deviceId);
+    // The device already failed these calls when its link dropped.
+    this.releaseHeldSecretCalls(deviceId, false);
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
@@ -437,6 +477,123 @@ export class CliAgentHub {
       case "cli.team.call":
         this.onTeamCallMessage(deviceId, message);
         break;
+      case "cli.secret.call":
+        this.onSecretCallMessage(deviceId, message);
+        break;
+    }
+  }
+
+  private isNexbotManagedWire(wire: CliSessionWire): boolean {
+    if (wire.state === "stopped") return false;
+    return wire.liveIn === "nexbot" || (wire.engine === "agy" && wire.sendVia === "acp" && wire.liveIn === "background");
+  }
+
+  /** Whether `ref` may use `nex secret`: Core itself started or continued it on `deviceId` (an op record
+   * the device cannot write), and the device's current connection reports it live in a NexBot terminal or
+   * ACP. A session the device only reports, without such a record, is refused. */
+  isLiveNexbotSession(deviceId: string, ref: CliSessionRef): boolean {
+    if (this.closed || !this.caps.has(deviceId)) return false;
+    const key = cliKey(deviceId, ref);
+    const gen = this.linkGens.get(deviceId);
+    if (gen === undefined || this.liveNexbotSessions.get(key) !== gen) return false;
+    const row = this.sessionRow(key);
+    if (!row || String(row.device_id) !== deviceId || String(row.state) === "stopped") return false;
+    if (!(row.live_in === "nexbot" || (row.engine === "agy" && this.sendVia.get(key) === "acp" && row.live_in === "background"))) return false;
+    return Boolean(this.store.get(
+      "SELECT 1 FROM cli_agent_ops WHERE device_id=? AND session_key=? AND op IN ('start','continue') AND status='succeeded' LIMIT 1",
+      deviceId, key,
+    ));
+  }
+
+  private sendSecretResult(deviceId: string, reply: Extract<CoreCliMessage, { type: "cli.secret.result" }>): boolean {
+    try {
+      this.link.sendCli(deviceId, reply);
+      return true;
+    } catch {
+      return false; // device link dropped
+    }
+  }
+
+  private onSecretCallMessage(deviceId: string, message: SecretCallMessage) {
+    const handler = this.secretCallHandler;
+    if (!handler) {
+      this.sendSecretResult(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "密钥服务未就绪" });
+      return;
+    }
+    // Right after a (re)connect the device has not listed its sessions yet: wait for that list instead of refusing a live session.
+    if (!this.sessionsSynced.has(deviceId)) {
+      this.holdSecretCall(deviceId, message);
+      return;
+    }
+    if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+      this.sendSecretResult(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用密钥命令" });
+      return;
+    }
+    const gen = this.linkGens.get(deviceId);
+    void handler(deviceId, message.ref, message.command, message.args)
+      .catch((): Awaited<ReturnType<SecretCallHandler>> => ({
+        ok: false,
+        error: "密钥命令处理失败",
+      }))
+      .then((result) => {
+        // The call came on a connection that is gone: the device already failed it, so nothing reaches the CLI.
+        if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) {
+          result.undelivered?.();
+          return;
+        }
+        if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+          result.undelivered?.();
+          this.sendSecretResult(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回密钥结果" });
+          return;
+        }
+        const sent = this.sendSecretResult(deviceId, {
+          type: "cli.secret.result",
+          callId: message.callId,
+          ok: result.ok,
+          ...(result.text !== undefined ? { text: result.text } : {}),
+          ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(!result.ok ? { error: (result.error || "密钥命令失败").slice(0, CLI_LIMITS.message) } : {}),
+        });
+        if (!sent) result.undelivered?.();
+      });
+  }
+
+  private holdSecretCall(deviceId: string, message: SecretCallMessage) {
+    const held = this.heldSecretCalls.get(deviceId) ?? [];
+    if (held.length >= SECRET_HELD_MAX) {
+      this.replySecretNotReady(deviceId, message.callId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const list = this.heldSecretCalls.get(deviceId);
+      const index = list ? list.findIndex((entry) => entry.message === message) : -1;
+      if (!list || index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.heldSecretCalls.delete(deviceId);
+      this.replySecretNotReady(deviceId, message.callId);
+    }, this.tuning.secretSyncMs ?? SECRET_SYNC_MS);
+    timer.unref?.();
+    held.push({ message, timer });
+    this.heldSecretCalls.set(deviceId, held);
+  }
+
+  /** Nothing ran for this call, so `nex` may send it again. */
+  private replySecretNotReady(deviceId: string, callId: string) {
+    this.sendSecretResult(deviceId, {
+      type: "cli.secret.result", callId, ok: false,
+      error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      data: { retryable: true },
+    });
+  }
+
+  /** Replays the calls held for `deviceId` (its session list arrived) or drops them (its link is gone). */
+  private releaseHeldSecretCalls(deviceId: string, replay: boolean) {
+    const held = this.heldSecretCalls.get(deviceId);
+    if (!held) return;
+    this.heldSecretCalls.delete(deviceId);
+    for (const { message, timer } of held) {
+      clearTimeout(timer);
+      if (replay) this.onSecretCallMessage(deviceId, message);
     }
   }
 
@@ -534,6 +691,8 @@ export class CliAgentHub {
         const archived = wire.archived === true;
         const archivedChanged = archived !== this.archivedKeys.has(key);
         if (archived) this.archivedKeys.add(key); else this.archivedKeys.delete(key);
+        if (this.isNexbotManagedWire(wire)) this.liveNexbotSessions.set(key, this.linkGens.get(deviceId) ?? 0);
+        else this.liveNexbotSessions.delete(key);
         const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
         if (!previous) {
@@ -550,18 +709,24 @@ export class CliAgentHub {
         }
       }
       if (message.full) {
+        for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) this.liveNexbotSessions.delete(key);
         for (const key of existing.keys()) if (!seen.has(key)) removes.push(asKey(key));
       }
       for (const ref of message.removes) {
         const key = cliKey(deviceId, ref);
+        this.liveNexbotSessions.delete(key);
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); }
     });
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
     if (views.length || removes.length) this.emitList({ upserts: views, removes });
     this.refreshSummary();
+    if (message.full) {
+      this.sessionsSynced.add(deviceId);
+      this.releaseHeldSecretCalls(deviceId, true);
+    }
   }
 
   private columnsOf(deviceId: string, wire: CliSessionWire) {
@@ -735,7 +900,10 @@ export class CliAgentHub {
     const rows = key
       ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
       : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
-    return rows.map((row) => this.requestView(row));
+    const dbViews = rows.map((row) => this.requestView(row));
+    const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
+    if (!secretViews.length) return dbViews;
+    return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
   /** Pending requests grouped by session, for a browser that just subscribed to the list. */
@@ -797,14 +965,20 @@ export class CliAgentHub {
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
-  addCoreRequest(key: string, input: { tool: string; summary: string; questions: CliRequestQuestion[]; expiresAt: number }): string | null {
+  addCoreRequest(key: string, input: { kind?: "question" | "permission"; tool: string; summary: string; detail?: string; questions?: CliRequestQuestion[]; expiresAt: number }): string | null {
     if (!parseCliKey(key) || !this.sessionRow(key) || !input.tool.startsWith(CORE_REQUEST_PREFIX)) return null;
     const pending = Number(this.store.get("SELECT COUNT(*) n FROM cli_agent_requests WHERE session_key=? AND status='pending'", key)?.n ?? 0);
     if (pending >= CLI_LIMITS.requestsPerSession) return null;
     const requestId = id();
+    const kind = input.kind ?? "question";
+    const extra: Record<string, unknown> = {
+      ...(input.questions ? { questions: input.questions } : {}),
+      ...(input.detail ? { detail: input.detail } : {}),
+    };
     this.store.insert("cli_agent_requests", {
-      id: requestId, session_key: key, kind: "question", tool: input.tool,
-      summary_json: this.store.encrypt(JSON.stringify({ summary: input.summary })), options_json: this.store.encrypt(JSON.stringify({ questions: input.questions })),
+      id: requestId, session_key: key, kind, tool: input.tool,
+      summary_json: this.store.encrypt(JSON.stringify({ summary: input.summary })),
+      options_json: Object.keys(extra).length ? this.store.encrypt(JSON.stringify(extra)) : null,
       status: "pending", decided_by: null, decision_json: null, created_at: now(), expires_at: input.expiresAt,
     });
     this.emitRequests(key);
@@ -849,6 +1023,21 @@ export class CliAgentHub {
   onTeamCall(handler: TeamCallHandler): () => void {
     this.teamCallHandler = handler;
     return () => { if (this.teamCallHandler === handler) this.teamCallHandler = null; };
+  }
+
+  onSecretCall(handler: SecretCallHandler): () => void {
+    this.secretCallHandler = handler;
+    return () => { if (this.secretCallHandler === handler) this.secretCallHandler = null; };
+  }
+
+  notifyRequestsChanged(key: string): void {
+    this.emitRequests(key);
+    this.refreshSummary();
+  }
+
+  notifyRequestResolved(key: CliSessionKey, requestId: string, by: CliRequestResolvedBy): void {
+    this.emitRequestResolved(key, requestId, by);
+    this.refreshSummary();
   }
 
   sendTeamConfig(deviceId: string, config: CliTeamDeviceConfig): void {
@@ -1241,6 +1430,7 @@ export class CliAgentHub {
     this.contexts.delete(key);
     this.telemetries.delete(key);
     this.archivedKeys.delete(key);
+    this.liveNexbotSessions.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
     if (existed) this.emitList({ upserts: [], removes: [asKey(key)] });
@@ -1491,11 +1681,13 @@ export class CliAgentHub {
    * not hidden. Counts only: the sidebar badge needs nothing else. */
   summary(): { waiting: number; running: number } {
     let waiting = 0, running = 0;
-    // A session with a pending permission or question is waiting for the user whatever state the file says.
+    // A session with a pending permission, question, or secret card is waiting for the user whatever state the file says.
     const asked = new Set(this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'").map((row) => String(row.session_key)));
-    for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0 AND (state IN ('waiting','running') OR key IN (SELECT session_key FROM cli_agent_requests WHERE status='pending'))")) {
+    for (const card of this.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
       if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(String(row.key))) continue;
-      if (row.state === "waiting" || asked.has(String(row.key))) waiting++; else running++;
+      if (row.state === "waiting" || asked.has(String(row.key))) waiting++;
+      else if (row.state === "running") running++;
     }
     return { waiting, running };
   }

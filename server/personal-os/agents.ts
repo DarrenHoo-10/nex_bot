@@ -6,6 +6,8 @@ import type { JobModule } from "./jobs.ts";
 import { actions, policyTools } from "./policy.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
+import { secretRefsIn } from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 
 // The contact and its inbox survive any number of execution contexts. Pi
 // sessions belong to work, and never define the identity visible to the owner.
@@ -87,7 +89,7 @@ export class AgentModule {
     });
     queueMicrotask(() => { if (!runtime.closing) this.drainTopics(); });
     runtime.onResult = (task, role, content, source) => {
-      if (source.startsWith("image:") || store.get("SELECT task_id FROM agent_task_links WHERE task_id=?", task.id)) this.publish(String(task.bot_id), role, role === "system" ? "error" : "message", content, source, task.id);
+      if (source.startsWith("image:") || source.startsWith("secret:") || store.get("SELECT task_id FROM agent_task_links WHERE task_id=?", task.id)) this.publish(String(task.bot_id), role, role === "system" ? "error" : "message", content, source, task.id);
     };
     runtime.onSettled = (taskId) => {
       const task = store.get("SELECT * FROM tasks WHERE id=?", taskId);
@@ -217,7 +219,7 @@ export class AgentModule {
   publish(botId: string, role: string, kind: string, content: string, source: string, taskId: Row[string] = null, sender: Row[string] = null, timestamp = now(), conversationId: string | null = null) {
     // Routine and background job transcripts (including delegated work and generated media) belong to execution
     // details. Only the durable settlement reports, and the user's own direct replies to a job, reach the inbox.
-    if (taskId && this.isBackground(String(taskId)) && source !== `routine-report:${taskId}` && !source.startsWith("job-report:") && !source.startsWith("job-input:")) return;
+    if (taskId && this.isBackground(String(taskId)) && source !== `routine-report:${taskId}` && !source.startsWith("job-report:") && !source.startsWith("job-input:") && !source.startsWith("secret:")) return;
     return this.store.transaction(() => {
       this.ensure(botId);
       if (this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) return;
@@ -232,6 +234,39 @@ export class AgentModule {
       if (role !== "user") queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
       return messageId;
     });
+  }
+  /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card). */
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session): { taskId: string; conversationId: string } | null {
+    content = text(content);
+    sourceKey = text(sourceKey, 200);
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner)) {
+      return null;
+    }
+    if (this.store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey)) return null;
+    if (conversationId) {
+      const job = this.store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", conversationId, botId);
+      if (job && this.jobs) {
+        const res = this.jobs.input(String(job.id), content, sourceKey, "system", sessionId);
+        return { taskId: res.taskId, conversationId };
+      }
+    }
+    const targetConv = conversationId && this.store.get("SELECT id FROM conversations WHERE id=? AND bot_id=? AND status='open'", conversationId, botId)
+      ? conversationId
+      : String(this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId)?.conversation_id ?? "");
+    if (!targetConv) return null;
+    if (this.store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)) return null;
+    const taskId = this.store.transaction(() => {
+      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, undefined, "system");
+      this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", acceptedTaskId, botId, "owner", `owner-task:${acceptedTaskId}`);
+      if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
+        this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
+      }
+      this.publish(botId, "system", "activity", content, sourceKey, acceptedTaskId, null, now(), targetConv);
+      return acceptedTaskId;
+    });
+    this.runtime.input(targetConv, content, sourceKey, sessionId, "system");
+    this.runtime.changed();
+    return { taskId, conversationId: targetConv };
   }
   active(botId: string) {
     // Only direct owner work can be steered by the primary conversation.
@@ -673,6 +708,11 @@ export class AgentModule {
         const row = jobId ? this.store.get("SELECT title FROM agent_jobs WHERE id=?", String(jobId)) : undefined;
         if (row) projected = { ...projected, job_id: jobId, job_title: row.title, ...(job[1] === "report" ? { job_state: report!.state } : {}) };
       }
+      if (String(message.source_key).startsWith("secret:")) {
+        const vault = this.runtime.vault ?? new Vault(this.store);
+        const card = vault.cardViewForMessage(String(message.id)) ?? vault.getRequest(String(message.source_key).slice("secret:".length));
+        if (card) projected = { ...projected, secret: card };
+      }
       if (projected.role === "assistant" && projected.kind === "message" && !String(projected.source_key).startsWith("image:") && projected.task_id && projected.content !== "[已遗忘]" && !this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", String(projected.task_id))) {
         const calls = this.store.all("SELECT id,tool_name,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE task_id=? ORDER BY created_at,rowid", String(projected.task_id));
         if (calls.length) {
@@ -688,6 +728,7 @@ export class AgentModule {
                 else if (c.tool_name === "device.read" || c.tool_name === "device.list") summary = String(a.path || ".").slice(0, 120);
                 else if (c.tool_name === "device.exec") summary = String(a.command || "").slice(0, 80);
                 else if (c.tool_name === "device.computer") summary = summarizeComputerCall(a);
+                else if (String(c.tool_name).startsWith("secret.")) summary = String(a.scene || a.query || a.secretId || "").slice(0, 80);
                 else if (String(c.tool_name).startsWith("pi.")) {
                   const firstVal = Object.values(a).find((v) => typeof v === "string" && v.trim());
                   summary = typeof firstVal === "string" ? firstVal.trim().slice(0, 60) : String(c.tool_name).slice(3);
@@ -698,12 +739,26 @@ export class AgentModule {
                 } else if (c.tool_name === "agent.create") summary = String(a.name || "");
                 else if (String(c.tool_name).startsWith("routine.")) summary = String(a.name || a.routineId || "");
                 else if (c.tool_name === "skill.read") summary = String(a.skillId || "");
+                const refs = secretRefsIn(a);
+                if (refs.length > 0) {
+                  const vault = new Vault(this.store);
+                  const scenes = [...new Set(refs.map((ref) => vault.describeRef(ref.itemId, ref.field)?.scene).filter(Boolean))];
+                  const labels = refs.map((ref) => {
+                    const desc = vault.describeRef(ref.itemId, ref.field);
+                    return desc ? `🔑 ${desc.scene} · ${desc.fieldLabel}` : `${ref.itemId}.${ref.field}`;
+                  });
+                  const secretNote = scenes.length ? `使用密钥：${scenes.join("、")}` : labels.join("、");
+                  summary = summary ? `${summary} · ${secretNote}` : secretNote;
+                }
               } catch { /* ignore */ }
               let preview = "";
               if (c.result_json) {
                 try {
                   const parsed = JSON.parse(String(c.result_json));
                   const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+                  if (typeof rest.masked === "number" && rest.masked > 0) {
+                    summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+                  }
                   preview = JSON.stringify(rest, null, 2).slice(0, 1600);
                 } catch { preview = String(c.result_json).slice(0, 1600); }
               }

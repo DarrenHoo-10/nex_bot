@@ -23,6 +23,7 @@
 @import "./components/q-avatar.css" layer(legacy);
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
+@import "./components/secret-cards.css" layer(legacy);
 @import "./finance-topics.css" layer(legacy);
 @import "./todo/todo.css" layer(legacy);
 @import "./cli-agents/cli-agents.css" layer(legacy);

@@ -25,6 +25,7 @@ import { todoSchema } from "./todo-schema.ts";
 import { cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
+import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -708,6 +709,16 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 65, checksum: hash(schema), applied_at: now() });
     });
+    // Personal secret vault (docs/design/nexbot-secrets.md §4). Developed as 65/66, renumbered to 66/67 at merge
+    // because main's 0.9.72 release had already shipped 65.
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=66")) this.transaction(() => {
+      this.db.exec(vaultSchema);
+      this.insert("schema_migrations", { version: 66, checksum: hash(vaultSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=67")) this.transaction(() => {
+      this.db.exec(vaultSchemaV2);
+      this.insert("schema_migrations", { version: 67, checksum: hash(vaultSchemaV2), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
@@ -1108,7 +1119,7 @@ CREATE TABLE personal_connector_deliveries (
     });
     return conversationId;
   }
-  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?:{connectionId?:string;model?:string}) {
+  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?:{connectionId?:string;model?:string}, role: "user" | "system" = "user") {
     content = text(content); clientId = text(clientId, 200);
     const requestHash = hash(content);
     const conv = this.get("SELECT * FROM conversations WHERE id=? AND status='open' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", conversationId);
@@ -1133,10 +1144,11 @@ CREATE TABLE personal_connector_deliveries (
         this.run("UPDATE tasks SET status=CASE WHEN status IN ('awaiting_approval','paused') THEN 'queued' ELSE status END,version=version+1 WHERE id=?", task.id);
       }
       const inputId = id(), runtime = this.get("SELECT id FROM runtime_sessions WHERE conversation_id=? AND status='active'", conversationId)!;
-      this.insert("conversation_inputs", { id: inputId, ...this.scope(), bot_id: conv.bot_id, conversation_id: conversationId, task_id: task.id, sender_session_id: sessionId, client_message_id: clientId, input_seq: conv.next_input_seq, input_kind: kind, content_json: JSON.stringify({ text: content }), request_hash: requestHash, status: "accepted", created_at: now() });
+      const contentPayload = role === "system" ? { text: content, role: "system" } : { text: content };
+      this.insert("conversation_inputs", { id: inputId, ...this.scope(), bot_id: conv.bot_id, conversation_id: conversationId, task_id: task.id, sender_session_id: sessionId, client_message_id: clientId, input_seq: conv.next_input_seq, input_kind: kind, content_json: JSON.stringify(contentPayload), request_hash: requestHash, status: "accepted", created_at: now() });
       this.insert("runtime_input_deliveries", { input_id: inputId, ...this.scope(), bot_id: conv.bot_id, conversation_id: conversationId, runtime_session_id: runtime.id, channel: kind === "start" ? "prompt" : "steer", status: "pending", created_at: now() });
       this.run("UPDATE conversations SET next_input_seq=next_input_seq+1,version=version+1,title=CASE WHEN next_input_seq=1 THEN ? ELSE title END WHERE id=?", content.slice(0, 60), conversationId);
-      this.message(conversationId, String(task.id), "user", content, `input:${inputId}`);
+      this.message(conversationId, String(task.id), role, content, `input:${inputId}`);
       return String(task.id);
     });
   }
