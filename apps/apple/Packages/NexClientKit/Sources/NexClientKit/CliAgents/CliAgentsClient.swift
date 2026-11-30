@@ -25,6 +25,7 @@ private struct CliSendBody: Encodable {
 }
 private struct CliImageResult: Decodable, Sendable { let path: String }
 private struct CliHideBody: Encodable { let key: String; let hidden: Bool }
+private struct CliHideManyBody: Encodable { let keys: [String]; let hidden: Bool }
 private struct CliAnswerBody: Encodable { let id: String; let decision: CliDecision; let answers: [String: String]?; var always: Bool? = nil }
 private struct CliForkBody: Encodable { let key: String; let botId: String; let itemId: String? }
 private struct CliSupervisionBody: Encodable { let settings: Settings
@@ -82,12 +83,14 @@ extension CoreClient {
         return try await get(Self.cliBase + "/items", query: query, timeout: 30)
     }
 
-    public func cliTranslateReply(key: CliSessionKey, itemId: String, source: String, manual: Bool = false, settled: Bool = false) async throws -> String? {
+    public func cliTranslateReplyOutcome(key: CliSessionKey, itemId: String, source: String, manual: Bool = false, settled: Bool = false) async throws -> CliTranslationResponse {
         struct Body: Encodable { let key: String; let itemId: String; let source: String; let manual: Bool?; let settled: Bool? }
-        struct Result: Decodable, Sendable { let translation: String? }
         let body = try JSONEncoder().encode(Body(key: key, itemId: itemId, source: source, manual: manual ? true : nil, settled: settled ? true : nil))
-        let result = try await send(request(Self.cliBase + "/translate", query: [], body: body, timeout: 60), as: Result.self)
-        return result.translation
+        return try await send(request(Self.cliBase + "/translate", query: [], body: body, timeout: 60), as: CliTranslationResponse.self)
+    }
+
+    public func cliTranslateReply(key: CliSessionKey, itemId: String, source: String, manual: Bool = false, settled: Bool = false) async throws -> String? {
+        try await cliTranslateReplyOutcome(key: key, itemId: itemId, source: source, manual: manual, settled: settled).translation
     }
 
     /// `GET /api/cli-agents/requests?key=`: the pending requests of one session.
@@ -387,6 +390,17 @@ extension CoreClient {
     }
 
     public func cliHide(key: CliSessionKey, hidden: Bool) async throws { try await post(Self.cliBase + "/hide", body: CliHideBody(key: key, hidden: hidden)) }
+
+    public func cliHide(keys: [CliSessionKey], hidden: Bool) async throws {
+        var seen: Set<CliSessionKey> = []
+        let unique = keys.filter { seen.insert($0).inserted }
+        guard !unique.isEmpty else { return }
+        if unique.count == 1 {
+            try await cliHide(key: unique[0], hidden: hidden)
+            return
+        }
+        try await post(Self.cliBase + "/hide", body: CliHideManyBody(keys: unique, hidden: hidden))
+    }
 
     /// Natively archives or restores a session on its computer via Core.
     public func cliArchiveSession(key: CliSessionKey, archived: Bool) async throws {

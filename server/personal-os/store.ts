@@ -691,6 +691,23 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 64, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=65")) this.transaction(() => {
+      // Persisted language/translation verdicts (from Jev or the <50% Chinese fallback rule).
+      // Decoupled from translation model settings so switching models preserves message verdicts.
+      const schema = `CREATE TABLE cli_agent_translation_verdicts (
+        session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        offer_manual INTEGER NOT NULL,
+        decided_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_key, item_id, source_hash)
+      ) STRICT;
+      CREATE INDEX cli_agent_translation_verdicts_recent ON cli_agent_translation_verdicts(updated_at);`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 65, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

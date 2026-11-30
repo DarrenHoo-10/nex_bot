@@ -3,7 +3,7 @@ import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
+import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
@@ -23,7 +23,7 @@ import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 
-type StoredTail = { marks: string[]; items: CliItem[]; translationEnabled?: boolean | null };
+type StoredTail = { marks: string[]; items: CliItem[]; translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 
 function saveTail(scope: string | undefined, key: string, tail: StoredTail) {
   const items: CliItem[] = [], marks: string[] = [];
@@ -37,7 +37,7 @@ function saveTail(scope: string | undefined, key: string, tail: StoredTail) {
 
 const NO_PENDING: readonly { id: string; text: string }[] = [];
 const NO_HIDDEN: ReadonlySet<string> = new Set();
-type CachedTranscript = { items: CliItem[]; more: boolean; translationEnabled: boolean | null; refreshedAt: number };
+type CachedTranscript = { items: CliItem[]; more: boolean; translationEnabled: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; refreshedAt: number };
 // The stream belongs to one mounted, authenticated workspace generation.
 const transcriptCache = new WeakMap<CliStream, Map<CliSessionKey, CachedTranscript>>();
 const localTranscripts = (stream: CliStream) => {
@@ -223,7 +223,7 @@ function Activity({ items }: { items: ActivityItem[] }) {
 /** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
 export const CORE_STREAM_STABLE_MS = 1500;
 
-interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean }
+interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
 
 export function ReplyText({ source, supplied, local = true, core, actions, onBranch }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void;
@@ -231,10 +231,11 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
   const localReply = useChineseReply(local && !core ? source : "", supplied);
-  const [remote, setRemote] = useState<{ source: string; text?: string; status: "idle" | "working" | "failed"; manualEmpty?: boolean }>({ source: "", status: "idle" });
+  const [remote, setRemote] = useState<{ source: string; text?: string; status: "idle" | "working" | "failed"; manualEmpty?: boolean; offerManual?: boolean }>({ source: "", status: "idle" });
   const [manualReq, setManualReq] = useState<{ source: string; attempt: number }>({ source: "", attempt: 0 });
   const translatedRef = useRef<{ key?: string; itemId?: string; source?: string }>({});
   const key = core?.key, itemId = core?.id, auto = core ? core.auto !== false : false;
+  const persistedVerdict = core?.verdict;
   const manualAttempt = manualReq.source === source ? manualReq.attempt : 0;
   const mode: "none" | "auto" | "debounce" | "manual" = !key || !itemId || supplied
     ? "none"
@@ -243,9 +244,10 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     : core?.debounce ? "debounce" : "none";
   useEffect(() => {
     if (!key || !itemId || supplied || mode === "none") return;
-    if (translatedRef.current.key === key && translatedRef.current.itemId === itemId && translatedRef.current.source === source) return;
     const manual = mode === "manual";
     const debounced = mode === "debounce";
+    if (!manual && persistedVerdict?.verdict === "chinese") return;
+    if (!manual && translatedRef.current.key === key && translatedRef.current.itemId === itemId && translatedRef.current.source === source) return;
     if (!manual && !hasTranslatableEnglishCandidate(source)) return;
     if (manual && !/[a-z]{3,}/i.test(source)) {
       setRemote({ source, status: "idle", manualEmpty: true });
@@ -264,11 +266,17 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
         manual ? { manual: true } : debounced ? { settled: true } : undefined,
       ).then(result => {
         if (controller.signal.aborted) return;
-        if (result) {
+        if (result.translation) {
           translatedRef.current = { key, itemId, source };
-          setRemote({ source, text: result, status: "idle" });
+          setRemote({ source, text: result.translation, status: "idle" });
         } else {
-          setRemote({ source, status: "idle", ...(manual ? { manualEmpty: true } : {}) });
+          if (result.verdict) translatedRef.current = { key, itemId, source };
+          setRemote({
+            source,
+            status: "idle",
+            ...(manual ? { manualEmpty: true } : {}),
+            ...(result.verdict !== undefined ? { offerManual: result.offerManual === true } : {}),
+          });
         }
       }, () => {
         if (!controller.signal.aborted) setRemote({ source, status: "failed" });
@@ -280,7 +288,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
       if (timer !== undefined) clearTimeout(timer);
       controller.abort();
     };
-  }, [key, itemId, source, supplied, mode, manualAttempt]);
+  }, [key, itemId, source, supplied, mode, manualAttempt, persistedVerdict]);
   const remoteReply = remote.source === source ? remote.text : undefined;
   const remoteStatus = remote.source === source ? remote.status : "idle";
   const manualEmpty = remote.source === source && remote.manualEmpty === true;
@@ -288,7 +296,12 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   const status = core ? remoteStatus : localReply.status;
   const triggerManual = () => setManualReq(prev => ({ source, attempt: prev.source === source ? prev.attempt + 1 : 1 }));
   const request = core ? triggerManual : localReply.request;
-  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && canOfferManualCliTranslation(source);
+  const resolvedOfferManual = remote.source === source && remote.offerManual !== undefined
+    ? remote.offerManual
+    : persistedVerdict !== undefined
+      ? persistedVerdict.offerManual
+      : canOfferManualCliTranslation(source);
+  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
@@ -343,10 +356,11 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       if(isInterruptRecord(block.item.text))return <div className="cli-notice">你已中断本次请求</div>;
       const teamCard = parseTeamCard(block.item.text);
       if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
+      const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
       return (
         <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} data-timeline-flash={flash ? "1" : undefined}>
-          <UserMessageContent text={[block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].join("\n")}/>
-          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, block.item.text)}>编辑并重发</button></div> : null}
+          <UserMessageContent text={fullUserText}/>
+          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>
@@ -394,22 +408,23 @@ export function replyHeads(blocks: readonly Block[]): { heads: Set<string>; repl
   return { heads, replying };
 }
 
-/** How long after sending a message may still be edited and resent, while nothing answered it. */
-export const EDIT_WINDOW_MS = 30_000;
+/** How long after sending a message may still be edited and resent once the turn is no longer active. */
+export const EDIT_WINDOW_MS = 20_000;
 
-/** The user messages that may still be edited: nothing of the agent follows them and they are under EDIT_WINDOW_MS old.
- * `next` is when the earliest of them stops being editable. */
-export function editableMessages(blocks: readonly Block[], now: number): { ids: Set<string>; next: number | null } {
+/** The latest user message may be edited while the session is active (even after the model begins answering)
+ * or within EDIT_WINDOW_MS of sending. `next` is when the time window expires while idle. */
+export function editableMessages(blocks: readonly Block[], now: number, active = false): { ids: Set<string>; next: number | null } {
   const ids = new Set<string>();
   let next: number | null = null;
   for (let i = blocks.length - 1; i >= 0; i--) {
     const block = blocks[i];
-    if (block.kind === "assistant" || block.kind === "activity") break;
-    if (block.kind !== "user" || isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
+    if (block.kind !== "user" || block.item.queued || isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
     const until = block.item.ts + EDIT_WINDOW_MS;
-    if (until <= now) break;
-    ids.add(block.id);
-    next = next === null ? until : Math.min(next, until);
+    if (active || (block.item.ts > 0 && until > now)) {
+      ids.add(block.id);
+      if (!active && block.item.ts > 0 && until > now) next = until;
+    }
+    break;
   }
   return { ids, next };
 }
@@ -483,6 +498,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const review=useReview(), details=review?.records[sessionKey];
   const [items, setItems] = useState<CliItem[]>([]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
+  const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>({});
   useEffect(()=>{onItems?.(items)},[items,onItems]);
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -495,8 +511,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const anchorRef = useRef<{ height: number; top: number } | null>(null);
   const itemsRef = useRef(items);
   itemsRef.current = items;
-  const latestTranscript = useRef({ sessionKey, items, more, translationEnabled });
-  latestTranscript.current = { sessionKey, items, more, translationEnabled };
+  const latestTranscript = useRef({ sessionKey, items, more, translationEnabled, translationVerdicts });
+  latestTranscript.current = { sessionKey, items, more, translationEnabled, translationVerdicts };
   const fetchedAt = useRef(0);
   const streamResets = useRef(0);
   const refreshDeltas = useRef<CliItem[] | null>(null);
@@ -523,9 +539,16 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         });
       }
       setTranslationEnabled(page.translationEnabled ?? null);
+      if (page.translationVerdicts) {
+        setTranslationVerdicts(prev => ({ ...prev, ...page.translationVerdicts }));
+      }
       fetchedAt.current = Date.now();
       if (localTail.current) {
-        localTail.current = { ...localTail.current, translationEnabled: page.translationEnabled ?? null };
+        localTail.current = {
+          ...localTail.current,
+          translationEnabled: page.translationEnabled ?? null,
+          ...(page.translationVerdicts ? { translationVerdicts: { ...localTail.current.translationVerdicts, ...page.translationVerdicts } } : {}),
+        };
         saveTail(scope, `cli-tail:${sessionKey}`, localTail.current);
       }
     } catch (cause) {
@@ -541,6 +564,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     fetchedAt.current = memory?.refreshedAt ?? 0;
     setItems(memory?.items ?? []);
     setTranslationEnabled(memory?.translationEnabled);
+    setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setMore(memory?.more ?? false);
     setOlderError("");
     setError("");
@@ -583,6 +607,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         syncTranslationEnabled();
       } else {
         setTranslationEnabled(cached.translationEnabled ?? null);
+        if (cached.translationVerdicts) setTranslationVerdicts(prev => ({ ...cached.translationVerdicts, ...prev }));
         syncTranslationEnabled();
         fallback = setTimeout(() => void loadFirst(), 1200);
       }
@@ -644,7 +669,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (last.sessionKey === sessionKey && last.translationEnabled !== undefined && fetchedAt.current) {
         cache.delete(sessionKey);
         cache.set(sessionKey, { items: last.items.slice(-200), more: last.more || last.items.length > 200,
-          translationEnabled: last.translationEnabled, refreshedAt: fetchedAt.current });
+          translationEnabled: last.translationEnabled, translationVerdicts: last.translationVerdicts, refreshedAt: fetchedAt.current });
         if (cache.size > 8) cache.delete(cache.keys().next().value!);
       }
       generation.current++;
@@ -692,6 +717,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       anchorRef.current = { height: scroller.scrollHeight, top: scroller.scrollTop };
       setItems((current) => prependItems(current, page.items));
+      if (page.translationVerdicts) {
+        setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
+      }
       setMore(page.more);
     } catch (cause) {
       if (generation.current === mine && oldestId(itemsRef.current) === before) {
@@ -789,9 +817,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const completed = useMemo(() => completedCliReplies(items, active), [items, active]);
   const translatable = useMemo(() => translatableCliReplies(items, running), [items, running]);
   const echoShown = !!echo && !items.some((item) => item.kind === "user");
-  // edit-and-resend: only a message nothing answered yet, and only for a short while
+  // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
   const [now, setNow] = useState(() => Date.now());
-  const editable = useMemo(() => onEdit ? editableMessages(blocks, now) : { ids: new Set<string>(), next: null }, [blocks, now, onEdit]);
+  const editable = useMemo(() => onEdit ? editableMessages(blocks, now, active) : { ids: new Set<string>(), next: null }, [blocks, now, active, onEdit]);
   useEffect(() => {
     if (editable.next === null) return;
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
@@ -805,7 +833,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const settled = sameSource && translatable.has(block.id);
 
           const core = sameSource && translationEnabled === true && !localOnly
-            ? { key: sessionKey, id: block.id, auto: settled, debounce: !settled && running }
+            ? { key: sessionKey, id: block.id, auto: settled, debounce: !settled && running, verdict: translationVerdicts[block.id] }
             : undefined;
           const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
           const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;

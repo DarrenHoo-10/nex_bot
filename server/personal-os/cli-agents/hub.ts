@@ -1468,6 +1468,25 @@ export class CliAgentHub {
     return true;
   }
 
+  /** Flip `hidden` for multiple sessions in one batch and broadcast a single list delta. */
+  hideMany(keys: readonly string[], hidden: boolean): string[] {
+    const unique = [...new Set(keys)].filter((key) => parseCliKey(key));
+    if (!unique.length) return [];
+    const updated: CliSessionView[] = [];
+    const value = hidden ? 1 : 0;
+    for (const key of unique) {
+      const changes = Number(this.store.run("UPDATE cli_agent_sessions SET hidden=? WHERE key=?", value, key).changes);
+      if (!changes) continue;
+      const view = this.viewOf(key);
+      if (view) updated.push(view);
+    }
+    if (updated.length) {
+      this.emitList({ upserts: updated, removes: [] });
+      this.refreshSummary();
+    }
+    return updated.map((view) => view.key);
+  }
+
   /** Sessions waiting for the user or running, on devices that are online and
    * not hidden. Counts only: the sidebar badge needs nothing else. */
   summary(): { waiting: number; running: number } {

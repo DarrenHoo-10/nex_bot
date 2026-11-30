@@ -990,7 +990,7 @@ export class FeishuModule {
       const respond = mentioned || trigger === "never" || (trigger === "topic" && participated) || (trigger === "ambient" && mentions.length === 0);
       if (!respond) { ignore(); return; }
       content = this.stripMentions(envelope, content, botOpenId).trim();
-      if (!content) { ignore(); return; }
+      if (!content && !mentioned) { ignore(); return; }
     } else {
       this.store.run("INSERT OR IGNORE INTO feishu_destinations(app_id,chat_id,chat_type,actor_open_id) VALUES(?,?,'p2p',?)", appId, chatId, actor);
     }
@@ -1011,7 +1011,7 @@ export class FeishuModule {
       ? await this.fetchQuotedMessage(appId, chatId, parentId)
       : undefined;
     if (this.closed) return;
-    const userContent = content;
+    const userContent = content || (quotedText ? "请查看上述引用消息" : "（在群里 @ 了你）");
     const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
@@ -1026,7 +1026,7 @@ export class FeishuModule {
         });
       const taskId = accepted.taskId;
       const conversationId = directJob && alias ? String(alias.conversation_id) : "conversationId" in accepted ? String(accepted.conversationId) : String(this.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId!)?.conversation_id);
-      if (!alias && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", `${userContent} · ${quotedText}`.replace(/\s+/g, " ").slice(0, 60), conversationId);
+      if (!alias && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);
       const aliasRefs = claimExternalRoot ? [messageId, rootId, ...refs] : [messageId, rootId];
       for (const ref of new Set(aliasRefs)) {
         const old = lookup(ref);

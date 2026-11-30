@@ -297,16 +297,14 @@ struct AgentSessionList: View {
         saveOrder(map)
     }
 
-    /// Hides or shows every session of one project; the archive view and the manager still list them.
+    /// Hides or shows every session of one project in one batch; the archive view and the manager still list them.
     private func hideProject(_ folder: CliFolderGroup, of group: CliDeviceGroup, hidden: Bool) {
-        let sessions = folder.sessions.filter { model.isArchived($0) != hidden }
-        guard !sessions.isEmpty else { return }
+        let keys = folder.sessions.filter { model.isArchived($0) != hidden }.map(\.key)
+        guard !keys.isEmpty else { return }
         Task {
             actionBusy = true; defer { actionBusy = false }
-            for session in sessions {
-                do { try await model.setHidden(session.key, hidden) }
-                catch { actionError = CliErrorText.text(for: error) }
-            }
+            do { try await model.setHidden(keys, hidden) }
+            catch { actionError = CliErrorText.text(for: error) }
         }
     }
 
@@ -1474,39 +1472,71 @@ struct ProjectManagerSheet: View {
     private var device: CliDevice? { model.devices.first { $0.id == deviceId } }
 
     private var managerProjects: [ManagedProject] {
-        let group = model.groups.first { $0.device.id == deviceId }
+        let group = model.allGroups.first { $0.device.id == deviceId }
         let rows = (group?.folders.flatMap { $0.sessions } ?? []).filter { !model.isDeleted($0) && !model.isSideSession($0) }
-        var byKey: [String: (project: ManagedProject, latest: Double)] = [:]
+        var byKey: [String: (label: String, root: String, scratch: Bool, sessions: [CliSession], latest: Double)] = [:]
         for session in rows {
             let key = managerProjectKey(of: session)
-            let hidden = session.hidden
-            if let at = byKey[key] {
-                byKey[key] = (ManagedProject(key: at.project.key, label: at.project.label, root: at.project.root, scratch: at.project.scratch, sessions: at.project.sessions + 1, hidden: at.project.hidden || hidden), max(at.latest, Double(session.lastActivityAt)))
+            let scratch = CliSessions.isScratchCwd(session.cwd)
+            let root = session.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let path = root.isEmpty ? CliSessions.worktreeRoot(session.cwd) : CliSessions.stripLongPath(root)
+            if var at = byKey[key] {
+                if Double(session.lastActivityAt) >= at.latest {
+                    at.label = scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(path)
+                    at.root = scratch ? "" : path
+                    at.latest = Double(session.lastActivityAt)
+                }
+                at.sessions.append(session)
+                byKey[key] = at
             } else {
-                let scratch = CliSessions.isScratchCwd(session.cwd)
-                let root = session.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let path = root.isEmpty ? CliSessions.worktreeRoot(session.cwd) : CliSessions.stripLongPath(root)
-                byKey[key] = (ManagedProject(key: key, label: scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(path), root: scratch ? "" : path, scratch: scratch, sessions: 1, hidden: hidden), Double(session.lastActivityAt))
+                byKey[key] = (
+                    label: scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(path),
+                    root: scratch ? "" : path,
+                    scratch: scratch,
+                    sessions: [session],
+                    latest: Double(session.lastActivityAt)
+                )
             }
         }
-        let grouped = byKey.values.map { $0.project }
-        let known = grouped.filter { $0.scratch || order.contains($0.key) }
-            .sorted {
-                if $0.scratch != $1.scratch { return !$0.scratch }
-                let atA = order.firstIndex(of: $0.key), atB = order.firstIndex(of: $1.key)
-                switch (atA, atB) {
-                case let (a?, b?): return a < b
-                case (_, nil): return true
-                case (nil, _): return false
-                }
-            }
-        // projects the saved order does not know yet lead the list, newest activity first
-        let fresh = grouped.filter { !$0.scratch && !order.contains($0.key) }
-            .sorted { $0.root < $1.root }
-        return fresh + known
+        let grouped = byKey.map { key, entry in
+            (
+                project: ManagedProject(
+                    key: key,
+                    label: entry.label,
+                    root: entry.root,
+                    scratch: entry.scratch,
+                    sessions: entry.sessions.count,
+                    hidden: !entry.sessions.isEmpty && entry.sessions.allSatisfy { model.isArchived($0) }
+                ),
+                latest: entry.latest
+            )
+        }
+        let known = grouped.filter { !$0.project.scratch && order.contains($0.project.key) }
+            .sorted { (order.firstIndex(of: $0.project.key) ?? Int.max) < (order.firstIndex(of: $1.project.key) ?? Int.max) }
+            .map(\.project)
+        // unremembered visible projects lead the list; unremembered hidden ones sit below known projects
+        let freshVisible = grouped.filter { !$0.project.scratch && !$0.project.hidden && !order.contains($0.project.key) }
+            .sorted { $0.latest > $1.latest || $0.project.label < $1.project.label }
+            .map(\.project)
+        let freshHidden = grouped.filter { !$0.project.scratch && $0.project.hidden && !order.contains($0.project.key) }
+            .sorted { $0.latest > $1.latest || $0.project.label < $1.project.label }
+            .map(\.project)
+        let scratch = grouped.filter { $0.project.scratch }.map(\.project)
+        return freshVisible + known + freshHidden + scratch
+    }
+
+    private var pickedVisible: [ManagedProject] { managerProjects.filter { picked.contains($0.key) && !$0.hidden } }
+    private var pickedHidden: [ManagedProject] { managerProjects.filter { picked.contains($0.key) && $0.hidden } }
+    private var allPicked: Bool { !managerProjects.isEmpty && managerProjects.allSatisfy { picked.contains($0.key) } }
+
+    private func toggleAll() {
+        if allPicked { picked = [] }
+        else { picked = Set(managerProjects.map(\.key)) }
     }
 
     var body: some View {
+        let hideLabel = pickedVisible.isEmpty ? "隐藏" : "隐藏 (\(pickedVisible.count))"
+        let showLabel = pickedHidden.isEmpty ? "显示" : "显示 (\(pickedHidden.count))"
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1514,13 +1544,16 @@ struct ProjectManagerSheet: View {
                 Text(device?.name ?? "").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
-                Button { setHiddenProjects(true) } label: { Label("隐藏所选", systemImage: "eye.slash") }
-                    .disabled(picked.isEmpty || busy)
-                Button { setHiddenProjects(false) } label: { Label("显示所选", systemImage: "eye") }
-                    .disabled(picked.isEmpty || busy)
+                Button { setHiddenProjects(true) } label: { Label(hideLabel, systemImage: "eye.slash") }
+                    .disabled(pickedVisible.isEmpty || busy)
+                Button { setHiddenProjects(false) } label: { Label(showLabel, systemImage: "eye") }
+                    .disabled(pickedHidden.isEmpty || busy)
                 Button("完成") { dismiss() }
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
+            if !managerProjects.isEmpty {
+                selectionBar
+            }
             if !error.isEmpty {
                 Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.bottom, 6)
             }
@@ -1535,6 +1568,9 @@ struct ProjectManagerSheet: View {
         #else
         NavigationStack {
             VStack(spacing: 0) {
+                if !managerProjects.isEmpty {
+                    selectionBar
+                }
                 if !error.isEmpty {
                     Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.vertical, 6)
                 }
@@ -1556,11 +1592,11 @@ struct ProjectManagerSheet: View {
                 }
                 ToolbarItem(placement: .bottomBar) {
                     HStack {
-                        Button { setHiddenProjects(true) } label: { Label("隐藏所选", systemImage: "eye.slash") }
-                            .disabled(picked.isEmpty || busy)
+                        Button { setHiddenProjects(true) } label: { Label(hideLabel, systemImage: "eye.slash") }
+                            .disabled(pickedVisible.isEmpty || busy)
                         Spacer()
-                        Button { setHiddenProjects(false) } label: { Label("显示所选", systemImage: "eye") }
-                            .disabled(picked.isEmpty || busy)
+                        Button { setHiddenProjects(false) } label: { Label(showLabel, systemImage: "eye") }
+                            .disabled(pickedHidden.isEmpty || busy)
                     }
                 }
             }
@@ -1568,6 +1604,27 @@ struct ProjectManagerSheet: View {
             .interactiveDismissDisabled(busy)
         }
         #endif
+    }
+
+    private var selectionBar: some View {
+        HStack {
+            Button(action: toggleAll) {
+                HStack(spacing: 6) {
+                    Image(systemName: allPicked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 14))
+                        .foregroundStyle(allPicked ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                    Text("全选").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Text(picked.isEmpty ? "\(managerProjects.count) 个项目" : "已选 \(picked.count) / \(managerProjects.count)")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.nexAgentMuted)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
     }
 
     @ViewBuilder
@@ -1614,7 +1671,9 @@ struct ProjectManagerSheet: View {
 
     private func dropOn(_ moving: String, target: String, after: Bool) {
         guard moving != target, !target.hasPrefix(CliSessions.scratchKey) else { return }
-        var next = order.filter { $0 != moving }
+        let visible = managerProjects.filter { !$0.scratch }.map(\.key)
+        let seen = Set(visible)
+        var next = (visible + order.filter { !seen.contains($0) }).filter { $0 != moving }
         guard let index = next.firstIndex(of: target) else { return }
         next.insert(moving, at: index + (after ? 1 : 0))
         onReorder(next)
@@ -1622,23 +1681,23 @@ struct ProjectManagerSheet: View {
     }
 
     private func setHiddenProjects(_ hidden: Bool) {
-        let chosen = picked
+        let targets = hidden ? pickedVisible : pickedHidden
+        let keys = targets.flatMap { sessionsOf($0) }.filter { model.isArchived($0) != hidden }.map(\.key)
+        guard !keys.isEmpty else { picked = []; return }
         Task {
             busy = true; defer { busy = false }
-            var failures = 0
-            for project in managerProjects where chosen.contains(project.key) {
-                for session in sessionsOf(project) where model.isArchived(session) != hidden {
-                    do { try await model.setHidden(session.key, hidden) }
-                    catch { failures += 1 }
-                }
+            error = ""
+            do {
+                try await model.setHidden(keys, hidden)
+                picked = []
+            } catch {
+                self.error = CliErrorText.text(for: error)
             }
-            picked = []
-            if failures > 0 { error = failures == 1 ? "1 个会话处理失败" : "\(failures) 个会话处理失败" }
         }
     }
 
     private func sessionsOf(_ project: ManagedProject) -> [CliSession] {
-        let group = model.groups.first { $0.device.id == deviceId }
+        let group = model.allGroups.first { $0.device.id == deviceId }
         return (group?.folders.flatMap { $0.sessions } ?? [])
             .filter { !model.isDeleted($0) && !model.isSideSession($0) && managerProjectKey(of: $0) == project.key }
     }

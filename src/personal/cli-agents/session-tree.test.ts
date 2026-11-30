@@ -26,7 +26,12 @@ const onNew = vi.fn();
 const actions: WorkbenchActions = { fork: vi.fn(), rename: vi.fn(), archive: vi.fn(), remove: vi.fn() };
 
 type Row = ReturnType<typeof session>;
-async function mount(sessions: Row[], options: { selectedKey?: CliSessionKey; workbench?: Map<CliSessionKey, WorkbenchMeta>; device?: ReturnType<typeof device> } = {}) {
+async function mount(sessions: Row[], options: {
+  selectedKey?: CliSessionKey;
+  workbench?: Map<CliSessionKey, WorkbenchMeta>;
+  device?: ReturnType<typeof device>;
+  onHideProjectSessions?: (deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>;
+} = {}) {
   await act(async () => {
     root.render(createElement(SessionList, {
       groups: groupSessions([options.device ?? device()], sessions, true),
@@ -35,6 +40,7 @@ async function mount(sessions: Row[], options: { selectedKey?: CliSessionKey; wo
       onWorkbenchAction: actions,
       onSelect,
       onNew,
+      onHideProjectSessions: options.onHideProjectSessions,
       reloadSessions: async () => {},
     }));
   });
@@ -75,7 +81,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   document.getSelection()?.removeAllRanges();
   container.remove();
-  document.body.querySelectorAll('[role="menu"]').forEach((entry) => entry.remove());
+  document.body.querySelectorAll('[role="menu"], .modal-backdrop').forEach((entry) => entry.remove());
   vi.unstubAllGlobals();
 });
 
@@ -395,5 +401,75 @@ describe("content search", () => {
       expect(titles()).toEqual(["乙"]);
       expect(container.querySelector(".na-snippet")?.textContent).toBe("…把登录页改成扫码…");
     } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("project manager dialog", () => {
+  it("merges same-name folders like the sidebar, hides all picked sessions in one batch, and uses pointer drag instead of HTML5 draggable", async () => {
+    const onHideProjectSessions = vi.fn<(deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>>(async () => {});
+    const rows = [
+      session({ nativeId: "td1", title: "一", cwd: String.raw`D:\work\TokenDance`, lastActivityAt: recent(1) }),
+      session({ nativeId: "td2", title: "二", cwd: String.raw`C:\alt\TokenDance`, lastActivityAt: recent(2) }),
+      session({ nativeId: "td3", title: "三", cwd: String.raw`E:\bak\tokendance`, lastActivityAt: recent(3) }),
+      session({ nativeId: "mv1", title: "四", cwd: String.raw`D:\work\make_video`, lastActivityAt: recent(4) }),
+      session({ nativeId: "mv2", title: "五", cwd: String.raw`C:\alt\make_video`, lastActivityAt: recent(5) }),
+      session({ nativeId: "nd1", title: "六", cwd: String.raw`D:\work\nex_drama`, hidden: true, lastActivityAt: recent(6) }),
+    ];
+    await mount(rows, { onHideProjectSessions });
+
+    await click(container.querySelector('[aria-label="管理项目"]'));
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    expect(dialog).not.toBeNull();
+
+    const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
+    expect(pmRows.map((row) => row.querySelector(".na-pm-name")?.textContent)).toEqual(["TokenDance", "make_video", "nex_drama"]);
+    expect(pmRows.map((row) => row.querySelector(".na-pm-count")?.textContent)).toEqual(["3", "2", "1"]);
+    // No HTML5 draggable attribute that triggers Android long-press image recognition.
+    expect(pmRows.every((row) => row.getAttribute("draggable") === "false")).toBe(true);
+    expect(pmRows[2].querySelector(".na-pm-flag")?.textContent).toBe("已隐藏");
+
+    // Clicking the row toggles selection; batch hide passes every session of all selected projects in one call.
+    await click(pmRows[0]);
+    await click(pmRows[1]);
+    const hideBtn = [...dialog.querySelectorAll<HTMLButtonElement>(".na-pm-footer button")].find((btn) => btn.textContent?.includes("隐藏"))!;
+    const showBtn = [...dialog.querySelectorAll<HTMLButtonElement>(".na-pm-footer button")].find((btn) => btn.textContent?.includes("显示"))!;
+    expect(hideBtn.textContent).toBe("隐藏 (2)");
+    expect(hideBtn.disabled).toBe(false);
+    expect(showBtn.disabled).toBe(true);
+
+    await click(hideBtn);
+    expect(onHideProjectSessions).toHaveBeenCalledTimes(1);
+    const [, passedSessions, hiddenFlag] = onHideProjectSessions.mock.calls[0];
+    expect(hiddenFlag).toBe(true);
+    expect(passedSessions.map((entry: Row) => entry.nativeId).sort()).toEqual(["mv1", "mv2", "td1", "td2", "td3"]);
+  });
+
+  it("reorders merged and unremembered projects via pointer drag on the grip handle", async () => {
+    const rows = [
+      session({ nativeId: "a1", title: "甲", cwd: String.raw`D:\work\alpha`, lastActivityAt: recent(1) }),
+      session({ nativeId: "b1", title: "乙", cwd: String.raw`D:\work\beta`, lastActivityAt: recent(2) }),
+      session({ nativeId: "c1", title: "丙", cwd: String.raw`D:\work\gamma`, hidden: true, lastActivityAt: recent(3) }),
+    ];
+    await mount(rows);
+    await click(container.querySelector('[aria-label="管理项目"]'));
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
+    pmRows.forEach((row, index) => {
+      row.getBoundingClientRect = () => ({ top: index * 44, bottom: index * 44 + 44, height: 44, left: 0, right: 300, width: 300, x: 0, y: index * 44, toJSON: () => ({}) });
+    });
+
+    const grip = pmRows[0].querySelector<HTMLButtonElement>(".na-pm-grip")!;
+    await act(async () => {
+      grip.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, clientY: 22, button: 0, bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientY: 120, bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1, clientY: 120, bubbles: true, cancelable: true }));
+    });
+
+    const saved = JSON.parse(localStorage.getItem("nexagent.projectOrder")!);
+    expect(saved[device().id].slice(0, 3)).toEqual(["d:/work/beta", "d:/work/gamma", "d:/work/alpha"]);
   });
 });

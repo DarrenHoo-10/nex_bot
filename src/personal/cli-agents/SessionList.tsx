@@ -1,7 +1,7 @@
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, AlignJustify, GitFork, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X } from "lucide-react";
+import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
 import { summarizeUserMessage, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
@@ -188,13 +188,6 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   });
   function saveOrder(device:string,next:string[]){setOrder(current=>{const all={...current,[device]:next};writeOrder(all);return all})}
   function saveHiddenProjects(next:HiddenProjects){setHiddenProjectsState(next);writeHiddenProjects(next)}
-  /** project-level hide flips every session of the project; the archive view keeps listing them */
-  function toggleProjectHidden(device:string,key:string,hidden:boolean){
-    saveHiddenProjects(setHiddenProjects(hiddenProjects,device,[key],hidden));
-    const sessions=groups.find(entry=>entry.device.id===device)?.agents.flatMap(agent=>agent.sessions)??[];
-    const mine=sessions.filter(session=>projectOf(session,review?.checkouts?.[session.cwd]?.project).key===key && isArchived(session)!==hidden);
-    if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
-  }
   function twist(id:string,name:string){const open=!!filter||!closed.has(id);return <button className="na-twist" disabled={!!filter} title={filter?"搜索时自动展开":undefined} aria-expanded={open} aria-label={(open?"收起":"展开")+name} onClick={()=>toggle(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}</button>}
   const forkKey=forking?.key;
   const forkReady=!!forkKey && meta(forkKey)?.parent===forking.parent.key &&
@@ -394,7 +387,33 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
     s.deviceId!==forking.parent.deviceId || s.engine!==forking.parent.engine || s.cwd!==forking.parent.cwd ||
     (forking.key ? s.key!==forking.key || forkReady : !!meta(s.key)?.parent && meta(s.key)?.parent!==forking.parent.key);
   const isFailedWorker=(s:CliSessionView)=>{const binding=workerBinding(s.key);return !!binding && !isWorkerVisible(binding.worker);};
-  const listed=(agents:DeviceGroup["agents"])=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork).filter(s=>!meta(s.key)?.deleted && meta(s.key)?.kind!=="side" && !s.sideOf && !isFailedWorker(s) && isArchived(s)===archived);
+  const eligible=(agents:DeviceGroup["agents"])=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork).filter(s=>!meta(s.key)?.deleted && meta(s.key)?.kind!=="side" && !s.sideOf && !isFailedWorker(s));
+  const listed=(agents:DeviceGroup["agents"])=>eligible(agents).filter(s=>isArchived(s)===archived);
+  /** Group sessions into projects with the same merge rules (same-name folders merge) everywhere. */
+  const groupProjects=(rows:readonly CliSessionView[])=>{
+    const byKey=new Map(rows.map(s=>[s.key,s]));
+    return projectGroups(
+      rows,
+      s=>review?.checkouts?.[s.cwd]?.project,
+      s=>{
+        if(!isWorker(s))return undefined;
+        const leadKey=parentOf(s);
+        const lead=leadKey?byKey.get(leadKey):undefined;
+        return lead?projectOf(lead,review?.checkouts?.[lead.cwd]?.project):undefined;
+      },
+    );
+  };
+  /** Project-level hide/show flips every session of the matched project(s) in one batch. */
+  function setProjectsHidden(device:string,keys:readonly string[],hidden:boolean){
+    const group=groups.find(entry=>entry.device.id===device);
+    const allProjects=group?groupProjects(eligible(group.agents)):[];
+    const keySet=new Set(keys);
+    const matched=allProjects.filter(project=>keySet.has(project.key)||project.members.some(member=>keySet.has(member)));
+    const recordKeys=matched.length?matched.flatMap(project=>[project.key,...project.members]):[...keys];
+    saveHiddenProjects(setHiddenProjects(hiddenProjects,device,recordKeys,hidden));
+    const mine=matched.flatMap(project=>project.rows).filter(session=>isArchived(session)!==hidden);
+    if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
+  }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
   const sessionsByKey=new Map(allListedSessions.map(s=>[s.key,s]));
   /** new projects to remember in front, per computer, once this render is on screen */
@@ -463,17 +482,7 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
       {!flat.length&&!archived?<p className="cli-empty">{query?"没有匹配的会话":"暂无会话"}</p>:null}
     </div>:groups.map(({device,agents})=>{
       const all=listed(agents);
-      const byKey=new Map(all.map(s=>[s.key,s]));
-      const grouped=projectGroups(
-        all,
-        s=>review?.checkouts?.[s.cwd]?.project,
-        s=>{
-          if(!isWorker(s))return undefined;
-          const leadKey=parentOf(s);
-          const lead=leadKey?byKey.get(leadKey):undefined;
-          return lead?projectOf(lead,review?.checkouts?.[lead.cwd]?.project):undefined;
-        },
-      );
+      const grouped=groupProjects(all);
       const saved=order[device.id]??[];
       if(!archived)remembered[device.id]=rememberProjects(grouped,saved);
       const projects=orderProjects(grouped,saved);
@@ -552,22 +561,53 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
       const next=e.key==="Home"?0:e.key==="End"?buttons.length-1:(index+(e.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length;buttons[next]?.focus();
     }} onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setProjectMenu(null)}} style={{left:Math.max(5,Math.min(projectMenu.x-140,innerWidth-198)),top:Math.max(5,Math.min(projectMenu.y,innerHeight-120))}}>
       <small>{projectMenu.label}</small>
-      <button role="menuitem" onClick={()=>{toggleProjectHidden(projectMenu.device,projectMenu.key,true);setProjectMenu(null)}}><EyeOff size={14}/>隐藏项目</button>
+      <button role="menuitem" onClick={()=>{setProjectsHidden(projectMenu.device,[projectMenu.key],true);setProjectMenu(null)}}><EyeOff size={14}/>隐藏项目</button>
     </div>,document.body)}
-    {managing?<ProjectManager device={managing} groups={groups} order={order[managing]??[]} hidden={hiddenProjectsOf(hiddenProjects,managing)}
-      onReorder={next=>saveOrder(managing,next)}
-      onSetHidden={(keys,next)=>{saveHiddenProjects(setHiddenProjects(hiddenProjects,managing,keys,next));
-        const sessions=groups.find(entry=>entry.device.id===managing)?.agents.flatMap(agent=>agent.sessions)??[];
-        const byKey=new Map<string,CliSessionView[]>();
-        for(const session of sessions){
-          const ref=projectOf(session,review?.checkouts?.[session.cwd]?.project);
-          if(!byKey.has(ref.key))byKey.set(ref.key,[]);
-          byKey.get(ref.key)!.push(session);
+    {managing?(()=>{
+      const group=groups.find(entry=>entry.device.id===managing);
+      const saved=order[managing]??[];
+      const hiddenList=hiddenProjectsOf(hiddenProjects,managing);
+      const rawGrouped=group?groupProjects(eligible(group.agents)):[];
+      const isProjectHidden=(project:typeof rawGrouped[number])=>onHideProjectSessions
+        ? project.rows.length>0 && project.rows.every(isArchived)
+        : hiddenList.includes(project.key)||project.members.some(member=>hiddenList.includes(member))||(project.rows.length>0 && project.rows.every(isArchived));
+      const savedSet=new Set(saved);
+      const isKnown=(project:typeof rawGrouped[number])=>savedSet.has(project.key)||project.members.some(member=>savedSet.has(member));
+      // Unremembered hidden projects stay below visible/known ones instead of jumping to the top as "brand new".
+      const visibleOrKnown=orderProjects(rawGrouped.filter(project=>!project.scratch&&(isKnown(project)||!isProjectHidden(project))),saved);
+      const unrememberedHidden=rawGrouped.filter(project=>!project.scratch&&!isKnown(project)&&isProjectHidden(project)).sort((a,b)=>b.latest-a.latest||a.label.localeCompare(b.label));
+      const scratchGroups=rawGrouped.filter(project=>project.scratch);
+      const grouped=[...visibleOrKnown,...unrememberedHidden,...scratchGroups];
+      const managed:ManagedProject[]=grouped.map(project=>({
+        key:project.key,
+        members:project.members,
+        label:project.label,
+        root:project.root,
+        roots:project.roots,
+        scratch:project.scratch,
+        sessions:project.rows.length,
+        hidden:isProjectHidden(project),
+      }));
+      const host=listRef.current?.closest(".cli-app");
+      const themeVars:Record<string,string>={};
+      if(host){
+        const computed=getComputedStyle(host);
+        for(const name of PM_THEME_VARS){
+          const value=computed.getPropertyValue(name).trim();
+          if(value)themeVars[name]=value;
         }
-        const mine=keys.flatMap(key=>byKey.get(key)??[]).filter(session=>isArchived(session)!==next);
-        if(mine.length&&onHideProjectSessions)void onHideProjectSessions(managing,mine,next).catch(cause=>setError(userErrorText(cause)));
-      }}
-      onClose={()=>setManaging(null)}/>:null}
+      }
+      const dark=Boolean(host?.getAttribute("data-dark")==="1"||document.documentElement.getAttribute("data-dark")==="1");
+      return <ProjectManager
+        deviceName={group?.device.name??""}
+        projects={managed}
+        order={saved}
+        themeVars={themeVars as CSSProperties}
+        dark={dark}
+        onReorder={next=>saveOrder(managing,next)}
+        onSetHidden={(keys,next)=>setProjectsHidden(managing,keys,next)}
+        onClose={()=>setManaging(null)}/>;
+    })():null}
     {dialog&&createPortal(<div className="modal-backdrop"><form className="modal na-dialog" role="dialog" aria-modal="true" onKeyDown={e=>{
       if(e.key!=="Tab")return;
       const controls=Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)"));
@@ -584,78 +624,317 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   </nav>;
 }
 
-/** One project of the manager dialog: label, root path, session count and whether it is hidden. */
+const PM_THEME_VARS = [
+  "--na-paper", "--na-inset", "--na-ink", "--na-muted", "--na-line", "--na-line-strong",
+  "--na-hover", "--na-soft", "--na-accent", "--na-accent-hover", "--na-accent-solid",
+  "--na-accent-solid-hover", "--na-shadow-float",
+] as const;
+
+/** One project of the manager dialog: label, root path(s), session count and whether it is hidden. */
 interface ManagedProject {
   key: string;
+  members: readonly string[];
   label: string;
   root: string;
+  roots: readonly string[];
   scratch: boolean;
   sessions: number;
   hidden: boolean;
 }
 
-/** Device-level project manager: reorder projects by dragging, batch hide or show them.
- * Hidden projects stay listed here so they can be shown again. */
-function ProjectManager({device,groups,order,hidden,onReorder,onSetHidden,onClose}:{device:string;groups:readonly DeviceGroup[];order:readonly string[];hidden:readonly string[];onReorder(next:string[]):void;onSetHidden(keys:string[],hidden:boolean):void;onClose():void}) {
-  const group=groups.find(entry=>entry.device.id===device);
-  const projects=useMemo<ManagedProject[]>(()=>{
-    if(!group)return [];
-    const rows=group.agents.flatMap(agent=>agent.sessions);
-    const byKey=new Map<string,ManagedProject & {latest:number}>();
-    for(const session of rows){
-      const ref=projectOf(session);
-      const at=byKey.get(ref.key);
-      if(at){at.sessions++;at.latest=Math.max(at.latest,session.lastActivityAt)}
-      else byKey.set(ref.key,{key:ref.key,label:ref.label,root:ref.root,scratch:ref.scratch,sessions:1,hidden:hidden.includes(ref.key),latest:session.lastActivityAt});
-    }
-    const grouped=[...byKey.values()];
-    return orderProjects(grouped,order);
-  },[group,order,hidden]);
+interface ActiveDrag {
+  key: string;
+  pointerId: number;
+  grabOffset: number;
+  clientY: number;
+  offsetY: number;
+  baseOrder: string[];
+  order: string[];
+}
+
+/** Merge a reordered visible list back into the saved order so unknown saved keys are preserved. */
+function mergeProjectOrder(reordered: readonly string[], saved: readonly string[]): string[] {
+  const seen = new Set(reordered);
+  return [...reordered, ...saved.filter((key) => !seen.has(key))];
+}
+
+/** Device-level project manager: pointer-based drag reordering (touch-friendly on Android/iOS),
+ * batch hide or show, and merged-project parity with the sidebar. */
+function ProjectManager({deviceName,projects,order,themeVars,dark,onReorder,onSetHidden,onClose}:{
+  deviceName:string;
+  projects:readonly ManagedProject[];
+  order:readonly string[];
+  themeVars?:CSSProperties;
+  dark?:boolean;
+  onReorder(next:string[]):void;
+  onSetHidden(keys:string[],hidden:boolean):void;
+  onClose():void;
+}) {
   const [picked,setPicked]=useState<ReadonlySet<string>>(()=>new Set());
-  const [drag,setDrag]=useState<string|null>(null);
-  const [drop,setDrop]=useState<{key:string;after:boolean}|null>(null);
+  const [dragState,setDragState]=useState<{key:string;offsetY:number;order:string[]}|null>(null);
   const listRef=useRef<HTMLDivElement>(null);
-  const savedOrder=useRef(order);
-  savedOrder.current=order;
-  function toggle(key:string){setPicked(current=>{const next=new Set(current);if(next.has(key))next.delete(key);else next.add(key);return next})}
-  function dropOn(target:ManagedProject,after:boolean){
-    if(!drag||drag===target.key||target.scratch)return;
-    // the saved order knows only remembered projects; brand-new ones go in front of it
-    const known=savedOrder.current.filter(key=>key!==drag);
-    const index=known.indexOf(target.key);
-    if(index<0)return;
-    const next=[...known];
-    next.splice(index+(after?1:0),0,drag);
-    onReorder(next);
-    setDrag(null);setDrop(null);
+  const selectAllRef=useRef<HTMLInputElement>(null);
+  const rowRefs=useRef(new Map<string,HTMLDivElement>());
+  const dragRef=useRef<ActiveDrag|null>(null);
+  const scrollRaf=useRef<number|null>(null);
+  const savedOrderRef=useRef(order);
+  savedOrderRef.current=order;
+  const onReorderRef=useRef(onReorder);
+  onReorderRef.current=onReorder;
+
+  // Drop selections for projects that disappeared from the list.
+  useEffect(()=>{
+    const valid=new Set(projects.map(project=>project.key));
+    setPicked(current=>{
+      let changed=false;
+      for(const key of current)if(!valid.has(key)){changed=true;break}
+      if(!changed)return current;
+      const next=new Set<string>();
+      for(const key of current)if(valid.has(key))next.add(key);
+      return next;
+    });
+  },[projects]);
+
+  useEffect(()=>{
+    const onKey=(e:KeyboardEvent)=>{if(e.key==="Escape")onClose()};
+    document.addEventListener("keydown",onKey);
+    return ()=>document.removeEventListener("keydown",onKey);
+  },[onClose]);
+
+  const displayedProjects=useMemo(()=>{
+    if(!dragState)return projects;
+    const byKey=new Map(projects.map(project=>[project.key,project]));
+    const ordered:ManagedProject[]=[];
+    for(const key of dragState.order){
+      const item=byKey.get(key);
+      if(item&&!item.scratch){ordered.push(item);byKey.delete(key)}
+    }
+    for(const item of projects)if(byKey.has(item.key))ordered.push(item);
+    return ordered;
+  },[projects,dragState]);
+
+  const stopAutoScroll=()=>{
+    if(scrollRaf.current!==null){cancelAnimationFrame(scrollRaf.current);scrollRaf.current=null}
+  };
+
+  const updateDragAt=(clientY:number)=>{
+    const active=dragRef.current;
+    if(!active)return;
+    active.clientY=clientY;
+    const curIndex=active.order.indexOf(active.key);
+    const draggedEl=rowRefs.current.get(active.key);
+    if(curIndex<0||!draggedEl)return;
+    const naturalBox=(key:string)=>{
+      const el=rowRefs.current.get(key);
+      if(!el)return null;
+      const rect=el.getBoundingClientRect();
+      const top=key===active.key?rect.top-active.offsetY:rect.top;
+      return {top,height:rect.height,bottom:top+rect.height,mid:top+rect.height/2};
+    };
+    const curBox=naturalBox(active.key);
+    if(!curBox)return;
+    let target=curIndex;
+    while(target<active.order.length-1){
+      const nextBox=naturalBox(active.order[target+1]);
+      if(!nextBox||clientY<=nextBox.mid)break;
+      target++;
+    }
+    while(target>0){
+      const prevBox=naturalBox(active.order[target-1]);
+      if(!prevBox||clientY>=prevBox.mid)break;
+      target--;
+    }
+    let nextUntransformedTop=curBox.top;
+    let nextOrder=active.order;
+    if(target!==curIndex){
+      const targetBox=naturalBox(active.order[target]);
+      if(targetBox){
+        const shift=target>curIndex?targetBox.bottom-curBox.bottom:targetBox.top-curBox.top;
+        nextUntransformedTop=curBox.top+shift;
+      }
+      nextOrder=[...active.order];
+      const [moved]=nextOrder.splice(curIndex,1);
+      nextOrder.splice(target,0,moved);
+      active.order=nextOrder;
+    }
+    const offsetY=clientY-active.grabOffset-nextUntransformedTop;
+    active.offsetY=offsetY;
+    setDragState({key:active.key,offsetY,order:nextOrder});
+  };
+
+  const stepAutoScroll=()=>{
+    const active=dragRef.current;
+    const list=listRef.current;
+    if(!active||!list){scrollRaf.current=null;return}
+    const rect=list.getBoundingClientRect();
+    const edge=36;
+    let delta=0;
+    if(active.clientY<rect.top+edge&&list.scrollTop>0){
+      delta=-Math.ceil(((rect.top+edge-active.clientY)/edge)*8);
+    }else if(active.clientY>rect.bottom-edge&&list.scrollTop+list.clientHeight<list.scrollHeight){
+      delta=Math.ceil(((active.clientY-(rect.bottom-edge))/edge)*8);
+    }
+    if(delta!==0){
+      list.scrollTop+=delta;
+      updateDragAt(active.clientY);
+      scrollRaf.current=requestAnimationFrame(stepAutoScroll);
+    }else{
+      scrollRaf.current=null;
+    }
+  };
+
+  const finishDrag=(commit:boolean)=>{
+    stopAutoScroll();
+    const active=dragRef.current;
+    dragRef.current=null;
+    setDragState(null);
+    if(commit&&active&&!sameList(active.baseOrder,active.order)){
+      onReorderRef.current(mergeProjectOrder(active.order,savedOrderRef.current));
+    }
+  };
+
+  useEffect(()=>{
+    const onMove=(e:PointerEvent)=>{
+      const active=dragRef.current;
+      if(!active||e.pointerId!==active.pointerId)return;
+      e.preventDefault();
+      updateDragAt(e.clientY);
+      if(scrollRaf.current===null)scrollRaf.current=requestAnimationFrame(stepAutoScroll);
+    };
+    const onUp=(e:PointerEvent)=>{
+      const active=dragRef.current;
+      if(!active||e.pointerId!==active.pointerId)return;
+      finishDrag(true);
+    };
+    const onCancel=(e:PointerEvent)=>{
+      const active=dragRef.current;
+      if(!active||e.pointerId!==active.pointerId)return;
+      finishDrag(false);
+    };
+    window.addEventListener("pointermove",onMove,{passive:false});
+    window.addEventListener("pointerup",onUp);
+    window.addEventListener("pointercancel",onCancel);
+    return ()=>{
+      stopAutoScroll();
+      window.removeEventListener("pointermove",onMove);
+      window.removeEventListener("pointerup",onUp);
+      window.removeEventListener("pointercancel",onCancel);
+    };
+  },[]);
+
+  function startDrag(e:ReactPointerEvent<HTMLButtonElement>,key:string){
+    if(e.pointerType==="mouse"&&e.button!==0)return;
+    const rowEl=rowRefs.current.get(key);
+    if(!rowEl)return;
+    e.preventDefault();
+    e.stopPropagation();
+    try{e.currentTarget.setPointerCapture?.(e.pointerId)}catch{/* unsupported in some environments */}
+    const baseOrder=projects.filter(project=>!project.scratch).map(project=>project.key);
+    const rect=rowEl.getBoundingClientRect();
+    dragRef.current={
+      key,
+      pointerId:e.pointerId,
+      grabOffset:e.clientY-rect.top,
+      clientY:e.clientY,
+      offsetY:0,
+      baseOrder,
+      order:baseOrder,
+    };
+    setDragState({key,offsetY:0,order:baseOrder});
   }
-  const pickedKeys=[...picked];
-  return createPortal(<div className="modal-backdrop" onPointerDown={e=>{if(e.target===e.currentTarget)onClose()}}>
-    <div className="modal na-project-manager" role="dialog" aria-modal="true" aria-label="管理项目">
-      <h3>管理项目<small>{group?.device.name}</small></h3>
-      <div className="na-pm-list" ref={listRef}>
-        {projects.map(project=>(
-          <div key={project.key} className="na-pm-row" data-hidden={project.hidden||undefined}
-            draggable={!project.scratch}
-            onDragStart={e=>{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",project.key);setDrag(project.key)}}
-            onDragEnd={()=>{setDrag(null);setDrop(null)}}
-            onDragOver={e=>{if(!drag||drag===project.key)return;e.preventDefault();e.dataTransfer.dropEffect="move";const box=e.currentTarget.getBoundingClientRect();const after=e.clientY>box.top+box.height/2;if(drop?.key!==project.key||drop.after!==after)setDrop({key:project.key,after})}}
-            onDrop={e=>{e.preventDefault();dropOn(project,!!drop?.after)}}
-            data-drop={drop?.key===project.key?(drop.after?"after":"before"):undefined}
-            data-dragging={drag===project.key||undefined}>
-            {project.scratch?<span className="na-pm-grip" aria-hidden="true"/>:<button type="button" className="na-pm-grip" aria-label={"拖动调整 "+project.label+" 的顺序"} title="拖动排序"><AlignJustify size={14}/></button>}
-            <input type="checkbox" checked={picked.has(project.key)} onChange={()=>toggle(project.key)} aria-label={"选择 "+project.label}/>
-            <span className="na-pm-name" title={project.root||project.label}>{project.label}</span>
-            {project.hidden?<span className="na-pm-flag" data-tone="hidden">已隐藏</span>:null}
-            <small>{project.sessions}</small>
-          </div>
-        ))}
+
+  function nudgeOrder(key:string,delta:-1|1){
+    const base=projects.filter(project=>!project.scratch).map(project=>project.key);
+    const index=base.indexOf(key);
+    const nextIndex=index+delta;
+    if(index<0||nextIndex<0||nextIndex>=base.length)return;
+    const next=[...base];
+    const [moved]=next.splice(index,1);
+    next.splice(nextIndex,0,moved);
+    onReorder(mergeProjectOrder(next,order));
+  }
+
+  function toggle(key:string){
+    setPicked(current=>{
+      const next=new Set(current);
+      if(next.has(key))next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  const allPicked=projects.length>0&&picked.size===projects.length;
+  const somePicked=picked.size>0&&picked.size<projects.length;
+  useEffect(()=>{if(selectAllRef.current)selectAllRef.current.indeterminate=somePicked},[somePicked]);
+  function toggleAll(){
+    if(allPicked)setPicked(new Set());
+    else setPicked(new Set(projects.map(project=>project.key)));
+  }
+
+  const pickedProjects=projects.filter(project=>picked.has(project.key));
+  const pickedVisible=pickedProjects.filter(project=>!project.hidden);
+  const pickedHidden=pickedProjects.filter(project=>project.hidden);
+
+  return createPortal(<div className="modal-backdrop na-pm-backdrop" data-dark={dark?"1":undefined} onPointerDown={e=>{if(e.target===e.currentTarget)onClose()}}>
+    <div className="modal na-project-manager" style={themeVars} role="dialog" aria-modal="true" aria-label="管理项目">
+      <header className="na-pm-head">
+        <div className="na-pm-title">
+          <h3>管理项目</h3>
+          {deviceName?<span className="na-pm-device" title={deviceName}>{deviceName}</span>:null}
+        </div>
+        <button type="button" className="na-pm-close" aria-label="关闭管理项目" onClick={onClose}><X size={16}/></button>
+      </header>
+      {projects.length>0?<div className="na-pm-toolbar">
+        <label className="na-pm-select-all">
+          <input ref={selectAllRef} type="checkbox" checked={allPicked} onChange={toggleAll} aria-label="全选项目"/>
+          <span>全选</span>
+        </label>
+        <span className="na-pm-summary">{picked.size?`已选 ${picked.size} / ${projects.length}`:`${projects.length} 个项目`}</span>
+      </div>:null}
+      <div className="na-pm-list" ref={listRef} data-dragging-list={dragState?"1":undefined}>
+        {displayedProjects.map(project=>{
+          const isDragging=dragState?.key===project.key;
+          const isPicked=picked.has(project.key);
+          const title=project.roots.length>1?project.roots.join("\n"):project.root||project.label;
+          return <div key={project.key}
+            ref={el=>{if(el)rowRefs.current.set(project.key,el);else rowRefs.current.delete(project.key)}}
+            className="na-pm-row"
+            data-pm-key={project.key}
+            data-hidden={project.hidden||undefined}
+            data-picked={isPicked||undefined}
+            data-dragging={isDragging||undefined}
+            draggable={false}
+            style={isDragging?{transform:`translate3d(0, ${dragState.offsetY}px, 0)`}:undefined}
+            onClick={()=>{if(!dragRef.current)toggle(project.key)}}>
+            {project.scratch?<span className="na-pm-grip is-empty" aria-hidden="true"/>:<button
+              type="button"
+              className="na-pm-grip"
+              draggable={false}
+              aria-label={"拖动调整 "+project.label+" 的顺序"}
+              title="按住拖动排序"
+              onContextMenu={e=>e.preventDefault()}
+              onClick={e=>e.stopPropagation()}
+              onPointerDown={e=>startDrag(e,project.key)}
+              onKeyDown={e=>{
+                if(e.key==="ArrowUp"){e.preventDefault();nudgeOrder(project.key,-1)}
+                else if(e.key==="ArrowDown"){e.preventDefault();nudgeOrder(project.key,1)}
+              }}><GripVertical size={15}/></button>}
+            <input type="checkbox" checked={isPicked} onClick={e=>e.stopPropagation()} onChange={()=>toggle(project.key)} aria-label={"选择 "+project.label}/>
+            <span className="na-pm-name" title={title}>{project.label}</span>
+            <span className="na-pm-meta">
+              {project.hidden?<span className="na-pm-flag" data-tone="hidden">已隐藏</span>:null}
+              <small className="na-pm-count" aria-label={project.sessions+" 个会话"}>{project.sessions}</small>
+            </span>
+          </div>;
+        })}
         {!projects.length?<p className="cli-empty">这台电脑还没有项目</p>:null}
       </div>
-      <footer>
-        <button type="button" disabled={!pickedKeys.length} onClick={()=>{onSetHidden(pickedKeys,true);setPicked(new Set())}}><EyeOff size={14}/>隐藏所选</button>
-        <button type="button" disabled={!pickedKeys.length} onClick={()=>{onSetHidden(pickedKeys,false);setPicked(new Set())}}><Eye size={14}/>显示所选</button>
-        <button type="button" className="primary" onClick={onClose}>完成</button>
+      <footer className="na-pm-footer">
+        <div className="na-pm-actions">
+          <button type="button" className="na-pm-btn" disabled={!pickedVisible.length} onClick={()=>{onSetHidden(pickedVisible.map(project=>project.key),true);setPicked(new Set())}}><EyeOff size={14}/><span>{pickedVisible.length?`隐藏 (${pickedVisible.length})`:"隐藏"}</span></button>
+          <button type="button" className="na-pm-btn" disabled={!pickedHidden.length} onClick={()=>{onSetHidden(pickedHidden.map(project=>project.key),false);setPicked(new Set())}}><Eye size={14}/><span>{pickedHidden.length?`显示 (${pickedHidden.length})`:"显示"}</span></button>
+        </div>
+        <button type="button" className="na-pm-btn na-pm-done" onClick={onClose}>完成</button>
       </footer>
     </div>
   </div>,document.body);

@@ -468,7 +468,18 @@ export function translatableCliReplies(items: readonly CliItem[], running: boole
 }
 
 const LITERAL_PROSE_LINE = /^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))/;
-const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|css|html?|py|rs|go|java|kt|swift|sh|ya?ml|toml|lock|sql|txt|log)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b/g;
+const LIST_ITEM_PROSE_LINE = /^\s*(?:[-*+]|\d+[.)])\s/;
+const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b/g;
+const HAN_CHAR = /\p{Script=Han}/gu;
+const LETTER_CHAR = /\p{L}/gu;
+
+export type CliTranslationVerdict = "chinese" | "non_chinese";
+export type CliTranslationDecider = "jev" | "rule";
+export interface CliTranslationVerdictRecord {
+  verdict: CliTranslationVerdict;
+  offerManual: boolean;
+  decidedBy: CliTranslationDecider;
+}
 
 function stripCliProseLines(source: string): string[] {
   const out: string[] = [];
@@ -480,6 +491,7 @@ function stripCliProseLines(source: string): string[] {
       continue;
     }
     if (mark) { fence = mark; continue; }
+    if (/^(?: {4}|\t)/.test(line) && !LIST_ITEM_PROSE_LINE.test(line)) continue;
     if (LITERAL_PROSE_LINE.test(line)) continue;
     const cleaned = line.replace(INLINE_NON_PROSE, " ").trim();
     if (cleaned) out.push(cleaned);
@@ -487,16 +499,24 @@ function stripCliProseLines(source: string): string[] {
   return out;
 }
 
-/** True when Markdown prose outside code/links/paths contains English words worth checking for translation. */
+/** True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation. */
 export function hasTranslatableEnglishCandidate(source: string): boolean {
   return stripCliProseLines(source).some((line) => /[a-z]{3,}/i.test(line));
 }
 
-/** True when a reply contains readable English prose (not just code, paths, or stray technical nouns in Chinese). */
+/**
+ * Fallback rule for exposing the manual "翻译成中文" button:
+ * strip code blocks, inline code, links, paths, and filenames; if translatable English words
+ * remain and Chinese characters make up less than 50% of the remaining prose letters, allow
+ * showing the translation button.
+ */
 export function canOfferManualCliTranslation(source: string): boolean {
-  return stripCliProseLines(source).some(
-    (line) => /[a-z]{3,}/i.test(line) && (!/\p{Script=Han}/u.test(line) || /[a-z]{2,}(?:[ \t]+[a-z]{2,}){2,}/i.test(line)),
-  );
+  const prose = stripCliProseLines(source).join("\n");
+  if (!/[a-z]{3,}/i.test(prose)) return false;
+  const letters = prose.match(LETTER_CHAR)?.length ?? 0;
+  if (letters === 0) return false;
+  const han = prose.match(HAN_CHAR)?.length ?? 0;
+  return han * 2 < letters;
 }
 
 export type CliTurnReason = "end" | "error" | "interrupted";

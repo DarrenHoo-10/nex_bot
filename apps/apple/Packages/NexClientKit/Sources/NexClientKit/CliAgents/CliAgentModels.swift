@@ -612,19 +612,40 @@ public struct CliNote: Sendable, Hashable, Identifiable, Decodable {
     }
 }
 
+public struct CliTranslationVerdict: Sendable, Hashable, Codable {
+    public var verdict: String
+    public var offerManual: Bool
+    public var decidedBy: String?
+    public init(verdict: String, offerManual: Bool, decidedBy: String? = nil) {
+        self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+    }
+}
+
+public struct CliTranslationResponse: Sendable, Hashable, Codable {
+    public var translation: String?
+    public var verdict: String?
+    public var offerManual: Bool?
+    public var decidedBy: String?
+    public init(translation: String? = nil, verdict: String? = nil, offerManual: Bool? = nil, decidedBy: String? = nil) {
+        self.translation = translation; self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+    }
+}
+
 public struct CliItemsPage: Sendable, Decodable {
     public var items: [CliItem]
     public var more: Bool
     public var translationEnabled: Bool
-    public init(items: [CliItem], more: Bool, translationEnabled: Bool = false) {
-        self.items = items; self.more = more; self.translationEnabled = translationEnabled
+    public var translationVerdicts: [String: CliTranslationVerdict]
+    public init(items: [CliItem], more: Bool, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, translationEnabled }
+    enum CodingKeys: String, CodingKey { case items, more, translationEnabled, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         items = (try? c.decodeIfPresent(LossyList<CliItem>.self, forKey: .items))?.values ?? []
         more = (try? c.decodeIfPresent(Bool.self, forKey: .more)) == true
         translationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .translationEnabled)) == true
+        translationVerdicts = (try? c.decodeIfPresent([String: CliTranslationVerdict].self, forKey: .translationVerdicts)) ?? [:]
     }
 }
 

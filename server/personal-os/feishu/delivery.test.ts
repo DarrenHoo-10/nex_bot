@@ -245,4 +245,37 @@ describe('Feishu durable routing and SDK boundary',()=>{
     expect(f.store.get("SELECT root_id FROM feishu_topic_aliases WHERE alias='omt_topic_root'")?.root_id).toBe('om_topic_root');
   });
 
+  it('routes bare @bot mentions in groups with or without a quoted message',async()=>{
+    const f=fixture();
+    f.channel.claimGroup({appId:'cli_fake',chatId:'group',actorOpenId:'ou_owner'});
+
+    // Bare @bot with no extra text should still trigger the assistant instead of silently ignoring.
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_bare',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      content:JSON.stringify({text:'@_user_1'}),
+      mentions:[{key:'@_user_1',id:{open_id:'ou_fake_bot'},name:'Man'}],
+    }));
+    await settle();
+    expect(f.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_bare'")?.state).toBe('routed');
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send.mock.calls[0][1]).toBe('（在群里 @ 了你）');
+
+    // Quoting a message and sending only @bot should attach the quoted context and respond.
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_human',chatId:'group',chatType:'group',senderOpenId:'ou_other',
+      content:JSON.stringify({text:'gpt有点烧心'}),
+    }));
+    await settle();
+    f.channel.receiveMessage('cli_fake',messageEvent({
+      messageId:'om_bare_quote',chatId:'group',chatType:'group',senderOpenId:'ou_owner',
+      parentId:'om_human',rootId:'om_human',
+      content:JSON.stringify({text:'@_user_1'}),
+      mentions:[{key:'@_user_1',id:{open_id:'ou_fake_bot'},name:'Man'}],
+    }));
+    await settle();
+    expect(f.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_bare_quote'")?.state).toBe('routed');
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.send.mock.calls[1][1]).toBe('> 引用消息：gpt有点烧心\n\n请查看上述引用消息');
+  });
+
 });

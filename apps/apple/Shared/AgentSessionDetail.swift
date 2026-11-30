@@ -8,11 +8,20 @@ import UIKit
 #endif
 
 /// Drafts survive switching between sessions.
+struct AgentRestoredAttachment: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let reference: String
+    let imagePath: String?
+    let isVideo: Bool
+}
+
 @MainActor
 enum AgentDrafts {
     static var texts: [CliSessionKey: String] = [:]
     static var images: [CliSessionKey: [CliImageUpload]] = [:]
     static var files: [CliSessionKey: [CliFileUpload]] = [:]
+    static var restored: [CliSessionKey: [AgentRestoredAttachment]] = [:]
     static var goals: [CliSessionKey: String] = [:]
     static var models: [CliSessionKey: String] = [:]
     static var appliedModels: [CliSessionKey: String] = [:]
@@ -20,6 +29,124 @@ enum AgentDrafts {
     static var appliedEfforts: [CliSessionKey: String] = [:]
     /// The permission mode picked in the + menu, and whether the CLI still has to take it.
     static var permissions: [CliSessionKey: (mode: CliPermissionMode, pending: Bool)] = [:]
+
+    struct SentRecord {
+        let key: CliSessionKey
+        let body: String
+        let images: [CliImageUpload]
+        let files: [CliFileUpload]
+        let restored: [AgentRestoredAttachment]
+    }
+    private static var sentRecords: [SentRecord] = []
+
+    private static func plain(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static func rememberSent(key: CliSessionKey, body: String, images: [CliImageUpload], files: [CliFileUpload], restored: [AgentRestoredAttachment]) {
+        guard !images.isEmpty || !files.isEmpty || !restored.isEmpty else { return }
+        sentRecords.append(SentRecord(key: key, body: body, images: images, files: files, restored: restored))
+        if sentRecords.count > 40 { sentRecords.removeFirst() }
+    }
+
+    static func recallSent(key: CliSessionKey, text: String) -> SentRecord? {
+        let recorded = plain(text)
+        for entry in sentRecords.reversed() {
+            guard entry.key == key else { continue }
+            let imagesMatch = entry.images.allSatisfy { recorded.contains($0.name) || recorded.contains("/api/cli-agents/images/") }
+            let filesMatch = entry.files.allSatisfy { recorded.contains($0.name) }
+            let restoredMatch = entry.restored.allSatisfy { recorded.contains($0.name) || recorded.contains(plain($0.reference)) }
+            guard imagesMatch && filesMatch && restoredMatch else { continue }
+            if entry.body.isEmpty || recorded.hasPrefix(plain(entry.body)) {
+                return entry
+            }
+        }
+        return nil
+    }
+}
+
+private func extractAgentRestoredAttachments(from rawText: String) -> (body: String, attachments: [AgentRestoredAttachment]) {
+    var attachments: [AgentRestoredAttachment] = []
+    var seenPaths = Set<String>()
+    let mediaRegex = try! NSRegularExpression(
+        pattern: #"!\[([^\]\n]*)\]\(\s*(?:https?://[^/\s()]+)?(/api/cli-agents/images/[0-9a-f-]+)(?:\?[^)\s]*)?\s*\)"#,
+        options: [.caseInsensitive]
+    )
+    let standaloneMediaRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:https?://[^/\s()]+)?(/api/cli-agents/images/[0-9a-f-]+)(?:\?[^\s)]+)?\s*$"#,
+        options: [.caseInsensitive]
+    )
+    let fileBlockRegex = try! NSRegularExpression(
+        pattern: #"(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)"#
+    )
+    let videoExtensions = Set(["mp4", "m4v", "webm", "mov"])
+    var keptLines: [String] = []
+    for rawLine in rawText.replacingOccurrences(of: "\r\n", with: "\n").split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+        let line = String(rawLine)
+        let fullRange = NSRange(line.startIndex..., in: line)
+        if let match = standaloneMediaRegex.firstMatch(in: line, range: fullRange),
+           let pathRange = Range(match.range(at: 1), in: line) {
+            let path = String(line[pathRange])
+            if seenPaths.insert(path).inserted {
+                attachments.append(AgentRestoredAttachment(
+                    id: "restored-media-\(attachments.count)-\(path)",
+                    name: "图片.png",
+                    reference: "![图片.png](\(path))",
+                    imagePath: path,
+                    isVideo: false
+                ))
+            }
+            continue
+        }
+        let matches = mediaRegex.matches(in: line, range: fullRange)
+        if !matches.isEmpty {
+            var mutable = line
+            for match in matches.reversed() {
+                let alt = Range(match.range(at: 1), in: line).map { String(line[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
+                let path = Range(match.range(at: 2), in: line).map { String(line[$0]) } ?? ""
+                if !path.isEmpty && seenPaths.insert(path).inserted {
+                    let ext = (alt as NSString).pathExtension.lowercased()
+                    let isVideo = videoExtensions.contains(ext)
+                    let name = alt.isEmpty ? (isVideo ? "视频.mp4" : "图片.png") : alt
+                    attachments.append(AgentRestoredAttachment(
+                        id: "restored-media-\(attachments.count)-\(path)",
+                        name: name,
+                        reference: "![\(name)](\(path))",
+                        imagePath: path,
+                        isVideo: isVideo
+                    ))
+                }
+                if let r = Range(match.range, in: mutable) {
+                    mutable.replaceSubrange(r, with: "")
+                }
+            }
+            keptLines.append(mutable)
+        } else {
+            keptLines.append(line)
+        }
+    }
+    var remaining = keptLines.joined(separator: "\n")
+    let fileMatches = fileBlockRegex.matches(in: remaining, range: NSRange(remaining.startIndex..., in: remaining))
+    for match in fileMatches.reversed() {
+        let name = Range(match.range(at: 1), in: remaining).map { String(remaining[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
+        let path = Range(match.range(at: 2), in: remaining).map { String(remaining[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
+        if !name.isEmpty && !path.isEmpty {
+            attachments.append(AgentRestoredAttachment(
+                id: "restored-file-\(attachments.count)-\(name)",
+                name: name,
+                reference: "附件：\(name)\n\(path)",
+                imagePath: nil,
+                isVideo: false
+            ))
+            if let r = Range(match.range, in: remaining) {
+                remaining.replaceSubrange(r, with: "")
+            }
+        }
+    }
+    let body = remaining
+        .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (body, attachments)
 }
 
 private enum AgentSidePaneMode: Hashable {
@@ -231,6 +358,9 @@ struct AgentSessionDetail: View {
                     if let prev = revision, prev.messageId != messageId { hiddenMessageIds.remove(prev.messageId) }
                     hiddenMessageIds.insert(messageId)
                     revision = AgentRevision(messageId: messageId, text: text)
+                    if session.state == .running || session.state == .waiting {
+                        Task { try? await model.interrupt(session.key, requestId: nil) }
+                    }
                 },
                 branch: workspace.bots.isEmpty ? nil : { itemId in
                     forkItemId = itemId
@@ -1500,7 +1630,7 @@ private struct AgentTranscript: View {
             guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued, !item.id.hasPrefix("guide:") else { return false }
             _ = onEdit
             let ageMs = model.now - item.ts
-            return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 30_000)
+            return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 20_000)
         }()
         let canTranslate = translate && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
@@ -1512,8 +1642,9 @@ private struct AgentTranscript: View {
             loadOriginalImage: model.downloadOriginalImage,
             loadVideo: model.downloadVideo,
             translate: canTranslate ? { item, trigger in
-                try await model.translateReply(key, item: item, manual: trigger == .manual, settled: trigger == .settled)
+                try await model.translateReplyOutcome(key, item: item, manual: trigger == .manual, settled: trigger == .settled)
             } : nil,
+            persistedVerdict: model.transcripts[key]?.translationVerdicts[block.id],
             autoTranslate: settled,
             debounceTranslate: !settled && running,
             actions: conclusions.contains(block.id),
@@ -1535,7 +1666,8 @@ private struct AgentBlockView: View {
     let loadImage: (String) async throws -> Data
     var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
-    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> String?)?
+    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
+    var persistedVerdict: CliTranslationVerdict? = nil
     var autoTranslate = true
     var debounceTranslate = false
     var actions = true
@@ -1551,13 +1683,14 @@ private struct AgentBlockView: View {
             if let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
+                let fullUserText = ([item.text] + item.images.filter { $0.hasPrefix("/api/cli-agents/images/") && !item.text.contains($0) }).filter { !$0.isEmpty }.joined(separator: "\n")
                 HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 3) {
-                        AgentImageMessage(text: ([item.text] + item.images.filter { $0.hasPrefix("/api/cli-agents/images/") && !item.text.contains($0) }).joined(separator: "\n"), load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+                        AgentImageMessage(text: fullUserText, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                         HStack(spacing: 8) {
                             if canEditUser, let onEditUser {
-                                Button { onEditUser(item.id, item.text) } label: {
+                                Button { onEditUser(item.id, fullUserText) } label: {
                                     Label("编辑重发", systemImage: "pencil").font(.caption2)
                                 }
                                 .buttonStyle(.plain)
@@ -1573,7 +1706,7 @@ private struct AgentBlockView: View {
             if let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
-                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branch: branch, onNote: onNote)
+                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branch: branch, onNote: onNote)
             }
         case .activity(let id, let items):
             AgentActivity(items: items, open: Binding(get: { expandedActivities.contains(id) }, set: { open in
@@ -1591,7 +1724,8 @@ private struct AgentReplyText: View {
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
-    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> String?)?
+    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
+    var persistedVerdict: CliTranslationVerdict? = nil
     var autoTranslate = true
     var debounceTranslate = false
     var actions = true
@@ -1599,6 +1733,9 @@ private struct AgentReplyText: View {
     var onNote: ((CliItem) -> Void)?
     @State private var translatedSource = ""
     @State private var translatedText: String?
+    @State private var checkedSource = ""
+    @State private var verdictSource = ""
+    @State private var serverOfferManual: Bool?
     @State private var originalSource = ""
     @State private var statusSource = ""
     @State private var status: TranslationStatus = .idle
@@ -1619,6 +1756,11 @@ private struct AgentReplyText: View {
     private var currentStatus: TranslationStatus { statusSource == item.text ? status : .idle }
     private var currentManualAttempt: Int { manualSource == item.text ? manualAttempt : 0 }
     private var displayedText: String { showingOriginal ? item.text : translation ?? item.text }
+    private var resolvedOfferManual: Bool {
+        if verdictSource == item.text, let serverOfferManual { return serverOfferManual }
+        if let persistedVerdict { return persistedVerdict.offerManual }
+        return CliTranscript.canOfferManualTranslation(item.text)
+    }
     private var taskMode: TranslationMode {
         guard translate != nil else { return .none }
         if currentManualAttempt > 0 { return .manual }
@@ -1660,7 +1802,7 @@ private struct AgentReplyText: View {
         } else if currentStatus == .empty {
             Text("无需翻译")
                 .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-        } else if translate != nil && CliTranscript.canOfferManualTranslation(item.text) {
+        } else if translate != nil && resolvedOfferManual {
             Button {
                 triggerManual()
             } label: {
@@ -1710,9 +1852,11 @@ private struct AgentReplyText: View {
         }
         .task(id: taskRequest) {
             guard let request = taskRequest, let translate else { return }
-            if translatedSource == request.source, translatedText != nil { return }
             let manual = request.mode == .manual
             let debounced = request.mode == .debounce
+            if !manual && persistedVerdict?.verdict == "chinese" { return }
+            if !manual && checkedSource == request.source { return }
+            if translatedSource == request.source, translatedText != nil { return }
             if !manual && !CliTranscript.hasEnglishCandidate(request.source) { return }
             if manual && request.source.range(of: "[A-Za-z]{3,}", options: .regularExpression) == nil {
                 statusSource = request.source
@@ -1726,14 +1870,20 @@ private struct AgentReplyText: View {
             status = .working
             do {
                 let trigger: AgentTranslateTrigger = manual ? .manual : debounced ? .settled : .auto
-                let result = try await translate(item, trigger)
+                let outcome = try await translate(item, trigger)
                 guard !Task.isCancelled else { return }
-                if let result, !result.isEmpty, result != request.source {
+                if let result = outcome.translation, !result.isEmpty, result != request.source {
                     translatedSource = request.source
                     translatedText = result
+                    checkedSource = request.source
                     statusSource = request.source
                     status = .idle
                 } else {
+                    if outcome.verdict != nil {
+                        checkedSource = request.source
+                        verdictSource = request.source
+                        serverOfferManual = outcome.offerManual == true
+                    }
                     statusSource = request.source
                     status = manual ? .empty : .idle
                 }
@@ -2273,6 +2423,7 @@ private struct AgentComposer: View {
     @State private var deliveryNotice: String?
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
+    @State private var restoredAttachments: [AgentRestoredAttachment] = []
     @State private var goal: String? = nil
     @State private var showingEffort = false
     @State private var effort: String?
@@ -2348,7 +2499,7 @@ private struct AgentComposer: View {
 
     private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
     private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-    private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty }
+    private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty }
     private var canSend: Bool { hasPayload && !goalBlocked && !tooLong && !sending }
 
     var body: some View {
@@ -2389,17 +2540,29 @@ private struct AgentComposer: View {
             chosenModel = AgentDrafts.models[session.key] ?? ""
             images = AgentDrafts.images[session.key] ?? []
             files = AgentDrafts.files[session.key] ?? []
+            restoredAttachments = AgentDrafts.restored[session.key] ?? []
             goal = AgentDrafts.goals[session.key]
             permission = AgentDrafts.permissions[session.key]
         }
         .onChange(of: revision) { _, next in
             guard let next else { return }
-            draft = next.text
+            if let recalled = AgentDrafts.recallSent(key: session.key, text: next.text) {
+                draft = recalled.body
+                images = recalled.images
+                files = recalled.files
+                restoredAttachments = recalled.restored
+            } else {
+                let extracted = extractAgentRestoredAttachments(from: next.text)
+                draft = extracted.body
+                images = []
+                files = []
+                restoredAttachments = extracted.attachments
+            }
             composerFocused = true
         }
         .onChange(of: draft) { _, text in
             AgentDrafts.texts[session.key] = text
-            if text.isEmpty && revision != nil && images.isEmpty && files.isEmpty {
+            if text.isEmpty && revision != nil && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
                 onCancelRevision()
             }
             // Inline "/" slash trigger for skills (aligned with Web Composer.tsx:379)
@@ -2410,6 +2573,7 @@ private struct AgentComposer: View {
         }
         .onChange(of: images) { _, value in AgentDrafts.images[session.key] = value.isEmpty ? nil : value }
         .onChange(of: files) { _, value in AgentDrafts.files[session.key] = value.isEmpty ? nil : value }
+        .onChange(of: restoredAttachments) { _, value in AgentDrafts.restored[session.key] = value.isEmpty ? nil : value }
         .onChange(of: goal) { _, value in AgentDrafts.goals[session.key] = value }
         .onChange(of: chosenModel) { _, name in AgentDrafts.models[session.key] = name }
         .sheet(isPresented: $showingSkills) {
@@ -2451,7 +2615,7 @@ private struct AgentComposer: View {
                     Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentAccent)
                     Text("正在编辑并重发消息").font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentAccent)
                     Spacer()
-                    Button("取消") { draft = ""; onCancelRevision() }
+                    Button("取消") { draft = ""; images = []; files = []; restoredAttachments = []; onCancelRevision() }
                         .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                 }
                 .padding(.horizontal, 12).padding(.top, 8)
@@ -2476,13 +2640,32 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            // 4. Draft images & files + notes chip
-            if !images.isEmpty || !files.isEmpty || !notes.isEmpty {
+            // 4. Draft images & files + restored attachments + notes chip
+            if !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     AgentImageDrafts(images: $images)
-                    if !files.isEmpty || !notes.isEmpty {
+                    if !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
+                                ForEach(restoredAttachments) { att in
+                                    HStack(spacing: 5) {
+                                        Image(systemName: att.isVideo ? "film" : (att.imagePath != nil ? "photo" : "paperclip"))
+                                            .font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                        Text(att.name).font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                                        Button {
+                                            restoredAttachments.removeAll { $0.id == att.id }
+                                            if draft.isEmpty && revision != nil && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
+                                                onCancelRevision()
+                                            }
+                                        } label: {
+                                            Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Theme.nexAgentInset, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+                                }
                                 ForEach(files) { file in
                                     HStack(spacing: 5) {
                                         Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
@@ -2827,11 +3010,15 @@ private struct AgentComposer: View {
         let submittedBody = composedText
         let submittedImages = images
         let submittedFiles = files
+        let submittedRestored = restoredAttachments
         let submittedNotes = notes
         let currentRevision = revision
         let wasStopped = session.state == .stopped
 
-        let preview = ([submittedBody] + submittedImages.map { ($0.isVideo ? "视频：" : "图片：") + $0.name } + submittedFiles.map { "附件：" + $0.name })
+        let preview = ([submittedBody]
+            + submittedRestored.map { ($0.isVideo ? "视频：" : ($0.imagePath != nil ? "图片：" : "附件：")) + $0.name }
+            + submittedImages.map { ($0.isVideo ? "视频：" : "图片：") + $0.name }
+            + submittedFiles.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
         let entry = AgentPendingSend(
             text: preview,
@@ -2839,7 +3026,7 @@ private struct AgentComposer: View {
             known: Set(model.transcript(session.key).items.map(\.id))
         )
         pending.append(entry)
-        draft = ""; images = []; files = []; notes = []
+        draft = ""; images = []; files = []; restoredAttachments = []; notes = []
         sending = true; error = ""
         defer { sending = false }
 
@@ -2861,10 +3048,11 @@ private struct AgentComposer: View {
 
             let withImages = try await model.imageMessage(targetKey, text: submittedBody, images: submittedImages)
             let fileRefs = try await uploadFiles(submittedFiles, to: targetKey)
-            let message = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let message = ([withImages] + submittedRestored.map(\.reference) + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
             guard message.utf8.count <= CoreClient.cliMaxSendBytes else {
                 throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
             }
+            AgentDrafts.rememberSent(key: targetKey, body: submittedBody, images: submittedImages, files: submittedFiles, restored: submittedRestored)
 
             if !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
@@ -2919,8 +3107,8 @@ private struct AgentComposer: View {
             if targetKey != session.key { onKeyChange(targetKey) }
         } catch {
             pending.removeAll { $0.id == entry.id }
-            if draft.isEmpty && images.isEmpty && files.isEmpty {
-                draft = rawDraft; images = submittedImages; files = submittedFiles; notes = submittedNotes
+            if draft.isEmpty && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
+                draft = rawDraft; images = submittedImages; files = submittedFiles; restoredAttachments = submittedRestored; notes = submittedNotes
             }
             self.error = CliErrorText.text(for: error, fallback: "没能发送")
         }

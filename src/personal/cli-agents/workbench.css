@@ -78,25 +78,79 @@
 .na-project{border-radius:6px}
 .na-project[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
 .na-project[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
-/* device-level project manager */
-.na-project-manager{width:min(420px,calc(100vw - 32px))}
-.na-project-manager h3{display:flex;align-items:baseline;gap:8px}
-.na-project-manager h3 small{font-size:12px;font-weight:500;color:var(--na-muted)}
-.na-pm-list{display:grid;gap:2px;max-height:min(46vh,380px);overflow-y:auto}
-.na-pm-row{display:flex;align-items:center;gap:8px;min-height:34px;padding:2px 6px;border-radius:7px;position:relative}
-.na-pm-row:hover{background:var(--na-soft)}
-.na-pm-row[draggable="true"]{cursor:grab}
-.na-pm-row[data-dragging]{opacity:.45}
-.na-pm-row[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
-.na-pm-row[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
-.na-pm-row[data-hidden]{opacity:.62}
-.na-pm-grip{display:grid;place-items:center;width:22px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--na-muted);cursor:grab}
-.na-pm-row input[type="checkbox"]{width:15px;height:15px;margin:0;accent-color:var(--na-accent)}
-.na-pm-name{flex:1;min-width:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--na-ink)}
-.na-pm-flag{flex:none;font-size:10.5px;padding:1px 7px;border-radius:999px;background:var(--na-soft);color:var(--na-muted)}
-.na-pm-row small{flex:none;font-size:11px;color:var(--na-muted);font-variant-numeric:tabular-nums}
-.na-project-manager footer{display:flex;gap:8px;margin-top:12px}
-.na-project-manager footer button:first-child{margin-right:auto}
+/* device-level project manager (portalled to document.body, so it carries its own light/dark token fallbacks) */
+.modal-backdrop.na-pm-backdrop{padding:16px;background:rgba(10,22,18,.44);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.modal-backdrop.na-pm-backdrop[data-dark="1"]{background:rgba(2,8,6,.72)}
+.modal.na-project-manager{
+  --pm-paper:var(--na-paper,#ffffff);
+  --pm-inset:var(--na-inset,#f1f6f3);
+  --pm-ink:var(--na-ink,#182b22);
+  --pm-muted:var(--na-muted,#556b5f);
+  --pm-line:var(--na-line,rgba(15,42,33,.11));
+  --pm-line-strong:var(--na-line-strong,rgba(15,42,33,.17));
+  --pm-hover:var(--na-hover,rgba(15,42,33,.05));
+  --pm-soft:var(--na-soft,rgba(23,102,67,.12));
+  --pm-accent:var(--na-accent,#176643);
+  --pm-solid:var(--na-accent-solid,var(--na-accent,#176643));
+  --pm-solid-hover:var(--na-accent-solid-hover,var(--na-accent-hover,#125336));
+  box-sizing:border-box;width:min(420px,calc(100vw - 32px));max-width:100%;max-height:min(82dvh,600px);
+  display:flex;flex-direction:column;gap:0;padding:18px 16px 14px;overflow:hidden;
+  border-radius:18px;border:1px solid var(--pm-line-strong);
+  background:var(--pm-paper);color:var(--pm-ink);
+  box-shadow:var(--na-shadow-float,0 20px 56px rgba(8,26,20,.24));
+}
+.modal-backdrop.na-pm-backdrop[data-dark="1"] .modal.na-project-manager{
+  --pm-paper:var(--na-paper,#151e1b);
+  --pm-inset:var(--na-inset,#1c2723);
+  --pm-ink:var(--na-ink,#ebf3f0);
+  --pm-muted:var(--na-muted,#8ea59c);
+  --pm-line:var(--na-line,rgba(182,228,210,.12));
+  --pm-line-strong:var(--na-line-strong,rgba(182,228,210,.18));
+  --pm-hover:var(--na-hover,rgba(182,228,210,.08));
+  --pm-soft:var(--na-soft,rgba(42,181,138,.16));
+  --pm-accent:var(--na-accent,#2ab58a);
+  --pm-solid:var(--na-accent-solid,var(--na-accent,#158765));
+  --pm-solid-hover:var(--na-accent-solid-hover,var(--na-accent-hover,#1a9e77));
+}
+.na-pm-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 2px 12px}
+.na-pm-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.na-pm-head h3{margin:0;font-size:16px;font-weight:650;line-height:1.3;color:var(--pm-ink);white-space:nowrap}
+.na-pm-device{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:500;padding:2px 8px;border-radius:999px;background:var(--pm-inset);color:var(--pm-muted)}
+.na-project-manager .na-pm-close{flex:none;width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--pm-muted)}
+.na-project-manager .na-pm-close:hover{background:var(--pm-hover);color:var(--pm-ink)}
+.na-pm-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px 8px 8px;border-top:1px solid var(--pm-line);border-bottom:1px solid var(--pm-line);margin-bottom:6px;font-size:12.5px;color:var(--pm-muted)}
+.na-pm-select-all{display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--pm-ink);font-weight:500;-webkit-user-select:none;user-select:none}
+.na-pm-summary{font-size:12px;color:var(--pm-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.na-pm-list{display:flex;flex-direction:column;gap:3px;flex:1 1 auto;min-height:0;max-height:min(52dvh,400px);overflow-y:auto;overflow-x:hidden;padding:2px 0;-webkit-overflow-scrolling:touch}
+.na-pm-list[data-dragging-list]{-webkit-user-select:none;user-select:none}
+.na-pm-row{display:flex;align-items:center;gap:8px;min-width:0;min-height:42px;padding:5px 10px 5px 2px;border-radius:10px;border:1px solid transparent;position:relative;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease}
+.na-pm-row:hover{background:var(--pm-hover)}
+.na-pm-row[data-picked]{background:var(--pm-soft);border-color:color-mix(in srgb,var(--pm-accent) 26%,transparent)}
+.na-pm-row[data-hidden] .na-pm-name{color:var(--pm-muted)}
+.na-pm-row[data-dragging]{z-index:20;background:var(--pm-paper);border-color:color-mix(in srgb,var(--pm-accent) 42%,var(--pm-line-strong));box-shadow:0 10px 26px rgba(8,26,20,.18);cursor:grabbing;transition:none}
+.na-project-manager .na-pm-grip{flex:none;display:grid;place-items:center;width:32px;height:34px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--pm-muted);cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.na-project-manager .na-pm-grip:hover{background:var(--pm-hover);color:var(--pm-ink)}
+.na-project-manager .na-pm-grip:active{cursor:grabbing;color:var(--pm-accent)}
+.na-project-manager .na-pm-grip.is-empty{pointer-events:none;cursor:default}
+.na-project-manager .na-pm-grip svg{pointer-events:none}
+.na-project-manager input[type="checkbox"]{flex:none;width:17px;height:17px;padding:0;margin:0;border-radius:5px;accent-color:var(--pm-accent);cursor:pointer}
+.na-pm-name{flex:1 1 auto;min-width:0;font-size:13.5px;font-weight:500;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--pm-ink)}
+.na-pm-meta{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:4px}
+.na-pm-flag{flex:none;font-size:11px;font-weight:550;line-height:1.2;padding:2px 8px;border-radius:999px;background:var(--pm-inset);color:var(--pm-muted);white-space:nowrap}
+.na-pm-count{flex:none;min-width:20px;text-align:right;font-size:12px;color:var(--pm-muted);font-variant-numeric:tabular-nums}
+.na-pm-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:12px;border-top:1px solid var(--pm-line)}
+.na-pm-actions{display:flex;align-items:center;gap:8px;min-width:0}
+.na-project-manager .na-pm-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;padding:0 12px;border-radius:10px;border:1px solid var(--pm-line-strong);background:var(--pm-inset);color:var(--pm-ink);font-size:13px;font-weight:550;line-height:1;white-space:nowrap;cursor:pointer}
+.na-project-manager .na-pm-btn:hover:not(:disabled){background:var(--pm-hover);border-color:color-mix(in srgb,var(--pm-accent) 35%,var(--pm-line-strong))}
+.na-project-manager .na-pm-btn:disabled{opacity:.42;cursor:not-allowed}
+.na-project-manager .na-pm-done{padding:0 16px;border-color:transparent;background:var(--pm-solid);color:#ffffff;font-weight:600}
+.na-project-manager .na-pm-done:hover:not(:disabled){background:var(--pm-solid-hover);border-color:transparent;color:#ffffff}
+@media(max-width:420px){
+  .modal.na-project-manager{padding:16px 12px 12px;border-radius:16px}
+  .na-pm-row{min-height:44px}
+  .na-project-manager .na-pm-btn{height:38px;padding:0 11px;font-size:13px}
+  .na-project-manager .na-pm-done{padding:0 15px}
+}
 .na-snippet{margin:-2px 6px 3px 40px;font-size:11.5px;line-height:16px;color:var(--na-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-flat{padding:0 2px}
 .na-branch{margin-left:8px;border-left:1px solid var(--na-line);padding-left:4px}

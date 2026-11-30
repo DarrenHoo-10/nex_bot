@@ -186,6 +186,39 @@ describe("Core reply translation", () => {
     expect(canOfferManualCliTranslation(chineseWithCode)).toBe(false);
     expect(canOfferManualCliTranslation("请看下面：\n```ts\nconst unclosedStreamingCode = 1;")).toBe(false);
     expect(canOfferManualCliTranslation("已修复。The streaming handler now translates properly.")).toBe(true);
+    // Chinese prose >= 50% (after stripping code blocks and filenames) stays clean with no translate button.
+    expect(canOfferManualCliTranslation("已完成本机排查，修复了 TokenDance Desktop UI 的注册协议和配额上报问题，现在刷新页面就能看到数据了。")).toBe(false);
+    expect(canOfferManualCliTranslation("已更新 collector-sidecar.test.ts 和 build.gradle.kts 中的配置。\n```ts\nconst fallbackRuleEnabled = true;\n```")).toBe(false);
+    // Chinese ratio < 50% after stripping code blocks & filenames exposes translation as fallback.
+    expect(canOfferManualCliTranslation("已修好。The worker now persists verdicts in collector-sidecar.test.ts.")).toBe(true);
+  });
+
+  it("hides the manual button when Jev/Core returns a chinese verdict and skips redundant requests for persisted verdicts", async () => {
+    const fetchTranslation = vi.fn<typeof fetch>();
+    fetchTranslation.mockResolvedValueOnce(Response.json({
+      translation: null,
+      verdict: "chinese",
+      offerManual: false,
+      decidedBy: "jev",
+    }));
+    vi.stubGlobal("fetch", fetchTranslation);
+
+    const text = "修复了 TokenDance Desktop 的 bug";
+    const autoCore = { key: "fixture:claude:session" as CliSessionKey, id: "jev-zh-1", auto: true };
+    await act(async () => { root.render(createElement(ReplyText, { source: text, local: false, core: autoCore })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("button")).toBeNull();
+
+    // A persisted chinese verdict from GET /items prevents re-requesting /translate and keeps the button hidden.
+    const persistedCore = {
+      key: "fixture:claude:session" as CliSessionKey,
+      id: "jev-zh-2",
+      auto: true,
+      verdict: { verdict: "chinese" as const, offerManual: false, decidedBy: "jev" as const },
+    };
+    await act(async () => { root.render(createElement(ReplyText, { source: "已处理 TokenDance Desktop UI 问题", local: false, core: persistedCore })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("button")).toBeNull();
   });
 
   it("marks settled streaming blocks translatable while leaving the active tail pending", () => {

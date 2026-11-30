@@ -560,12 +560,18 @@ public enum CliTranscript {
     private static let literalProseLineRegex = try! NSRegularExpression(
         pattern: #"^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))"#
     )
+    private static let listItemProseLineRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:[-*+]|\d+[.)])\s"#
+    )
+    private static let indentedCodeLineRegex = try! NSRegularExpression(
+        pattern: #"^(?: {4}|\t)"#
+    )
     private static let inlineNonProseRegex = try! NSRegularExpression(
-        pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|css|html?|py|rs|go|java|kt|swift|sh|ya?ml|toml|lock|sql|txt|log)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
+        pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
     )
     private static let englishWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{3,}"#)
     private static let hanRegex = try! NSRegularExpression(pattern: #"\p{Han}"#)
-    private static let englishClauseRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{2,}(?:[ \t]+[A-Za-z]{2,}){2,}"#)
+    private static let letterRegex = try! NSRegularExpression(pattern: #"\p{L}"#)
 
     private static func stripProseLines(_ source: String) -> [String] {
         var out: [String] = []
@@ -586,6 +592,8 @@ public enum CliTranscript {
                 continue
             }
             if let mark { fence = mark; continue }
+            if indentedCodeLineRegex.firstMatch(in: line, range: range) != nil &&
+                listItemProseLineRegex.firstMatch(in: line, range: range) == nil { continue }
             if literalProseLineRegex.firstMatch(in: line, range: range) != nil { continue }
             let cleaned = inlineNonProseRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -594,7 +602,7 @@ public enum CliTranscript {
         return out
     }
 
-    /// True when Markdown prose outside code/links/paths contains English words worth checking for translation.
+    /// True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation.
     public static func hasEnglishCandidate(_ source: String) -> Bool {
         stripProseLines(source).contains { line in
             let range = NSRange(line.startIndex..., in: line)
@@ -602,14 +610,18 @@ public enum CliTranscript {
         }
     }
 
-    /// True when a reply contains readable English prose (not just code, paths, or stray technical nouns in Chinese).
+    /// Fallback rule for exposing the manual "翻译成中文" button:
+    /// strip code blocks, inline code, links, paths, and filenames; if translatable English words
+    /// remain and Chinese characters make up less than 50% of the remaining prose letters, allow
+    /// showing the translation button.
     public static func canOfferManualTranslation(_ source: String) -> Bool {
-        stripProseLines(source).contains { line in
-            let range = NSRange(line.startIndex..., in: line)
-            guard englishWordRegex.firstMatch(in: line, range: range) != nil else { return false }
-            let hasHan = hanRegex.firstMatch(in: line, range: range) != nil
-            return !hasHan || englishClauseRegex.firstMatch(in: line, range: range) != nil
-        }
+        let prose = stripProseLines(source).joined(separator: "\n")
+        let range = NSRange(prose.startIndex..., in: prose)
+        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        let letters = letterRegex.numberOfMatches(in: prose, range: range)
+        guard letters > 0 else { return false }
+        let han = hanRegex.numberOfMatches(in: prose, range: range)
+        return han * 2 < letters
     }
 
     /// An id already shown is replaced in place; a new id goes after the last item that is not newer. `reset` swaps the list.

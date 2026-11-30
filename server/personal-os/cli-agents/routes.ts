@@ -510,8 +510,16 @@ export class CliAgentRoutes {
     if (before !== undefined && (before.length < 1 || before.length > 200)) return cliErrorResult("invalid");
     const page = await this.hub.items(request.sessionId, key, before);
     const translation = this.translation.settings();
+    const translationVerdicts = this.translation.verdictsForItems(key, page.items);
     // An untouched setting keeps the browser's local translation behavior.
-    return { status: 200, body: { ...page, ...(translation.version ? { translationEnabled: translation.available } : {}) } };
+    return {
+      status: 200,
+      body: {
+        ...page,
+        ...(translation.version ? { translationEnabled: translation.available } : {}),
+        ...(Object.keys(translationVerdicts).length ? { translationVerdicts } : {}),
+      },
+    };
   }
 
   private async translate(data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -527,7 +535,7 @@ export class CliAgentRoutes {
     const text = this.hub.translationSource(key, itemId, source, { manual: isManual, settled: isSettled });
     if (!text) return { status: 200, body: { translation: null } };
     try {
-      return { status: 200, body: { translation: await this.translation.translate(text, { sessionKey: key, itemId, manual: isManual }) } };
+      return { status: 200, body: await this.translation.translateDetailed(text, { sessionKey: key, itemId, manual: isManual }) };
     } catch (error) {
       // the reason stays in Core's log (no text, no key): "翻译失败" alone hid a wrong address for days
       console.warn("[translation] failed:", error instanceof Error ? error.message : String(error));
@@ -755,8 +763,20 @@ export class CliAgentRoutes {
   }
 
   private hide(data: Record<string, unknown>): CliRouteResult {
+    if (typeof data.hidden !== "boolean") return cliErrorResult("invalid");
+    if (Array.isArray(data.keys)) {
+      if (!data.keys.length || data.keys.length > 500) return cliErrorResult("invalid");
+      const keys: string[] = [];
+      for (const raw of data.keys) {
+        const key = this.key(raw);
+        if (!key) return cliErrorResult("invalid");
+        keys.push(key);
+      }
+      const updated = this.hub.hideMany(keys, data.hidden);
+      return updated.length ? { status: 200, body: { ok: true, count: updated.length } } : cliErrorResult("not_found");
+    }
     const key = this.key(data.key);
-    if (!key || typeof data.hidden !== "boolean") return cliErrorResult("invalid");
+    if (!key) return cliErrorResult("invalid");
     return this.hub.hide(key, data.hidden) ? { status: 200, body: { ok: true } } : cliErrorResult("not_found");
   }
 

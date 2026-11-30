@@ -95,6 +95,19 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertTrue(CliTranscript.canOfferManualTranslation("已修复。The streaming handler now translates properly."))
         XCTAssertFalse(CliTranscript.canOfferManualTranslation("已修复 `src/api.ts` 中的 React 问题。\n```ts\nconst restartServerNow = true;\n```"))
         XCTAssertFalse(CliTranscript.canOfferManualTranslation("请看下面：\n```ts\nconst unclosedStreamingCode = 1;"))
+        XCTAssertFalse(CliTranscript.canOfferManualTranslation("已完成本机排查，修复了 TokenDance Desktop UI 的注册协议和配额上报问题，现在刷新页面就能看到数据了。"))
+        XCTAssertFalse(CliTranscript.canOfferManualTranslation("已更新 collector-sidecar.test.ts 和 build.gradle.kts 中的配置。\n```ts\nconst fallbackRuleEnabled = true;\n```"))
+        XCTAssertTrue(CliTranscript.canOfferManualTranslation("已修好。The worker now persists verdicts in collector-sidecar.test.ts."))
+
+        let page: CliItemsPage = try decode(CliItemsPage.self, [
+            "items": [],
+            "more": false,
+            "translationEnabled": true,
+            "translationVerdicts": [
+                "a1": ["verdict": "chinese", "offerManual": false, "decidedBy": "jev"]
+            ]
+        ])
+        XCTAssertEqual(page.translationVerdicts["a1"], CliTranslationVerdict(verdict: "chinese", offerManual: false, decidedBy: "jev"))
     }
 
     func testTaskNotificationsDoNotBecomeChatBubblesOrUserTurns() throws {

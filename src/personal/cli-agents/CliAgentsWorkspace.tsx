@@ -10,7 +10,7 @@ import type { CliAnswerDecision, CliDeviceView, CliRequestView, CliSessionKey, C
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
-import { answerRequest, cliErrorText, fetchSnapshot, hideSession } from "./api";
+import { CliApiError, answerRequest, cliErrorText, fetchSnapshot, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -315,6 +315,39 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     }
   };
 
+  const hideMany = async (projectSessions: readonly CliSessionView[], hidden: boolean) => {
+    if (!projectSessions.length) return;
+    const before = new Map(projectSessions.map((session) => [session.key, session.hidden]));
+    const keys = [...before.keys()];
+    // Flip every session in one state update so selected projects disappear or appear together.
+    setSessions((current) => current.map((entry) => (before.has(entry.key) ? { ...entry, hidden } : entry)));
+    try {
+      await hideSessions(keys, hidden);
+    } catch (cause) {
+      // Older Core only accepts a single `key`: keep the single optimistic flip and send in parallel.
+      if (keys.length > 1 && cause instanceof CliApiError && (cause.code === "invalid" || cause.status === 400)) {
+        const results = await Promise.allSettled(keys.map((key) => hideSession(key, hidden)));
+        const failed = new Set<CliSessionKey>();
+        let firstError: unknown;
+        results.forEach((result, index) => {
+          if (result.status === "rejected") {
+            failed.add(keys[index]);
+            firstError ??= result.reason;
+          }
+        });
+        if (failed.size) {
+          setSessions((current) => current.map((entry) => (failed.has(entry.key) ? { ...entry, hidden: before.get(entry.key)! } : entry)));
+          setError(cliErrorText(firstError));
+          throw firstError;
+        }
+        return;
+      }
+      setSessions((current) => current.map((entry) => (before.has(entry.key) ? { ...entry, hidden: before.get(entry.key)! } : entry)));
+      setError(cliErrorText(cause));
+      throw cause;
+    }
+  };
+
   // Android's back gesture goes up one level inside NexAgent and never switches to NexBot: what sits on top closes
   // first (the app-wide handler does that), then the side panel, the page's own panel, the open page back to the
   // list, the list's search or archive, and last the app goes to the background.
@@ -372,7 +405,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
         onSelect={select}
         reloadSessions={reload}
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
-        onHideProjectSessions={async (_device, projectSessions, hidden) => { for (const session of projectSessions) await hide(session, hidden); }}
+        onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
         onCreate={openComposer}
         skin={skin}
         onSkinChange={handleSkinChange}
