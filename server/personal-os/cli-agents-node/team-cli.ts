@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import os from "node:os";
 import path from "node:path";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
+import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 
 export const LEAD_EDIT_GUARD_MESSAGE =
   "当前会话处于协作模式（主控角色）：主 Agent 只做规划、派发与决策，不能直接编写或修改项目文件。请将实现或修复任务派发给协作者（使用 `nex send <工人> --file .nex-team/fixes.md` 或 `nex start <agent> ...`），等其汇报后再请审查员复审；若需为 `nex --file` 准备临时说明文件，请写入工作区 `.nex-team/` 目录或系统临时目录。";
@@ -796,6 +797,9 @@ function parseFormInput(raw) {
   throw new Error("--form 须为有效的 JSON 对象或数组");
 }
 
+// --- Shared secret arg parser (embedded verbatim from shared/cli-secret-args.mjs) ---
+${parseNexSecretArgs.toString()}
+
 async function runSecretCli(rawArgv) {
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
@@ -897,29 +901,15 @@ async function runSecretCli(rawArgv) {
     process.exit(exitCode);
   }
 
-  let json = false;
-  let wait = false;
-  const positional = [];
-  const flags = Object.create(null);
-  const valueFlags = new Set(["scene", "form", "fields", "update", "version", "query", "timeout"]);
-  for (let i = 1; i < rawArgv.length; i++) {
-    const arg = rawArgv[i];
-    if (arg === "--json") { json = true; continue; }
-    if (arg === "--wait") { wait = true; continue; }
-    if (arg === "--help" || arg === "-h") { process.stdout.write(secretUsage() + "\\n"); process.exit(0); }
-    if (arg.startsWith("--")) {
-      const eq = arg.indexOf("=");
-      const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
-      if (valueFlags.has(name)) {
-        const value = eq > 2 ? arg.slice(eq + 1) : rawArgv[++i];
-        if (value === undefined) throw new Error(\`选项 --\${name} 缺少参数值\`);
-        flags[name] = value;
-        continue;
-      }
-      throw new Error(\`未知选项: --\${name}\`);
-    }
-    positional.push(arg);
+  const parsedSecret = parseNexSecretArgs(rawArgv);
+  if (!parsedSecret.ok) {
+    throw new Error(parsedSecret.error + (parsedSecret.error.startsWith("未知或不支持") ? "\\n" + secretUsage() : ""));
   }
+  if (parsedSecret.help) {
+    process.stdout.write(secretUsage() + "\\n");
+    process.exit(0);
+  }
+  const { json, wait, positional, flags } = parsedSecret;
 
   const args = {};
   if (sub === "list") {

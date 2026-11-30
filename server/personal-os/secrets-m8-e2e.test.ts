@@ -911,9 +911,16 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     const wire = JSON.stringify(fakeFeishu.sent) + JSON.stringify(fakeFeishu.apiCalls);
     expect(wire).toContain("[已隐藏]");
     assertNoCanaryInText("Feishu outbound wire", wire, [{ name: "exfil", value: exfilCanary }]);
+    assertNoCanaryInText("transcript", JSON.stringify(app.store.all("SELECT content FROM transcript WHERE role='assistant'")), [{ name: "exfil", value: exfilCanary }]);
+    assertNoCanaryInText("agent_messages", JSON.stringify(app.store.all("SELECT content FROM agent_messages WHERE role='assistant'")), [{ name: "exfil", value: exfilCanary }]);
+    assertNoCanaryInText("tasks.result_summary", JSON.stringify(app.store.all("SELECT result_summary FROM tasks")), [{ name: "exfil", value: exfilCanary }]);
+    assertNoCanaryInText("runtime projection", JSON.stringify(app.runtime.projection.db.prepare("SELECT json FROM projection_entries").all()), [{ name: "exfil", value: exfilCanary }]);
 
+    // Defense-in-depth: direct Feishu outbound redaction still masks & audits vault.feishu.mask
+    await app.feishu.requestForApp("cli_fake", "POST", "/open-apis/docx/v1/documents", { note: `${exfilCanary} ${exfilB64}` });
     const maskAudit = app.store.all("SELECT details_json FROM audit_records WHERE action='vault.feishu.mask'");
     expect(maskAudit.length).toBeGreaterThanOrEqual(1);
     assertNoCanaryInText("vault.feishu.mask audit", JSON.stringify(maskAudit), [{ name: "exfil", value: exfilCanary }]);
+    assertNoCanaryInText("Feishu apiCalls", JSON.stringify(fakeFeishu.apiCalls), [{ name: "exfil", value: exfilCanary }]);
   }, 45_000);
 });

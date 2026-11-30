@@ -337,14 +337,14 @@ export class JobModule {
     const job = origin === "job" ? this.jobOfTask(taskId) : undefined;
     if (!job) return { error: "只有后台任务自己可以回报或记录进度" };
     if (action === "job.progress") {
-      this.store.run("UPDATE agent_jobs SET progress=?,progress_at=? WHERE id=?", text(args.text, 200), now(), job.id);
+      this.store.run("UPDATE agent_jobs SET progress=?,progress_at=? WHERE id=?", this.runtime.maskAssistantText(text(args.text, 200)), now(), job.id);
       return { saved: true };
     }
     if (action !== "job.report") throw new Error("未知的后台任务能力");
     const state = String(args.state ?? "");
     if (!reportStates.includes(state)) return { error: "state 须为 ready、question、blocked、failed 或 dropped" };
-    const summary = text(args.summary, SUMMARY_LIMIT);
-    const question = state === "question" ? text(args.question, QUESTION_LIMIT) : undefined;
+    const summary = this.runtime.maskAssistantText(text(args.summary, SUMMARY_LIMIT));
+    const question = state === "question" ? this.runtime.maskAssistantText(text(args.question, QUESTION_LIMIT)) : undefined;
     if (state !== "question" && args.question !== undefined) return { error: "只有 state=question 时才能附问题" };
     const waitingFor = args.waitingFor === undefined ? undefined : text(args.waitingFor, 200);
     if (waitingFor !== undefined && (state !== "blocked" || !/^resource:[\w-]+:[\w-]+$/.test(waitingFor))) return { error: "waitingFor 只用于 blocked，取值为工具返回的 resource:<设备>:<资源>" };

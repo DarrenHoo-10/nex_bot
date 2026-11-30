@@ -31,6 +31,8 @@ export class DeviceGateway {
   private readonly callMasks = new Map<string, MaskEntry[]>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
+  /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
+  private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -76,8 +78,11 @@ export class DeviceGateway {
   }
   connect(deviceId: string, ws: WebSocket) {
     const old = this.sockets.get(deviceId);
-    if (old) old.close();
-    // The old connection's close handler skips cleanup once it is replaced, so the Agent mode state is reset here.
+    if (old) {
+      this.connectionSupported.delete(old);
+      old.close();
+    }
+    // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
     this.cli?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
@@ -134,6 +139,7 @@ export class DeviceGateway {
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
+          this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
           ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner }));
           const unresolved = this.store.all("SELECT d.id,t.argument_hash,k.status task_status FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'", deviceId);
           for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
@@ -197,6 +203,7 @@ export class DeviceGateway {
     });
     ws.on("close", () => {
       this.alive.delete(ws);
+      this.connectionSupported.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
         this.cliCaps.delete(deviceId);
@@ -242,8 +249,9 @@ export class DeviceGateway {
     let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
     let maskEntries: MaskEntry[] | undefined;
     if (refs.length > 0) {
-      const supported = Array.isArray(scope.identity?.supported) ? scope.identity.supported.map(String) : [];
-      if (!supported.includes("secret-material")) {
+      const liveSupported = this.connectionSupported.get(ws);
+      const dbSupported = Array.isArray(scope.identity?.supported) ? scope.identity.supported.map(String) : [];
+      if (!liveSupported || !liveSupported.has("secret-material") || !dbSupported.includes("secret-material")) {
         throw new Error("请更新客户端后再使用密钥");
       }
       const vault = this.vault ?? new Vault(this.store, this.changed);
@@ -335,5 +343,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

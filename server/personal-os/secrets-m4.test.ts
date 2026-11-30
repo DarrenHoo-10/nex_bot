@@ -231,23 +231,32 @@ describe("M4 Feishu secret isolation and outbound redaction", () => {
     const detail = f.app.vault.get(item.id);
     expect(detail?.events.some((e) => e.action === "use" && e.channel === "feishu" && e.sink === "fetch")).toBe(true);
 
-    // 3. Feishu wire received [已隐藏] and ZERO canary plaintext or base64!
+    // 3. Runtime entry masked the echo BEFORE transcript, agent_messages, feishu_delivery_parts, and Feishu wire!
     const allFeishuWire = JSON.stringify(f.fake.sent) + JSON.stringify(f.fake.apiCalls);
     expect(allFeishuWire).toContain("[已隐藏]");
     expect(allFeishuWire).not.toContain(canary);
     expect(allFeishuWire).not.toContain(canaryB64);
 
-    // 4. Audit log recorded vault.feishu.mask with count only, no secret value.
+    // 4. Internal DB tables (transcript, tasks.result_summary, agent_messages, feishu_delivery_parts) also hold ZERO canary plaintext.
+    const transcripts = f.app.store.all("SELECT content FROM transcript WHERE task_id=? AND role='assistant'", taskId);
+    expect(JSON.stringify(transcripts)).not.toContain(canary);
+    expect(JSON.stringify(transcripts)).not.toContain(canaryB64);
+    const agentMsgs = f.app.store.all("SELECT content FROM agent_messages WHERE task_id=? AND role='assistant'", taskId);
+    expect(JSON.stringify(agentMsgs)).not.toContain(canary);
+    expect(JSON.stringify(agentMsgs)).not.toContain(canaryB64);
+    const parts = f.app.store.all("SELECT content FROM feishu_delivery_parts");
+    expect(JSON.stringify(parts)).not.toContain(canary);
+    expect(JSON.stringify(parts)).not.toContain(canaryB64);
+
+    // 5. Defense-in-depth: direct Feishu outbound carrying raw secret values masks to [已隐藏] and audits vault.feishu.mask with count only.
+    await f.app.feishu.requestForApp("cli_fake", "POST", "/open-apis/docx/v1/documents", { text: `raw:${canary} b64:${canaryB64}` });
     const audits = f.app.store.all("SELECT * FROM audit_records WHERE action='vault.feishu.mask'");
     expect(audits.length).toBeGreaterThanOrEqual(1);
     const auditText = JSON.stringify(audits);
     expect(auditText).not.toContain(canary);
     expect(auditText).not.toContain(canaryB64);
     expect(JSON.parse(String(audits[0].details_json)).count).toBeGreaterThanOrEqual(2);
-
-    // 5. feishu_delivery_parts in DB also holds ZERO canary plaintext.
-    const parts = f.app.store.all("SELECT content FROM feishu_delivery_parts");
-    expect(JSON.stringify(parts)).not.toContain(canary);
-    expect(JSON.stringify(parts)).not.toContain(canaryB64);
+    expect(JSON.stringify(f.fake.apiCalls)).not.toContain(canary);
+    expect(JSON.stringify(f.fake.apiCalls)).not.toContain(canaryB64);
   }, 45_000);
 });

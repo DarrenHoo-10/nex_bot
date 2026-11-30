@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
-import { maskDeep } from "../../../shared/secrets.ts";
+import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -286,6 +286,53 @@ export class FeishuModule {
     const { value, count } = maskDeep(body, entries, { external: true });
     if (count > 0) this.store.audit("vault.feishu.mask", "feishu", appId, { count });
     return value;
+  }
+
+  /** 对发往飞书的完整文本先做脱敏，再执行分卡或截断，避免密钥被切分到边界两侧。 */
+  private redactOutboundText(appId: string, value: string): string {
+    if (!value || !this.vault) return value;
+    const entries = this.vault.allMaskEntries();
+    if (!entries.length) return value;
+    const masked = maskText(value, entries, { external: true });
+    if (masked.count > 0) this.store.audit("vault.feishu.mask", "feishu", appId, { count: masked.count });
+    return masked.text;
+  }
+
+  /** 在构造 URL 和序列化请求前检查所有动态部分：路径、查询参数或 JSON 键名含明文时直接拒绝发送。 */
+  private assertSafeOutbound(appId: string, requestPath: string, body?: unknown, query?: Record<string, unknown>): void {
+    if (!this.vault) return;
+    const entries = this.vault.allMaskEntries();
+    if (!entries.length) return;
+    const matchesDynamic = (raw: string): boolean => {
+      if (!raw) return false;
+      if (hasSecretMatch(raw, entries)) return true;
+      try {
+        const decoded = decodeURIComponent(raw);
+        if (decoded !== raw && hasSecretMatch(decoded, entries)) return true;
+      } catch { /* malformed percent-encoding */ }
+      return false;
+    };
+    if (matchesDynamic(requestPath)) {
+      this.store.audit("vault.feishu.block", "feishu", appId, { location: "path" });
+      throw new Error("飞书请求路径包含密钥明文，已拒绝发送");
+    }
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (matchesDynamic(k) || (v !== undefined && v !== null && matchesDynamic(String(v)))) {
+          this.store.audit("vault.feishu.block", "feishu", appId, { location: "query" });
+          throw new Error("飞书请求查询参数包含密钥明文，已拒绝发送");
+        }
+      }
+      const qs = queryString(query);
+      if (qs && matchesDynamic(qs)) {
+        this.store.audit("vault.feishu.block", "feishu", appId, { location: "query" });
+        throw new Error("飞书请求查询参数包含密钥明文，已拒绝发送");
+      }
+    }
+    if (body !== undefined && hasSecretInObjectKeys(body, entries)) {
+      this.store.audit("vault.feishu.block", "feishu", appId, { location: "body_key" });
+      throw new Error("飞书请求体字段名包含密钥明文，已拒绝发送");
+    }
   }
 
   async channelAuthorize(task: Row): Promise<boolean> {
@@ -577,6 +624,7 @@ export class FeishuModule {
     const app = this.store.get("SELECT * FROM personal_feishu_apps WHERE connector_id=?", String(row.id));
     if (!app) throw new Error("飞书应用不存在");
     const credentials = this.credentials(app);
+    this.assertSafeOutbound(String(app.app_id), request.path, request.body, request.query);
     const path = request.path + queryString(request.query);
     const maskedBody = this.redactOutbound(String(app.app_id), request.body);
     if (request.as === "bot") return await this.api.request(credentials, request.method, path, maskedBody, beforeSend);
@@ -773,9 +821,10 @@ export class FeishuModule {
         if (this.store.get("SELECT id FROM feishu_delivery_parts WHERE source_key=? AND app_id=? AND chat_id=?",source,subscription.app_id,subscription.chat_id)) continue;
         const conversationId = report.conversationId ?? this.agents.createTopic(String(app.bot_id), { title: [report.tradingDay ?? report.reportDate, report.kind].filter(Boolean).join(" "), audience: subscription.audience === "public" ? "public" : "private", sourceContext: { instanceId: report.instanceId, reportId: report.reportId, version:report.version, tradingDay:report.tradingDay, ...(report.reportDate ? {reportDate: report.reportDate} : {}), kind:report.kind } }).id;
         const publicationKey=`feishu-report:${source}:${hash(`${subscription.app_id}:${subscription.chat_id}`)}`;
-        this.agents.publish(String(app.bot_id),"assistant","message",view.content,publicationKey,null,null,now(),conversationId);
-        if(!this.store.get("SELECT id FROM transcript WHERE source_key=?",publicationKey)) this.store.insert("transcript",{id:id(),conversation_id:conversationId,task_id:null,role:"assistant",content:view.content,source_key:publicationKey,created_at:now()});
-        splitChunks(view.content).forEach((chunk,part) => this.enqueuePart({ source,appId:String(subscription.app_id),chatId:String(subscription.chat_id),conversationId,content:markdownCard(chunk),actor:String(app.owner_open_id),audience:String(subscription.audience),part,subscriptionId:String(subscription.id),subscriptionVersion:Number(subscription.version),contentKind:report.kind,scenario:report.scenario??"proactive" }));
+        const safeViewContent = this.redactOutboundText(String(subscription.app_id), view.content);
+        this.agents.publish(String(app.bot_id),"assistant","message",safeViewContent,publicationKey,null,null,now(),conversationId);
+        if(!this.store.get("SELECT id FROM transcript WHERE source_key=?",publicationKey)) this.store.insert("transcript",{id:id(),conversation_id:conversationId,task_id:null,role:"assistant",content:safeViewContent,source_key:publicationKey,created_at:now()});
+        splitChunks(safeViewContent).forEach((chunk,part) => this.enqueuePart({ source,appId:String(subscription.app_id),chatId:String(subscription.chat_id),conversationId,content:markdownCard(chunk),actor:String(app.owner_open_id),audience:String(subscription.audience),part,subscriptionId:String(subscription.id),subscriptionVersion:Number(subscription.version),contentKind:report.kind,scenario:report.scenario??"proactive" }));
         queued++;
       }
     });
@@ -1254,7 +1303,8 @@ export class FeishuModule {
     if (!placeholder?.message_id) return;
     const targetId = String(placeholder.message_id);
     if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) return;
-    const content = `${bodyText.length > 3200 ? `${bodyText.slice(0, 3200).trimEnd()}…` : bodyText}\n\n*正在继续处理…*`;
+    const maskedProgress = this.redactOutboundText(appId, bodyText);
+    const content = `${maskedProgress.length > 3200 ? `${maskedProgress.slice(0, 3200).trimEnd()}…` : maskedProgress}\n\n*正在继续处理…*`;
     if (this.lastProgressText.get(targetId) === content) return;
     this.lastProgressText.set(targetId, content);
     const prev = this.progressPatches.get(targetId) ?? Promise.resolve();
@@ -1308,12 +1358,13 @@ export class FeishuModule {
       if (!destination) return;
       if (this.store.get("SELECT id FROM feishu_delivery_parts WHERE source_key=? AND app_id=? AND chat_id=?", source, mapping.app_id, destination.chat_id)) return;
       const conversationId = String(mapping.conversation_id ?? this.store.get("SELECT conversation_id FROM tasks WHERE id=?", message.task_id)?.conversation_id ?? "");
+      const safeErrorText = this.redactOutboundText(String(mapping.app_id), `出错了：${message.content}`);
       this.enqueuePart({
         source,
         appId: String(mapping.app_id),
         chatId: String(destination.chat_id),
         conversationId,
-        content: markdownCard(`出错了：${message.content}`),
+        content: markdownCard(safeErrorText),
         actor: String(app.owner_open_id),
         audience: "private",
         part: 0,
@@ -1328,7 +1379,9 @@ export class FeishuModule {
     const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE source_key=?", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
     if (pendingPlaceholder && pendingPlaceholder.state !== "sent" && pendingPlaceholder.state !== "cancelled") return;
     const jobId = report ? this.store.get("SELECT job_id FROM agent_job_reports WHERE id=?", String(message.source_key).slice(11))?.job_id : null;
-    const chunks = report ? [reportBody(String(message.content))] : splitChunks(message.role === "system" ? `出错了：${message.content}` : String(message.content));
+    const rawText = report ? String(message.content) : message.role === "system" ? `出错了：${message.content}` : String(message.content);
+    const safeText = this.redactOutboundText(appId, rawText);
+    const chunks = report ? [reportBody(safeText)] : splitChunks(safeText);
     this.store.transaction(() => {
       this.store.run("INSERT OR IGNORE INTO personal_feishu_outbound(source_key,app_id,chat_id,created_at,job_id) VALUES(?,?,?,?,?)", source, appId, chatId, now(), jobId ?? null);
       const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE source_key=? AND state='sent'", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
@@ -1340,6 +1393,7 @@ export class FeishuModule {
   async requestWithCredentials(appId:string,method:"GET"|"POST"|"PUT"|"PATCH",path:string,body?:unknown,beforeSend?:()=>void):Promise<Record<string,unknown>> {
     const app=this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE app_id=?",appId);
     if(!app||app.enabled!==1||!await this.channelAvailable(appId,"send"))throw new Error("应用已停用或通道正在移交");
+    this.assertSafeOutbound(appId, path, body);
     const maskedBody = this.redactOutbound(appId, body);
     return this.api.request(this.credentials(app),method,path,maskedBody,()=>{
       const current=this.store.get("SELECT c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?",appId);
@@ -1369,6 +1423,7 @@ export class FeishuModule {
   async requestForApp(appId: string, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown,beforeSend?:()=>void): Promise<Record<string, unknown>> {
     const app = this.app(appId);
     if (!app || app.enabled !== 1 || !await this.channelAvailable(appId,"send")) throw new Error("应用已停用或通道未移交");
+    this.assertSafeOutbound(appId, path, body);
     const maskedBody = this.redactOutbound(appId, body);
     if (!app.app_secret && this.options.sendRequest) return this.options.sendRequest(appId, method, path, maskedBody,beforeSend);
     return this.api.request(this.credentials(app), method, path, maskedBody,()=>{
@@ -1532,19 +1587,20 @@ export class FeishuModule {
   }
 
   private async send(app: Row, chatId: string, markdown: string, replyMessageId?: string) {
-    for (const chunk of splitChunks(markdown)) await this.sendRaw(app, chatId, markdownCard(chunk), replyMessageId);
+    const safeMarkdown = this.redactOutboundText(String(app.app_id), markdown);
+    for (const chunk of splitChunks(safeMarkdown)) await this.sendRaw(app, chatId, markdownCard(chunk), replyMessageId);
   }
 
   /** Sends one card and returns the Feishu message id ('' when the response carries none). */
   private async sendRaw(app: Row, chatId: string, content: string, replyMessageId?: string) {
     const credentials = this.credentials(app);
-    const body = this.redactOutbound(
-      credentials.appId,
-      replyMessageId ? { msg_type: "interactive", content } : { receive_id: chatId, msg_type: "interactive", content },
-    );
-    const result = replyMessageId
-      ? await this.api.request(credentials, "POST", `/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`, body)
-      : await this.api.request(credentials, "POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", body);
+    const path = replyMessageId
+      ? `/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`
+      : "/open-apis/im/v1/messages?receive_id_type=chat_id";
+    const rawBody = replyMessageId ? { msg_type: "interactive", content } : { receive_id: chatId, msg_type: "interactive", content };
+    this.assertSafeOutbound(credentials.appId, path, rawBody);
+    const body = this.redactOutbound(credentials.appId, rawBody);
+    const result = await this.api.request(credentials, "POST", path, body);
     return pick(record(record(result).data), ["message_id"]) ?? "";
   }
 

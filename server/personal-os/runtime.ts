@@ -11,7 +11,7 @@ import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./con
 import { directory, evaluateTool, jobActions } from "./policy.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
-import { secretRefsIn } from "../../shared/secrets.ts";
+import { StreamMasker, maskDeep, maskText, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 import { cliToolDevice } from "./cli-agents/tool-args.ts";
 import { ChatFiles } from "./chat-files.ts";
@@ -31,7 +31,23 @@ import type { ModelScope } from './calibration.ts';
 import { isolateSource } from './topic-access.ts';
 import { discoverPiExtensionPaths, extensionToolStepName, isBridgedExtensionTool, resolveBridgedExtensionTool } from './pi-extensions/index.ts';
 
-interface Running { child: ChildProcess; taskId: string; runId: string; runtimeId: string; generation: number; model: ModelScope; timer?: NodeJS.Timeout; waitingCalls: Set<string>; finished: boolean; streaming: string; controller:AbortController }
+interface Running {
+  child: ChildProcess;
+  taskId: string;
+  runId: string;
+  runtimeId: string;
+  generation: number;
+  model: ModelScope;
+  timer?: NodeJS.Timeout;
+  waitingCalls: Set<string>;
+  finished: boolean;
+  streaming: string;
+  rawStreamLen: number;
+  streamBoundaries: Map<number, number>;
+  streamMasker?: StreamMasker;
+  streamMaskEntries?: readonly MaskEntry[];
+  controller: AbortController;
+}
 /** A background maintenance run of one conversation's projection: a worker process without a task. `summaries`/`failures` count its summarizer outcomes. */
 interface Maintenance { child: ChildProcess; runId: string; conversationId: string; botId: string; runtimeId: string; stopped: boolean; done: boolean; failure?: string; controller: AbortController; summaries: number; failures: number; lastError?: string }
 /** Per-assistant capacity. Background work leaves one slot for owner chat. */
@@ -268,7 +284,7 @@ export class TaskRuntime {
     });
     const child = this.spawnWorker(workerDir);
     const scope: ModelScope = { provider: model.provider, endpoint: model.endpoint, model: model.model };
-    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "",controller:new AbortController() }; this.workers.set(taskId, worker);
+    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "", rawStreamLen: 0, streamBoundaries: new Map(), controller: new AbortController() }; this.workers.set(taskId, worker);
     child.on("message", (event: WorkerEvent) => { void this.event(worker, event).catch((error: unknown) => { if (event.requestId) this.reply(worker, event.requestId, undefined, error instanceof Error ? error.message : "Core error"); else this.fail(worker, error); }); });
     child.once("error", (error) => this.fail(worker, error));
     child.once("close", () => {
@@ -417,6 +433,12 @@ export class TaskRuntime {
     }
     // A note over the cap is compressed by the tidy-up model before it is written; if that fails the old note stays.
     if(workingNote&&tokens(workingNote)>WORKING_NOTE_TOKENS)workingNote=await this.compressNote(who,tidy,workingNote);
+    const summaryMask = this.vaultMaskEntries();
+    if (summaryMask.length > 0) {
+      summary = maskText(summary, summaryMask).text;
+      if (workingNote) workingNote = maskText(workingNote, summaryMask).text;
+      if (archive) archive = maskDeep(archive, summaryMask).value;
+    }
     await who.recheck();
     const key=id();
     let episode:string|undefined;
@@ -642,10 +664,141 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   reply(worker: Pick<Running, "child">, requestId: string, result?: unknown, error?: string) {
     if (worker.child.connected) worker.child.send({ type: "reply", requestId, result, error });
   }
+  private vaultMaskEntries(): readonly MaskEntry[] {
+    if (!this.vault) return [];
+    try {
+      return this.vault.allMaskEntries();
+    } catch {
+      return [];
+    }
+  }
+
+  /** Defense-in-depth masking for assistant outputs before reaching transcript, messages, SSE, memory, or Feishu. */
+  maskAssistantText(value: string): string {
+    if (!value) return value;
+    const entries = this.vaultMaskEntries();
+    if (entries.length === 0) return value;
+    return maskText(value, entries).text;
+  }
+
+  /** Defense-in-depth masking for any tool result before persistence or return to the model. */
+  private maskToolResult<T>(value: T): T {
+    const entries = this.vaultMaskEntries();
+    if (entries.length === 0) return value;
+    const masked = maskDeep(value, entries);
+    if (masked.count > 0 && masked.value && typeof masked.value === "object" && !Array.isArray(masked.value)) {
+      const rec = masked.value as Record<string, unknown>;
+      const prior = typeof rec.masked === "number" ? rec.masked : 0;
+      return { ...rec, masked: prior + masked.count } as T;
+    }
+    return masked.value;
+  }
+
+  /** Clones projection entries and masks assistant outputs & tool results while leaving user inputs (`nex.input`, `user`) untouched. */
+  private sanitizeProjectionEntries(entries: FileEntry[]): FileEntry[] {
+    const maskEntries = this.vaultMaskEntries();
+    if (maskEntries.length === 0) return entries;
+    return entries.map((entry) => {
+      if (entry.type === "message") {
+        const msg = entry.message as unknown as Record<string, unknown>;
+        if (msg.role === "assistant") {
+          let changed = false;
+          let content = msg.content;
+          if (typeof content === "string") {
+            const m = maskText(content, maskEntries);
+            if (m.count > 0) { content = m.text; changed = true; }
+          } else if (Array.isArray(content)) {
+            content = content.map((part) => {
+              if (!part || typeof part !== "object") return part;
+              if ((part as { type?: unknown }).type === "toolCall") return part;
+              const m = maskDeep(part, maskEntries);
+              if (m.count > 0) changed = true;
+              return m.value;
+            });
+          }
+          let errorMessage = msg.errorMessage;
+          if (typeof errorMessage === "string") {
+            const m = maskText(errorMessage, maskEntries);
+            if (m.count > 0) { errorMessage = m.text; changed = true; }
+          }
+          if (!changed) return entry;
+          return { ...entry, message: { ...entry.message, content, ...(errorMessage !== undefined ? { errorMessage } : {}) } } as FileEntry;
+        }
+        if (msg.role === "toolResult") {
+          const mContent = maskDeep(msg.content, maskEntries);
+          const mDetails = msg.details !== undefined ? maskDeep(msg.details, maskEntries) : { value: undefined, count: 0 };
+          if (mContent.count === 0 && mDetails.count === 0) return entry;
+          return {
+            ...entry,
+            message: {
+              ...entry.message,
+              content: mContent.value,
+              ...(msg.details !== undefined ? { details: mDetails.value } : {}),
+            },
+          } as FileEntry;
+        }
+        return entry;
+      }
+      if (entry.type === "compaction") {
+        const summary = (entry as { summary?: unknown }).summary;
+        if (typeof summary === "string") {
+          const m = maskText(summary, maskEntries);
+          if (m.count > 0) return { ...entry, summary: m.text } as FileEntry;
+        }
+        return entry;
+      }
+      if (entry.type === "custom" && (entry as { customType?: unknown }).customType === "nex.settled") {
+        const data = (entry as { data?: unknown }).data;
+        const m = maskDeep(data, maskEntries);
+        if (m.count > 0) return { ...entry, data: m.value } as FileEntry;
+        return entry;
+      }
+      if ((entry as { type?: unknown }).type === "context_edit") {
+        const m = maskDeep(entry, maskEntries);
+        if (m.count > 0) return m.value as FileEntry;
+      }
+      return entry;
+    });
+  }
+
+  private emitMaskedDelta(worker: Running, running: Row, maskedChunk: string) {
+    if (!maskedChunk) return;
+    const offset = worker.streaming.length;
+    worker.streaming += maskedChunk;
+    if (this.onStreamDelta) {
+      if (this.taskOrigin(worker.taskId) === "owner") {
+        this.onStreamDelta({ botId: String(running.bot_id), conversationId: String(running.conversation_id), taskId: worker.taskId, offset, text: maskedChunk });
+      }
+    } else this.changed();
+  }
+
+  private pushStreamDelta(worker: Running, running: Row, rawText: string) {
+    worker.rawStreamLen += rawText.length;
+    const entries = this.vaultMaskEntries();
+    if (worker.streamMaskEntries !== entries) {
+      const pending = worker.streamMasker?.takeBuffer() ?? "";
+      worker.streamMaskEntries = entries;
+      worker.streamMasker = entries.length > 0 ? new StreamMasker(entries) : undefined;
+      if (pending) {
+        const out = worker.streamMasker ? worker.streamMasker.push(pending) : pending;
+        this.emitMaskedDelta(worker, running, out);
+      }
+    }
+    if (!rawText) return;
+    const out = worker.streamMasker ? worker.streamMasker.push(rawText) : rawText;
+    this.emitMaskedDelta(worker, running, out);
+  }
+
+  private flushStreamMasker(worker: Running, running: Row) {
+    if (!worker.streamMasker) return;
+    const tail = worker.streamMasker.flush();
+    this.emitMaskedDelta(worker, running, tail);
+  }
+
   persist(worker: Running, event: WorkerEvent) {
     this.assert(worker);
     if (!event.entries) return;
-    this.projection.save(worker.runtimeId, event.entries);
+    this.projection.save(worker.runtimeId, this.sanitizeProjectionEntries(event.entries));
     this.failures.prune(worker.runtimeId, event.entries);
     const inputs = event.entries.filter((e) => e.type === "custom_message" && e.customType === "nex.input");
     this.store.transaction(() => {
@@ -664,14 +817,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const running = this.assert(worker);
     if (["request", "tool", "compact"].includes(event.type)) await this.requireIdentity(worker);
     if (event.type === "delta") {
-      const text = event.text ?? "";
-      const offset = worker.streaming.length;
-      worker.streaming += text;
-      if (this.onStreamDelta) {
-        if (text && this.taskOrigin(worker.taskId) === "owner") {
-          this.onStreamDelta({ botId: String(running.bot_id), conversationId: String(running.conversation_id), taskId: worker.taskId, offset, text });
-        }
-      } else this.changed();
+      this.pushStreamDelta(worker, running, event.text ?? "");
       return;
     }
     if (event.type === "error") { this.fail(worker, new Error(event.error ?? "运行错误")); return; }
@@ -683,6 +829,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.reply(worker,event.requestId,await this.summarize({botId:String(task.bot_id),conversationId:String(task.conversation_id),runtimeId:worker.runtimeId,owner:String(task.id),taskId:worker.taskId,purpose:'compact',signal:worker.controller.signal,recheck:async()=>{this.assert(worker);await this.requireIdentity(worker);}},event));return;
     }
     if (event.type === "snapshot" && event.invokeId) {
+      this.flushStreamMasker(worker, running);
+      worker.streamBoundaries.set(worker.rawStreamLen, worker.streaming.length);
       this.store.run('UPDATE model_invocations SET cache_read=?,cache_write=? WHERE id=? AND run_id=?',event.cacheRead??null,event.cacheWrite??null,event.invokeId,worker.runId);
       if (event.inputTokens !== undefined && event.outputTokens !== undefined) {
         const known = !(event.modelStatus && event.modelStatus !== "succeeded" && event.inputTokens === 0 && event.outputTokens === 0);
@@ -706,6 +854,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.reply(worker, event.requestId, { invokeId, systemPrompt, volatilePrompt } satisfies ModelPermit);
     }
     if (event.type === "tool" && event.requestId) {
+      this.flushStreamMasker(worker, running);
       const call = this.propose(worker, event);
       const interim = worker.streaming.trim();
       if (interim && this.onTaskProgress && this.taskOrigin(worker.taskId) === "owner") {
@@ -727,20 +876,26 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     if (event.type === "done") {
       const task = this.assert(worker);
+      this.flushStreamMasker(worker, task);
+      const safeText = this.maskAssistantText(event.text ?? "");
+      const progressRawLen = event.progressLength ?? 0;
+      const maskedProgressLen = progressRawLen > 0 ? (worker.streamBoundaries.get(progressRawLen) ?? 0) : 0;
+      const safeProgress = maskedProgressLen > 0 ? worker.streaming.slice(0, maskedProgressLen) : "";
       this.store.transaction(() => {
         const accepted = new Set(event.inputs ?? []);
         for (const row of this.store.pending(worker.taskId)) if (accepted.has(String(row.id))) this.store.run("UPDATE runtime_input_deliveries SET status='consumed',consumed_at=? WHERE input_id=? AND status='applied'", now(), row.id);
-        this.store.message(String(task.conversation_id), worker.taskId, "assistant", event.text ?? "", `answer:${worker.runId}`, worker.streaming.slice(0, event.progressLength ?? 0));
-        this.onResult?.(task, "assistant", event.text ?? "", `answer:${worker.runId}`);
+        this.store.message(String(task.conversation_id), worker.taskId, "assistant", safeText, `answer:${worker.runId}`, safeProgress);
+        this.onResult?.(task, "assistant", safeText, `answer:${worker.runId}`);
         if (this.store.pending(worker.taskId).length) this.store.run("UPDATE tasks SET status='queued',version=version+1 WHERE id=?", worker.taskId);
         else {
-          this.store.run("UPDATE tasks SET status='succeeded',result_summary=?,ended_at=?,version=version+1 WHERE id=?", event.text ?? "", now(), worker.taskId);
+          this.store.run("UPDATE tasks SET status='succeeded',result_summary=?,ended_at=?,version=version+1 WHERE id=?", safeText, now(), worker.taskId);
           this.onSettled?.(worker.taskId);
         }
       });
       // The reply is now a transcript row. Drop the live copy before notifying,
       // or the client paints both and then deletes the live one.
       worker.streaming = "";
+      worker.streamMasker?.discard();
       worker.finished = true;
       if (event.requestId) this.reply(worker, event.requestId, { accepted: true });
       this.changed();
@@ -858,7 +1013,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (event.phase === "end") {
       const call = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND provider_tool_call_id=? AND tool_name=? ORDER BY created_at DESC LIMIT 1", worker.runtimeId, event.providerId, stepName);
       if (!call) return;
-      const json = JSON.stringify(event.result ?? {});
+      const safeResult = this.maskToolResult(event.result ?? {});
+      const json = JSON.stringify(safeResult);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", event.isError ? "failed" : "succeeded", json, hash(json), call.id);
       this.changed();
     }
@@ -1132,7 +1288,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       }
       else if (String(call.tool_name).startsWith("job.") && this.jobExecutor) result = this.jobExecutor(call, args);
       else if (call.tool_name === 'html.render') {
-        const content = htmlRenderMessage(args.content), source = `html:${call.id}`;
+        const content = this.maskAssistantText(htmlRenderMessage(args.content)), source = `html:${call.id}`;
         this.store.transaction(() => {
           const task = this.assert(worker);
           this.store.message(String(task.conversation_id), String(task.id), 'assistant', content, source);
@@ -1331,13 +1487,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   resolveCall(call: Row, result: unknown, failed: boolean, worker?: Running) {
     // Fencing prevents cancelled or replaced workers from committing late results.
     if (worker) this.assert(worker);
-    const json = JSON.stringify(result);
+    const safeResult = this.maskToolResult(result);
+    const json = JSON.stringify(safeResult);
     this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", failed ? "failed" : "succeeded", json, hash(json), call.id);
     const pending = this.pendingReplies.get(String(call.id));
     if (pending) {
       this.pendingReplies.delete(String(call.id));
       pending.worker.waitingCalls.delete(String(call.id));
-      this.reply(pending.worker, pending.requestId, result);
+      this.reply(pending.worker, pending.requestId, safeResult);
       this.syncWait(pending.worker);
     }
     this.changed();
@@ -1389,7 +1546,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   }
   completeDelegations() {
     for (const link of this.store.all("SELECT a.*,t.status child_status,t.result_summary child_result FROM a2a_messages a JOIN tasks t ON t.id=a.child_task_id WHERE t.ended_at IS NOT NULL AND a.status IN ('queued','running')")) {
-      const result = { agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_result };
+      const result = this.maskToolResult({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_result });
       this.store.transaction(() => {
         this.store.run("UPDATE a2a_messages SET status=?,result=?,finished_at=? WHERE id=?", link.child_status === "succeeded" ? "succeeded" : link.child_status === "cancelled" ? "cancelled" : "failed", JSON.stringify(result), now(), link.id);
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE id=?", link.id)!, true);
@@ -1413,16 +1570,18 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   }
   fail(worker: Running, error: unknown) {
     if (worker.finished) return;
-    const detail = error instanceof Error ? error.message : "运行失败";
+    const rawDetail = error instanceof Error ? error.message : "运行失败";
     const task = this.store.get("SELECT * FROM tasks WHERE id=?", worker.taskId)!;
     if (task.status === "needs_reconciliation" || task.status === "awaiting_approval" || task.status === "cancelling" || this.closing || worker.child.killed) return;
+    this.flushStreamMasker(worker, task);
+    const detail = this.maskAssistantText(rawDetail);
     this.store.transaction(() => {
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);
       this.finishTask(worker.taskId, "failed", detail);
     });
     this.store.run("UPDATE model_invocations SET status='failed',finished_at=? WHERE run_id=? AND status='in_flight'", now(), worker.runId);
-    worker.streaming = ""; worker.finished = true; worker.child.kill(); this.changed();
+    worker.streaming = ""; worker.streamMasker?.discard(); worker.finished = true; worker.child.kill(); this.changed();
   }
   cancel(taskId: string, reason = "用户取消") {
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);

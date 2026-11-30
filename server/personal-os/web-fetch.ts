@@ -1,7 +1,9 @@
 import { text } from "./store.ts";
-import { maskDeep, maskText, replaceSecretTemplates, type MaskEntry } from "../../shared/secrets.ts";
+import { StreamMasker, maskText, replaceSecretTemplates, type MaskEntry } from "../../shared/secrets.ts";
 
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 10;
 const MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 30_000;
 const MAX_CHARS_LIMIT = 100_000;
@@ -58,10 +60,40 @@ export function validateWebFetchArgs(args: Record<string, unknown>) {
   return { url: parsed.href, method, headers, body, maxChars };
 }
 
-async function readBoundedText(response: Response): Promise<{ raw: string; byteTruncated: boolean }> {
+async function readBoundedText(
+  response: Response,
+  maskEntries?: readonly MaskEntry[],
+): Promise<{ raw: string; byteTruncated: boolean; maskedCount: number }> {
   const reader = response.body?.getReader();
-  if (!reader) return { raw: "", byteTruncated: false };
-  const chunks: Uint8Array[] = [];
+  if (!reader) return { raw: "", byteTruncated: false, maskedCount: 0 };
+  const hasMask = Boolean(maskEntries && maskEntries.length > 0);
+  if (!hasMask) {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let byteTruncated = false;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (size + value.length > MAX_BYTES) {
+          const remaining = MAX_BYTES - size;
+          if (remaining > 0) chunks.push(value.subarray(0, remaining));
+          byteTruncated = true;
+          break;
+        }
+        chunks.push(value);
+        size += value.length;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    return { raw: Buffer.concat(chunks).toString("utf8"), byteTruncated, maskedCount: 0 };
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  const masker = new StreamMasker(maskEntries!);
+  let safeOut = "";
   let size = 0;
   let byteTruncated = false;
   try {
@@ -70,18 +102,28 @@ async function readBoundedText(response: Response): Promise<{ raw: string; byteT
       if (done) break;
       if (size + value.length > MAX_BYTES) {
         const remaining = MAX_BYTES - size;
-        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        if (remaining > 0) {
+          safeOut += masker.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
+        }
         byteTruncated = true;
         break;
       }
-      chunks.push(value);
+      safeOut += masker.push(decoder.decode(value, { stream: true }));
       size += value.length;
     }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
-  return { raw: Buffer.concat(chunks).toString("utf8"), byteTruncated };
+  if (byteTruncated) {
+    // Drop any uncertain buffered tail at the hard byte cap so a secret prefix cannot leak.
+    masker.discard();
+  } else {
+    const finalPiece = decoder.decode();
+    if (finalPiece) safeOut += masker.push(finalPiece);
+    safeOut += masker.flush();
+  }
+  return { raw: safeOut, byteTruncated, maskedCount: masker.count };
 }
 
 export interface WebFetchSecretOptions {
@@ -94,15 +136,16 @@ export async function webFetch(args: Record<string, unknown>, signal?: AbortSign
   const { url, method, headers: rawHeaders, body: rawBody, maxChars } = validateWebFetchArgs(args);
   let headers = rawHeaders;
   let body = rawBody;
-  if (secrets?.material && secrets.material.size > 0) {
+  const hasSecretMaterial = Boolean(secrets?.material && secrets.material.size > 0);
+  if (hasSecretMaterial) {
     headers = {};
     for (const [key, value] of Object.entries(rawHeaders)) {
-      const resolved = replaceSecretTemplates(value, secrets.material);
+      const resolved = replaceSecretTemplates(value, secrets!.material!);
       if (/[\r\n\0]/.test(resolved)) throw new Error(`请求头无效：${key}`);
       headers[key] = resolved;
     }
     if (rawBody !== undefined) {
-      body = replaceSecretTemplates(rawBody, secrets.material);
+      body = replaceSecretTemplates(rawBody, secrets!.material!);
     }
   }
   const requestHeaders: Record<string, string> = {
@@ -113,21 +156,84 @@ export async function webFetch(args: Record<string, unknown>, signal?: AbortSign
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response: Response;
+  let finalUrl = url;
   try {
-    response = await fetch(url, {
-      method,
-      headers: requestHeaders,
-      ...(body !== undefined && method !== "GET" && method !== "HEAD" ? { body } : {}),
-      redirect: "follow",
-      signal: combined,
-    });
+    if (!hasSecretMaterial) {
+      response = await fetch(url, {
+        method,
+        headers: requestHeaders,
+        ...(body !== undefined && method !== "GET" && method !== "HEAD" ? { body } : {}),
+        redirect: "follow",
+        signal: combined,
+      });
+      finalUrl = response.url || url;
+    } else {
+      // Requests carrying secret material handle redirects manually so a cross-origin
+      // 301/302/303/307/308 can never forward credentials or body to a different origin.
+      const initialOrigin = new URL(url).origin;
+      let currentUrl = url;
+      let currentMethod = method;
+      let currentBody = body;
+      const currentHeaders: Record<string, string> = { ...requestHeaders };
+      let hops = 0;
+      for (;;) {
+        response = await fetch(currentUrl, {
+          method: currentMethod,
+          headers: currentHeaders,
+          ...(currentBody !== undefined && currentMethod !== "GET" && currentMethod !== "HEAD" ? { body: currentBody } : {}),
+          redirect: "manual",
+          signal: combined,
+        });
+        const location = response.headers.get("location");
+        if (!REDIRECT_STATUSES.has(response.status) || !location) {
+          finalUrl = currentUrl;
+          break;
+        }
+        await response.body?.cancel().catch(() => {});
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error("重定向地址无效");
+        }
+        if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+          throw new Error("带密钥的请求不允许重定向到非 HTTP(S) 协议");
+        }
+        if (nextUrl.origin !== initialOrigin) {
+          throw new Error("带密钥的请求不允许跨源重定向");
+        }
+        hops += 1;
+        if (hops > MAX_REDIRECTS) {
+          throw new Error("重定向次数过多");
+        }
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentMethod === "POST")) {
+          currentMethod = "GET";
+          currentBody = undefined;
+          for (const k of Object.keys(currentHeaders)) {
+            if (/^(?:content-type|content-length)$/i.test(k)) delete currentHeaders[k];
+          }
+        }
+        currentUrl = nextUrl.href;
+      }
+    }
   } catch (error) {
     if (secrets?.mask && secrets.mask.length > 0 && error instanceof Error) {
       throw new Error(maskText(error.message, secrets.mask).text);
     }
     throw error;
   }
-  const contentType = response.headers.get("content-type") ?? "";
+  const maskEntries = secrets?.mask && secrets.mask.length > 0 ? secrets.mask : undefined;
+  let maskedCount = 0;
+  let contentType = response.headers.get("content-type") ?? "";
+  let safeUrl = finalUrl;
+  if (maskEntries) {
+    const mUrl = maskText(safeUrl, maskEntries);
+    safeUrl = mUrl.text;
+    maskedCount += mUrl.count;
+    const mCt = maskText(contentType, maskEntries);
+    contentType = mCt.text;
+    maskedCount += mCt.count;
+  }
   let result: {
     url: string;
     status: number;
@@ -139,14 +245,20 @@ export async function webFetch(args: Record<string, unknown>, signal?: AbortSign
     masked?: number;
   };
   if (method === "HEAD") {
-    result = { url: response.url, status: response.status, ok: response.ok, contentType, truncated: false, totalChars: 0, text: "" };
+    result = { url: safeUrl, status: response.status, ok: response.ok, contentType, truncated: false, totalChars: 0, text: "" };
   } else {
-    const { raw, byteTruncated } = await readBoundedText(response);
+    const { raw, byteTruncated, maskedCount: streamMasked } = await readBoundedText(response, maskEntries);
+    maskedCount += streamMasked;
     const isHtml = /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType);
-    const extracted = isHtml ? htmlToReadableText(raw) : raw;
+    let extracted = isHtml ? htmlToReadableText(raw) : raw;
+    if (isHtml && maskEntries) {
+      const mHtml = maskText(extracted, maskEntries);
+      extracted = mHtml.text;
+      maskedCount += mHtml.count;
+    }
     const truncated = byteTruncated || extracted.length > maxChars;
     result = {
-      url: response.url,
+      url: safeUrl,
       status: response.status,
       ok: response.ok,
       contentType,
@@ -155,10 +267,6 @@ export async function webFetch(args: Record<string, unknown>, signal?: AbortSign
       text: extracted.slice(0, maxChars),
     };
   }
-  if (secrets?.mask && secrets.mask.length > 0) {
-    const masked = maskDeep(result, secrets.mask);
-    result = masked.value;
-    if (masked.count > 0) result.masked = masked.count;
-  }
+  if (maskedCount > 0) result.masked = maskedCount;
   return result;
 }

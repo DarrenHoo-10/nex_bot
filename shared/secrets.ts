@@ -411,6 +411,42 @@ export function maskText(text: string, entries: readonly MaskEntry[], options?: 
   return applyCompiled(text, compileMasker(entries, options));
 }
 
+/** Returns true if `text` contains any secret value or encoded variant in `entries`. */
+export function hasSecretMatch(text: string, entries: readonly MaskEntry[]): boolean {
+  if (!text || entries.length === 0) return false;
+  const compiled = compileMasker(entries);
+  if (!compiled.regex) return false;
+  compiled.regex.lastIndex = 0;
+  return compiled.regex.test(text);
+}
+
+/**
+ * Returns true if any object key (recursively) inside `value` matches a secret variant.
+ * Fails closed (returns true) when nesting exceeds the supported depth limit.
+ */
+export function hasSecretInObjectKeys(value: unknown, entries: readonly MaskEntry[]): boolean {
+  if (entries.length === 0 || value == null || typeof value !== "object") return false;
+  const compiled = compileMasker(entries);
+  if (!compiled.regex) return false;
+  const walk = (node: unknown, depth: number): boolean => {
+    if (node == null || typeof node !== "object") return false;
+    if (depth > 48) return true;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      compiled.regex!.lastIndex = 0;
+      if (compiled.regex!.test(k)) return true;
+      if (walk(v, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(value, 0);
+}
+
 export function maskDeep<T>(value: T, entries: readonly MaskEntry[], options?: MaskOptions): { value: T; count: number } {
   if (entries.length === 0) return { value, count: 0 };
   const compiled = compileMasker(entries, options);
@@ -495,6 +531,18 @@ export class StreamMasker {
     const masked = applyCompiled(remaining, this.compiled);
     this.count += masked.count;
     return masked.text;
+  }
+
+  /** Drops any buffered tail without emitting it (used when a hard read cap is hit mid-stream). */
+  discard(): void {
+    this.buffer = "";
+  }
+
+  /** Detaches and returns the unemitted buffer so it can be re-fed into a newly compiled masker. */
+  takeBuffer(): string {
+    const remaining = this.buffer;
+    this.buffer = "";
+    return remaining;
   }
 }
 

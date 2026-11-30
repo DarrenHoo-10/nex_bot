@@ -2,6 +2,7 @@
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -451,28 +452,27 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (!PURE_NEX_BIN_RE.test(bin)) return null;
   if (tokens.length === 1) return { bin, subcommand: null, tokens, fileArgs: [] };
   const sub = tokens[1]!;
-  let argStart = 2;
-  let normalizedSub = sub;
   if (sub === "secret") {
-    const secretSub = tokens[2];
-    if (!secretSub) return { bin, subcommand: "secret", tokens, fileArgs: [] };
-    if (secretSub === "--help" || secretSub === "-h") return { bin, subcommand: "secret", tokens, fileArgs: [] };
-    if (!(CLI_SECRET_AUTO_APPROVE_SUBCOMMANDS as readonly string[]).includes(secretSub)) return null;
-    normalizedSub = `secret ${secretSub}`;
-    argStart = 3;
-  } else if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {
+    const parsedSecret = parseNexSecretArgs(tokens.slice(2));
+    if (!parsedSecret.ok) return null;
+    return {
+      bin,
+      subcommand: parsedSecret.sub ? `secret ${parsedSecret.sub}` : "secret",
+      tokens,
+      fileArgs: parsedSecret.fileArgs,
+    };
+  }
+  if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {
     return null;
   }
 
   const fileArgs: string[] = [];
-  for (let i = argStart; i < tokens.length; i++) {
+  for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok === "--findings" || (sub === "secret" && tok === "--form")) {
+    if (tok === "--file" || tok === "--findings") {
       const value = tokens[++i];
       if (!value) return null;
-      if (tok !== "--form" || (!value.trim().startsWith("{") && !value.trim().startsWith("["))) {
-        fileArgs.push(value);
-      }
+      fileArgs.push(value);
     } else if (tok.startsWith("--file=")) {
       const value = tok.slice("--file=".length);
       if (!value) return null;
@@ -481,15 +481,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       const value = tok.slice("--findings=".length);
       if (!value) return null;
       fileArgs.push(value);
-    } else if (sub === "secret" && tok.startsWith("--form=")) {
-      const value = tok.slice("--form=".length);
-      if (!value) return null;
-      if (!value.trim().startsWith("{") && !value.trim().startsWith("[")) {
-        fileArgs.push(value);
-      }
     }
   }
-  return { bin, subcommand: normalizedSub, tokens, fileArgs };
+  return { bin, subcommand: sub, tokens, fileArgs };
 }
 
 /** Returns true ONLY for a single standalone `nex <subcommand> [args...]` invocation

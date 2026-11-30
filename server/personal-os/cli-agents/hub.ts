@@ -235,6 +235,8 @@ export class CliAgentHub {
   private readonly telemetries = new Map<string, CliSessionTelemetry>();
   /** sessions reported as natively archived by their harness; kept across brief disconnects and cleared on revoke/remove */
   private readonly archivedKeys = new Set<string>();
+  /** NexBot-launched sessions currently reported live on their device's active connection; cleared on disconnect/stop/remove. */
+  private readonly liveNexbotSessions = new Set<string>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
@@ -314,6 +316,7 @@ export class CliAgentHub {
     this.teamListeners.clear();
     this.opSettledListeners.clear();
     this.startRequests.clear();
+    this.liveNexbotSessions.clear();
     this.coreAnswerHandlers.clear();
     this.teamCallHandler = null;
     this.secretCallHandler = null;
@@ -327,6 +330,7 @@ export class CliAgentHub {
   deviceOnline(deviceId: string, cap: CliAgentsCapability | null) {
     if (this.closed) return;
     if (!cap) { this.deviceOffline(deviceId); return; }
+    for (const key of [...this.liveNexbotSessions]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
     this.caps.set(deviceId, cap);
     this.lastCaps.set(deviceId, cap);
     this.seqs.delete(deviceId);
@@ -351,6 +355,7 @@ export class CliAgentHub {
     if (this.closed) return;
     const wasOnline = this.caps.delete(deviceId);
     this.seqs.delete(deviceId);
+    for (const key of [...this.liveNexbotSessions]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
@@ -448,11 +453,32 @@ export class CliAgentHub {
     }
   }
 
+  private isNexbotManagedWire(wire: CliSessionWire): boolean {
+    if (wire.state === "stopped") return false;
+    return wire.liveIn === "nexbot" || (wire.engine === "agy" && wire.sendVia === "acp" && wire.liveIn === "background");
+  }
+
+  /** Verifies that `ref` is currently registered on `deviceId`'s active connection as a live NexBot-launched session. */
+  isLiveNexbotSession(deviceId: string, ref: CliSessionRef): boolean {
+    if (this.closed || !this.caps.has(deviceId)) return false;
+    const key = cliKey(deviceId, ref);
+    if (!this.liveNexbotSessions.has(key)) return false;
+    const row = this.sessionRow(key);
+    if (!row || String(row.device_id) !== deviceId || String(row.state) === "stopped") return false;
+    return row.live_in === "nexbot" || (row.engine === "agy" && this.sendVia.get(key) === "acp" && row.live_in === "background");
+  }
+
   private onSecretCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.secret.call" }>) {
     const handler = this.secretCallHandler;
     if (!handler) {
       try {
         this.link.sendCli(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "密钥服务未就绪" });
+      } catch { /* device link dropped */ }
+      return;
+    }
+    if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+      try {
+        this.link.sendCli(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用密钥命令" });
       } catch { /* device link dropped */ }
       return;
     }
@@ -463,6 +489,12 @@ export class CliAgentHub {
       }))
       .then((result) => {
         if (this.closed || !this.caps.has(deviceId)) return;
+        if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+          try {
+            this.link.sendCli(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回密钥结果" });
+          } catch { /* device link dropped */ }
+          return;
+        }
         const reply: Extract<CoreCliMessage, { type: "cli.secret.result" }> = {
           type: "cli.secret.result",
           callId: message.callId,
@@ -571,6 +603,8 @@ export class CliAgentHub {
         const archived = wire.archived === true;
         const archivedChanged = archived !== this.archivedKeys.has(key);
         if (archived) this.archivedKeys.add(key); else this.archivedKeys.delete(key);
+        if (this.isNexbotManagedWire(wire)) this.liveNexbotSessions.add(key);
+        else this.liveNexbotSessions.delete(key);
         const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
         if (!previous) {
@@ -587,13 +621,15 @@ export class CliAgentHub {
         }
       }
       if (message.full) {
+        for (const key of [...this.liveNexbotSessions]) if (key.startsWith(deviceId + ":") && !seen.has(key)) this.liveNexbotSessions.delete(key);
         for (const key of existing.keys()) if (!seen.has(key)) removes.push(asKey(key));
       }
       for (const ref of message.removes) {
         const key = cliKey(deviceId, ref);
+        this.liveNexbotSessions.delete(key);
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); }
     });
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
@@ -1302,6 +1338,7 @@ export class CliAgentHub {
     this.contexts.delete(key);
     this.telemetries.delete(key);
     this.archivedKeys.delete(key);
+    this.liveNexbotSessions.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
     if (existed) this.emitList({ upserts: [], removes: [asKey(key)] });

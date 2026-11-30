@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, openSync, fstatSync, closeSync } from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { isIP } from "node:net";
 import { WebSocket } from "ws";
@@ -13,7 +14,7 @@ import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
-import { maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
+import { StreamMasker, maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
@@ -38,6 +39,117 @@ export function decodeCommandOutput(bytes: Buffer, windows = process.platform ==
     start = index + 1;
   }
   return lines.join("");
+}
+
+function incompleteUtf8TailLength(buf: Buffer): number {
+  const len = buf.length;
+  if (len === 0 || buf[len - 1]! < 0x80) return 0;
+  for (let back = 1; back <= Math.min(4, len); back++) {
+    const b = buf[len - back]!;
+    if ((b & 0xc0) === 0x80) continue;
+    const expected = (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+    return back < expected ? back : 0;
+  }
+  return 0;
+}
+
+/**
+ * Streams command output through `StreamMasker` BEFORE enforcing char/byte limits.
+ * When a hard limit is hit mid-stream, any unverified buffered tail is discarded so
+ * no plaintext prefix can survive truncation or reach `node_calls`.
+ */
+class BoundedOutputCollector {
+  private readonly masker: StreamMasker | null;
+  private readonly utf8Decoder: StringDecoder | null;
+  private winPending: Buffer = Buffer.alloc(0);
+  private out = "";
+  private bytes = 0;
+  private capped = false;
+
+  constructor(
+    private readonly maxBytes: number,
+    private readonly maxChars: number,
+    maskEntries: readonly MaskEntry[],
+    private readonly windows = process.platform === "win32",
+  ) {
+    this.masker = maskEntries.length > 0 ? new StreamMasker(maskEntries) : null;
+    this.utf8Decoder = windows ? null : new StringDecoder("utf8");
+  }
+
+  private emitText(decoded: string): void {
+    if (!decoded || this.capped) return;
+    if (this.masker) {
+      const safe = this.masker.push(decoded);
+      if (safe) this.out += safe;
+    } else {
+      this.out += decoded;
+    }
+    if (this.out.length >= this.maxChars) {
+      this.capped = true;
+      this.masker?.discard();
+      this.winPending = Buffer.alloc(0);
+    }
+  }
+
+  push(chunk: Buffer): void {
+    if (this.capped || chunk.length === 0) return;
+    let slice = chunk;
+    let hitByteCap = false;
+    if (this.bytes + chunk.length > this.maxBytes) {
+      const remaining = this.maxBytes - this.bytes;
+      slice = remaining > 0 ? chunk.subarray(0, remaining) : Buffer.alloc(0);
+      hitByteCap = true;
+    }
+    this.bytes += slice.length;
+    if (slice.length > 0) {
+      if (this.windows) {
+        const combined = this.winPending.length > 0 ? Buffer.concat([this.winPending, slice]) : slice;
+        const lastNl = combined.lastIndexOf(0x0a);
+        if (lastNl >= 0) {
+          this.emitText(decodeCommandOutput(combined.subarray(0, lastNl + 1), true));
+          this.winPending = this.capped ? Buffer.alloc(0) : Buffer.from(combined.subarray(lastNl + 1));
+        } else if (combined.length >= 4096) {
+          const tail = incompleteUtf8TailLength(combined);
+          const cut = combined.length - tail;
+          if (cut > 0) this.emitText(decodeCommandOutput(combined.subarray(0, cut), true));
+          this.winPending = this.capped ? Buffer.alloc(0) : Buffer.from(combined.subarray(cut));
+        } else {
+          this.winPending = Buffer.from(combined);
+        }
+      } else {
+        this.emitText(this.utf8Decoder!.write(slice));
+      }
+    }
+    if (hitByteCap && !this.capped) {
+      if (this.windows && this.winPending.length > 0) {
+        this.emitText(decodeCommandOutput(this.winPending, true));
+        this.winPending = Buffer.alloc(0);
+      }
+      this.capped = true;
+      this.masker?.discard();
+    }
+  }
+
+  finish(): { text: string; masked: number } {
+    if (!this.capped) {
+      if (this.windows) {
+        if (this.winPending.length > 0) {
+          this.emitText(decodeCommandOutput(this.winPending, true));
+          this.winPending = Buffer.alloc(0);
+        }
+      } else {
+        const tail = this.utf8Decoder!.end();
+        if (tail) this.emitText(tail);
+      }
+      if (!this.capped && this.masker) {
+        this.out += this.masker.flush();
+      }
+    }
+    return {
+      text: this.out.slice(0, this.maxChars),
+      masked: this.masker?.count ?? 0,
+    };
+  }
 }
 
 export function windowsCommandEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -295,6 +407,7 @@ export class DeviceNode {
     this.activeCall = { bindingId, callId, digest, controller };
     this.journal.prepare("UPDATE node_calls SET status='running' WHERE binding_id=? AND call_id=?").run(bindingId, callId);
     let result: unknown, failed = false;
+    let streamMasked = 0;
     try {
       const root = this.config.root || os.homedir();
       if (now() >= leaseEnd) throw new Error("执行租约已过期，未启动操作");
@@ -314,7 +427,9 @@ export class DeviceNode {
         result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal);
         failed = (result as { isError?: boolean }).isError === true;
       } else if (capability === "device.exec") {
-        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env);
+        const execOutcome = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
+        streamMasked = execOutcome.streamMasked;
+        result = execOutcome.result;
         failed = !!(result as { error?: string }).error;
       } else {
         const file = confined(root, typeof args.path === "string" ? args.path : ".");
@@ -356,8 +471,9 @@ export class DeviceNode {
     if (maskEntries.length > 0) {
       const masked = maskDeep(result, maskEntries);
       result = masked.value;
-      if (masked.count > 0 && result && typeof result === "object" && !Array.isArray(result)) {
-        (result as Record<string, unknown>).masked = masked.count;
+      const totalMasked = streamMasked + masked.count;
+      if (totalMasked > 0 && result && typeof result === "object" && !Array.isArray(result)) {
+        (result as Record<string, unknown>).masked = totalMasked;
       }
       maskEntries.length = 0;
     }
@@ -384,11 +500,18 @@ export class DeviceNode {
     if (row.status === "unknown") ws.send(JSON.stringify({ type: "unknown", callId: row.call_id }));
     else if (row.result_json) ws.send(JSON.stringify({ type: "result", callId: row.call_id, argumentHash: row.argument_hash, resultHash: row.result_hash, result: JSON.parse(String(row.result_json)), failed: row.status === "failed" }));
   }
-  command(command: string, root: string, timeout: number, signal?: AbortSignal, extraEnv?: Record<string, string>): Promise<unknown> {
+  command(
+    command: string,
+    root: string,
+    timeout: number,
+    signal?: AbortSignal,
+    extraEnv?: Record<string, string>,
+    maskEntries: readonly MaskEntry[] = [],
+  ): Promise<{ result: unknown; streamMasked: number }> {
     // Terminal authority is explicit and covers all OS rights of this user;
     // cwd is convenience, never described as a shell security sandbox.
     return new Promise((resolve) => {
-      if (signal?.aborted) { resolve({ error: "用户停止了终端执行", cancelled: true }); return; }
+      if (signal?.aborted) { resolve({ result: { error: "用户停止了终端执行", cancelled: true }, streamMasked: 0 }); return; }
       // Device calls have no interactive input channel. An open, unwritten
       // stdin pipe can leave PowerShell (or a command reading stdin) waiting
       // until the lease expires, even with -NonInteractive.
@@ -399,19 +522,27 @@ export class DeviceNode {
         ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env })
         : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
       this.commands.add(child);
-      // Bytes are kept until exit so a multibyte character split across chunks decodes intact.
-      const out: Buffer[] = [], err: Buffer[] = [];
-      let outBytes = 0, errBytes = 0, timedOut = false, cancelled = false;
+      const outCollector = new BoundedOutputCollector(200_000, 50_000, maskEntries);
+      const errCollector = new BoundedOutputCollector(40_000, 10_000, maskEntries);
+      let timedOut = false, cancelled = false;
       const kill = () => stopOwnedCommand(child);
       const abort = () => { cancelled = true; kill(); };
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
-      child.stdout.on("data", (data: Buffer) => { if (outBytes < 200_000) { out.push(data); outBytes += data.length; } });
-      child.stderr.on("data", (data: Buffer) => { if (errBytes < 40_000) { err.push(data); errBytes += data.length; } });
+      child.stdout.on("data", (data: Buffer) => { outCollector.push(data); });
+      child.stderr.on("data", (data: Buffer) => { errCollector.push(data); });
       const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(1, timeout));
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); this.commands.delete(child); };
-      child.once("error", (e) => { cleanup(); resolve({ error: e.message }); });
-      child.once("close", (code) => { cleanup(); const stdout = decodeCommandOutput(Buffer.concat(out)).slice(0, 50_000), stderr = decodeCommandOutput(Buffer.concat(err)).slice(0, 10_000); resolve({ stdout, stderr, code, timedOut, ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}) }); });
+      child.once("error", (e) => { cleanup(); resolve({ result: { error: e.message }, streamMasked: 0 }); });
+      child.once("close", (code) => {
+        cleanup();
+        const outDone = outCollector.finish();
+        const errDone = errCollector.finish();
+        resolve({
+          result: { stdout: outDone.text, stderr: errDone.text, code, timedOut, ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}) },
+          streamMasked: outDone.masked + errDone.masked,
+        });
+      });
     });
   }
   reconcile(callId: string, version: number) {
