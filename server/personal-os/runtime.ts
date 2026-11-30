@@ -26,6 +26,7 @@ import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
 import { MAINTAIN_IDLE_MS, OUTPUT_TRUNCATED, entryTarget, maintenanceWork, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
 import { commonToolPrompt, missingToolArguments, searchTools, type TaskOrigin } from "./tool-catalog.ts";
+import { SECRET_EXTERNAL_CHANNEL_RULE, SECRET_SYSTEM_RULE } from "./request-prompt.ts";
 import type { ModelScope } from './calibration.ts';
 import { isolateSource } from './topic-access.ts';
 import { discoverPiExtensionPaths, extensionToolStepName, isBridgedExtensionTool, resolveBridgedExtensionTool } from './pi-extensions/index.ts';
@@ -46,7 +47,7 @@ const RECOVERABLE_TOOLS = new Set<string>([
   "skill.list", "skill.read",
   "todo.list", "todo.save", "todo.delete",
   "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete",
-  "connector.list", "connector.tools", "attachment.read",
+  "connector.list", "connector.tools", "attachment.read", "secret.list",
 ]);
 // Summarizer instructions. A digest of one tool result stays plain text and has its own short instruction (the
 // conversation one asks for a working note and overran the output cap); a turn summary returns JSON whose
@@ -601,6 +602,7 @@ export class TaskRuntime {
     const systemPrompt = `当前权限模式：${fullAccess ? "完全权限。所有可用操作均已放开，无需请求审批，直接调用工具执行即可。" : ""}
 你运行在 NexBot Personal AI OS。遵守用户指示，通过 Broker 或已启用的 Pi 插件工具调用能力；仅在工具成功后确认结果；失败或未知如实说明。${financeEvidence}${topicNote}
 需要网页、GitHub Releases/API 或公开资料时可直接调用 web.fetch；需要本机文件或终端操作时可直接调用 device.*；需要操控电脑桌面界面时优先直接调用 Pi 插件工具 computer_use；需要操作电脑上的 Claude/Codex 会话时可直接调用 cli.*。
+${SECRET_SYSTEM_RULE}
 ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 你的最新身份资料：名字是身份的一部分，补充说明可为空；结合名字、补充说明和用户任务理解自己的角色。\n${JSON.stringify(profile)}
 你实际获准的能力：${JSON.stringify(capabilities)}。
@@ -620,10 +622,11 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       jobs: this.store.all("SELECT j.id,j.title FROM agent_jobs j JOIN agent_topic_children ch ON ch.conversation_id=j.conversation_id WHERE ch.root_conversation_id=? AND j.stopped_at IS NULL", topic.conversation_id),
       workingNote: this.store.get("SELECT content,version FROM conversation_working_notes WHERE conversation_id=?", topic.conversation_id) ?? null,
     })}` : "";
+    const externalRule = this.isExternalTask?.(taskId) ? `\n${SECRET_EXTERNAL_CHANNEL_RULE}` : "";
     const volatilePrompt = `<system-reminder>
 当前 Core 时间：${new Date().toISOString()}；时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}。
 同伴当前状态（busy 表示正在执行任务，ready 表示空闲；目录资料本身不含状态）：${JSON.stringify(peerStatus)}
-设备实时目录（role=core 是主设备，node 是其他电脑；online/supported/granted 分别表示在线、已安装执行器和当前可用能力。先用 device.inventory 刷新、device.info 验证）：\n${devices}${topicVolatile}
+设备实时目录（role=core 是主设备，node 是其他电脑；online/supported/granted 分别表示在线、已安装执行器和当前可用能力。先用 device.inventory 刷新、device.info 验证）：\n${devices}${topicVolatile}${externalRule}
 你在同一段长期连续会话中工作，执行结束不代表用户目标结束。换话题不清空上下文。关键决定变化或阶段结束时，用 memory.write(scope="context",title="工作笔记",content,expectedVersion) 更新本会话的简短工作笔记（每个会话一份，不超过 ${WORKING_NOTE_TOKENS} Token）：当前目标、有效约束、未完成事项和原文引用。需要早期细节时用 memory.search，query="entry:<id>" 或 "message:<id>" 展开原文。\n${this.agentHistory?.(String(bot.id), taskId) ?? ""}${recalled ? "\n" + recalled : ""}
 </system-reminder>`;
     return { systemPrompt, volatilePrompt };
@@ -1219,6 +1222,66 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };
       else if (call.tool_name === "skill.list") result = { skills: skillList() };
       else if (call.tool_name === "skill.read") result = skillRead(text(args.skillId, 80));
+      else if (String(call.tool_name).startsWith("secret.")) {
+        const vault = this.vault ?? new Vault(this.store, this.changed);
+        const actor = `bot:${String(call.bot_id)}`;
+        if (call.tool_name === "secret.list") {
+          result = { items: vault.list(typeof args.query === "string" ? args.query : undefined) };
+        } else if (call.tool_name === "secret.request") {
+          if (this.isExternalTask?.(String(call.task_id))) {
+            result = { blocked: "external_channel" };
+          } else {
+            const created = vault.createFill({
+              requester: actor,
+              scene: args.scene,
+              form: args.fields !== undefined ? { fields: args.fields } : undefined,
+              itemId: args.secretId,
+              expectedVersion: args.expectedVersion,
+              conversationId: String(call.conversation_id),
+              toolCallId: String(call.id),
+            });
+            this.store.transaction(() => {
+              const task = this.assert(worker);
+              const content = `请填写「${created.card.scene}」`, source = `secret:${created.requestId}`;
+              this.store.message(String(task.conversation_id), String(task.id), "assistant", content, source);
+              this.onResult?.(task, "assistant", content, source);
+              const message = this.store.get("SELECT id FROM agent_messages WHERE source_key=? AND bot_id=?", source, task.bot_id);
+              if (message) vault.attachMessage(created.requestId, String(message.id));
+              this.resolveCall(call, { requestId: created.requestId, status: "pending", scene: created.card.scene, update: created.card.update }, false, worker);
+            });
+            return;
+          }
+        } else if (call.tool_name === "secret.reveal") {
+          if (this.isExternalTask?.(String(call.task_id))) {
+            result = { blocked: "external_channel" };
+          } else {
+            const created = vault.createReveal({
+              requester: actor,
+              itemId: args.secretId,
+              conversationId: String(call.conversation_id),
+              toolCallId: String(call.id),
+            });
+            this.store.transaction(() => {
+              const task = this.assert(worker);
+              const content = `查看「${created.card.scene}」`, source = `secret:${created.requestId}`;
+              this.store.message(String(task.conversation_id), String(task.id), "assistant", content, source);
+              this.onResult?.(task, "assistant", content, source);
+              const message = this.store.get("SELECT id FROM agent_messages WHERE source_key=? AND bot_id=?", source, task.bot_id);
+              if (message) vault.attachMessage(created.requestId, String(message.id));
+              this.resolveCall(call, { requestId: created.requestId, status: "pending", scene: created.card.scene }, false, worker);
+            });
+            return;
+          }
+        } else if (call.tool_name === "secret.rename") {
+          const item = vault.rename(String(args.secretId), args.expectedVersion, args.scene, actor, String(call.id));
+          result = { id: item.id, scene: item.scene, version: item.version };
+        } else if (call.tool_name === "secret.delete") {
+          const item = vault.softDelete(String(args.secretId), args.expectedVersion, actor, String(call.id));
+          result = { deleted: true, id: item.id, version: item.version };
+        } else {
+          throw new Error("未知密钥操作");
+        }
+      }
       else if (String(call.tool_name).startsWith("cli.") && this.cliExecutor) result = await this.cliExecutor(call, args);
       else if (String(call.tool_name).startsWith("todo.") && this.todoExecutor) result = this.todoExecutor(call, args);
       else if (String(call.tool_name).startsWith("routine.") && this.routineExecutor) result = this.routineExecutor(call, args);

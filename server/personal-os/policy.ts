@@ -9,17 +9,20 @@ import { isCliToolAction, validateCliToolArgs } from "./cli-agents/tool-args.ts"
 import { validateWebFetchArgs } from "./web-fetch.ts";
 import {
   SECRET_ENV_NAME_RE,
+  SECRET_ID_RE,
   SECRET_MAX_ENV_BINDINGS,
   SECRET_TEMPLATE_RE,
   parseExactSecretTemplate,
   parseSecretRef,
   secretRefsIn,
+  validateScene,
+  validateSecretForm,
   type SecretRef,
 } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
-export const actions = ["memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call", "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
+export const actions = ["memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call", "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -109,6 +112,31 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   }
   else if (action === 'html.render') htmlRenderContent(args.content);
   else if (action === "skill.read") text(args.skillId, 80);
+  else if (action === "secret.list") {
+    if (args.query !== undefined) optionalText(args.query, 200);
+  } else if (action === "secret.request") {
+    if (args.secretId !== undefined && args.secretId !== null && args.secretId !== "") {
+      if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+      if (args.expectedVersion !== undefined && (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1)) throw new Error("密钥版本号无效");
+      if (args.scene !== undefined) validateScene(args.scene);
+      if (args.fields !== undefined) validateSecretForm({ fields: args.fields });
+    } else {
+      validateScene(args.scene);
+      validateSecretForm({ fields: args.fields });
+    }
+  } else if (action === "secret.reveal") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+  } else if (action === "secret.rename") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+    if (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1) throw new Error("密钥版本号无效");
+    validateScene(args.scene);
+  } else if (action === "secret.delete") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+    if (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1) throw new Error("密钥版本号无效");
+    const item = store.get("SELECT version FROM vault_items WHERE id=? AND workspace_id=? AND owner_user_id=? AND deleted_at IS NULL", args.secretId.trim(), store.workspace, store.owner);
+    if (!item) throw new Error("密钥不存在或已删除");
+    if (Number(item.version) !== Number(args.expectedVersion)) throw new Error("密钥版本已变化，请重新查询");
+  }
   else if (action === "connector.tools" || action === "connector.call") {
     const connector = connectorAccess(store, args);
     resourceVersion = Number(connector.version);
@@ -117,7 +145,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   // Validate risk/riskReason shape if provided, without gating execution behind approvals.
   dangerousEffect(args, connectorTool);
 
-  let approvalRequired = false;
+  const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
+  let approvalRequired = action === "secret.delete" && approvalMode === "standard";
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);

@@ -1,5 +1,10 @@
 // Providers cache by exact prefix. The system message carries only the stable prompt;
 // the per-request volatile block is added here, after all history, and never persisted.
+export const SECRET_SYSTEM_RULE =
+  "需要凭据时，先 secret.list，没有就 secret.request。不在对话里索要、复述或拼接明文；用的时候只写引用。在飞书等对外渠道里，不提任何密钥的场景、字段或内容。";
+export const SECRET_EXTERNAL_CHANNEL_RULE =
+  "当前任务来自对外渠道（如飞书）：不提任何密钥的场景、字段或内容；遇到需要填写或查看密钥时，只回复“这个需要在 NexBot 应用里操作”，不带场景名和链接。";
+
 type Wire = { role: string; content?: unknown };
 type Payload = { system?: unknown; messages?: unknown };
 

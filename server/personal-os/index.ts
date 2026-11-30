@@ -57,7 +57,8 @@ import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
-import { approvalRuleLabel, approvalRuleScope, approvalRules, revokeApprovalRule } from "./approval-rules.ts";
+import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
+import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import {StockHistory} from "./stock-history.ts";
@@ -86,6 +87,7 @@ export async function createPersonalApp(options: AppOptions) {
   let closing = false;
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
+  let secretEventHook: { onSubmit: (res: SubmitResult) => void; onDismiss: (res: DismissResult) => void; onReveal: (requestId: string) => void } | undefined;
   const endEventStream = (response: ServerResponse, revoked: boolean) => {
     streams.delete(response);
     incrementalStreams.delete(response);
@@ -116,7 +118,9 @@ export async function createPersonalApp(options: AppOptions) {
     feishu?.scanApprovals();
   };
   const changed = () => { sync.revision++; broadcast(); };
+  const vault = new Vault(store, changed);
   const runtime = new TaskRuntime(store, changed);
+  runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
     if (closing) return;
@@ -204,6 +208,7 @@ export async function createPersonalApp(options: AppOptions) {
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   gateway.leases = leases;
+  gateway.vault = vault;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
@@ -297,7 +302,17 @@ export async function createPersonalApp(options: AppOptions) {
       memoryPlugin: memoryPlugin.status(),
       bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => ({ ...approval, remember_label: approvalRuleLabel(store, approvalRuleScope(JSON.parse(String(approval.arguments_json)))) })),
+      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+        const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
+        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[] };
+        const mismatch = snapshot.secretOriginMismatch === true;
+        return {
+          ...approval,
+          remember_disabled: mismatch,
+          remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
+          display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
+        };
+      }),
       ...(settings ? { directory: directory(store) } : {}),
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
@@ -659,6 +674,111 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
         if (result) { json(response, result.status, result.body); return; }
+      }
+      if (url.pathname.startsWith("/api/secrets") || url.pathname.startsWith("/api/secret-requests/")) {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) {
+          json(response, 403, { error: "此账号没有访问密钥的权限" }); return;
+        }
+        if (mutating && request.headers["sec-fetch-site"] === "cross-site") {
+          json(response, 403, { error: "无效的跨站请求" }); return;
+        }
+        const readOptionalSecretBody = async (): Promise<Record<string, unknown>> => {
+          let size = 0;
+          const chunks: Buffer[] = [];
+          for await (const raw of request) {
+            const buf = Buffer.from(raw as Uint8Array);
+            size += buf.length;
+            if (size > 64_000) throw new VaultError(413, "请求体过大");
+            chunks.push(buf);
+          }
+          const rawText = Buffer.concat(chunks).toString("utf8").trim();
+          if (!rawText) return {};
+          let parsed: unknown;
+          try { parsed = JSON.parse(rawText); } catch { throw new VaultError(400, "请求格式无效"); }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new VaultError(400, "请求格式无效");
+          return parsed as Record<string, unknown>;
+        };
+        const deviceName = String(store.get("SELECT name FROM client_sessions WHERE session_id=?", session.id)?.name ?? "").trim() || undefined;
+        const vaultSession = { sessionId: String(session.id), ...(deviceName ? { deviceName } : {}) };
+        try {
+          if (url.pathname === "/api/secrets" && request.method === "GET") {
+            const query = url.searchParams.get("q") ?? url.searchParams.get("query") ?? undefined;
+            json(response, 200, { items: vault.list(query), deleted: vault.listDeleted() }); return;
+          }
+          const itemActionMatch = /^\/api\/secrets\/([^/]+)(?:\/(restore|reveal-ticket))?$/.exec(url.pathname);
+          if (itemActionMatch) {
+            const itemId = decodeURIComponent(itemActionMatch[1]!);
+            const sub = itemActionMatch[2];
+            if (!sub && request.method === "GET") {
+              json(response, 200, vault.get(itemId)); return;
+            }
+            if (mutating && !await authenticate(token)) { json(response, 401, { error: "登录已失效，请重新登录" }); return; }
+            if (!sub && request.method === "PATCH") {
+              const payload = await readOptionalSecretBody();
+              const item = vault.patch(itemId, {
+                expectedVersion: payload.expectedVersion,
+                ...(payload.scene !== undefined ? { scene: payload.scene } : {}),
+                ...(payload.form !== undefined ? { form: payload.form } : {}),
+                ...(payload.values !== undefined ? { values: payload.values } : {}),
+              }, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (!sub && request.method === "DELETE") {
+              const payload = await readOptionalSecretBody();
+              const item = vault.softDelete(itemId, payload.expectedVersion, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (sub === "restore" && request.method === "POST") {
+              const item = vault.restore(itemId, `user:${session.id}`);
+              json(response, 200, item); return;
+            }
+            if (sub === "reveal-ticket" && request.method === "POST") {
+              const ticket = vault.ticket(itemId, vaultSession);
+              json(response, 200, ticket); return;
+            }
+          }
+          const reqMatch = /^\/api\/secret-requests\/([^/]+)\/(submit|dismiss|reveal)$/.exec(url.pathname);
+          if (reqMatch && request.method === "POST") {
+            const rid = decodeURIComponent(reqMatch[1]!);
+            const action = reqMatch[2]!;
+            const payload = await readOptionalSecretBody();
+            if (!await authenticate(token)) { json(response, 401, { error: "登录已失效，请重新登录" }); return; }
+            if (action === "submit") {
+              const submitted = vault.submit(rid, payload.values, vaultSession);
+              if (submitted.requester.startsWith("bot:")) {
+                const botId = submitted.requester.slice(4);
+                const fieldKeys = submitted.form.fields.map((f) => f.key).join(", ");
+                const wakeupText = `[密钥已保存] 「${submitted.scene}」${submitted.itemId} 字段：${fieldKeys}`;
+                try { agents.systemInput(botId, submitted.conversationId, wakeupText, `secret-submit:${submitted.requestId}`, String(session.id)); } catch { /* model may be unconfigured */ }
+              }
+              secretEventHook?.onSubmit(submitted);
+              json(response, 200, { ok: true, requestId: submitted.requestId, itemId: submitted.itemId, scene: submitted.scene, version: submitted.version }); return;
+            }
+            if (action === "dismiss") {
+              const dismissed = vault.dismiss(rid, vaultSession);
+              if (dismissed.kind === "fill" && dismissed.requester.startsWith("bot:")) {
+                const botId = dismissed.requester.slice(4);
+                const wakeupText = `[用户取消了密钥填写] 「${dismissed.scene}」`;
+                try { agents.systemInput(botId, dismissed.conversationId, wakeupText, `secret-dismiss:${dismissed.requestId}`, String(session.id)); } catch { /* model may be unconfigured */ }
+              }
+              secretEventHook?.onDismiss(dismissed);
+              json(response, 200, { ok: true, requestId: dismissed.requestId }); return;
+            }
+            if (action === "reveal") {
+              const revealed = vault.revealOnce(rid, vaultSession);
+              secretEventHook?.onReveal(rid);
+              json(response, 200, revealed); return;
+            }
+          }
+          json(response, 404, { error: "Not found" }); return;
+        } catch (error) {
+          if (error instanceof VaultError) {
+            json(response, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
+            return;
+          }
+          json(response, 400, { error: "密钥操作失败" });
+          return;
+        }
       }
       if (url.pathname.startsWith("/api/todos")) {
         if (session.user_id !== store.owner) { json(response,403,{error:"此账号没有管理待办的权限"});return; }
@@ -1061,6 +1181,8 @@ export async function createPersonalApp(options: AppOptions) {
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) jobs.recover(); }, 60_000); jobRecovery.unref();
+  const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
+  vault.purge();
   runtime.startRecovered();
   runtime.scheduleStartupMaintenance();
   routines.start();
@@ -1073,9 +1195,9 @@ export async function createPersonalApp(options: AppOptions) {
   const archiveTimer = options.attachmentObjects ? setInterval(archive, 60000) : undefined;
   archiveTimer?.unref(); archive();
   if(!options.accountWorkspaces) feishu.start();
-  return { server, store, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, vault, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); await archiveJob; await lifecycle.close();
+    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await heartbeatJob;
     routines.close();
