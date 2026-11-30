@@ -371,18 +371,35 @@ interface CompiledMasker {
   regex: RegExp | null;
   replacements: Map<string, string>;
   maxLen: number;
+  /** Needles in code-unit order and their first characters, built on first stream use. */
+  prefixes?: { sorted: string[]; first: Set<string> };
+}
+
+/**
+ * Trusted protocol tokens that `maskDeep` keeps verbatim: object keys listed in `keys`, and string values
+ * listed under their key in `values`. Only exact matches are kept; all other keys and strings are masked.
+ */
+export interface MaskKeep {
+  keys?: ReadonlySet<string>;
+  values?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface MaskOptions {
   external?: boolean;
+  keep?: MaskKeep;
 }
+
+/** Nesting depth past which `maskDeep` replaces a whole subtree instead of inspecting it. */
+export const MASK_MAX_DEPTH = 48;
+/** What `maskDeep` puts in place of a subtree nested deeper than `MASK_MAX_DEPTH`. */
+export const MASK_DEPTH_PLACEHOLDER = "[已隐藏：层级过深]";
 
 function replacementFor(entry: MaskEntry, options?: MaskOptions): string {
   if (options?.external) return "[已隐藏]";
   return entry.replacement ?? `[密钥:${entry.label}]`;
 }
 
-function compileMasker(entries: readonly MaskEntry[], options?: MaskOptions): CompiledMasker {
+function buildMasker(entries: readonly MaskEntry[], options?: MaskOptions): CompiledMasker {
   const replacements = new Map<string, string>();
   const needles: string[] = [];
   for (const entry of entries) {
@@ -400,6 +417,49 @@ function compileMasker(entries: readonly MaskEntry[], options?: MaskOptions): Co
   const maxLen = needles[0]!.length;
   const regex = new RegExp(needles.map(escapeRegExp).join("|"), "g");
   return { regex, replacements, maxLen };
+}
+
+interface CachedMaskers {
+  entries: readonly MaskEntry[];
+  internal?: CompiledMasker;
+  external?: CompiledMasker;
+}
+
+/**
+ * Compiled matchers keyed by the entry array, so a vault vocabulary is compiled once instead of per string.
+ * The snapshot of element identities detects a caller that reuses an array after changing its contents.
+ */
+const compiledMaskers = new WeakMap<readonly MaskEntry[], CachedMaskers>();
+
+function compileMasker(entries: readonly MaskEntry[], options?: MaskOptions): CompiledMasker {
+  let cached = compiledMaskers.get(entries);
+  if (!cached || cached.entries.length !== entries.length || cached.entries.some((entry, index) => entry !== entries[index])) {
+    cached = { entries: [...entries] };
+    compiledMaskers.set(entries, cached);
+  }
+  const slot = options?.external ? "external" : "internal";
+  return (cached[slot] ??= buildMasker(entries, options));
+}
+
+function prefixIndex(compiled: CompiledMasker): { sorted: string[]; first: Set<string> } {
+  if (!compiled.prefixes) {
+    const sorted = [...compiled.replacements.keys()].sort();
+    compiled.prefixes = { sorted, first: new Set(sorted.map((needle) => needle[0]!)) };
+  }
+  return compiled.prefixes;
+}
+
+/** True when `tail` is a proper prefix of some needle, i.e. more text could still complete a match. */
+function isLivePrefix(sorted: readonly string[], tail: string): boolean {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < tail) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < sorted.length && sorted[lo] === tail) lo += 1;
+  return lo < sorted.length && sorted[lo]!.startsWith(tail);
 }
 
 function applyCompiled(text: string, compiled: CompiledMasker): { text: string; count: number } {
@@ -437,7 +497,7 @@ export function hasSecretInObjectKeys(value: unknown, entries: readonly MaskEntr
   if (!compiled.regex) return false;
   const walk = (node: unknown, depth: number): boolean => {
     if (node == null || typeof node !== "object") return false;
-    if (depth > 48) return true;
+    if (depth > MASK_MAX_DEPTH) return true;
     if (Array.isArray(node)) {
       for (const item of node) {
         if (walk(item, depth + 1)) return true;
@@ -454,36 +514,61 @@ export function hasSecretInObjectKeys(value: unknown, entries: readonly MaskEntr
   return walk(value, 0);
 }
 
+/**
+ * Masks every string leaf and every object key (keys are dynamic data too) of a JSON-like value without
+ * mutating it. Tokens listed in `options.keep` stay verbatim. A subtree nested deeper than `MASK_MAX_DEPTH`
+ * cannot be inspected and is replaced as a whole by `MASK_DEPTH_PLACEHOLDER` (counted as one masked item).
+ */
 export function maskDeep<T>(value: T, entries: readonly MaskEntry[], options?: MaskOptions): { value: T; count: number } {
   if (entries.length === 0) return { value, count: 0 };
   const compiled = compileMasker(entries, options);
   if (!compiled.regex) return { value, count: 0 };
+  const keepKeys = options?.keep?.keys;
+  const keepValues = options?.keep?.values;
   let count = 0;
   const walk = (node: unknown, depth: number): unknown => {
-    if (depth > 48 || node == null) return node;
+    if (node == null) return node;
     if (typeof node === "string") {
       const masked = applyCompiled(node, compiled);
       count += masked.count;
       return masked.text;
     }
+    if (typeof node !== "object") return node;
+    if (depth > MASK_MAX_DEPTH) {
+      count += 1;
+      return MASK_DEPTH_PLACEHOLDER;
+    }
     if (Array.isArray(node)) {
       return node.map((item) => walk(item, depth + 1));
     }
-    if (typeof node === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        out[k] = walk(v, depth + 1);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      let key = k;
+      if (!keepKeys?.has(k)) {
+        const masked = applyCompiled(k, compiled);
+        if (masked.count > 0) {
+          count += masked.count;
+          key = masked.text;
+          if (Object.prototype.hasOwnProperty.call(out, key)) {
+            let n = 2;
+            while (Object.prototype.hasOwnProperty.call(out, `${key}#${n}`)) n += 1;
+            key = `${key}#${n}`;
+          }
+        }
       }
-      return out;
+      const child = typeof v === "string" && keepValues?.get(k)?.has(v) ? v : walk(v, depth + 1);
+      if (key === "__proto__") Object.defineProperty(out, key, { value: child, enumerable: true, writable: true, configurable: true });
+      else out[key] = child;
     }
-    return node;
+    return out;
   };
   return { value: walk(value, 0) as T, count };
 }
 
 /**
- * Streaming masker that retains a sliding window of `maxVariantLength - 1` characters
- * so secret values split across chunk boundaries are still masked identically to `maskText`.
+ * Streaming masker whose concatenated output equals `maskText` of the concatenated input. It holds back only
+ * the tail starting where a protected variant could still be completing, so text that cannot be part of a
+ * secret is released at once however long the longest protected variant is.
  */
 export class StreamMasker {
   private readonly compiled: CompiledMasker;
@@ -496,38 +581,34 @@ export class StreamMasker {
 
   push(chunk: string): string {
     if (!chunk) return "";
-    if (!this.compiled.regex) return chunk;
-    this.buffer += chunk;
-    const { regex, replacements, maxLen } = this.compiled;
-    const keep = maxLen - 1;
-    if (this.buffer.length < maxLen) return "";
-
+    const compiled = this.compiled;
+    if (!compiled.regex) return chunk;
+    const buffer = this.buffer + chunk;
+    const { regex, replacements, maxLen } = compiled;
+    const { sorted, first } = prefixIndex(compiled);
+    // Earliest position at or after `from` whose remaining text is an unfinished variant.
+    const liveFrom = (from: number): number => {
+      for (let j = Math.max(from, buffer.length - maxLen + 1); j < buffer.length; j++) {
+        if (first.has(buffer[j]!) && isLivePrefix(sorted, buffer.slice(j))) return j;
+      }
+      return buffer.length;
+    };
     let out = "";
     let pos = 0;
-    while (pos <= this.buffer.length - maxLen) {
+    let hold = liveFrom(0);
+    for (;;) {
       regex.lastIndex = pos;
-      const match = regex.exec(this.buffer);
-      if (!match) {
-        const safeEnd = this.buffer.length - keep;
-        out += this.buffer.slice(pos, safeEnd);
-        pos = safeEnd;
-        break;
-      }
-      if (match.index + maxLen <= this.buffer.length) {
-        out += this.buffer.slice(pos, match.index);
-        out += replacements.get(match[0]) ?? "[已隐藏]";
-        this.count += 1;
-        pos = match.index + match[0].length;
-      } else {
-        const safeEnd = Math.min(match.index, this.buffer.length - keep);
-        if (safeEnd > pos) {
-          out += this.buffer.slice(pos, safeEnd);
-          pos = safeEnd;
-        }
-        break;
-      }
+      const match = regex.exec(buffer);
+      // A match at or after an unfinished variant may still be superseded by a longer or earlier one.
+      if (!match || match.index >= hold) break;
+      out += buffer.slice(pos, match.index);
+      out += replacements.get(match[0]) ?? "[已隐藏]";
+      this.count += 1;
+      pos = match.index + match[0].length;
+      if (hold < pos) hold = liveFrom(pos);
     }
-    this.buffer = this.buffer.slice(pos);
+    out += buffer.slice(pos, hold);
+    this.buffer = buffer.slice(hold);
     return out;
   }
 

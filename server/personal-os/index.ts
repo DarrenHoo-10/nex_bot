@@ -227,9 +227,11 @@ export async function createPersonalApp(options: AppOptions) {
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
+  const wakeupPage = 50;
   const drainVaultWakeups = async () => {
     if (closing) return;
-    const rows = vault.pendingWakeups();
+    const rows = vault.pendingWakeups(wakeupPage);
+    let postponed = false;
     for (const row of rows) {
       if (closing) break;
       const requestId = String(row.request_id);
@@ -269,9 +271,14 @@ export async function createPersonalApp(options: AppOptions) {
           vault.markWakeupDelivered(requestId);
           continue;
         }
-        // Deliver only when the target conversation is idle (no unfinished task / live worker).
+        // Deliver only when the target conversation is idle (no unfinished task / live worker). A busy one is
+        // postponed with backoff so it moves behind other due rows instead of starving other sessions.
         const busyTask = store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", targetConv);
-        if (busyTask) continue;
+        if (busyTask) {
+          vault.rescheduleWakeup(requestId, attempts);
+          postponed = true;
+          continue;
+        }
         try {
           const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
           if (delivered) vault.markWakeupDelivered(requestId);
@@ -298,6 +305,8 @@ export async function createPersonalApp(options: AppOptions) {
           });
       }
     }
+    // A full page may hide due rows behind the postponed ones: take the next page right away.
+    if (postponed && rows.length >= wakeupPage) scheduleVaultWakeups?.();
   };
   scheduleVaultWakeups = () => {
     if (closing || wakeupScheduled || !vault.hasPendingWakeups()) return;
@@ -308,7 +317,10 @@ export async function createPersonalApp(options: AppOptions) {
     });
   };
   runtime.onIdle = () => {
-    if (!closing && vault.hasPendingWakeups()) void drainVaultWakeups();
+    if (closing || !vault.hasPendingWakeups()) return;
+    // A task ended: conversations postponed as busy may be idle now.
+    vault.expediteBotWakeups();
+    void drainVaultWakeups();
   };
   secretEventHook = {
     onSubmit: (submitted) => cliSecrets.onSubmit(submitted),

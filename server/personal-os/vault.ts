@@ -24,6 +24,7 @@ import { CoreStore, id as randomId, type Row } from "./store.ts";
 
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const MASK_CACHE_TTL_MS = 60_000;
+const WAKEUP_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
 export class VaultError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string) {
@@ -526,7 +527,8 @@ export class Vault {
 
   submit(requestId: string, rawValues: unknown, session: VaultSession): SubmitResult {
     const ts = this.now();
-    const result = this.store.transaction(() => {
+    let unversionedUpdate = false;
+    const result = this.store.transaction((): SubmitResult | null => {
       const req = this.store.get("SELECT * FROM vault_requests WHERE id=? AND kind='fill'", requestId);
       if (!req) throw new VaultError(404, "填写卡片不存在");
       if (req.status !== "pending") throw new VaultError(409, "该填写卡片已处理或已失效");
@@ -544,10 +546,15 @@ export class Vault {
       let version: number;
 
       if (isUpdate) {
+        // An update card without a recorded base version (created before expected_version existed) cannot prove it is current.
+        if (req.expected_version == null) {
+          unversionedUpdate = true;
+          return null;
+        }
         itemId = String(req.item_id);
         const existing = this.liveItem(itemId);
         if (!existing) throw new VaultError(404, "密钥不存在或已删除");
-        const expectedVersion = req.expected_version != null ? Number(req.expected_version) : Number(existing.version);
+        const expectedVersion = Number(req.expected_version);
         if (Number(existing.version) !== expectedVersion) {
           throw new VaultError(409, "密钥版本已变化，请重新发起填写");
         }
@@ -652,6 +659,11 @@ export class Vault {
       };
     });
 
+    if (unversionedUpdate || !result) {
+      this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending'", requestId);
+      this.changed();
+      throw new VaultError(409, "密钥版本已变化，请重新发起填写");
+    }
     this.invalidateMaskCache();
     this.changed();
     return result;
@@ -749,12 +761,19 @@ export class Vault {
     );
   }
 
+  /** Due wakeups, earliest `next_at` first, so rows postponed for a busy session queue behind every other due row. */
   pendingWakeups(limit = 50, ts = this.now()): Row[] {
     return this.store.all(
-      "SELECT * FROM vault_wakeups WHERE status='pending' AND next_at<=? ORDER BY created_at ASC LIMIT ?",
+      "SELECT * FROM vault_wakeups WHERE status='pending' AND next_at<=? ORDER BY next_at ASC, created_at ASC, request_id ASC LIMIT ?",
       ts,
       limit,
     );
+  }
+
+  /** Makes postponed assistant wakeups due again, e.g. when a task ends and a busy conversation may have become idle. */
+  expediteBotWakeups(): void {
+    const ts = this.now();
+    this.store.run("UPDATE vault_wakeups SET next_at=? WHERE status='pending' AND target_kind='bot' AND next_at>?", ts, ts);
   }
 
   hasPendingWakeups(): boolean {
@@ -1058,8 +1077,14 @@ export class Vault {
         this.store.owner,
         cutoff,
       );
+      // Finished wakeups carry scene names and session ids; keep them only briefly. Pending ones still need delivery.
+      this.store.run(
+        "DELETE FROM vault_wakeups WHERE status IN ('delivered','dead') AND COALESCE(delivered_at, created_at)<=?",
+        currentTime - WAKEUP_RETENTION_MS,
+      );
       for (const row of stale) {
         const itemId = String(row.id);
+        this.store.run("DELETE FROM vault_wakeups WHERE request_id IN (SELECT id FROM vault_requests WHERE item_id=?)", itemId);
         this.store.run("DELETE FROM vault_requests WHERE item_id=?", itemId);
         this.store.run("DELETE FROM vault_items WHERE id=?", itemId);
         this.store.run("DELETE FROM secrets WHERE id=?", row.secret_ref);

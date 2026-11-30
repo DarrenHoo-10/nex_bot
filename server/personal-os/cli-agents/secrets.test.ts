@@ -208,6 +208,8 @@ describe("M6 NexAgent nex secret", () => {
         },
       ],
     });
+    // Core started this session (its `start` op record): only such sessions may use `nex secret`.
+    app.store.insert("cli_agent_ops", { id: `op_${randomBytes(6).toString("hex")}`, device_id: deviceId, session_key: sessionKey, op: "start", args_json: "{}", status: "succeeded", error_code: null, created_by: "owner", created_at: Date.now(), finished_at: Date.now() });
 
     const turns = new TurnTracker(() => true);
     const hookServer = new HookServer({

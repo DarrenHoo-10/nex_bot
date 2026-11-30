@@ -61,6 +61,7 @@ ${["INSERT", "UPDATE", "DELETE"].flatMap((op) =>
 `;
 
 // Migration 66: optimistic lock version on update fill cards + durable wakeup queue (never alter migration 65 checksum).
+// Update cards created before expected_version existed cannot prove their base version, so they expire.
 export const vaultSchemaV66 = `
 ALTER TABLE vault_requests ADD COLUMN expected_version INTEGER;
 
@@ -79,4 +80,6 @@ CREATE TABLE IF NOT EXISTS vault_wakeups (
   delivered_at INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS vault_wakeups_pending ON vault_wakeups(status, next_at);
+
+UPDATE vault_requests SET status='expired' WHERE kind='fill' AND status='pending' AND item_id IS NOT NULL AND expected_version IS NULL;
 `;

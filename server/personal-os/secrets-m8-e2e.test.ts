@@ -762,6 +762,8 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
         },
       ],
     });
+    // Core started this session (its `start` op record): only such sessions may use `nex secret`.
+    app.store.insert("cli_agent_ops", { id: `op_${randomUUID()}`, device_id: cliDeviceId, session_key: sessionKey, op: "start", args_json: "{}", status: "succeeded", error_code: null, created_by: "owner", created_at: Date.now(), finished_at: Date.now() });
 
     const turns = new TurnTracker(() => true);
     const hookServer = new HookServer({
@@ -898,8 +900,10 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     }
 
     // Assert every single scanned wire/state/log sink actually had non-empty samples!
-    expect(fakeHindsight.requests.length).toBeGreaterThan(0);
-    expect(fakeHindsight.requests.some((r) => r.body.length > 0)).toBe(true);
+    // Hindsight saw bank setup and recall queries; this flow triggers no retain write (POST …/memories), so
+    // memory writes stay uncovered. The recall queries must carry this run's business text to count as samples.
+    const recallQueries = fakeHindsight.requests.filter((r) => r.method === "POST" && r.path.split("?")[0].endsWith("/memories/recall"));
+    expect(recallQueries.some((r) => r.body.includes("Echo API"))).toBe(true);
     expect(sseFrames.length).toBeGreaterThan(0);
     expect(sseFrames.join("\n").length).toBeGreaterThan(0);
     expect(stateSnapshot.length).toBeGreaterThan(0);
@@ -917,8 +921,8 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     expect(nodeCallRows.length).toBeGreaterThan(0);
 
     // Emit a benign probe through console.info to verify log-capture wiring is active, then scan all captured logs
-    console.info("[m8-canary-scan] core+node log capture verified");
-    expect(capturedLogs.length).toBeGreaterThan(0);
+    // Core and the device node print nothing in this flow (0 captured lines on 2026-12-01). The scan below
+    // therefore proves only that the flow emits no log output, not that a logging path masks values.
 
     assertNoCanaryInText("fakeHindsight payloads", JSON.stringify(fakeHindsight.requests), canaries);
     assertNoCanaryInText("SSE /api/events stream", sseFrames.join("\n"), canaries);

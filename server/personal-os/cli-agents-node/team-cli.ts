@@ -447,6 +447,7 @@ const MUTATING = new Set(["start", "send", "reply", "stop", "done", "ask", "repo
 const MAX_FILE_BYTES = 64 * 1024;
 const TIMEOUT_MS = 65_000;
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
+const SECRET_ACK_TIMEOUT_MS = 10_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
 
 // --- Inline secret masking (must stay behaviour-identical to shared/secrets.ts) ---
@@ -785,8 +786,12 @@ function readStdinUtf8() {
 }
 
 function parseFormInput(raw) {
-  const trimmed = String(raw ?? "").trim();
-  const text = trimmed.startsWith("{") || trimmed.startsWith("[") ? trimmed : readUtf8File(trimmed, "--form");
+  const value = String(raw ?? "");
+  const trimmed = value.trim();
+  const inline = trimmed.startsWith("{") || trimmed.startsWith("[");
+  // A path is opened exactly as given, so it is the file ask-mode approval checked (the shared parser refuses padded paths).
+  if (!inline && trimmed !== value) throw new Error("--form 的文件路径不能以空白开头或结尾");
+  const text = inline ? trimmed : readUtf8File(value, "--form");
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -800,6 +805,26 @@ function parseFormInput(raw) {
 
 // --- Shared secret arg parser (embedded verbatim from shared/cli-secret-args.mjs) ---
 ${parseNexSecretArgs.toString()}
+
+// Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
+async function sendSecretRequest(command, args, timeoutMs = TIMEOUT_MS) {
+  for (let attempt = 0; ; attempt++) {
+    const reply = await sendRequest(command, args, "secret", timeoutMs);
+    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+// After a --wait answer is printed: Core keeps the session wakeup for that card until told the answer arrived.
+async function ackSecretWait(reply) {
+  const data = reply && reply.data;
+  if (!data || typeof data.requestId !== "string" || (data.status !== "provided" && data.status !== "dismissed")) return;
+  try {
+    await sendRequest("ack", { requestId: data.requestId }, "secret", SECRET_ACK_TIMEOUT_MS);
+  } catch {
+    /* Core falls back to the session wakeup */
+  }
+}
 
 async function runSecretCli(rawArgv) {
   const sub = rawArgv[0];
@@ -843,7 +868,7 @@ async function runSecretCli(rawArgv) {
       return { envName, field };
     });
     const reqFields = parsedMappings.length ? [...new Set(parsedMappings.map((m) => m.field))] : [];
-    const reply = await sendRequest("material", { itemId, ...(reqFields.length ? { fields: reqFields } : {}) }, "secret");
+    const reply = await sendSecretRequest("material", { itemId, ...(reqFields.length ? { fields: reqFields } : {}) });
     if (!reply || !reply.ok || !reply.data || !reply.data.values) {
       process.stderr.write((reply && reply.error ? reply.error : "获取密钥失败") + "\\n");
       process.exit(1);
@@ -1012,17 +1037,14 @@ async function runSecretCli(rawArgv) {
   }
 
   const waitLong = (sub === "request" && wait) || sub === "delete" || (sub === "put" && Boolean(args.itemId));
-  const reply = await sendRequest(sub, args, "secret", waitLong ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
-  if (json) {
-    process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
-    process.exit(reply && reply.ok ? 0 : 1);
-  }
-  if (reply && reply.ok) {
+  const reply = await sendSecretRequest(sub, args, waitLong ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  const ok = Boolean(reply && reply.ok);
+  if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+  else if (ok) {
     if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
-    process.exit(0);
-  }
-  process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "密钥命令失败") + "\\n");
-  process.exit(1);
+  } else process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "密钥命令失败") + "\\n");
+  if (sub === "request" && wait) await ackSecretWait(reply);
+  process.exit(ok ? 0 : 1);
 }
 
 async function main() {
@@ -1436,6 +1458,11 @@ async function handleRequest(msg) {
         content: [{ type: "text", text }],
       },
     });
+    // A wait=true answer reached Codex: Core can drop the session wakeup it kept for that card.
+    const data = reply && reply.data;
+    if (tool.kind === "secret" && tool.command === "request" && data && typeof data.requestId === "string" && (data.status === "provided" || data.status === "dismissed")) {
+      void invokeTool({ kind: "secret", command: "ack" }, { requestId: data.requestId });
+    }
     return;
   }
 

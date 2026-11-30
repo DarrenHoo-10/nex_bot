@@ -58,10 +58,12 @@ function incompleteUtf8TailLength(buf: Buffer): number {
  * When a hard limit is hit mid-stream, any unverified buffered tail is discarded so
  * no plaintext prefix can survive truncation or reach `node_calls`.
  */
-class BoundedOutputCollector {
+export class BoundedOutputCollector {
   private readonly masker: StreamMasker | null;
   private readonly utf8Decoder: StringDecoder | null;
   private winPending: Buffer = Buffer.alloc(0);
+  /** Set while a long Windows line without a newline is GB18030; it keeps split characters across chunks. */
+  private winLegacy: TextDecoder | null = null;
   private out = "";
   private bytes = 0;
   private capped = false;
@@ -101,42 +103,61 @@ class BoundedOutputCollector {
       hitByteCap = true;
     }
     this.bytes += slice.length;
-    if (slice.length > 0) {
-      if (this.windows) {
-        const combined = this.winPending.length > 0 ? Buffer.concat([this.winPending, slice]) : slice;
-        const lastNl = combined.lastIndexOf(0x0a);
-        if (lastNl >= 0) {
-          this.emitText(decodeCommandOutput(combined.subarray(0, lastNl + 1), true));
-          this.winPending = this.capped ? Buffer.alloc(0) : Buffer.from(combined.subarray(lastNl + 1));
-        } else if (combined.length >= 4096) {
-          const tail = incompleteUtf8TailLength(combined);
-          const cut = combined.length - tail;
-          if (cut > 0) this.emitText(decodeCommandOutput(combined.subarray(0, cut), true));
-          this.winPending = this.capped ? Buffer.alloc(0) : Buffer.from(combined.subarray(cut));
-        } else {
-          this.winPending = Buffer.from(combined);
-        }
-      } else {
-        this.emitText(this.utf8Decoder!.write(slice));
-      }
+    if (this.windows) {
+      // Reaching the byte cap ends the output, so flush whatever is buffered.
+      if (slice.length > 0 || hitByteCap) this.pushWindows(slice, hitByteCap);
+    } else if (slice.length > 0) {
+      this.emitText(this.utf8Decoder!.write(slice));
     }
     if (hitByteCap && !this.capped) {
-      if (this.windows && this.winPending.length > 0) {
-        this.emitText(decodeCommandOutput(this.winPending, true));
-        this.winPending = Buffer.alloc(0);
-      }
       this.capped = true;
       this.masker?.discard();
     }
   }
 
+  /** Decodes complete Windows lines; a long unterminated line is committed in complete characters only. */
+  private pushWindows(slice: Buffer, final: boolean): void {
+    let rest = this.winPending.length > 0 ? Buffer.concat([this.winPending, slice]) : slice;
+    this.winPending = Buffer.alloc(0);
+    if (this.winLegacy) {
+      const nl = rest.indexOf(0x0a);
+      const end = nl >= 0 ? nl + 1 : rest.length;
+      const lineDone = nl >= 0 || final;
+      this.emitText(this.winLegacy.decode(rest.subarray(0, end), { stream: !lineDone }));
+      if (lineDone) this.winLegacy = null;
+      rest = rest.subarray(end);
+    }
+    const lastNl = rest.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      this.emitText(decodeCommandOutput(rest.subarray(0, lastNl + 1), true));
+      rest = rest.subarray(lastNl + 1);
+    }
+    if (final) {
+      if (rest.length > 0) this.emitText(decodeCommandOutput(rest, true));
+      return;
+    }
+    if (rest.length >= 4096) {
+      const cut = rest.length - incompleteUtf8TailLength(rest);
+      let utf8: string | null = null;
+      try { utf8 = new TextDecoder("utf-8", { fatal: true }).decode(rest.subarray(0, cut)); } catch { /* not UTF-8 */ }
+      if (utf8 !== null) {
+        this.emitText(utf8);
+        rest = rest.subarray(cut);
+      } else {
+        // GB18030 characters are not UTF-8 shaped, so the rest of this line
+        // goes through one streaming decoder instead of per-chunk decodes.
+        this.winLegacy = new TextDecoder("gb18030");
+        this.emitText(this.winLegacy.decode(rest, { stream: true }));
+        rest = Buffer.alloc(0);
+      }
+    }
+    if (!this.capped) this.winPending = Buffer.from(rest);
+  }
+
   finish(): { text: string; masked: number } {
     if (!this.capped) {
       if (this.windows) {
-        if (this.winPending.length > 0) {
-          this.emitText(decodeCommandOutput(this.winPending, true));
-          this.winPending = Buffer.alloc(0);
-        }
+        this.pushWindows(Buffer.alloc(0), true);
       } else {
         const tail = this.utf8Decoder!.end();
         if (tail) this.emitText(tail);

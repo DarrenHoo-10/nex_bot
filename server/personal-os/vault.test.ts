@@ -3,8 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CoreStore } from "./store.ts";
+import { CoreStore, hash } from "./store.ts";
 import { Vault, VaultError } from "./vault.ts";
+import { vaultSchema, vaultSchemaV66 } from "./vault-schema.ts";
 import { SECRET_FILL_TTL_MS, SECRET_PURGE_MS, SECRET_REVEAL_TTL_MS } from "../../shared/secrets.ts";
 
 const tempDirs: string[] = [];
@@ -27,22 +28,123 @@ afterEach(() => {
   }
 });
 
-describe("Vault service and migration 65", () => {
-  it("applies migration 65 on empty db and upgrades an existing v64 db", () => {
-    const { dir, key, store } = makeStore();
-    expect(store.get("SELECT version FROM schema_migrations WHERE version=65")).toBeTruthy();
-    expect(store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_items'")).toBeTruthy();
-    expect(store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_requests'")).toBeTruthy();
-    expect(store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_events'")).toBeTruthy();
+// Migration numbers are looked up by checksum so these tests survive renumbering.
+function vaultMigrations(store: CoreStore) {
+  const version = (sql: string) => Number(store.get("SELECT version FROM schema_migrations WHERE checksum=?", hash(sql))?.version);
+  return { base: version(vaultSchema), versioned: version(vaultSchemaV66) };
+}
 
-    // Simulate a pre-65 database by dropping migration 65 and reopening CoreStore
-    store.db.exec("DROP TABLE vault_events; DROP TABLE vault_requests; DROP TABLE vault_items; DELETE FROM schema_migrations WHERE version=65;");
+function hasColumn(store: CoreStore, table: string, column: string) {
+  return store.all(`PRAGMA table_info(${table})`).some((row) => row.name === column);
+}
+
+const VAULT_TABLES = ["vault_wakeups", "vault_events", "vault_requests", "vault_items"];
+
+describe("Vault service and migration 65", () => {
+  it("applies the vault migrations on an empty db and upgrades a db from before the vault", () => {
+    const { dir, key, store } = makeStore();
+    const { base, versioned } = vaultMigrations(store);
+    expect(base).toBeGreaterThan(0);
+    expect(versioned).toBeGreaterThan(base);
+    for (const table of VAULT_TABLES) {
+      expect(store.get("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table)).toBeTruthy();
+    }
+    expect(hasColumn(store, "vault_requests", "expected_version")).toBe(true);
+
+    // A real pre-vault database: no vault tables and neither migration marker.
+    store.db.exec(VAULT_TABLES.map((table) => `DROP TABLE ${table};`).join(""));
+    store.run("DELETE FROM schema_migrations WHERE version IN (?,?)", base, versioned);
     store.close();
 
     const upgraded = new CoreStore(dir, key, "test-token");
-    expect(upgraded.get("SELECT version FROM schema_migrations WHERE version=65")).toBeTruthy();
-    expect(upgraded.get("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_items'")).toBeTruthy();
+    try {
+      expect(vaultMigrations(upgraded)).toEqual({ base, versioned });
+      for (const table of VAULT_TABLES) {
+        expect(upgraded.get("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table)).toBeTruthy();
+      }
+      expect(hasColumn(upgraded, "vault_requests", "expected_version")).toBe(true);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("expires update cards from a pre-versioning db so a stale form cannot overwrite later changes", () => {
+    const clock = 1_700_000_000_000;
+    const { dir, key, store } = makeStore();
+    const { base, versioned } = vaultMigrations(store);
+    const form = { fields: [{ key: "api_key", label: "API Key", type: "password" as const }] };
+
+    // Rebuild a real database as the first vault migration left it: its exact schema, its marker, nothing newer.
+    store.db.exec(VAULT_TABLES.map((table) => `DROP TABLE ${table};`).join(""));
+    store.run("DELETE FROM schema_migrations WHERE version IN (?,?)", base, versioned);
+    store.db.exec(vaultSchema);
+    store.insert("schema_migrations", { version: base, checksum: hash(vaultSchema), applied_at: clock });
+    expect(hasColumn(store, "vault_requests", "expected_version")).toBe(false);
+    expect(store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_wakeups'")).toBeUndefined();
+
+    const old = new Vault(store, () => {}, () => clock);
+    const item = old.putDirect({ requester: "user", actor: "user:s1", scene: "Legacy Key", form, values: { api_key: "legacy-value-0001" } });
+    // A pending update card written by that release: it has no base version.
+    store.insert("vault_requests", {
+      id: "legacy-update-card",
+      kind: "fill",
+      item_id: item.id,
+      scene: item.scene,
+      form_json: JSON.stringify(form),
+      requester: "bot:legacy",
+      conversation_id: null,
+      message_id: null,
+      cli_request_id: null,
+      tool_call_id: null,
+      status: "pending",
+      decided_by_session_id: null,
+      decided_device: null,
+      created_at: clock,
+      expires_at: clock + SECRET_FILL_TTL_MS,
+      decided_at: null,
+    });
+    store.close();
+
+    // Upgrade, then change the value through a versioned path.
+    const upgraded = new CoreStore(dir, key, "test-token");
+    expect(hasColumn(upgraded, "vault_requests", "expected_version")).toBe(true);
+    expect(upgraded.get("SELECT status FROM vault_requests WHERE id='legacy-update-card'")?.status).toBe("expired");
+    const vault = new Vault(upgraded, () => {}, () => clock + 1_000);
+    expect(vault.patch(item.id, { expectedVersion: 1, values: { api_key: "current-value-0002" } }, "user:s1").version).toBe(2);
+    // A database that applied the versioning migration before it expired old cards still carries one.
+    upgraded.insert("vault_requests", {
+      id: "unversioned-update-card",
+      kind: "fill",
+      item_id: item.id,
+      scene: item.scene,
+      form_json: JSON.stringify(form),
+      requester: "bot:legacy",
+      status: "pending",
+      created_at: clock,
+      expires_at: clock + SECRET_FILL_TTL_MS,
+    });
     upgraded.close();
+
+    const reopened = new CoreStore(dir, key, "test-token");
+    try {
+      const current = new Vault(reopened, () => {}, () => clock + 2_000);
+      for (const requestId of ["legacy-update-card", "unversioned-update-card"]) {
+        let error: unknown;
+        try {
+          current.submit(requestId, { api_key: "stale-value-0003" }, { sessionId: "s1" });
+        } catch (caught) {
+          error = caught;
+        }
+        expect(error).toBeInstanceOf(VaultError);
+        expect((error as VaultError).status).toBe(409);
+        expect(current.getRequest(requestId)?.status).toBe("expired");
+      }
+      expect(current.get(item.id).version).toBe(2);
+      const resolved = current.resolve([{ itemId: item.id, field: "api_key" }], "user:s1", "exec", "app");
+      expect(resolved.material.get(`${item.id}.api_key`)).toBe("current-value-0002");
+    } finally {
+      reopened.close();
+    }
   });
 
   it("handles create, update, patch, rename, softDelete, restore and version conflicts", () => {
@@ -267,6 +369,45 @@ describe("Vault service and migration 65", () => {
       expect(store.get("SELECT id FROM vault_items WHERE id=?", item.id)).toBeUndefined();
       expect(store.get("SELECT id FROM secrets WHERE id=?", `vault:${item.id}`)).toBeUndefined();
       expect(store.get("SELECT action FROM vault_events WHERE item_id=? AND action='purge'", item.id)).toBeTruthy();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("drops finished wakeups after 7 days and every wakeup of a purged item, keeping pending ones", () => {
+    let clock = 1_700_000_000_000;
+    const { store } = makeStore();
+    try {
+      const vault = new Vault(store, () => {}, () => clock);
+      const form = { fields: [{ key: "api_key", label: "Key", type: "password" as const }] };
+      const save = (scene: string, conversationId: string) => {
+        const fill = vault.createFill({ requester: "bot:assistant-1", scene, form, conversationId });
+        return { requestId: fill.requestId, itemId: vault.submit(fill.requestId, { api_key: `${scene}-value` }, { sessionId: "s1" }).itemId };
+      };
+      const delivered = save("Delivered Scene", "c1");
+      const pending = save("Pending Scene", "c2");
+      const purged = save("Purged Scene", "c3");
+      const dismissed = vault.createFill({ requester: "bot:assistant-1", scene: "Dismissed Scene", form, conversationId: "c4" });
+      vault.dismiss(dismissed.requestId, { sessionId: "s1" });
+      vault.markWakeupDelivered(delivered.requestId);
+      vault.markWakeupDead(dismissed.requestId);
+      vault.softDelete(purged.itemId, 1, "user:s1");
+      const wakeups = () => store.all("SELECT request_id FROM vault_wakeups ORDER BY request_id").map((row) => String(row.request_id));
+      expect(wakeups()).toHaveLength(4);
+
+      clock += 6 * 24 * 60 * 60_000;
+      vault.purge(clock);
+      expect(wakeups()).toHaveLength(4);
+
+      clock += 2 * 24 * 60 * 60_000;
+      vault.purge(clock);
+      expect(wakeups()).toEqual([pending.requestId, purged.requestId].sort());
+
+      clock += SECRET_PURGE_MS;
+      expect(vault.purge(clock).purgedItems).toBe(1);
+      expect(wakeups()).toEqual([pending.requestId]);
+      expect(JSON.stringify(store.all("SELECT * FROM vault_wakeups"))).not.toContain("Purged Scene");
+      expect(store.get("SELECT status FROM vault_wakeups WHERE request_id=?", pending.requestId)?.status).toBe("pending");
     } finally {
       store.close();
     }

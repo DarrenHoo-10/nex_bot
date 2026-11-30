@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
-import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, secretRefsIn } from "../../../shared/secrets.ts";
+import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -168,6 +168,77 @@ function splitChunks(text: string, limit = 3500, max = 5): string[] {
   return parts;
 }
 
+// Requests this module builds itself. Route literals, fixed query parameters, payload field names, msg_type and the
+// card skeleton are protocol constants; only the data inside them is checked or masked for vault values.
+/** Internal routes: literal segments are constants, `null` marks a dynamic segment. */
+const internalRoutes: ReadonlyArray<ReadonlyArray<string | null>> = [
+  ["open-apis", "im", "v1", "messages"],
+  ["open-apis", "im", "v1", "messages", null],
+  ["open-apis", "im", "v1", "messages", null, "reply"],
+  ["open-apis", "im", "v1", "chats"],
+  ["open-apis", "im", "v1", "chats", null],
+];
+/** Fixed query parameters of internal routes: the pattern of a constant value, or `null` when only the name is fixed. */
+const internalQuery: ReadonlyMap<string, RegExp | null> = new Map([["receive_id_type", /^chat_id$/], ["card_msg_content_type", /^user_card_content$/], ["page_size", /^\d+$/], ["page_token", null]]);
+/** Field names of the message payloads this module builds. */
+const internalPayloadKeys = new Set(["receive_id", "msg_type", "content", "uuid", "reply_in_thread"]);
+/** Inside a card this module built these hold constants: element tags, button styles and callback values. */
+const cardConstantKeys = new Set(["tag", "type", "value"]);
+
+/** The data-carrying parts of an internal request path; an unknown route is data as a whole. */
+function dynamicPathParts(requestPath: string): string[] {
+  const at = requestPath.indexOf("?");
+  const pathname = at < 0 ? requestPath : requestPath.slice(0, at);
+  const segments = pathname.startsWith("/") ? pathname.slice(1).split("/") : [];
+  const route = internalRoutes.find((literals) => literals.length === segments.length && literals.every((literal, index) => literal === null || literal === segments[index]));
+  const parts = route ? segments.filter((_, index) => route[index] === null) : [pathname];
+  if (at >= 0) for (const pair of requestPath.slice(at + 1).split("&")) {
+    const eq = pair.indexOf("="), name = eq < 0 ? pair : pair.slice(0, eq), value = eq < 0 ? "" : pair.slice(eq + 1);
+    const rule = route ? internalQuery.get(name) : undefined;
+    if (rule === undefined) parts.push(pair);
+    else if (rule === null || !rule.test(value)) parts.push(value);
+  }
+  return parts;
+}
+
+/** Masks a card this module built value by value, keeping field names and constants; non-JSON is masked as text. */
+function maskCard(card: string, entries: readonly MaskEntry[]): { value: string; count: number } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(card); } catch { parsed = undefined; }
+  if (!parsed || typeof parsed !== "object") {
+    const masked = maskText(card, entries, { external: true });
+    return { value: masked.text, count: masked.count };
+  }
+  let count = 0;
+  const walk = (node: unknown): unknown => {
+    if (typeof node === "string") {
+      const masked = maskText(node, entries, { external: true });
+      count += masked.count;
+      return masked.text;
+    }
+    if (Array.isArray(node)) return node.map(walk);
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([key, child]) => [key, cardConstantKeys.has(key) ? child : walk(child)]));
+    return node;
+  };
+  const masked = walk(parsed);
+  return { value: count ? JSON.stringify(masked) : card, count };
+}
+
+/** Masks a payload this module built: msg_type is a constant and a card (bare or in `content`) is masked value by value. */
+function maskPayload(body: unknown, entries: readonly MaskEntry[]): { value: unknown; count: number } {
+  if (typeof body === "string") return maskCard(body, entries);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return maskDeep(body, entries, { external: true });
+  let count = 0;
+  const value: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(body)) {
+    if (key === "msg_type") { value[key] = child; continue; }
+    const masked = key === "content" ? maskPayload(child, entries) : maskDeep(child, entries, { external: true });
+    value[key] = masked.value;
+    count += masked.count;
+  }
+  return { value, count };
+}
+
 const groupCacheMs = 5 * 60_000;
 const maxGroupAvatarBytes = 512 * 1024;
 type GroupAvatar = { bytes: Buffer; mime: string };
@@ -276,14 +347,14 @@ export class FeishuModule {
     return !!this.mappingFor(taskId);
   }
 
-  /** 对发往飞书的载荷统一做外部渠道脱敏，命中时只记审计次数，不记内容。 */
-  private redactOutbound<T>(appId: string, body: T): T {
+  /** 对发往飞书的载荷统一做外部渠道脱敏，命中时只记审计次数，不记内容。internal：本模块自建的载荷，字段名、msg_type 与卡片结构保持原样。 */
+  private redactOutbound<T>(appId: string, body: T, internal = false): T {
     if (body === undefined || !this.vault) return body;
     const entries = this.vault.allMaskEntries();
     if (!entries.length) return body;
-    const { value, count } = maskDeep(body, entries, { external: true });
+    const { value, count } = internal ? maskPayload(body, entries) : maskDeep(body, entries, { external: true });
     if (count > 0) this.store.audit("vault.feishu.mask", "feishu", appId, { count });
-    return value;
+    return value as T;
   }
 
   /** 对发往飞书的完整文本先做脱敏，再执行分卡或截断，避免密钥被切分到边界两侧。 */
@@ -296,8 +367,11 @@ export class FeishuModule {
     return masked.text;
   }
 
-  /** 在构造 URL 和序列化请求前检查所有动态部分：路径、查询参数或 JSON 键名含明文时直接拒绝发送。 */
-  private assertSafeOutbound(appId: string, requestPath: string, body?: unknown, query?: Record<string, unknown>): void {
+  /**
+   * 在构造 URL 和序列化请求前检查所有动态部分：路径、查询参数或 JSON 键名含明文时直接拒绝发送。
+   * internal：本模块自建的请求，路由模板、固定查询参数和载荷字段名是协议常量，只检查动态路径段、查询值和其余字段名。
+   */
+  private assertSafeOutbound(appId: string, requestPath: string, body?: unknown, query?: Record<string, unknown>, internal = false): void {
     if (!this.vault) return;
     const entries = this.vault.allMaskEntries();
     if (!entries.length) return;
@@ -310,7 +384,7 @@ export class FeishuModule {
       } catch { /* malformed percent-encoding */ }
       return false;
     };
-    if (matchesDynamic(requestPath)) {
+    if ((internal ? dynamicPathParts(requestPath) : [requestPath]).some(matchesDynamic)) {
       this.store.audit("vault.feishu.block", "feishu", appId, { location: "path" });
       throw new Error("飞书请求路径包含密钥明文，已拒绝发送");
     }
@@ -327,7 +401,10 @@ export class FeishuModule {
         throw new Error("飞书请求查询参数包含密钥明文，已拒绝发送");
       }
     }
-    if (body !== undefined && hasSecretInObjectKeys(body, entries)) {
+    const keysLeak = internal && body && typeof body === "object" && !Array.isArray(body)
+      ? Object.entries(body).some(([key, child]) => (!internalPayloadKeys.has(key) && matchesDynamic(key)) || hasSecretInObjectKeys(child, entries))
+      : body !== undefined && hasSecretInObjectKeys(body, entries);
+    if (keysLeak) {
       this.store.audit("vault.feishu.block", "feishu", appId, { location: "body_key" });
       throw new Error("飞书请求体字段名包含密钥明文，已拒绝发送");
     }
@@ -344,10 +421,9 @@ export class FeishuModule {
 
   /**
    * 任务对应的飞书来源会话：沿委派父/根任务和后台任务的来源任务一路追溯到起点，访问过的任务去重防循环。
-   * 飞书里直接回复回报消息时，后台任务这一轮本身就有映射。
+   * 飞书里直接回复回报消息时，后台任务这一轮本身就有映射。只用于来源追溯（拦截、审批卡片、审计），回复投递用 replyMappingFor。
    */
   private mappingFor(taskId: string): Row | undefined {
-    const select = "SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1";
     const visited = new Set<string>();
     const queue: string[] = [taskId];
     const enqueue = (candidate: unknown) => {
@@ -360,26 +436,8 @@ export class FeishuModule {
       if (!current || visited.has(current)) continue;
       visited.add(current);
 
-      const direct = this.store.get(select, current);
+      const direct = this.directMappingFor(current);
       if (direct) return direct;
-
-      // Queued inputs retain the source receipt until their task is accepted.
-      const input = this.store.get("SELECT client_id FROM agent_topic_inputs WHERE task_id=?", current);
-      if (input) {
-        const candidate = this.store
-          .all("SELECT * FROM personal_feishu_messages WHERE state='routed' AND task_id IS NULL")
-          .find((m) => `feishu:${hash(`${m.app_id}:${m.chat_id}:${m.message_id}`)}` === input.client_id);
-        if (candidate) {
-          this.store.run(
-            "UPDATE personal_feishu_messages SET task_id=? WHERE app_id=? AND chat_id=? AND message_id=?",
-            current,
-            candidate.app_id,
-            candidate.chat_id,
-            candidate.message_id,
-          );
-          return { ...candidate, task_id: current };
-        }
-      }
 
       // Walk delegation ancestors (parent & root tasks).
       const link = this.store.get("SELECT parent_task_id, root_task_id FROM a2a_messages WHERE child_task_id=? LIMIT 1", current);
@@ -397,6 +455,39 @@ export class FeishuModule {
       }
     }
     return undefined;
+  }
+
+  /** 直接对应某条飞书消息的任务（含排队输入被接收后的任务）。 */
+  private directMappingFor(taskId: string): Row | undefined {
+    const direct = this.store.get("SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1", taskId);
+    if (direct) return direct;
+    // Queued inputs retain the source receipt until their task is accepted.
+    const input = this.store.get("SELECT client_id FROM agent_topic_inputs WHERE task_id=?", taskId);
+    if (!input) return undefined;
+    const candidate = this.store
+      .all("SELECT * FROM personal_feishu_messages WHERE state='routed' AND task_id IS NULL")
+      .find((m) => `feishu:${hash(`${m.app_id}:${m.chat_id}:${m.message_id}`)}` === input.client_id);
+    if (!candidate) return undefined;
+    this.store.run(
+      "UPDATE personal_feishu_messages SET task_id=? WHERE app_id=? AND chat_id=? AND message_id=?",
+      taskId,
+      candidate.app_id,
+      candidate.chat_id,
+      candidate.message_id,
+    );
+    return { ...candidate, task_id: taskId };
+  }
+
+  /**
+   * 回复投递资格：只有直接对应飞书消息的任务，以及后台任务本轮（沿用派发它的那条飞书消息）才往飞书投递。
+   * 委派子任务的中间产物只参与来源追溯（拦截与审计），不进入飞书出站队列。
+   */
+  private replyMappingFor(taskId: string): Row | undefined {
+    const direct = this.directMappingFor(taskId);
+    if (direct) return direct;
+    if (this.runtime.taskRoot(taskId) !== taskId) return undefined;
+    const job = this.jobOf(taskId);
+    return job?.origin_task_id ? this.store.get("SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1", String(job.origin_task_id)) : undefined;
   }
 
   /** 后台任务这一轮的标题；不是后台任务时为空。 */
@@ -1332,7 +1423,7 @@ export class FeishuModule {
     if (this.closed) return;
     const bodyText = rawText.trim();
     if (!bodyText) return;
-    const mapping = this.mappingFor(taskId);
+    const mapping = this.replyMappingFor(taskId);
     if (!mapping) return;
     const appId = String(mapping.app_id), chatId = String(mapping.chat_id);
     const placeholder = this.store.get("SELECT * FROM feishu_delivery_parts WHERE source_key=? AND state='sent' AND message_id IS NOT NULL", `placeholder:${appId}:${chatId}:${mapping.message_id}`);
@@ -1365,7 +1456,7 @@ export class FeishuModule {
     const rows = publication ? this.store.all("SELECT * FROM agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
     for (const message of rows) {
       if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
-      const mapping = this.mappingFor(String(message.task_id ?? ""));
+      const mapping = this.replyMappingFor(String(message.task_id ?? ""));
       if (!mapping || this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", mapping.conversation_id)) continue;
       this.queueReply(mapping, message);
     }
@@ -1373,7 +1464,7 @@ export class FeishuModule {
   }
 
   private enqueuePart(input: { source: string; appId: string; chatId: string; conversationId: string; rootId?: string; content: string; actor: string; audience: string; part: number; jobId?: string; targetId?: string; subscriptionId?: string; subscriptionVersion?: number; contentKind?: string; scenario?:string; inline?: boolean }) {
-    const content = this.redactOutbound(input.appId, input.content);
+    const content = this.redactOutbound(input.appId, input.content, true);
     const key = hash(`${input.source}:${input.appId}:${input.chatId}:${input.part}`);
     this.store.run("INSERT OR IGNORE INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)", key, input.source, input.appId, input.chatId, input.conversationId, input.rootId ?? null, input.jobId ?? null, content, input.part, input.targetId ? "patch" : "send", input.targetId ?? null, key.slice(0,32), input.actor, input.audience, input.subscriptionId ?? null, input.subscriptionVersion ?? null, input.contentKind ?? null, input.scenario ?? (input.subscriptionId ? "proactive" : "conversation"), now(), input.inline ? 1 : 0);
   }
@@ -1429,8 +1520,8 @@ export class FeishuModule {
   async requestWithCredentials(appId:string,method:"GET"|"POST"|"PUT"|"PATCH",path:string,body?:unknown,beforeSend?:()=>void):Promise<Record<string,unknown>> {
     const app=this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE app_id=?",appId);
     if(!app||app.enabled!==1||!await this.channelAvailable(appId,"send"))throw new Error("应用已停用或通道正在移交");
-    this.assertSafeOutbound(appId, path, body);
-    const maskedBody = this.redactOutbound(appId, body);
+    this.assertSafeOutbound(appId, path, body, undefined, true);
+    const maskedBody = this.redactOutbound(appId, body, true);
     return this.api.request(this.credentials(app),method,path,maskedBody,()=>{
       const current=this.store.get("SELECT c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?",appId);
       if(this.closed||this.quiesced.has(appId)||current?.enabled!==1)throw new DeliveryCancelled("channel_changed");
@@ -1459,8 +1550,8 @@ export class FeishuModule {
   async requestForApp(appId: string, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown,beforeSend?:()=>void): Promise<Record<string, unknown>> {
     const app = this.app(appId);
     if (!app || app.enabled !== 1 || !await this.channelAvailable(appId,"send")) throw new Error("应用已停用或通道未移交");
-    this.assertSafeOutbound(appId, path, body);
-    const maskedBody = this.redactOutbound(appId, body);
+    this.assertSafeOutbound(appId, path, body, undefined, true);
+    const maskedBody = this.redactOutbound(appId, body, true);
     if (!app.app_secret && this.options.sendRequest) return this.options.sendRequest(appId, method, path, maskedBody,beforeSend);
     return this.api.request(this.credentials(app), method, path, maskedBody,()=>{
       if(this.closed||this.quiesced.has(appId))throw new DeliveryCancelled("channel_changed");
@@ -1651,8 +1742,8 @@ export class FeishuModule {
       ? `/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`
       : "/open-apis/im/v1/messages?receive_id_type=chat_id";
     const rawBody = replyMessageId ? { msg_type: "interactive", content } : { receive_id: chatId, msg_type: "interactive", content };
-    this.assertSafeOutbound(credentials.appId, path, rawBody);
-    const body = this.redactOutbound(credentials.appId, rawBody);
+    this.assertSafeOutbound(credentials.appId, path, rawBody, undefined, true);
+    const body = this.redactOutbound(credentials.appId, rawBody, true);
     const result = await this.api.request(credentials, "POST", path, body);
     return pick(record(record(result).data), ["message_id"]) ?? "";
   }

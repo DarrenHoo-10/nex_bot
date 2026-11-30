@@ -61,6 +61,8 @@ export function parseNexSecretArgs(rawArgv) {
         if (fileFlags.has(name)) {
           const trimmed = value.trim();
           if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            // Approval checks this exact string and nex.mjs opens it as is: padding could make the two name different files.
+            if (trimmed !== value) return { ok: false, error: `选项 --${name} 的文件路径不能以空白开头或结尾` };
             fileArgs.push(value);
           }
         }

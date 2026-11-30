@@ -8,10 +8,10 @@ import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts"
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
-import { directory, evaluateTool, jobActions } from "./policy.ts";
+import { actions as policyActions, directory, evaluateTool, jobActions } from "./policy.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
-import { StreamMasker, maskDeep, maskText, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
+import { SECRET_FIELD_TYPES, StreamMasker, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry, type MaskOptions, type SecretItemSummary } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 import { cliToolDevice } from "./cli-agents/tool-args.ts";
 import { ChatFiles } from "./chat-files.ts";
@@ -46,6 +46,14 @@ interface Running {
   streamBoundaries: Map<number, number>;
   streamMasker?: StreamMasker;
   streamMaskEntries?: readonly MaskEntry[];
+  /** Every vault value seen since the run started: a value rotated or deleted mid-run stays protected until the run ends. */
+  maskSeen: Map<string, MaskEntry>;
+  /** `maskSeen` as an array; replaced (never mutated) when it grows, so it keys compiled matchers. */
+  maskUnion: readonly MaskEntry[];
+  /** The vault list last merged into `maskSeen`. */
+  maskSource?: readonly MaskEntry[];
+  /** `maskUnion` without url-type field values, for tool-call arguments; rebuilt when either input changes. */
+  argumentMask?: { source: readonly MaskEntry[]; urls: string; entries: readonly MaskEntry[] };
   controller: AbortController;
 }
 /** A background maintenance run of one conversation's projection: a worker process without a task. `summaries`/`failures` count its summarizer outcomes. */
@@ -65,6 +73,141 @@ const RECOVERABLE_TOOLS = new Set<string>([
   "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete",
   "connector.list", "connector.tools", "attachment.read", "secret.list",
 ]);
+/** The tool error for a proposal whose arguments contain a stored secret value; it never repeats the value. */
+const SECRET_PROPOSAL_REFUSED = "工具参数包含已保存的密钥明文，已拒绝执行。请改用密钥引用（sec_xxx.field 或 {{secret:sec_xxx.field}}），不要写出明文。";
+/**
+ * Whole-library masking keeps these protocol tokens verbatim (exact matches only): keys that Core, the worker
+ * and clients read structurally, and fixed enum values. Everything else in a structure is dynamic data and is masked.
+ */
+const MASK_OPTIONS: MaskOptions = {
+  keep: {
+    keys: new Set(["action", "type", "text", "error", "isError", "masked", "status", "images", "videos", "data", "mimeType", "content", "details", "result", "items"]),
+    values: new Map<string, ReadonlySet<string>>([
+      ["action", new Set<string>([...policyActions, ...jobActions])],
+      ["type", new Set<string>(["text", "image", "thinking", "toolCall", ...SECRET_FIELD_TYPES])],
+      ["mimeType", new Set(["image/png", "image/jpeg", "image/webp"])],
+      ["status", new Set(["pending", "provided", "dismissed", "superseded", "expired", "revealed", "published", "saved", "queued", "running", "succeeded", "failed", "cancelled", "rejected"])],
+      ["kind", new Set(["fill", "reveal"])],
+      ["outcome", new Set(["success", "failure", "unknown"])],
+    ]),
+  },
+};
+/**
+ * Masks a tool result by its shape: secret.list keeps item ids, field keys and field types; other results keep
+ * protocol tokens, and an image or video whose bytes contain a stored value is dropped whole (masking inside it
+ * would corrupt it and break every later model request).
+ */
+function maskResultValue<T>(action: string | undefined, value: T, entries: readonly MaskEntry[]): { value: T; count: number } {
+  const items = action === "secret.list" && value && typeof value === "object" ? (value as { items?: unknown }).items : undefined;
+  if (!Array.isArray(items)) {
+    let dropped = 0;
+    let result: unknown = value;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const key of ["images", "videos"]) {
+        const media = (result as Record<string, unknown>)[key];
+        if (!Array.isArray(media)) continue;
+        const kept = media.filter((item) => !(item && typeof item === "object" && typeof (item as { data?: unknown }).data === "string" && hasSecretMatch((item as { data: string }).data, entries)));
+        if (kept.length === media.length) continue;
+        dropped += media.length - kept.length;
+        result = { ...(result as Record<string, unknown>), [key]: kept };
+      }
+    }
+    const masked = maskDeep(result as T, entries, MASK_OPTIONS);
+    return { value: masked.value, count: masked.count + dropped };
+  }
+  let count = 0;
+  const dynamic = <V>(input: V): V => {
+    const masked = maskDeep(input, entries, MASK_OPTIONS);
+    count += masked.count;
+    return masked.value;
+  };
+  const rebuilt = items.map((raw) => {
+    const item = (raw && typeof raw === "object" ? raw : {}) as Partial<SecretItemSummary>;
+    const fields = Array.isArray(item.form?.fields) ? item.form.fields : [];
+    return {
+      id: item.id,
+      scene: dynamic(item.scene),
+      form: {
+        fields: fields.map((field) => ({
+          key: field.key,
+          label: dynamic(field.label),
+          type: field.type,
+          ...(field.required !== undefined ? { required: field.required } : {}),
+          ...(field.default !== undefined ? { default: dynamic(field.default) } : {}),
+          ...(field.placeholder !== undefined ? { placeholder: dynamic(field.placeholder) } : {}),
+        })),
+      },
+      createdBy: dynamic(item.createdBy),
+      version: item.version,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      lastUsedAt: item.lastUsedAt,
+      deletedAt: item.deletedAt,
+    };
+  });
+  return { value: { items: rebuilt } as T, count };
+}
+/**
+ * Masks one projection entry's model-visible content by part type. Protocol fields (part `type`, ids, tool names,
+ * provider signatures) stay untouched; a tool result body Core serialized as JSON is masked as a structure.
+ */
+function projectionMasker(mask: readonly MaskEntry[], actions: ReadonlyMap<string, string>, argumentMask: readonly MaskEntry[]) {
+  let changed = false;
+  const text = (value: string): string => {
+    const masked = maskText(value, mask);
+    if (masked.count > 0) changed = true;
+    return masked.text;
+  };
+  const deep = <V>(value: V): V => {
+    const masked = maskDeep(value, mask, MASK_OPTIONS);
+    if (masked.count > 0) changed = true;
+    return masked.value;
+  };
+  const body = (value: string, toolCallId?: string): string => {
+    const action = toolCallId === undefined ? undefined : actions.get(toolCallId);
+    if (action !== undefined && /^\s*[[{]/.test(value)) {
+      try {
+        const masked = maskResultValue(action, JSON.parse(value) as unknown, mask);
+        if (masked.count === 0) return value;
+        changed = true;
+        return JSON.stringify(masked.value);
+      } catch { /* not JSON: masked as text */ }
+    }
+    return text(value);
+  };
+  const part = (raw: unknown, toolCallId?: string): unknown => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+    const item = raw as Record<string, unknown>;
+    if (item.type === "text") return typeof item.text === "string" ? { ...item, text: body(item.text, toolCallId) } : item;
+    if (item.type === "thinking") return typeof item.thinking === "string" ? { ...item, thinking: text(item.thinking) } : item;
+    if (item.type === "toolCall") {
+      // Same set as the proposal check, so a recovered call replays with the arguments its tool_calls row holds.
+      const masked = argumentMask.length ? maskDeep(item.arguments, argumentMask, MASK_OPTIONS) : { value: item.arguments, count: 0 };
+      if (masked.count > 0) changed = true;
+      return { ...item, arguments: masked.value };
+    }
+    if (item.type === "image") {
+      // Masking inside image bytes would corrupt the image and break every later request; drop the image instead.
+      if (typeof item.data !== "string" || !hasSecretMatch(item.data, mask)) return item;
+      changed = true;
+      return { type: "text", text: "[已隐藏]" };
+    }
+    if (typeof item.type !== "string") return deep(item);
+    const { type, ...rest } = item;
+    return { type, ...deep(rest) };
+  };
+  return {
+    text,
+    deep,
+    content: (value: unknown, toolCallId?: string): unknown => typeof value === "string" ? body(value, toolCallId) : Array.isArray(value) ? value.map((item) => part(item, toolCallId)) : value,
+    /** Whether anything was masked since the last call. */
+    take: (): boolean => {
+      const result = changed;
+      changed = false;
+      return result;
+    },
+  };
+}
 // Summarizer instructions. A digest of one tool result stays plain text and has its own short instruction (the
 // conversation one asks for a working note and overran the output cap); a turn summary returns JSON whose
 // workingNote Core writes into the assistant's working note; an episode archive is validated structured JSON.
@@ -126,6 +269,8 @@ export class TaskRuntime {
   isExternalTask?: (taskId: string) => boolean;
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
+  /** The last vault vocabulary read, used while the vault cannot be read. */
+  private lastVaultMask: readonly MaskEntry[] = [];
   constructor(readonly store: CoreStore, readonly changed: () => void) {
     this.projection = new ProjectionStore(path.join(store.dir, "runtime.db"));
     this.episodes = new Episodes(store);
@@ -285,7 +430,9 @@ export class TaskRuntime {
     });
     const child = this.spawnWorker(workerDir);
     const scope: ModelScope = { provider: model.provider, endpoint: model.endpoint, model: model.model };
-    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "", rawStreamLen: 0, streamBoundaries: new Map(), controller: new AbortController() }; this.workers.set(taskId, worker);
+    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "", rawStreamLen: 0, streamBoundaries: new Map(), maskSeen: new Map(), maskUnion: [], controller: new AbortController() }; this.workers.set(taskId, worker);
+    // The run's protected set starts with the vault as it is now, so a value deleted before the first output stays masked.
+    this.runMask(worker);
     child.on("message", (event: WorkerEvent) => { void this.event(worker, event).catch((error: unknown) => { if (event.requestId) this.reply(worker, event.requestId, undefined, error instanceof Error ? error.message : "Core error"); else this.fail(worker, error); }); });
     child.once("error", (error) => this.fail(worker, error));
     child.once("close", () => {
@@ -388,7 +535,7 @@ export class TaskRuntime {
     const name = (key: unknown) => String(this.store.get('SELECT name FROM bots WHERE id=?', String(key))?.name ?? '另一个助手');
     return isolateSource(source, rows.map((row) => ({ entry: String(row.assistant_entry_id), line: `（已转交 ${name(row.target_bot_id)} 回答 ${String(this.store.get('SELECT title FROM assistant_memories WHERE id=?', String(row.topic_id))?.title ?? '该主题')} 的问题，内容不归档）` })));
   }
-  private async summarize(who: { botId: string; conversationId: string; runtimeId: string; owner: string; taskId?: string; purpose: "compact" | "maintain"; signal: AbortSignal; recheck: () => Promise<void>; outcome?: (error?: string) => void }, event: WorkerEvent): Promise<{ summary: string; checkpoint: string; episode?: string }> {
+  private async summarize(who: { botId: string; conversationId: string; runtimeId: string; owner: string; taskId?: string; purpose: "compact" | "maintain"; signal: AbortSignal; recheck: () => Promise<void>; outcome?: (error?: string) => void; mask?: () => readonly MaskEntry[] }, event: WorkerEvent): Promise<{ summary: string; checkpoint: string; episode?: string }> {
     const { firstEntry, lastEntry } = event;
     if(!event.text || !firstEntry || !lastEntry)throw new Error('压缩来源缺失');
     // What came back from another assistant about a topic this one may not read is not archived (6.1); the transcript keeps it.
@@ -435,11 +582,11 @@ export class TaskRuntime {
     }
     // A note over the cap is compressed by the tidy-up model before it is written; if that fails the old note stays.
     if(workingNote&&tokens(workingNote)>WORKING_NOTE_TOKENS)workingNote=await this.compressNote(who,tidy,workingNote);
-    const summaryMask = this.vaultMaskEntries();
+    const summaryMask = who.mask?.() ?? this.vaultMaskEntries();
     if (summaryMask.length > 0) {
       summary = maskText(summary, summaryMask).text;
       if (workingNote) workingNote = maskText(workingNote, summaryMask).text;
-      if (archive) archive = maskDeep(archive, summaryMask).value;
+      if (archive) archive = maskDeep(archive, summaryMask, MASK_OPTIONS).value;
     }
     await who.recheck();
     const key=id();
@@ -666,13 +813,39 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   reply(worker: Pick<Running, "child">, requestId: string, result?: unknown, error?: string) {
     if (worker.child.connected) worker.child.send({ type: "reply", requestId, result, error });
   }
-  private vaultMaskEntries(): readonly MaskEntry[] {
-    if (!this.vault) return [];
+  /** The vault vocabulary. When the vault cannot be read, the last one read and `verified` false. */
+  private vaultMask(): { entries: readonly MaskEntry[]; verified: boolean } {
+    if (!this.vault) return { entries: [], verified: true };
     try {
-      return this.vault.allMaskEntries();
+      this.lastVaultMask = this.vault.allMaskEntries();
+      return { entries: this.lastVaultMask, verified: true };
     } catch {
-      return [];
+      return { entries: this.lastVaultMask, verified: false };
     }
+  }
+
+  private vaultMaskEntries(): readonly MaskEntry[] {
+    return this.vaultMask().entries;
+  }
+
+  /**
+   * The run's protected set: every vault value seen since the run started, so a value rotated or deleted
+   * during the run is still masked in its stream, final text, tool records and projection.
+   */
+  private runMask(worker: Running): { entries: readonly MaskEntry[]; verified: boolean } {
+    const { entries, verified } = this.vaultMask();
+    if (entries !== worker.maskSource) {
+      worker.maskSource = entries;
+      let grew = false;
+      for (const entry of entries) {
+        if (!worker.maskSeen.has(entry.value)) {
+          worker.maskSeen.set(entry.value, entry);
+          grew = true;
+        }
+      }
+      if (grew) worker.maskUnion = [...worker.maskSeen.values()];
+    }
+    return { entries: worker.maskUnion, verified };
   }
 
   /** Defense-in-depth masking for assistant outputs before reaching transcript, messages, SSE, memory, or Feishu. */
@@ -683,11 +856,17 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     return maskText(value, entries).text;
   }
 
+  /** `maskAssistantText` with the run's protected set. */
+  private maskRunText(worker: Running, value: string): string {
+    if (!value) return value;
+    const { entries } = this.runMask(worker);
+    return entries.length ? maskText(value, entries).text : value;
+  }
+
   /** Defense-in-depth masking for any tool result before persistence or return to the model. */
-  private maskToolResult<T>(value: T): T {
-    const entries = this.vaultMaskEntries();
+  private maskToolResult<T>(value: T, action?: string, entries: readonly MaskEntry[] = this.vaultMaskEntries()): T {
     if (entries.length === 0) return value;
-    const masked = maskDeep(value, entries);
+    const masked = maskResultValue(action, value, entries);
     if (masked.count > 0 && masked.value && typeof masked.value === "object" && !Array.isArray(masked.value)) {
       const rec = masked.value as Record<string, unknown>;
       const prior = typeof rec.masked === "number" ? rec.masked : 0;
@@ -696,68 +875,88 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     return masked.value;
   }
 
-  /** Clones projection entries and masks assistant outputs & tool results while leaving user inputs (`nex.input`, `user`) untouched. */
-  private sanitizeProjectionEntries(entries: FileEntry[]): FileEntry[] {
-    const maskEntries = this.vaultMaskEntries();
-    if (maskEntries.length === 0) return entries;
+  /**
+   * The protected set for tool-call arguments: the run's set without url-type field values. A url field is the
+   * binding target that web.fetch URLs and commands have to write literally (design §6.3), so it is neither
+   * refused nor rewritten in arguments; it is still masked in every output.
+   */
+  private argumentMask(worker: Running): readonly MaskEntry[] {
+    const { entries } = this.runMask(worker);
+    let urls: string[] = [];
+    if (this.vault && entries.length > 0) {
+      try {
+        const refs = this.vault.list().flatMap((item) => item.form.fields.filter((field) => field.type === "url").map((field) => ({ itemId: item.id, field: field.key })));
+        if (refs.length > 0) urls = this.vault.maskEntriesForRefs(refs).map((entry) => entry.value);
+      } catch {
+        urls = [];
+      }
+    }
+    const key = urls.join("\0");
+    if (worker.argumentMask?.source !== entries || worker.argumentMask.urls !== key) {
+      const exempt = new Set(urls);
+      worker.argumentMask = { source: entries, urls: key, entries: exempt.size > 0 ? entries.filter((entry) => !exempt.has(entry.value)) : entries };
+    }
+    return worker.argumentMask.entries;
+  }
+
+  /** True when a tool proposal's arguments contain a stored secret value (or nest too deep to check). */
+  private carriesStoredSecret(worker: Running, event: WorkerEvent): boolean {
+    const entries = this.argumentMask(worker);
+    if (entries.length === 0) return false;
+    return [event.args, event.rawArgs].some((args) => args !== undefined && maskDeep(args, entries, MASK_OPTIONS).count > 0);
+  }
+
+  /**
+   * Clones projection entries and masks assistant outputs, tool calls and tool results by their structure, while
+   * leaving user inputs (`nex.input`, `user`) and protocol fields untouched. Tool-call arguments use `argumentMask`.
+   */
+  private sanitizeProjectionEntries(entries: FileEntry[], mask: readonly MaskEntry[], argumentMask: readonly MaskEntry[] = mask): FileEntry[] {
+    if (mask.length === 0) return entries;
+    const byId = new Map<string, FileEntry>();
+    const actions = new Map<string, string>();
+    for (const entry of entries) {
+      if (entry.type === "session") continue;
+      byId.set(entry.id, entry);
+      if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+      for (const part of entry.message.content) {
+        if (part?.type === "toolCall") actions.set(part.id, part.name === "broker" ? String((part.arguments as { action?: unknown } | undefined)?.action ?? "") : "");
+      }
+    }
+    const m = projectionMasker(mask, actions, argumentMask);
     return entries.map((entry) => {
       if (entry.type === "message") {
         const msg = entry.message as unknown as Record<string, unknown>;
         if (msg.role === "assistant") {
-          let changed = false;
-          let content = msg.content;
-          if (typeof content === "string") {
-            const m = maskText(content, maskEntries);
-            if (m.count > 0) { content = m.text; changed = true; }
-          } else if (Array.isArray(content)) {
-            content = content.map((part) => {
-              if (!part || typeof part !== "object") return part;
-              if ((part as { type?: unknown }).type === "toolCall") return part;
-              const m = maskDeep(part, maskEntries);
-              if (m.count > 0) changed = true;
-              return m.value;
-            });
-          }
-          let errorMessage = msg.errorMessage;
-          if (typeof errorMessage === "string") {
-            const m = maskText(errorMessage, maskEntries);
-            if (m.count > 0) { errorMessage = m.text; changed = true; }
-          }
-          if (!changed) return entry;
+          const content = m.content(msg.content);
+          const errorMessage = typeof msg.errorMessage === "string" ? m.text(msg.errorMessage) : msg.errorMessage;
+          if (!m.take()) return entry;
           return { ...entry, message: { ...entry.message, content, ...(errorMessage !== undefined ? { errorMessage } : {}) } } as FileEntry;
         }
         if (msg.role === "toolResult") {
-          const mContent = maskDeep(msg.content, maskEntries);
-          const mDetails = msg.details !== undefined ? maskDeep(msg.details, maskEntries) : { value: undefined, count: 0 };
-          if (mContent.count === 0 && mDetails.count === 0) return entry;
-          return {
-            ...entry,
-            message: {
-              ...entry.message,
-              content: mContent.value,
-              ...(msg.details !== undefined ? { details: mDetails.value } : {}),
-            },
-          } as FileEntry;
+          const content = m.content(msg.content, typeof msg.toolCallId === "string" ? msg.toolCallId : undefined);
+          const details = msg.details !== undefined ? m.deep(msg.details) : undefined;
+          if (!m.take()) return entry;
+          return { ...entry, message: { ...entry.message, content, ...(msg.details !== undefined ? { details } : {}) } } as FileEntry;
         }
         return entry;
       }
-      if (entry.type === "compaction") {
-        const summary = (entry as { summary?: unknown }).summary;
-        if (typeof summary === "string") {
-          const m = maskText(summary, maskEntries);
-          if (m.count > 0) return { ...entry, summary: m.text } as FileEntry;
-        }
-        return entry;
+      if (entry.type === "compaction" || entry.type === "branch_summary") {
+        if (typeof entry.summary !== "string") return entry;
+        const summary = m.text(entry.summary);
+        return m.take() ? { ...entry, summary } as FileEntry : entry;
       }
-      if (entry.type === "custom" && (entry as { customType?: unknown }).customType === "nex.settled") {
-        const data = (entry as { data?: unknown }).data;
-        const m = maskDeep(data, maskEntries);
-        if (m.count > 0) return { ...entry, data: m.value } as FileEntry;
-        return entry;
+      if (entry.type === "custom" && entry.customType === "nex.settled") {
+        const data = entry.data as { text?: unknown } | undefined;
+        if (!data || typeof data.text !== "string") return entry;
+        const text = m.text(data.text);
+        return m.take() ? { ...entry, data: { ...data, text } } as FileEntry : entry;
       }
-      if ((entry as { type?: unknown }).type === "context_edit") {
-        const m = maskDeep(entry, maskEntries);
-        if (m.count > 0) return m.value as FileEntry;
+      if (entry.type === "context_edit") {
+        if (!entry.replacement) return entry;
+        const target = byId.get(entry.targetId);
+        const toolCallId = target?.type === "message" && target.message.role === "toolResult" ? target.message.toolCallId : undefined;
+        const content = m.content(entry.replacement.content, toolCallId);
+        return m.take() ? { ...entry, replacement: { ...entry.replacement, content } } as FileEntry : entry;
       }
       return entry;
     });
@@ -776,8 +975,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 
   private pushStreamDelta(worker: Running, running: Row, rawText: string) {
     worker.rawStreamLen += rawText.length;
-    const entries = this.vaultMaskEntries();
+    const { entries, verified } = this.runMask(worker);
+    if (!verified) {
+      // The current vault cannot be read, so neither the held tail nor this chunk can be checked: drop both from
+      // the live stream. The final text is still masked with the run's protected set when the turn ends.
+      worker.streamMasker?.discard();
+      return;
+    }
     if (worker.streamMaskEntries !== entries) {
+      // The protected set only grows during a run, so the held tail is re-checked against old and new values.
       const pending = worker.streamMasker?.takeBuffer() ?? "";
       worker.streamMaskEntries = entries;
       worker.streamMasker = entries.length > 0 ? new StreamMasker(entries) : undefined;
@@ -800,7 +1006,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   persist(worker: Running, event: WorkerEvent) {
     this.assert(worker);
     if (!event.entries) return;
-    this.projection.save(worker.runtimeId, this.sanitizeProjectionEntries(event.entries));
+    this.projection.save(worker.runtimeId, this.sanitizeProjectionEntries(event.entries, this.runMask(worker).entries, this.argumentMask(worker)));
     this.failures.prune(worker.runtimeId, event.entries);
     const inputs = event.entries.filter((e) => e.type === "custom_message" && e.customType === "nex.input");
     this.store.transaction(() => {
@@ -824,11 +1030,18 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     if (event.type === "error") { this.fail(worker, new Error(event.error ?? "运行错误")); return; }
     if (event.type === "extension_tool") { this.recordExtensionTool(worker, event); return; }
+    if (event.type === "tool" && event.requestId && this.carriesStoredSecret(worker, event)) {
+      // Refused before this snapshot reaches the projection and before any tool_calls row exists. Later
+      // snapshots carry the proposal too; the projection masks tool-call arguments.
+      this.flushStreamMasker(worker, running);
+      this.reply(worker, event.requestId, { error: SECRET_PROPOSAL_REFUSED });
+      return;
+    }
     this.persist(worker, event);
     if(event.type==='snapshot' && event.requestId)this.reply(worker,event.requestId,{saved:true});
     if(event.type==='compact' && event.requestId){
       const task=this.assert(worker);
-      this.reply(worker,event.requestId,await this.summarize({botId:String(task.bot_id),conversationId:String(task.conversation_id),runtimeId:worker.runtimeId,owner:String(task.id),taskId:worker.taskId,purpose:'compact',signal:worker.controller.signal,recheck:async()=>{this.assert(worker);await this.requireIdentity(worker);}},event));return;
+      this.reply(worker,event.requestId,await this.summarize({botId:String(task.bot_id),conversationId:String(task.conversation_id),runtimeId:worker.runtimeId,owner:String(task.id),taskId:worker.taskId,purpose:'compact',signal:worker.controller.signal,recheck:async()=>{this.assert(worker);await this.requireIdentity(worker);},mask:()=>this.runMask(worker).entries},event));return;
     }
     if (event.type === "snapshot" && event.invokeId) {
       this.flushStreamMasker(worker, running);
@@ -879,7 +1092,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (event.type === "done") {
       const task = this.assert(worker);
       this.flushStreamMasker(worker, task);
-      const safeText = this.maskAssistantText(event.text ?? "");
+      const safeText = this.maskRunText(worker, event.text ?? "");
       const progressRawLen = event.progressLength ?? 0;
       const maskedProgressLen = progressRawLen > 0 ? (worker.streamBoundaries.get(progressRawLen) ?? 0) : 0;
       const safeProgress = maskedProgressLen > 0 ? worker.streaming.slice(0, maskedProgressLen) : "";
@@ -984,7 +1197,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       const entryId = event.entryId || `ext:${event.providerId}`;
       const existing = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, entryId, event.providerId);
       if (existing) return;
-      const args = event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args : {};
+      // Core only records an extension call (the worker runs it), so a stored value in its arguments is masked here.
+      const rawArgs = event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args : {};
+      const mask = this.argumentMask(worker);
+      const args = mask.length ? maskDeep(rawArgs, mask, MASK_OPTIONS).value : rawArgs;
       const callId = id();
       const targetId = event.toolName.slice(0, 100);
       const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: stepName, targetId, arguments: args });
@@ -1015,7 +1231,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (event.phase === "end") {
       const call = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND provider_tool_call_id=? AND tool_name=? ORDER BY created_at DESC LIMIT 1", worker.runtimeId, event.providerId, stepName);
       if (!call) return;
-      const safeResult = this.maskToolResult(event.result ?? {});
+      const safeResult = this.maskToolResult(event.result ?? {}, stepName, this.runMask(worker).entries);
       const json = JSON.stringify(safeResult);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", event.isError ? "failed" : "succeeded", json, hash(json), call.id);
       this.changed();
@@ -1290,7 +1506,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       }
       else if (String(call.tool_name).startsWith("job.") && this.jobExecutor) result = this.jobExecutor(call, args);
       else if (call.tool_name === 'html.render') {
-        const content = this.maskAssistantText(htmlRenderMessage(args.content)), source = `html:${call.id}`;
+        const content = this.maskRunText(worker, htmlRenderMessage(args.content)), source = `html:${call.id}`;
         this.store.transaction(() => {
           const task = this.assert(worker);
           this.store.message(String(task.conversation_id), String(task.id), 'assistant', content, source);
@@ -1489,7 +1705,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   resolveCall(call: Row, result: unknown, failed: boolean, worker?: Running) {
     // Fencing prevents cancelled or replaced workers from committing late results.
     if (worker) this.assert(worker);
-    const safeResult = this.maskToolResult(result);
+    const safeResult = this.maskToolResult(result, String(call.tool_name), worker ? this.runMask(worker).entries : undefined);
     const json = JSON.stringify(safeResult);
     this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", failed ? "failed" : "succeeded", json, hash(json), call.id);
     const pending = this.pendingReplies.get(String(call.id));
@@ -1577,7 +1793,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const task = this.store.get("SELECT * FROM tasks WHERE id=?", worker.taskId)!;
     if (task.status === "needs_reconciliation" || task.status === "awaiting_approval" || task.status === "cancelling" || this.closing || worker.child.killed) return;
     this.flushStreamMasker(worker, task);
-    const detail = this.maskAssistantText(rawDetail);
+    const detail = this.maskRunText(worker, rawDetail);
     this.store.transaction(() => {
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);

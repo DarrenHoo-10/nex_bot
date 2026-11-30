@@ -690,6 +690,8 @@ describe("P1 review fixes regression tests", () => {
         lastActivityAt: Date.now(),
       }],
     });
+    // Core started this session (its `start` op record): only such sessions may use `nex secret`.
+    app.store.insert("cli_agent_ops", { id: `op_${randomUUID()}`, device_id: deviceId, session_key: cliKey(deviceId, ref), op: "start", args_json: "{}", status: "succeeded", error_code: null, created_by: "owner", created_at: Date.now(), finished_at: Date.now() });
 
     const turns = new TurnTracker(() => true);
     const hookServer = new HookServer({

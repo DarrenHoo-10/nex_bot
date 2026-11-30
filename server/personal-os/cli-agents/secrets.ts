@@ -22,7 +22,7 @@ import {
 } from "../../../shared/secrets.ts";
 import { now, type CoreStore } from "../store.ts";
 import { VaultError, type DismissResult, type SubmitResult, type Vault } from "../vault.ts";
-import type { CliAgentHub, TeamCallHandler } from "./hub.ts";
+import type { CliAgentHub, SecretCallHandler } from "./hub.ts";
 import type { CliAgentWorkbench } from "./workbench.ts";
 
 const CONFIRM_TOOL_PREFIX = "nexbot:secret:";
@@ -30,9 +30,16 @@ const CONFIRM_TOOL = "nexbot:secret:confirm";
 const CLI_SECRET_PREFIX = "cli:";
 const DEFAULT_WAIT_MS = 540_000;
 const CONFIRM_TTL_MS = 10 * 60_000;
+/** How long a `--wait` answer may go unacknowledged before the session wakeup delivers it instead. */
+const ACK_WAIT_MS = 30_000;
 
 interface Waiter {
   resolve: (result: { status: "provided"; submitted: SubmitResult } | { status: "dismissed" } | { status: "timeout" }) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface AckWaiter {
+  sessionKey: CliSessionKey;
   timer: NodeJS.Timeout;
 }
 
@@ -58,6 +65,8 @@ function formatItemLine(item: ReturnType<Vault["list"]>[number]): string {
 
 export class CliSecretService {
   private readonly fillWaiters = new Map<string, Waiter>();
+  /** `--wait` answers handed to the hub whose CLI has not acknowledged them; their wakeup stays queued meanwhile. */
+  private readonly ackWaiters = new Map<string, AckWaiter>();
   private readonly confirmWaiters = new Map<string, ConfirmWaiter>();
   private readonly unsubCall: () => void;
   private readonly unsubAnswer: () => void;
@@ -90,6 +99,8 @@ export class CliSecretService {
       waiter.resolve({ status: "timeout" });
       this.fillWaiters.delete(id);
     }
+    for (const waiter of this.ackWaiters.values()) clearTimeout(waiter.timer);
+    this.ackWaiters.clear();
     for (const [id, waiter] of this.confirmWaiters) {
       clearTimeout(waiter.timer);
       waiter.resolve(false);
@@ -140,14 +151,31 @@ export class CliSecretService {
     };
   }
 
-  /** Returns true while an in-memory `--wait` call is actively waiting for this fill card. */
+  /** Returns true while an in-memory `--wait` call is waiting for this fill card, or for its CLI to acknowledge the answer. */
   hasFillWaiter(requestId: string): boolean {
-    return this.fillWaiters.has(requestId);
+    return this.fillWaiters.has(requestId) || this.ackWaiters.has(requestId);
+  }
+
+  /** The card's wakeup now waits for the CLI that got the `--wait` answer to acknowledge it. */
+  private awaitAck(requestId: string, sessionKey: CliSessionKey | null): void {
+    if (!sessionKey) return;
+    const timer = setTimeout(() => this.releaseAck(requestId), ACK_WAIT_MS);
+    timer.unref?.();
+    this.ackWaiters.set(requestId, { sessionKey, timer });
+  }
+
+  /** The answer did not reach the CLI (or it never said so): the durable wakeup delivers it instead. */
+  private releaseAck(requestId: string): void {
+    const waiter = this.ackWaiters.get(requestId);
+    if (!waiter) return;
+    this.ackWaiters.delete(requestId);
+    clearTimeout(waiter.timer);
+    this.hub.changed();
   }
 
   /** Delivers one durable CLI wakeup via workbench queue; returns true on acceptance. */
   async deliverWakeup(requestId: string, sessionKeyRaw: string, text: string, sourceKey: string): Promise<boolean> {
-    if (this.fillWaiters.has(requestId)) return false;
+    if (this.hasFillWaiter(requestId)) return false;
     if (!parseCliKey(sessionKeyRaw)) {
       this.vault.markWakeupDead(requestId);
       return false;
@@ -169,7 +197,7 @@ export class CliSecretService {
     if (waiter) {
       this.fillWaiters.delete(submitted.requestId);
       clearTimeout(waiter.timer);
-      this.vault.markWakeupDelivered(submitted.requestId);
+      this.awaitAck(submitted.requestId, sessionKey);
       waiter.resolve({ status: "provided", submitted });
     }
     if (sessionKey && submitted.cliRequestId) {
@@ -185,7 +213,7 @@ export class CliSecretService {
     if (waiter) {
       this.fillWaiters.delete(dismissed.requestId);
       clearTimeout(waiter.timer);
-      this.vault.markWakeupDelivered(dismissed.requestId);
+      this.awaitAck(dismissed.requestId, sessionKey);
       waiter.resolve({ status: "dismissed" });
     }
     if (sessionKey && dismissed.cliRequestId) {
@@ -224,7 +252,7 @@ export class CliSecretService {
     });
   }
 
-  private handle: TeamCallHandler = async (deviceId, ref: CliSessionRef, command, args) => {
+  private handle: SecretCallHandler = async (deviceId, ref: CliSessionRef, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
     const requester = `${CLI_SECRET_PREFIX}${sessionKey}`;
     const actor = `cli-session:${sessionKey}`;
@@ -281,16 +309,19 @@ export class CliSecretService {
               timer.unref?.();
               this.fillWaiters.set(created.requestId, { resolve, timer });
             });
+            // The CLI acknowledges with `ack <requestId>`; until then the card's wakeup stays queued.
+            const undelivered = () => this.releaseAck(created.requestId);
             if (outcome.status === "provided") {
               const s = outcome.submitted;
               return {
                 ok: true,
                 text: `已保存「${s.scene}」（${s.itemId}，v${s.version}）`,
-                data: { status: "provided", itemId: s.itemId, scene: s.scene, version: s.version, fields: s.form.fields.map((f) => f.key) },
+                data: { status: "provided", requestId: created.requestId, itemId: s.itemId, scene: s.scene, version: s.version, fields: s.form.fields.map((f) => f.key) },
+                undelivered,
               };
             }
             if (outcome.status === "dismissed") {
-              return { ok: false, error: "用户取消了密钥填写" };
+              return { ok: false, error: "用户取消了密钥填写", data: { status: "dismissed", requestId: created.requestId }, undelivered };
             }
             return { ok: false, error: "等待用户填写超时" };
           }
@@ -300,6 +331,18 @@ export class CliSecretService {
             text: `已在 NexBot 发起填写卡「${created.card.scene}」（${created.requestId}），填写完成后将自动通知当前会话。`,
             data: { requestId: created.requestId, status: "pending", scene: created.card.scene, update: created.card.update },
           };
+        }
+
+        case "ack": {
+          // The CLI printed a `--wait` answer: the wakeup queued for that card is no longer needed.
+          const requestId = typeof args.requestId === "string" ? args.requestId : "";
+          const waiter = this.ackWaiters.get(requestId);
+          if (waiter && waiter.sessionKey === sessionKey) {
+            this.ackWaiters.delete(requestId);
+            clearTimeout(waiter.timer);
+            this.vault.markWakeupDelivered(requestId);
+          }
+          return { ok: true };
         }
 
         case "reveal": {

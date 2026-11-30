@@ -319,6 +319,8 @@ describe("P0-3: hub verifies live NexBot-launched session before cli.secret.call
       identity: false,
       memoryRuntime: false,
       hostDevice: false,
+      // A call before the device's first session list waits for it; keep that wait short here.
+      cliAgents: { secretSyncMs: 200 },
     });
     cleanups.push(() => app.close());
 
@@ -393,7 +395,11 @@ describe("P0-3: hub verifies live NexBot-launched session before cli.secret.call
     expect(external.ok).toBe(false);
     expect(JSON.stringify(external)).not.toContain(canary);
 
-    // 3. Live NexBot-launched session -> allowed
+    // 3. Reported as NexBot-launched, but Core never started it -> rejected; once Core's start record exists -> allowed
+    const unlaunched = await callMaterial(cliRef("claude", "nb_sess"));
+    expect(unlaunched.ok).toBe(false);
+    expect(JSON.stringify(unlaunched)).not.toContain(canary);
+    app.store.insert("cli_agent_ops", { id: `op_${randomUUID()}`, device_id: deviceId, session_key: `${deviceId}:${cliRef("claude", "nb_sess")}`, op: "start", args_json: "{}", status: "succeeded", error_code: null, created_by: "owner", created_at: Date.now(), finished_at: Date.now() });
     const liveOk = await callMaterial(cliRef("claude", "nb_sess"));
     expect(liveOk.ok).toBe(true);
     expect((liveOk.data?.values as Record<string, string>)?.api_key).toBe(canary);
