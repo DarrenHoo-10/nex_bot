@@ -962,6 +962,36 @@ export class Vault {
     return { scene: String(row.scene), fieldLabel: field?.label ?? fieldKey };
   }
 
+  /** Read-only mask entries for refs (used for post-execution redaction without writing duplicate audit events). */
+  maskEntriesForRefs(refs: readonly SecretRef[]): MaskEntry[] {
+    const mask: MaskEntry[] = [];
+    const seen = new Set<string>();
+    const loaded = new Map<string, { scene: string; form: SecretForm; values: Record<string, string> }>();
+    for (const ref of refs) {
+      let item = loaded.get(ref.itemId);
+      if (!item) {
+        const row = this.anyItem(ref.itemId);
+        if (!row) continue;
+        try {
+          const form = JSON.parse(String(row.form_json)) as SecretForm;
+          const values = this.decryptValues(ref.itemId, String(row.secret_ref));
+          item = { scene: String(row.scene), form, values };
+          loaded.set(ref.itemId, item);
+        } catch {
+          continue;
+        }
+      }
+      const fieldDef = item.form.fields.find((field) => field.key === ref.field);
+      const value = item.values[ref.field];
+      if (!fieldDef || typeof value !== "string" || value.length < 4) continue;
+      const key = `${ref.itemId}.${ref.field}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      mask.push({ value, label: `${item.scene}·${fieldDef.label}` });
+    }
+    return mask;
+  }
+
   /**
    * Resolves secret references into in-memory plaintext right before execution, records `use` audit events,
    * and returns the corresponding mask entries for output redaction.

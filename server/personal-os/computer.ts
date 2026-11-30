@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { secretRefsIn } from "../../shared/secrets.ts";
 
 // A bounded in-process adapter to @trycua/cua-driver (MIT). No external daemon,
 // user-installed helper or third-party plugin is required by the shipped app.
@@ -372,6 +373,9 @@ export class ComputerExecutor {
   async execute(operation: string, parameters: Record<string, unknown>, timeout: number, signal?: AbortSignal) {
     if (!computerOperations.includes(operation)) throw new Error("不支持的 computer use 操作");
     checkForbiddenKeys(parameters);
+    if (secretRefsIn(parameters).length > 0) {
+      throw new Error(operation === "type_text" || operation === "set_value" ? "密钥引用未解析，无法执行输入" : "该电脑操作不支持密钥引用");
+    }
 
     let resolvedTarget: ResolvedTarget | undefined;
     let runStepsInfo: { targets: ResolvedTarget[]; primaryWindow?: ResolvedTarget; hasObserve: boolean } | undefined;

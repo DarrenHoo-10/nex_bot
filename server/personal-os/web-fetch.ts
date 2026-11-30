@@ -1,4 +1,5 @@
 import { text } from "./store.ts";
+import { maskDeep, maskText, replaceSecretTemplates, type MaskEntry } from "../../shared/secrets.ts";
 
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -83,9 +84,27 @@ async function readBoundedText(response: Response): Promise<{ raw: string; byteT
   return { raw: Buffer.concat(chunks).toString("utf8"), byteTruncated };
 }
 
+export interface WebFetchSecretOptions {
+  material?: ReadonlyMap<string, string>;
+  mask?: readonly MaskEntry[];
+}
+
 /** Direct HTTP/HTTPS fetch executed by Core so assistants can read public web pages, GitHub Releases and APIs without needing a bound device. */
-export async function webFetch(args: Record<string, unknown>, signal?: AbortSignal) {
-  const { url, method, headers, body, maxChars } = validateWebFetchArgs(args);
+export async function webFetch(args: Record<string, unknown>, signal?: AbortSignal, secrets?: WebFetchSecretOptions) {
+  const { url, method, headers: rawHeaders, body: rawBody, maxChars } = validateWebFetchArgs(args);
+  let headers = rawHeaders;
+  let body = rawBody;
+  if (secrets?.material && secrets.material.size > 0) {
+    headers = {};
+    for (const [key, value] of Object.entries(rawHeaders)) {
+      const resolved = replaceSecretTemplates(value, secrets.material);
+      if (/[\r\n\0]/.test(resolved)) throw new Error(`请求头无效：${key}`);
+      headers[key] = resolved;
+    }
+    if (rawBody !== undefined) {
+      body = replaceSecretTemplates(rawBody, secrets.material);
+    }
+  }
   const requestHeaders: Record<string, string> = {
     "User-Agent": "NexBot/1.0",
     Accept: "text/markdown, text/plain, application/json, text/html;q=0.9, */*;q=0.8",
@@ -93,28 +112,53 @@ export async function webFetch(args: Record<string, unknown>, signal?: AbortSign
   };
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const response = await fetch(url, {
-    method,
-    headers: requestHeaders,
-    ...(body !== undefined && method !== "GET" && method !== "HEAD" ? { body } : {}),
-    redirect: "follow",
-    signal: combined,
-  });
-  const contentType = response.headers.get("content-type") ?? "";
-  if (method === "HEAD") {
-    return { url: response.url, status: response.status, ok: response.ok, contentType, truncated: false, totalChars: 0, text: "" };
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: requestHeaders,
+      ...(body !== undefined && method !== "GET" && method !== "HEAD" ? { body } : {}),
+      redirect: "follow",
+      signal: combined,
+    });
+  } catch (error) {
+    if (secrets?.mask && secrets.mask.length > 0 && error instanceof Error) {
+      throw new Error(maskText(error.message, secrets.mask).text);
+    }
+    throw error;
   }
-  const { raw, byteTruncated } = await readBoundedText(response);
-  const isHtml = /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType);
-  const extracted = isHtml ? htmlToReadableText(raw) : raw;
-  const truncated = byteTruncated || extracted.length > maxChars;
-  return {
-    url: response.url,
-    status: response.status,
-    ok: response.ok,
-    contentType,
-    truncated,
-    totalChars: extracted.length,
-    text: extracted.slice(0, maxChars),
+  const contentType = response.headers.get("content-type") ?? "";
+  let result: {
+    url: string;
+    status: number;
+    ok: boolean;
+    contentType: string;
+    truncated: boolean;
+    totalChars: number;
+    text: string;
+    masked?: number;
   };
+  if (method === "HEAD") {
+    result = { url: response.url, status: response.status, ok: response.ok, contentType, truncated: false, totalChars: 0, text: "" };
+  } else {
+    const { raw, byteTruncated } = await readBoundedText(response);
+    const isHtml = /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType);
+    const extracted = isHtml ? htmlToReadableText(raw) : raw;
+    const truncated = byteTruncated || extracted.length > maxChars;
+    result = {
+      url: response.url,
+      status: response.status,
+      ok: response.ok,
+      contentType,
+      truncated,
+      totalChars: extracted.length,
+      text: extracted.slice(0, maxChars),
+    };
+  }
+  if (secrets?.mask && secrets.mask.length > 0) {
+    const masked = maskDeep(result, secrets.mask);
+    result = masked.value;
+    if (masked.count > 0) result.masked = masked.count;
+  }
+  return result;
 }

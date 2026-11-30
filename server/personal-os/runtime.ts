@@ -11,6 +11,8 @@ import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./con
 import { directory, evaluateTool, jobActions } from "./policy.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
+import { secretRefsIn } from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 import { cliToolDevice } from "./cli-agents/tool-args.ts";
 import { ChatFiles } from "./chat-files.ts";
 import { ImageModels } from './image-models.ts';
@@ -100,6 +102,10 @@ export class TaskRuntime {
   authorizeTask?: (task: Row) => Promise<boolean>;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
   piExtensionPaths?: string[];
+  /** Personal secret vault service for secret.* tools and web.fetch injection. */
+  vault?: Vault;
+  /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
+  isExternalTask?: (taskId: string) => boolean;
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
   constructor(readonly store: CoreStore, readonly changed: () => void) {
@@ -869,15 +875,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const args = event.args, action = text(args.action, 40);
     const task = this.assert(worker);
     this.assertTopicTool(worker.taskId,action,args);
-    const { policy, local: localGrant, approvalRequired: ask } = evaluateTool(this.store, String(task.bot_id), args);
+    const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
     if (old) { if (canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict"); return old; }
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : action === "attachment.read" ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : action === "attachment.read" ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
-      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
+      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
       if (ask) {
         this.store.insert("approvals", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: hash(envelope), bot_policy_version: policy.version, status: "pending", created_at: now(), expires_at: now() + 24 * 60 * 60_000 });
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
@@ -1058,9 +1064,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     if (task.ended_at !== null || call.status !== "awaiting_approval" || Number(approval.expires_at) <= now() || policy.version !== approval.bot_policy_version) throw new Error("任务、权限或审批已变化");
     const args = JSON.parse(String(call.arguments_json));
+    const snapshot = JSON.parse(String(call.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean };
     const evaluated = remember ? evaluateTool(this.store, String(call.bot_id), args) : undefined;
+    if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
+      throw new Error("目标域名与密钥不符的审批不能记住");
+    }
     this.store.transaction(() => {
-      if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion);
+      if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", allow ? null : JSON.stringify({ error: "用户拒绝" }), allow ? null : hash(JSON.stringify({ error: "用户拒绝" })), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
@@ -1106,7 +1116,17 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     try {
       let result: unknown;
       if (call.tool_name === "tool.search") result = searchTools(this.store, String(call.bot_id), args, this.taskOrigin(String(call.task_id)));
-      else if (call.tool_name === "web.fetch") result = await webFetch(args, worker.controller.signal);
+      else if (call.tool_name === "web.fetch") {
+        const refs = secretRefsIn(args);
+        if (refs.length > 0) {
+          const vault = this.vault ?? new Vault(this.store, this.changed);
+          const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+          const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, "fetch", channel, String(call.id));
+          result = await webFetch(args, worker.controller.signal, { material: resolved.material, mask: resolved.mask });
+        } else {
+          result = await webFetch(args, worker.controller.signal);
+        }
+      }
       else if (String(call.tool_name).startsWith("job.") && this.jobExecutor) result = this.jobExecutor(call, args);
       else if (call.tool_name === 'html.render') {
         const content = htmlRenderMessage(args.content), source = `html:${call.id}`;

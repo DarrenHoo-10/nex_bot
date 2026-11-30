@@ -13,6 +13,7 @@ import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
@@ -106,7 +107,7 @@ export class DeviceNode {
       os: os.type(),
       release: os.release(),
       architecture: os.arch(),
-      supported: ["device.info", "device.list", "device.read", "device.exec", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
+      supported: ["device.info", "device.list", "device.read", "device.exec", "secret-material", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
       ...(instId ? { tokendanceInstallationId: instId } : {}),
       collectorOwner: this.collector.owner(),
     };
@@ -262,6 +263,32 @@ export class DeviceNode {
     const execEnd = received + Math.min(DEVICE_DEADLINE_MS, leaseMs + Math.max(0, deadline - expires));
     const capability = text(source.capability, 50), args = source.arguments as Record<string, unknown>;
     if (!["device.info", "device.list", "device.read", "device.exec", "device.computer"].includes(capability)) return this.refuse(ws, callId, digest, "设备不支持该能力，未执行");
+    // Transient secret material is kept strictly in memory for this call and never written to node_calls.
+    let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
+    const rawMaterial = event.secretMaterial;
+    if (rawMaterial && typeof rawMaterial === "object" && !Array.isArray(rawMaterial)) {
+      const m = rawMaterial as Record<string, unknown>;
+      const env = m.env && typeof m.env === "object" && !Array.isArray(m.env)
+        ? Object.fromEntries(Object.entries(m.env as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+        : undefined;
+      const labels = m.labels && typeof m.labels === "object" && !Array.isArray(m.labels)
+        ? Object.fromEntries(Object.entries(m.labels as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+        : undefined;
+      const secretText = typeof m.text === "string" ? m.text : undefined;
+      if (env || secretText !== undefined) secretMaterial = { ...(env ? { env } : {}), ...(secretText !== undefined ? { text: secretText } : {}), ...(labels ? { labels } : {}) };
+    }
+    if (secretRefsIn(args).length > 0 && !secretMaterial) {
+      return this.refuse(ws, callId, digest, "缺少密钥执行材料，未启动操作");
+    }
+    const maskEntries: MaskEntry[] = [];
+    if (secretMaterial?.env) {
+      for (const [envKey, val] of Object.entries(secretMaterial.env)) {
+        if (val.length >= 4) maskEntries.push({ value: val, label: secretMaterial.labels?.[envKey] ?? envKey });
+      }
+    }
+    if (typeof secretMaterial?.text === "string" && secretMaterial.text.length >= 4) {
+      maskEntries.push({ value: secretMaterial.text, label: secretMaterial.labels?.text ?? "密钥" });
+    }
     this.journal.prepare("INSERT INTO node_calls(binding_id,call_id,local_grant_id,local_policy_version,capability,arguments_json,canonical_envelope,argument_hash,status,lease_seq,lease_expires_at,deadline_at,received_at) VALUES(?,?,'shared',?,?,?,?,?,'received',?,?,?,?)").run(bindingId, callId, this.config.policyVersion, capability, JSON.stringify(args), envelope, digest, leaseSeq, expires, deadline, received);
     this.executing = true;
     const controller = new AbortController();
@@ -274,10 +301,19 @@ export class DeviceNode {
       if (capability === "device.info") result = { ...this.identity(), granted: { info: true, read: true, exec: this.config.exec, computer: this.config.computer === true } };
       else if (capability === "device.computer") {
         if (!this.config.computer) throw new Error("目标设备未提供屏幕控制执行器");
-        result = await this.computer.execute(text(args.operation, 80), args.parameters as Record<string, unknown> ?? {}, Math.min(110_000, execEnd - now()), controller.signal);
+        const op = text(args.operation, 80);
+        const params: Record<string, unknown> = { ...((args.parameters as Record<string, unknown>) ?? {}) };
+        if (typeof secretMaterial?.text === "string" && (op === "type_text" || op === "set_value")) {
+          if (typeof params.text === "string" && parseExactSecretTemplate(params.text)) {
+            params.text = secretMaterial.text;
+          } else if (op === "set_value" && typeof params.value === "string" && parseExactSecretTemplate(params.value)) {
+            params.value = secretMaterial.text;
+          }
+        }
+        result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal);
         failed = (result as { isError?: boolean }).isError === true;
       } else if (capability === "device.exec") {
-        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal);
+        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env);
         failed = !!(result as { error?: string }).error;
       } else {
         const file = confined(root, typeof args.path === "string" ? args.path : ".");
@@ -311,7 +347,19 @@ export class DeviceNode {
         }
       }
     } catch (error) { failed = true; result = { error: error instanceof Error ? error.message : "执行失败" }; }
-    finally { this.executing = false; this.activeCall = undefined; }
+    finally {
+      this.executing = false;
+      this.activeCall = undefined;
+      secretMaterial = undefined;
+    }
+    if (maskEntries.length > 0) {
+      const masked = maskDeep(result, maskEntries);
+      result = masked.value;
+      if (masked.count > 0 && result && typeof result === "object" && !Array.isArray(result)) {
+        (result as Record<string, unknown>).masked = masked.count;
+      }
+      maskEntries.length = 0;
+    }
     if (capability === "device.computer" && (result as { unknown?: boolean })?.unknown) {
       this.journal.prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=?").run(bindingId, callId);
       this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!); this.changed(); return;
@@ -335,7 +383,7 @@ export class DeviceNode {
     if (row.status === "unknown") ws.send(JSON.stringify({ type: "unknown", callId: row.call_id }));
     else if (row.result_json) ws.send(JSON.stringify({ type: "result", callId: row.call_id, argumentHash: row.argument_hash, resultHash: row.result_hash, result: JSON.parse(String(row.result_json)), failed: row.status === "failed" }));
   }
-  command(command: string, root: string, timeout: number, signal?: AbortSignal): Promise<unknown> {
+  command(command: string, root: string, timeout: number, signal?: AbortSignal, extraEnv?: Record<string, string>): Promise<unknown> {
     // Terminal authority is explicit and covers all OS rights of this user;
     // cwd is convenience, never described as a shell security sandbox.
     return new Promise((resolve) => {
@@ -343,9 +391,12 @@ export class DeviceNode {
       // Device calls have no interactive input channel. An open, unwritten
       // stdin pipe can leave PowerShell (or a command reading stdin) waiting
       // until the lease expires, even with -NonInteractive.
+      const env = process.platform === "win32"
+        ? { ...windowsCommandEnvironment(), ...(extraEnv ?? {}) }
+        : { ...posixCommandEnvironment(), ...(extraEnv ?? {}) };
       const child = process.platform === "win32"
-        ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: windowsCommandEnvironment() })
-        : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env: posixCommandEnvironment() });
+        ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env })
+        : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
       this.commands.add(child);
       // Bytes are kept until exit so a multibyte character split across chunks decodes intact.
       const out: Buffer[] = [], err: Buffer[] = [];

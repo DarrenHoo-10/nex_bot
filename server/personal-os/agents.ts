@@ -6,6 +6,8 @@ import type { JobModule } from "./jobs.ts";
 import { actions, policyTools } from "./policy.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
+import { secretRefsIn } from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 
 // The contact and its inbox survive any number of execution contexts. Pi
 // sessions belong to work, and never define the identity visible to the owner.
@@ -688,6 +690,7 @@ export class AgentModule {
                 else if (c.tool_name === "device.read" || c.tool_name === "device.list") summary = String(a.path || ".").slice(0, 120);
                 else if (c.tool_name === "device.exec") summary = String(a.command || "").slice(0, 80);
                 else if (c.tool_name === "device.computer") summary = summarizeComputerCall(a);
+                else if (String(c.tool_name).startsWith("secret.")) summary = String(a.scene || a.query || a.secretId || "").slice(0, 80);
                 else if (String(c.tool_name).startsWith("pi.")) {
                   const firstVal = Object.values(a).find((v) => typeof v === "string" && v.trim());
                   summary = typeof firstVal === "string" ? firstVal.trim().slice(0, 60) : String(c.tool_name).slice(3);
@@ -698,12 +701,26 @@ export class AgentModule {
                 } else if (c.tool_name === "agent.create") summary = String(a.name || "");
                 else if (String(c.tool_name).startsWith("routine.")) summary = String(a.name || a.routineId || "");
                 else if (c.tool_name === "skill.read") summary = String(a.skillId || "");
+                const refs = secretRefsIn(a);
+                if (refs.length > 0) {
+                  const vault = new Vault(this.store);
+                  const scenes = [...new Set(refs.map((ref) => vault.describeRef(ref.itemId, ref.field)?.scene).filter(Boolean))];
+                  const labels = refs.map((ref) => {
+                    const desc = vault.describeRef(ref.itemId, ref.field);
+                    return desc ? `🔑 ${desc.scene} · ${desc.fieldLabel}` : `${ref.itemId}.${ref.field}`;
+                  });
+                  const secretNote = scenes.length ? `使用密钥：${scenes.join("、")}` : labels.join("、");
+                  summary = summary ? `${summary} · ${secretNote}` : secretNote;
+                }
               } catch { /* ignore */ }
               let preview = "";
               if (c.result_json) {
                 try {
                   const parsed = JSON.parse(String(c.result_json));
                   const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+                  if (typeof rest.masked === "number" && rest.masked > 0) {
+                    summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+                  }
                   preview = JSON.stringify(rest, null, 2).slice(0, 1600);
                 } catch { preview = String(c.result_json).slice(0, 1600); }
               }
