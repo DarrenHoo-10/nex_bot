@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -37,7 +37,7 @@ async function until(check: () => boolean | Promise<boolean>, timeoutMs = 20_000
   }
 }
 
-async function startHttpServer(handler: Parameters<typeof createServer>[0]) {
+async function startHttpServer(handler: RequestListener) {
   const server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -351,7 +351,7 @@ describe("P0-3: hub verifies live NexBot-launched session before cli.secret.call
       return results.get(callId)!;
     };
 
-    const cap = { version: 1 as const, engines: ["claude" as const], terminal: { name: "herdr-core", version: "0.1.21", ready: true }, features: ["models" as const] };
+    const cap = { version: 1 as const, engines: ["claude" as const], terminal: { name: "herdr-core" as const, version: "0.1.21", ready: true }, features: ["models" as const] };
     app.cliHub.deviceOnline(deviceId, cap);
 
     // 1. Forged ref not registered on hub -> rejected

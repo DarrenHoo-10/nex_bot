@@ -427,9 +427,8 @@ export class DeviceNode {
         result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal);
         failed = (result as { isError?: boolean }).isError === true;
       } else if (capability === "device.exec") {
-        const execOutcome = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
-        streamMasked = execOutcome.streamMasked;
-        result = execOutcome.result;
+        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
+        streamMasked = result && typeof result === "object" && typeof (result as { masked?: unknown }).masked === "number" ? (result as { masked: number }).masked : 0;
         failed = !!(result as { error?: string }).error;
       } else {
         const file = confined(root, typeof args.path === "string" ? args.path : ".");
@@ -507,11 +506,11 @@ export class DeviceNode {
     signal?: AbortSignal,
     extraEnv?: Record<string, string>,
     maskEntries: readonly MaskEntry[] = [],
-  ): Promise<{ result: unknown; streamMasked: number }> {
+  ) {
     // Terminal authority is explicit and covers all OS rights of this user;
     // cwd is convenience, never described as a shell security sandbox.
     return new Promise((resolve) => {
-      if (signal?.aborted) { resolve({ result: { error: "用户停止了终端执行", cancelled: true }, streamMasked: 0 }); return; }
+      if (signal?.aborted) { resolve({ error: "用户停止了终端执行", cancelled: true }); return; }
       // Device calls have no interactive input channel. An open, unwritten
       // stdin pipe can leave PowerShell (or a command reading stdin) waiting
       // until the lease expires, even with -NonInteractive.
@@ -533,14 +532,19 @@ export class DeviceNode {
       child.stderr.on("data", (data: Buffer) => { errCollector.push(data); });
       const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(1, timeout));
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); this.commands.delete(child); };
-      child.once("error", (e) => { cleanup(); resolve({ result: { error: e.message }, streamMasked: 0 }); });
+      child.once("error", (e) => { cleanup(); resolve({ error: e.message }); });
       child.once("close", (code) => {
         cleanup();
         const outDone = outCollector.finish();
         const errDone = errCollector.finish();
+        const streamMasked = outDone.masked + errDone.masked;
         resolve({
-          result: { stdout: outDone.text, stderr: errDone.text, code, timedOut, ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}) },
-          streamMasked: outDone.masked + errDone.masked,
+          stdout: outDone.text,
+          stderr: errDone.text,
+          code,
+          timedOut,
+          ...(streamMasked > 0 ? { masked: streamMasked } : {}),
+          ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}),
         });
       });
     });
