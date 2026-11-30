@@ -254,8 +254,11 @@ export class CliAgentHub {
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
+  /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
+  secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
+  private secretCallHandler: TeamCallHandler | null = null;
   private readonly queueListeners = new Set<(message: ServerMessage) => void>();
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
@@ -313,6 +316,8 @@ export class CliAgentHub {
     this.startRequests.clear();
     this.coreAnswerHandlers.clear();
     this.teamCallHandler = null;
+    this.secretCallHandler = null;
+    this.secretRequestsProvider = null;
     this.teamSnapshot = null;
   }
 
@@ -437,7 +442,39 @@ export class CliAgentHub {
       case "cli.team.call":
         this.onTeamCallMessage(deviceId, message);
         break;
+      case "cli.secret.call":
+        this.onSecretCallMessage(deviceId, message);
+        break;
     }
+  }
+
+  private onSecretCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.secret.call" }>) {
+    const handler = this.secretCallHandler;
+    if (!handler) {
+      try {
+        this.link.sendCli(deviceId, { type: "cli.secret.result", callId: message.callId, ok: false, error: "密钥服务未就绪" });
+      } catch { /* device link dropped */ }
+      return;
+    }
+    void handler(deviceId, message.ref, message.command, message.args)
+      .catch((): Awaited<ReturnType<TeamCallHandler>> => ({
+        ok: false,
+        error: "密钥命令处理失败",
+      }))
+      .then((result) => {
+        if (this.closed || !this.caps.has(deviceId)) return;
+        const reply: Extract<CoreCliMessage, { type: "cli.secret.result" }> = {
+          type: "cli.secret.result",
+          callId: message.callId,
+          ok: result.ok,
+          ...(result.text !== undefined ? { text: result.text } : {}),
+          ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(!result.ok ? { error: (result.error || "密钥命令失败").slice(0, CLI_LIMITS.message) } : {}),
+        };
+        try {
+          this.link.sendCli(deviceId, reply);
+        } catch { /* device link dropped */ }
+      });
   }
 
   private onTeamCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.team.call" }>) {
@@ -735,7 +772,10 @@ export class CliAgentHub {
     const rows = key
       ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
       : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
-    return rows.map((row) => this.requestView(row));
+    const dbViews = rows.map((row) => this.requestView(row));
+    const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
+    if (!secretViews.length) return dbViews;
+    return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
   /** Pending requests grouped by session, for a browser that just subscribed to the list. */
@@ -797,14 +837,20 @@ export class CliAgentHub {
   }
 
   /** Raises a request of Core's own for a known session; null when the session is unknown or has too many pending. */
-  addCoreRequest(key: string, input: { tool: string; summary: string; questions: CliRequestQuestion[]; expiresAt: number }): string | null {
+  addCoreRequest(key: string, input: { kind?: "question" | "permission"; tool: string; summary: string; detail?: string; questions?: CliRequestQuestion[]; expiresAt: number }): string | null {
     if (!parseCliKey(key) || !this.sessionRow(key) || !input.tool.startsWith(CORE_REQUEST_PREFIX)) return null;
     const pending = Number(this.store.get("SELECT COUNT(*) n FROM cli_agent_requests WHERE session_key=? AND status='pending'", key)?.n ?? 0);
     if (pending >= CLI_LIMITS.requestsPerSession) return null;
     const requestId = id();
+    const kind = input.kind ?? "question";
+    const extra: Record<string, unknown> = {
+      ...(input.questions ? { questions: input.questions } : {}),
+      ...(input.detail ? { detail: input.detail } : {}),
+    };
     this.store.insert("cli_agent_requests", {
-      id: requestId, session_key: key, kind: "question", tool: input.tool,
-      summary_json: this.store.encrypt(JSON.stringify({ summary: input.summary })), options_json: this.store.encrypt(JSON.stringify({ questions: input.questions })),
+      id: requestId, session_key: key, kind, tool: input.tool,
+      summary_json: this.store.encrypt(JSON.stringify({ summary: input.summary })),
+      options_json: Object.keys(extra).length ? this.store.encrypt(JSON.stringify(extra)) : null,
       status: "pending", decided_by: null, decision_json: null, created_at: now(), expires_at: input.expiresAt,
     });
     this.emitRequests(key);
@@ -849,6 +895,21 @@ export class CliAgentHub {
   onTeamCall(handler: TeamCallHandler): () => void {
     this.teamCallHandler = handler;
     return () => { if (this.teamCallHandler === handler) this.teamCallHandler = null; };
+  }
+
+  onSecretCall(handler: TeamCallHandler): () => void {
+    this.secretCallHandler = handler;
+    return () => { if (this.secretCallHandler === handler) this.secretCallHandler = null; };
+  }
+
+  notifyRequestsChanged(key: string): void {
+    this.emitRequests(key);
+    this.refreshSummary();
+  }
+
+  notifyRequestResolved(key: CliSessionKey, requestId: string, by: CliRequestResolvedBy): void {
+    this.emitRequestResolved(key, requestId, by);
+    this.refreshSummary();
   }
 
   sendTeamConfig(deviceId: string, config: CliTeamDeviceConfig): void {
@@ -1472,11 +1533,13 @@ export class CliAgentHub {
    * not hidden. Counts only: the sidebar badge needs nothing else. */
   summary(): { waiting: number; running: number } {
     let waiting = 0, running = 0;
-    // A session with a pending permission or question is waiting for the user whatever state the file says.
+    // A session with a pending permission, question, or secret card is waiting for the user whatever state the file says.
     const asked = new Set(this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'").map((row) => String(row.session_key)));
-    for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0 AND (state IN ('waiting','running') OR key IN (SELECT session_key FROM cli_agent_requests WHERE status='pending'))")) {
+    for (const card of this.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
       if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(String(row.key))) continue;
-      if (row.state === "waiting" || asked.has(String(row.key))) waiting++; else running++;
+      if (row.state === "waiting" || asked.has(String(row.key))) waiting++;
+      else if (row.state === "running") running++;
     }
     return { waiting, running };
   }

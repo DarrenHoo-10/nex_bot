@@ -307,6 +307,12 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_report",
   "nex_escalate",
   "nex_note",
+  "nex_secret_list",
+  "nex_secret_show",
+  "nex_secret_request",
+  "nex_secret_reveal",
+  "nex_secret_rename",
+  "nex_secret_delete",
 ] as const;
 
 /** Restrained, static lead-session trigger injected ONLY on new sessions
@@ -428,22 +434,145 @@ function posixWrapper(nodePath: string): string {
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex.mjs` CLI source (executed via ELECTRON_RUN_AS_NODE=1)
 
-const NEX_CLI_SOURCE = `// NexAgent collaboration CLI (zero dependencies, runs inside NexBot sessions).
+export const NEX_CLI_SOURCE = `// NexAgent collaboration & secrets CLI (zero dependencies, runs inside NexBot sessions).
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { StringDecoder } from "node:string_decoder";
 
 const MUTATING = new Set(["start", "send", "reply", "stop", "done", "ask", "report", "escalate"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const TIMEOUT_MS = 65_000;
+const SECRET_WAIT_TIMEOUT_MS = 560_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
+
+// --- Inline secret masking (must stay behaviour-identical to shared/secrets.ts) ---
+function escapeRegExp(literal) {
+  return literal.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+}
+
+function maskVariants(value) {
+  if (typeof value !== "string" || value.length < 4) return [];
+  const b64 = Buffer.from(value, "utf8").toString("base64");
+  const b64url = b64.replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+  let uri = value;
+  try {
+    uri = encodeURIComponent(value);
+  } catch {
+    uri = value;
+  }
+  const jsonEscaped = JSON.stringify(value).slice(1, -1);
+  const unique = new Set();
+  for (const candidate of [value, b64, b64url, uri, jsonEscaped]) {
+    if (candidate.length >= 4) unique.add(candidate);
+  }
+  return [...unique].sort((a, b) => b.length - a.length);
+}
+
+function compileMasker(entries, options) {
+  const replacements = new Map();
+  const needles = [];
+  for (const entry of entries || []) {
+    if (!entry || typeof entry.value !== "string" || entry.value.length < 4) continue;
+    const rep = options && options.external ? "[已隐藏]" : (entry.replacement ?? \`[密钥:\${entry.label}]\`);
+    for (const variant of maskVariants(entry.value)) {
+      if (!replacements.has(variant)) {
+        replacements.set(variant, rep);
+        needles.push(variant);
+      }
+    }
+  }
+  if (needles.length === 0) return { regex: null, replacements, maxLen: 0 };
+  needles.sort((a, b) => b.length - a.length);
+  const maxLen = needles[0].length;
+  const regex = new RegExp(needles.map(escapeRegExp).join("|"), "g");
+  return { regex, replacements, maxLen };
+}
+
+function applyCompiled(text, compiled) {
+  if (!compiled.regex || !text) return { text, count: 0 };
+  let count = 0;
+  compiled.regex.lastIndex = 0;
+  const out = text.replace(compiled.regex, (matched) => {
+    count += 1;
+    return compiled.replacements.get(matched) ?? "[已隐藏]";
+  });
+  return { text: out, count };
+}
+
+class StreamMasker {
+  constructor(entries, options) {
+    this.compiled = compileMasker(entries, options);
+    this.buffer = "";
+    this.count = 0;
+  }
+  push(chunk) {
+    if (!chunk) return "";
+    if (!this.compiled.regex) return chunk;
+    this.buffer += chunk;
+    const { regex, replacements, maxLen } = this.compiled;
+    const keep = maxLen - 1;
+    if (this.buffer.length < maxLen) return "";
+    let out = "";
+    let pos = 0;
+    while (pos <= this.buffer.length - maxLen) {
+      regex.lastIndex = pos;
+      const match = regex.exec(this.buffer);
+      if (!match) {
+        const safeEnd = this.buffer.length - keep;
+        out += this.buffer.slice(pos, safeEnd);
+        pos = safeEnd;
+        break;
+      }
+      if (match.index + maxLen <= this.buffer.length) {
+        out += this.buffer.slice(pos, match.index);
+        out += replacements.get(match[0]) ?? "[已隐藏]";
+        this.count += 1;
+        pos = match.index + match[0].length;
+      } else {
+        const safeEnd = Math.min(match.index, this.buffer.length - keep);
+        if (safeEnd > pos) {
+          out += this.buffer.slice(pos, safeEnd);
+          pos = safeEnd;
+        }
+        break;
+      }
+    }
+    this.buffer = this.buffer.slice(pos);
+    return out;
+  }
+  flush() {
+    if (!this.buffer) return "";
+    const remaining = this.buffer;
+    this.buffer = "";
+    const masked = applyCompiled(remaining, this.compiled);
+    this.count += masked.count;
+    return masked.text;
+  }
+}
 
 function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "主会话命令: agents | models | start | status | inbox | send | reply | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
-    "运行 \`nex guide\` 查看完整协作说明。",
+    "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
+    "运行 \`nex guide\` 查看完整协作与密钥说明。",
+  ].join("\\n");
+}
+
+function secretUsage() {
+  return [
+    "用法: nex secret <子命令> [选项]",
+    "  list [关键词] [--json]",
+    "  show <id> [--json]",
+    "  request --scene <场景> --form <JSON或文件> [--wait] [--update <id> --version <v>] [--json]",
+    "  reveal <id> [--json]",
+    "  run <id> [--env VAR=field]... -- <命令...>",
+    "  put --scene <场景> --form <JSON或文件> [--update <id> --version <v>] [--json]  (值仅从 stdin JSON 读取)",
+    "  rename <id> --scene <新场景> --version <v> [--json]",
+    "  delete <id> --version <v> [--json]",
   ].join("\\n");
 }
 
@@ -526,7 +655,7 @@ function buildPayload(command, positional, flags) {
   return args;
 }
 
-function callPipe(pipe, payload) {
+function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let sent = false;
@@ -534,7 +663,7 @@ function callPipe(pipe, payload) {
     const socket = net.connect(pipe);
     const timer = setTimeout(() => {
       finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
-    }, TIMEOUT_MS);
+    }, timeoutMs);
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -564,10 +693,10 @@ function callPipe(pipe, payload) {
   });
 }
 
-function callHttp(httpUrl, token, payload) {
+function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let sent = false;
-    const url = new URL("/team", httpUrl);
+    const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
       {
@@ -580,7 +709,7 @@ function callHttp(httpUrl, token, payload) {
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks = [];
@@ -607,30 +736,258 @@ function callHttp(httpUrl, token, payload) {
   });
 }
 
-async function sendRequest(command, args) {
+async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS) {
   const pipe = process.env.NEX_PIPE;
   const httpUrl = process.env.NEX_HTTP;
   const token = process.env.NEX_SESSION;
   if (!token || (!pipe && !httpUrl)) {
     throw new Error("只能在 NexBot 启动的会话里使用 nex 命令。");
   }
-  const payload = { v: 1, kind: "team", token, command, args };
+  const payload = { v: 1, kind, token, command, args };
+  const route = kind === "secret" ? "/secret" : "/team";
   if (pipe) {
     try {
-      return await callPipe(pipe, payload);
+      return await callPipe(pipe, payload, timeoutMs);
     } catch (error) {
       const code = error && typeof error === "object" ? error.code : undefined;
       if (httpUrl && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
-        return await callHttp(httpUrl, token, payload);
+        return await callHttp(httpUrl, token, payload, route, timeoutMs);
       }
       throw error;
     }
   }
-  return await callHttp(httpUrl, token, payload);
+  return await callHttp(httpUrl, token, payload, route, timeoutMs);
+}
+
+function readStdinUtf8() {
+  return new Promise((resolve, reject) => {
+    if (process.stdin.isTTY) {
+      reject(new Error("nex secret put 只能从标准输入读取 JSON 值，不能用交互终端或命令行参数。"));
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    process.stdin.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > MAX_FILE_BYTES) {
+        reject(new Error("标准输入超过 64 KB 上限"));
+        process.stdin.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    process.stdin.on("error", reject);
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+function parseFormInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  const text = trimmed.startsWith("{") || trimmed.startsWith("[") ? trimmed : readUtf8File(trimmed, "--form");
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("--form 须为有效的 JSON 对象或数组");
+  }
+  if (Array.isArray(parsed)) return { fields: parsed };
+  if (parsed && typeof parsed === "object") return parsed;
+  throw new Error("--form 须为有效的 JSON 对象或数组");
+}
+
+async function runSecretCli(rawArgv) {
+  const sub = rawArgv[0];
+  if (!sub || sub === "--help" || sub === "-h") {
+    process.stdout.write(secretUsage() + "\\n");
+    process.exit(0);
+  }
+
+  if (sub === "run") {
+    const rest = rawArgv.slice(1);
+    const sep = rest.indexOf("--");
+    if (sep < 0) throw new Error("用法: nex secret run <id> [--env VAR=field]... -- <命令...>");
+    const head = rest.slice(0, sep);
+    const cmd = rest.slice(sep + 1);
+    if (!cmd.length) throw new Error("请在 -- 后指定要执行的命令");
+    let itemId = "";
+    const envMappings = [];
+    for (let i = 0; i < head.length; i++) {
+      const tok = head[i];
+      if (tok === "--env" || tok === "-e") {
+        const val = head[++i];
+        if (!val) throw new Error("选项 --env 缺少参数值（格式 VAR=field）");
+        envMappings.push(val);
+      } else if (tok.startsWith("--env=")) {
+        envMappings.push(tok.slice("--env=".length));
+      } else if (tok.startsWith("-")) {
+        throw new Error(\`未知选项: \${tok}\`);
+      } else if (!itemId) {
+        itemId = tok;
+      } else {
+        throw new Error(\`多余参数: \${tok}\`);
+      }
+    }
+    if (!itemId) throw new Error("缺少密钥 ID");
+    const parsedMappings = envMappings.map((pair) => {
+      const eq = pair.indexOf("=");
+      if (eq <= 0 || eq === pair.length - 1) throw new Error(\`--env 格式无效（应为 VAR=field）: \${pair}\`);
+      const envName = pair.slice(0, eq).trim();
+      const field = pair.slice(eq + 1).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) throw new Error(\`环境变量名无效: \${envName}\`);
+      return { envName, field };
+    });
+    const reqFields = parsedMappings.length ? [...new Set(parsedMappings.map((m) => m.field))] : [];
+    const reply = await sendRequest("material", { itemId, ...(reqFields.length ? { fields: reqFields } : {}) }, "secret");
+    if (!reply || !reply.ok || !reply.data || !reply.data.values) {
+      process.stderr.write((reply && reply.error ? reply.error : "获取密钥失败") + "\\n");
+      process.exit(1);
+    }
+    const secretValues = reply.data.values;
+    const maskEntries = Array.isArray(reply.data.mask) ? reply.data.mask : [];
+    const childEnv = { ...process.env };
+    if (parsedMappings.length) {
+      for (const { envName, field } of parsedMappings) {
+        if (!(field in secretValues)) {
+          process.stderr.write(\`密钥不存在字段: \${field}\\n\`);
+          process.exit(1);
+        }
+        childEnv[envName] = String(secretValues[field]);
+      }
+    } else {
+      for (const [k, v] of Object.entries(secretValues)) {
+        const envName = k.toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+        if (/^[A-Z_][A-Z0-9_]*$/.test(envName)) childEnv[envName] = String(v);
+      }
+    }
+    const outMasker = new StreamMasker(maskEntries);
+    const errMasker = new StreamMasker(maskEntries);
+    const outDecoder = new StringDecoder("utf8");
+    const errDecoder = new StringDecoder("utf8");
+    const exitCode = await new Promise((resolve) => {
+      const child = spawn(cmd[0], cmd.slice(1), {
+        stdio: ["inherit", "pipe", "pipe"],
+        env: childEnv,
+        shell: false,
+      });
+      child.stdout.on("data", (chunk) => {
+        const masked = outMasker.push(outDecoder.write(chunk));
+        if (masked) process.stdout.write(masked);
+      });
+      child.stderr.on("data", (chunk) => {
+        const masked = errMasker.push(errDecoder.write(chunk));
+        if (masked) process.stderr.write(masked);
+      });
+      child.on("error", (err) => {
+        const tailErr = errMasker.push(errDecoder.end()) + errMasker.flush();
+        if (tailErr) process.stderr.write(tailErr);
+        const msg = applyCompiled(err instanceof Error ? err.message : String(err), compileMasker(maskEntries)).text;
+        process.stderr.write(\`执行命令失败: \${msg}\\n\`);
+        resolve(127);
+      });
+      child.on("close", (code, signal) => {
+        const tailOut = outMasker.push(outDecoder.end()) + outMasker.flush();
+        if (tailOut) process.stdout.write(tailOut);
+        const tailErr = errMasker.push(errDecoder.end()) + errMasker.flush();
+        if (tailErr) process.stderr.write(tailErr);
+        resolve(typeof code === "number" ? code : signal ? 1 : 0);
+      });
+    });
+    for (const k of Object.keys(secretValues)) delete secretValues[k];
+    process.exit(exitCode);
+  }
+
+  let json = false;
+  let wait = false;
+  const positional = [];
+  const flags = Object.create(null);
+  const valueFlags = new Set(["scene", "form", "fields", "update", "version", "query", "timeout"]);
+  for (let i = 1; i < rawArgv.length; i++) {
+    const arg = rawArgv[i];
+    if (arg === "--json") { json = true; continue; }
+    if (arg === "--wait") { wait = true; continue; }
+    if (arg === "--help" || arg === "-h") { process.stdout.write(secretUsage() + "\\n"); process.exit(0); }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
+      if (valueFlags.has(name)) {
+        const value = eq > 2 ? arg.slice(eq + 1) : rawArgv[++i];
+        if (value === undefined) throw new Error(\`选项 --\${name} 缺少参数值\`);
+        flags[name] = value;
+        continue;
+      }
+      throw new Error(\`未知选项: --\${name}\`);
+    }
+    positional.push(arg);
+  }
+
+  const args = {};
+  if (sub === "list") {
+    if (flags.query !== undefined) args.query = flags.query;
+    else if (positional[0]) args.query = positional[0];
+  } else if (sub === "show" || sub === "reveal") {
+    if (!positional[0]) throw new Error(\`用法: nex secret \${sub} <id>\`);
+    args.itemId = positional[0];
+  } else if (sub === "rename") {
+    if (!positional[0]) throw new Error("用法: nex secret rename <id> --scene <新场景> --version <v>");
+    args.itemId = positional[0];
+    if (flags.scene !== undefined) args.scene = flags.scene;
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+  } else if (sub === "delete") {
+    if (!positional[0]) throw new Error("用法: nex secret delete <id> --version <v>");
+    args.itemId = positional[0];
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+  } else if (sub === "request") {
+    if (flags.scene !== undefined) args.scene = flags.scene;
+    if (flags.form !== undefined) args.form = parseFormInput(flags.form);
+    else if (flags.fields !== undefined) args.form = parseFormInput(flags.fields);
+    if (flags.update !== undefined) args.itemId = flags.update;
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+    if (wait) args.wait = true;
+    if (flags.timeout !== undefined) args.timeoutMs = Number(flags.timeout) * 1000;
+  } else if (sub === "put") {
+    if (flags.scene !== undefined) args.scene = flags.scene;
+    if (flags.form !== undefined) args.form = parseFormInput(flags.form);
+    else if (flags.fields !== undefined) args.form = parseFormInput(flags.fields);
+    if (flags.update !== undefined) args.itemId = flags.update;
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+    const stdinRaw = (await readStdinUtf8()).trim();
+    if (!stdinRaw) throw new Error("标准输入为空，请通过 stdin 传入 JSON 值对象");
+    let parsedValues;
+    try {
+      parsedValues = JSON.parse(stdinRaw);
+    } catch {
+      throw new Error("标准输入不是有效的 JSON 对象");
+    }
+    if (!parsedValues || typeof parsedValues !== "object" || Array.isArray(parsedValues)) {
+      throw new Error("标准输入须为 JSON 对象（字段 key 到值的映射）");
+    }
+    args.values = parsedValues;
+  } else {
+    throw new Error(\`未知密钥子命令: \${sub}\\n\` + secretUsage());
+  }
+
+  const waitLong = (sub === "request" && wait) || sub === "delete" || (sub === "put" && Boolean(args.itemId));
+  const reply = await sendRequest(sub, args, "secret", waitLong ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  if (json) {
+    process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+    process.exit(reply && reply.ok ? 0 : 1);
+  }
+  if (reply && reply.ok) {
+    if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
+    process.exit(0);
+  }
+  process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "密钥命令失败") + "\\n");
+  process.exit(1);
 }
 
 async function main() {
-  const { json, positional, flags } = parseCliArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "secret") {
+    await runSecretCli(rawArgv.slice(1));
+    return;
+  }
+  const { json, positional, flags } = parseCliArgs(rawArgv);
   const command = positional[0];
   if (!command || flags.help) {
     process.stdout.write(usage() + "\\n");
@@ -680,7 +1037,7 @@ main().catch((error) => {
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex-mcp.mjs` stdio MCP server (for Codex sandbox / ask / readonly)
 
-const NEX_MCP_SOURCE = `// Thin stdio MCP bridge for NexAgent collaboration (runs outside Codex sandbox).
+export const NEX_MCP_SOURCE = `// Thin stdio MCP bridge for NexAgent collaboration & secrets (runs outside Codex sandbox).
 // Security boundary: NEVER reads local file paths on behalf of a sandboxed model;
 // callers pass UTF-8 strings inline via JSON tool arguments (body/text).
 import http from "node:http";
@@ -804,17 +1161,69 @@ const TOOLS = [
       required: ["text"],
     },
   },
+  {
+    name: "nex_secret_list", kind: "secret", command: "list", description: "列出已保存的密钥元数据（场景、字段、版本，不含明文）。",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+    },
+  },
+  {
+    name: "nex_secret_show", kind: "secret", command: "show", description: "查看指定密钥的字段定义与使用记录（不含明文）。",
+    inputSchema: {
+      type: "object",
+      properties: { itemId: { type: "string" } },
+      required: ["itemId"],
+    },
+  },
+  {
+    name: "nex_secret_request", kind: "secret", command: "request", description: "在 NexBot 中发起密钥填写卡（不通过对话要明文）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scene: { type: "string" },
+        fields: { type: "array", items: { type: "object" } },
+        itemId: { type: "string" },
+        expectedVersion: { type: "integer" },
+        wait: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "nex_secret_reveal", kind: "secret", command: "reveal", description: "在 NexBot 中发起阅后即焚查看卡，由用户自行查看。",
+    inputSchema: {
+      type: "object",
+      properties: { itemId: { type: "string" } },
+      required: ["itemId"],
+    },
+  },
+  {
+    name: "nex_secret_rename", kind: "secret", command: "rename", description: "修改密钥条目的场景名。",
+    inputSchema: {
+      type: "object",
+      properties: { itemId: { type: "string" }, scene: { type: "string" }, expectedVersion: { type: "integer" } },
+      required: ["itemId", "scene", "expectedVersion"],
+    },
+  },
+  {
+    name: "nex_secret_delete", kind: "secret", command: "delete", description: "软删除密钥条目（需用户在 NexBot 中确认，30 天内可恢复）。",
+    inputSchema: {
+      type: "object",
+      properties: { itemId: { type: "string" }, expectedVersion: { type: "integer" } },
+      required: ["itemId", "expectedVersion"],
+    },
+  },
 ];
 
 const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
-function callPipe(pipe, payload) {
+function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let sent = false;
     let buffer = "";
     const socket = net.connect(pipe);
-    const timer = setTimeout(() => finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")), TIMEOUT_MS);
+    const timer = setTimeout(() => finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")), timeoutMs);
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -844,10 +1253,10 @@ function callPipe(pipe, payload) {
   });
 }
 
-function callHttp(httpUrl, token, payload) {
+function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let sent = false;
-    const url = new URL("/team", httpUrl);
+    const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
       {
@@ -860,7 +1269,7 @@ function callHttp(httpUrl, token, payload) {
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks = [];
@@ -882,7 +1291,7 @@ function callHttp(httpUrl, token, payload) {
   });
 }
 
-async function invokeTeam(command, rawArgs) {
+async function invokeTool(tool, rawArgs) {
   const pipe = process.env.NEX_PIPE;
   const httpUrl = process.env.NEX_HTTP;
   const token = process.env.NEX_SESSION;
@@ -893,16 +1302,19 @@ async function invokeTeam(command, rawArgs) {
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
-  const payload = { v: 1, kind: "team", token, command, args };
+  const kind = tool.kind === "secret" ? "secret" : "team";
+  const route = kind === "secret" ? "/secret" : "/team";
+  const timeoutMs = kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true)) ? 560_000 : TIMEOUT_MS;
+  const payload = { v: 1, kind, token, command: tool.command, args };
   if (pipe) {
     try {
-      return await callPipe(pipe, payload);
+      return await callPipe(pipe, payload, timeoutMs);
     } catch (error) {
       const code = error && typeof error === "object" ? error.code : undefined;
       const msg = error instanceof Error ? error.message : String(error);
       // Only fall back to loopback HTTP when connecting failed BEFORE sending, never after a mutating write.
       if (httpUrl && !msg.startsWith("UNCERTAIN_") && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
-        return await callHttp(httpUrl, token, payload);
+        return await callHttp(httpUrl, token, payload, route, timeoutMs);
       }
       if (msg.startsWith("UNCERTAIN_")) {
         return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
@@ -911,7 +1323,7 @@ async function invokeTeam(command, rawArgs) {
     }
   }
   try {
-    return await callHttp(httpUrl, token, payload);
+    return await callHttp(httpUrl, token, payload, route, timeoutMs);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.startsWith("UNCERTAIN_")) {
@@ -970,8 +1382,8 @@ async function handleRequest(msg) {
       writeMessage({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: \`未知工具: \${name}\` }] } });
       return;
     }
-    const reply = await invokeTeam(tool.command, params?.arguments ?? {});
-    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "协作命令失败");
+    const reply = await invokeTool(tool, params?.arguments ?? {});
+    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
     writeMessage({
       jsonrpc: "2.0",
       id,

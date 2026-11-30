@@ -402,6 +402,8 @@ export function isCliTeamCommand(value: unknown): value is CliTeamCommand {
 const SHELL_META_RE = /[\r\n\0;&|<>`()$%^!\u0085\u2028\u2029\u2018-\u201f]/;
 const ESCAPED_QUOTE_RE = /\\['"]/;
 const PURE_NEX_BIN_RE = /^(?:nex|nex\.cmd|nex\.exe)$/i;
+/** `nex secret` subcommands safe to auto-approve in ask mode. `run` is deliberately excluded because it executes an arbitrary child command. */
+export const CLI_SECRET_AUTO_APPROVE_SUBCOMMANDS = ["list", "show", "request", "reveal", "put", "rename", "delete"] as const;
 
 export interface ParsedPureNexCommand {
   bin: string;
@@ -449,15 +451,28 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (!PURE_NEX_BIN_RE.test(bin)) return null;
   if (tokens.length === 1) return { bin, subcommand: null, tokens, fileArgs: [] };
   const sub = tokens[1]!;
-  if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) return null;
+  let argStart = 2;
+  let normalizedSub = sub;
+  if (sub === "secret") {
+    const secretSub = tokens[2];
+    if (!secretSub) return { bin, subcommand: "secret", tokens, fileArgs: [] };
+    if (secretSub === "--help" || secretSub === "-h") return { bin, subcommand: "secret", tokens, fileArgs: [] };
+    if (!(CLI_SECRET_AUTO_APPROVE_SUBCOMMANDS as readonly string[]).includes(secretSub)) return null;
+    normalizedSub = `secret ${secretSub}`;
+    argStart = 3;
+  } else if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {
+    return null;
+  }
 
   const fileArgs: string[] = [];
-  for (let i = 2; i < tokens.length; i++) {
+  for (let i = argStart; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok === "--findings") {
+    if (tok === "--file" || tok === "--findings" || (sub === "secret" && tok === "--form")) {
       const value = tokens[++i];
       if (!value) return null;
-      fileArgs.push(value);
+      if (tok !== "--form" || (!value.trim().startsWith("{") && !value.trim().startsWith("["))) {
+        fileArgs.push(value);
+      }
     } else if (tok.startsWith("--file=")) {
       const value = tok.slice("--file=".length);
       if (!value) return null;
@@ -466,9 +481,15 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       const value = tok.slice("--findings=".length);
       if (!value) return null;
       fileArgs.push(value);
+    } else if (sub === "secret" && tok.startsWith("--form=")) {
+      const value = tok.slice("--form=".length);
+      if (!value) return null;
+      if (!value.trim().startsWith("{") && !value.trim().startsWith("[")) {
+        fileArgs.push(value);
+      }
     }
   }
-  return { bin, subcommand: sub, tokens, fileArgs };
+  return { bin, subcommand: normalizedSub, tokens, fileArgs };
 }
 
 /** Returns true ONLY for a single standalone `nex <subcommand> [args...]` invocation

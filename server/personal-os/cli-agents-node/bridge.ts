@@ -282,6 +282,7 @@ export class CliAgentBridge {
   private readonly activeLeadRefs = new Set<CliSessionRef>();
   private teamBin: TeamBinPaths | null = null;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
@@ -540,6 +541,7 @@ export class CliAgentBridge {
     this.closeWatches();
     this.hooks?.linkLost();
     this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
+    this.failPendingSecretCalls("设备与 Core 断开连接");
   }
 
   /** Core asked for the whole list again, or the link was just re-established. */
@@ -575,6 +577,7 @@ export class CliAgentBridge {
     const hooks = this.hooks;
     this.hooks = null;
     this.failPendingTeamCalls("本机控制已停止");
+    this.failPendingSecretCalls("本机控制已停止");
     if (hooks) this.track(hooks.close());
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
     for (const driver of this.drivers.values()) {
@@ -630,6 +633,30 @@ export class CliAgentBridge {
       case "cli.team.result":
         this.onTeamResult(message);
         return;
+      case "cli.secret.result":
+        this.onSecretResult(message);
+        return;
+    }
+  }
+
+  private onSecretResult(message: Extract<CoreCliMessage, { type: "cli.secret.result" }>): void {
+    const entry = this.pendingSecretCalls.get(message.callId);
+    if (!entry) return;
+    this.pendingSecretCalls.delete(message.callId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: message.ok,
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.error !== undefined ? { error: message.error } : {}),
+    });
+  }
+
+  private failPendingSecretCalls(error: string): void {
+    for (const [callId, entry] of Array.from(this.pendingSecretCalls)) {
+      this.pendingSecretCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
     }
   }
 
@@ -686,6 +713,29 @@ export class CliAgentBridge {
         this.pendingTeamCalls.delete(callId);
         clearTimeout(timer);
         finish({ ok: false, error: "当前电脑未连接到 Core" });
+      }
+    });
+  }
+
+  private callCoreSecret(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.detached || !this.link_) {
+      return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
+    }
+    const callId = randomUUID();
+    const waitLong = (command === "request" && args.wait === true) || command === "delete" || (command === "put" && Boolean(args.update || args.itemId));
+    const timeoutMs = waitLong ? 550_000 : 60_000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingSecretCalls.delete(callId)) return;
+        resolve({ ok: false, error: "密钥请求响应超时" });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingSecretCalls.set(callId, { resolve, timer });
+      const sent = this.sendJson({ type: "cli.secret.call", callId, ref, command, args });
+      if (!sent) {
+        this.pendingSecretCalls.delete(callId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "当前电脑未连接到 Core" });
       }
     });
   }
@@ -969,6 +1019,7 @@ export class CliAgentBridge {
           allowNexInAsk: () => this.teamConfig.allowNexInAsk,
           isActiveTeamLead: (ref) => this.isActiveTeamLead(ref),
           teamCall: (ref, command, args) => this.callCoreTeam(ref, command, args),
+          secretCall: (ref, command, args) => this.callCoreSecret(ref, command, args),
           platform: this.platform,
           ...(this.options.hookSocketDir ? { socketDir: this.options.hookSocketDir } : {}),
           ...(this.options.hookTtlMs ? { ttlMs: this.options.hookTtlMs } : {}),

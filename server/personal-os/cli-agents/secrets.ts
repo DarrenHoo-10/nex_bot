@@ -1,0 +1,415 @@
+// NexAgent `nex secret` Core service.
+// Bridges device-forwarded `cli.secret.call` RPCs to the user's Vault, projects
+// pending secret fill/reveal cards into CliAgentHub requests, prompts for user
+// confirmation on destructive/overwrite CLI calls (`put --update`, `delete`),
+// and wakes CLI sessions when the user completes a fill card.
+//
+// Plaintext iron law: NEVER log request args, material responses, or values;
+// `material` is returned strictly in-memory over the encrypted DCP socket and
+// never written to any ledger table.
+import { randomUUID } from "node:crypto";
+import {
+  cliKey,
+  parseCliKey,
+  type CliRequestView,
+  type CliSessionKey,
+  type CliSessionRef,
+} from "../../../shared/cli-agents.ts";
+import {
+  SECRET_ID_RE,
+  type SecretCardView,
+  type SecretRef,
+} from "../../../shared/secrets.ts";
+import { now, type CoreStore } from "../store.ts";
+import { VaultError, type DismissResult, type SubmitResult, type Vault } from "../vault.ts";
+import type { CliAgentHub, TeamCallHandler } from "./hub.ts";
+import type { CliAgentWorkbench } from "./workbench.ts";
+
+const CONFIRM_TOOL_PREFIX = "nexbot:secret:";
+const CONFIRM_TOOL = "nexbot:secret:confirm";
+const CLI_SECRET_PREFIX = "cli:";
+const DEFAULT_WAIT_MS = 540_000;
+const CONFIRM_TTL_MS = 10 * 60_000;
+
+interface Waiter {
+  resolve: (result: { status: "provided"; submitted: SubmitResult } | { status: "dismissed" } | { status: "timeout" }) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ConfirmWaiter {
+  resolve: (allowed: boolean) => void;
+  timer: NodeJS.Timeout;
+}
+
+function asKey(value: string): CliSessionKey {
+  return value as CliSessionKey;
+}
+
+function parseSessionKeyFromRequester(requester: string): CliSessionKey | null {
+  if (!requester.startsWith(CLI_SECRET_PREFIX)) return null;
+  const candidate = requester.slice(CLI_SECRET_PREFIX.length);
+  return parseCliKey(candidate) ? asKey(candidate) : null;
+}
+
+function formatItemLine(item: ReturnType<Vault["list"]>[number]): string {
+  const fields = item.form.fields.map((f) => `${f.key}(${f.type})`).join(", ");
+  return `${item.id}  v${item.version}  ${item.scene}  [${fields}]`;
+}
+
+export class CliSecretService {
+  private readonly fillWaiters = new Map<string, Waiter>();
+  private readonly confirmWaiters = new Map<string, ConfirmWaiter>();
+  private readonly unsubCall: () => void;
+  private readonly unsubAnswer: () => void;
+
+  constructor(
+    private readonly hub: CliAgentHub,
+    private readonly store: CoreStore,
+    private readonly vault: Vault,
+    private readonly workbench: CliAgentWorkbench,
+  ) {
+    this.unsubCall = hub.onSecretCall((deviceId, ref, command, args) => this.handle(deviceId, ref, command, args));
+    this.unsubAnswer = hub.onCoreAnswer(async (request, decision) => {
+      const waiter = this.confirmWaiters.get(request.id);
+      if (waiter) {
+        this.confirmWaiters.delete(request.id);
+        clearTimeout(waiter.timer);
+        waiter.resolve(decision === "allow");
+      }
+      return { outcome: "ok" };
+    }, CONFIRM_TOOL_PREFIX);
+    hub.secretRequestsProvider = (key?: string) => this.pendingCards(key);
+  }
+
+  close(): void {
+    this.unsubCall();
+    this.unsubAnswer();
+    if (this.hub.secretRequestsProvider) this.hub.secretRequestsProvider = null;
+    for (const [id, waiter] of this.fillWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ status: "timeout" });
+      this.fillWaiters.delete(id);
+    }
+    for (const [id, waiter] of this.confirmWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+      this.confirmWaiters.delete(id);
+    }
+  }
+
+  /** Lists pending secret fill/reveal cards belonging to CLI sessions for hub.requests(). */
+  pendingCards(key?: string): CliRequestView[] {
+    const ts = now();
+    const rows = key
+      ? this.store.all(
+          "SELECT * FROM vault_requests WHERE status='pending' AND expires_at>? AND cli_request_id IS NOT NULL AND requester=? ORDER BY created_at,id",
+          ts,
+          `${CLI_SECRET_PREFIX}${key}`,
+        )
+      : this.store.all(
+          "SELECT * FROM vault_requests WHERE status='pending' AND expires_at>? AND cli_request_id IS NOT NULL AND requester LIKE 'cli:%' ORDER BY created_at,id",
+          ts,
+        );
+    const views: CliRequestView[] = [];
+    for (const row of rows) {
+      const sessionKey = parseSessionKeyFromRequester(String(row.requester ?? ""));
+      const cliRequestId = typeof row.cli_request_id === "string" ? row.cli_request_id : "";
+      if (!sessionKey || !cliRequestId) continue;
+      const card = this.vault.cardViewForCliRequest(cliRequestId);
+      if (!card || card.status !== "pending") continue;
+      views.push(this.toRequestView(sessionKey, cliRequestId, card, Number(row.created_at)));
+    }
+    return views;
+  }
+
+  private toRequestView(
+    sessionKey: CliSessionKey,
+    cliRequestId: string,
+    card: SecretCardView,
+    createdAt: number,
+  ): CliRequestView {
+    return {
+      id: cliRequestId,
+      key: sessionKey,
+      kind: card.kind === "reveal" ? "secret-reveal" : "secret-fill",
+      tool: card.kind === "reveal" ? "nexbot:secret:reveal" : "nexbot:secret:fill",
+      summary: card.scene,
+      secret: card,
+      createdAt,
+      expiresAt: card.expiresAt,
+    };
+  }
+
+  /** Called from HTTP `/api/secret-requests/:id/submit`. */
+  onSubmit(submitted: SubmitResult): void {
+    const sessionKey = parseSessionKeyFromRequester(submitted.requester);
+    const waiter = this.fillWaiters.get(submitted.requestId);
+    if (waiter) {
+      this.fillWaiters.delete(submitted.requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve({ status: "provided", submitted });
+    }
+    if (sessionKey && submitted.cliRequestId) {
+      this.hub.notifyRequestResolved(sessionKey, submitted.cliRequestId, "nexbot");
+      this.hub.notifyRequestsChanged(sessionKey);
+    }
+    // Wake the CLI session if it didn't block on `--wait`.
+    if (sessionKey && !waiter) {
+      const text = `[NexBot] 密钥「${submitted.scene}」已保存（${submitted.itemId}），用 nex secret run 使用`;
+      void this.workbench
+        .submit(`secret:${submitted.requestId}`, sessionKey, {
+          text,
+          delivery: "queue",
+          clientMessageId: `secret-submit:${submitted.requestId}`,
+          requestId: `secret-submit:${submitted.requestId}`,
+        })
+        .catch(() => { /* session may have ended */ });
+    }
+  }
+
+  /** Called from HTTP `/api/secret-requests/:id/dismiss`. */
+  onDismiss(dismissed: DismissResult): void {
+    const sessionKey = parseSessionKeyFromRequester(dismissed.requester);
+    const waiter = this.fillWaiters.get(dismissed.requestId);
+    if (waiter) {
+      this.fillWaiters.delete(dismissed.requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve({ status: "dismissed" });
+    }
+    if (sessionKey && dismissed.cliRequestId) {
+      this.hub.notifyRequestResolved(sessionKey, dismissed.cliRequestId, "nexbot");
+      this.hub.notifyRequestsChanged(sessionKey);
+    }
+    if (sessionKey && !waiter && dismissed.kind === "fill") {
+      const text = `[NexBot] 用户取消了密钥「${dismissed.scene}」的填写`;
+      void this.workbench
+        .submit(`secret:${dismissed.requestId}`, sessionKey, {
+          text,
+          delivery: "queue",
+          clientMessageId: `secret-dismiss:${dismissed.requestId}`,
+          requestId: `secret-dismiss:${dismissed.requestId}`,
+        })
+        .catch(() => { /* ignore */ });
+    }
+  }
+
+  /** Called from HTTP `/api/secret-requests/:id/reveal`. */
+  onReveal(requestId: string): void {
+    const row = this.store.get("SELECT requester, cli_request_id FROM vault_requests WHERE id=?", requestId);
+    if (!row || typeof row.cli_request_id !== "string") return;
+    const sessionKey = parseSessionKeyFromRequester(String(row.requester ?? ""));
+    if (!sessionKey) return;
+    this.hub.notifyRequestResolved(sessionKey, row.cli_request_id, "nexbot");
+    this.hub.notifyRequestsChanged(sessionKey);
+  }
+
+  private async requestConfirmation(sessionKey: CliSessionKey, summary: string, detail?: string): Promise<boolean> {
+    const requestId = this.hub.addCoreRequest(sessionKey, {
+      kind: "permission",
+      tool: CONFIRM_TOOL,
+      summary,
+      ...(detail ? { detail } : {}),
+      expiresAt: now() + CONFIRM_TTL_MS,
+    });
+    if (!requestId) throw new VaultError(400, "无法发起确认卡片，请确认当前会话在线");
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.confirmWaiters.delete(requestId)) return;
+        this.hub.closeCoreRequest(requestId, "timeout");
+        resolve(false);
+      }, DEFAULT_WAIT_MS);
+      timer.unref?.();
+      this.confirmWaiters.set(requestId, { resolve, timer });
+    });
+  }
+
+  private handle: TeamCallHandler = async (deviceId, ref: CliSessionRef, command, args) => {
+    const sessionKey = cliKey(deviceId, ref);
+    const requester = `${CLI_SECRET_PREFIX}${sessionKey}`;
+    const actor = `cli-session:${sessionKey}`;
+
+    try {
+      switch (command) {
+        case "list": {
+          const query = typeof args.query === "string" ? args.query : undefined;
+          const items = this.vault.list(query);
+          const text = items.length
+            ? items.map(formatItemLine).join("\n")
+            : query?.trim()
+              ? `没有匹配「${query.trim()}」的密钥。`
+              : "暂无已保存的密钥。";
+          return { ok: true, text, data: { items } };
+        }
+
+        case "show": {
+          const itemId = typeof args.itemId === "string" ? args.itemId : typeof args.id === "string" ? args.id : "";
+          const detail = this.vault.get(itemId);
+          const lines = [
+            `${detail.id}  v${detail.version}  ${detail.scene}`,
+            "字段：" + detail.form.fields.map((f) => `${f.key}(${f.label}, ${f.type}${f.required ? ", 必填" : ""})`).join("、"),
+            `最近使用：${detail.lastUsedAt ? new Date(detail.lastUsedAt).toISOString() : "无"}`,
+          ];
+          return { ok: true, text: lines.join("\n"), data: { item: detail } };
+        }
+
+        case "request": {
+          const cliRequestId = `sec-req-${randomUUID()}`;
+          const form = args.form !== undefined ? args.form : args.fields !== undefined ? { fields: args.fields } : undefined;
+          const created = this.vault.createFill({
+            requester,
+            scene: args.scene,
+            form,
+            itemId: args.itemId ?? args.update,
+            expectedVersion: args.expectedVersion ?? args.version,
+            cliRequestId,
+          });
+          this.hub.notifyRequestsChanged(sessionKey);
+
+          if (args.wait === true) {
+            const timeoutMs =
+              typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+                ? Math.max(1_000, Math.min(DEFAULT_WAIT_MS, Math.round(args.timeoutMs)))
+                : DEFAULT_WAIT_MS;
+            const outcome = await new Promise<
+              { status: "provided"; submitted: SubmitResult } | { status: "dismissed" } | { status: "timeout" }
+            >((resolve) => {
+              const timer = setTimeout(() => {
+                if (!this.fillWaiters.delete(created.requestId)) return;
+                resolve({ status: "timeout" });
+              }, timeoutMs);
+              timer.unref?.();
+              this.fillWaiters.set(created.requestId, { resolve, timer });
+            });
+            if (outcome.status === "provided") {
+              const s = outcome.submitted;
+              return {
+                ok: true,
+                text: `已保存「${s.scene}」（${s.itemId}，v${s.version}）`,
+                data: { status: "provided", itemId: s.itemId, scene: s.scene, version: s.version, fields: s.form.fields.map((f) => f.key) },
+              };
+            }
+            if (outcome.status === "dismissed") {
+              return { ok: false, error: "用户取消了密钥填写" };
+            }
+            return { ok: false, error: "等待用户填写超时" };
+          }
+
+          return {
+            ok: true,
+            text: `已在 NexBot 发起填写卡「${created.card.scene}」（${created.requestId}），填写完成后将自动通知当前会话。`,
+            data: { requestId: created.requestId, status: "pending", scene: created.card.scene, update: created.card.update },
+          };
+        }
+
+        case "reveal": {
+          const itemId = typeof args.itemId === "string" ? args.itemId : typeof args.id === "string" ? args.id : "";
+          const cliRequestId = `sec-req-${randomUUID()}`;
+          const created = this.vault.createReveal({ requester, itemId, cliRequestId });
+          this.hub.notifyRequestsChanged(sessionKey);
+          return {
+            ok: true,
+            text: `已在 NexBot 发起查看卡「${created.card.scene}」（${created.requestId}），由用户在应用中查看。`,
+            data: { requestId: created.requestId, status: "pending", scene: created.card.scene },
+          };
+        }
+
+        case "material": {
+          const rawId = typeof args.itemId === "string" ? args.itemId.trim() : "";
+          if (!SECRET_ID_RE.test(rawId)) throw new VaultError(400, "密钥 ID 格式无效");
+          const item = this.vault.get(rawId);
+          if (item.deletedAt !== null) throw new VaultError(404, "密钥已删除");
+          const requestedFields =
+            Array.isArray(args.fields) && args.fields.length > 0
+              ? args.fields.map((entry) => String(entry).trim()).filter(Boolean)
+              : item.form.fields.map((f) => f.key);
+          const refs: SecretRef[] = requestedFields.map((field) => ({ itemId: rawId, field }));
+          const resolved = this.vault.resolve(refs, actor, "cli-run", "app");
+          const values: Record<string, string> = {};
+          for (const field of requestedFields) {
+            values[field] = resolved.material.get(`${rawId}.${field}`) ?? "";
+          }
+          return {
+            ok: true,
+            data: {
+              itemId: rawId,
+              scene: item.scene,
+              values,
+              mask: resolved.mask,
+            },
+          };
+        }
+
+        case "put": {
+          const targetId = typeof args.itemId === "string" && args.itemId.trim()
+            ? args.itemId.trim()
+            : typeof args.update === "string" && args.update.trim()
+              ? args.update.trim()
+              : undefined;
+          const form = args.form !== undefined ? args.form : args.fields !== undefined ? { fields: args.fields } : undefined;
+          if (targetId) {
+            const existing = this.vault.get(targetId);
+            if (existing.deletedAt !== null) throw new VaultError(404, "密钥已删除");
+            const allowed = await this.requestConfirmation(
+              sessionKey,
+              `更新密钥「${existing.scene}」（${targetId}）`,
+              `由当前 NexAgent 会话发起的密钥更新请求。`,
+            );
+            if (!allowed) return { ok: false, error: "用户拒绝了密钥更新" };
+          }
+          const saved = this.vault.putDirect({
+            requester,
+            actor,
+            ...(targetId ? { itemId: targetId } : {}),
+            ...(args.expectedVersion !== undefined ? { expectedVersion: args.expectedVersion } : args.version !== undefined ? { expectedVersion: args.version } : {}),
+            ...(args.scene !== undefined ? { scene: args.scene } : {}),
+            ...(form !== undefined ? { form } : {}),
+            values: args.values,
+          });
+          return {
+            ok: true,
+            text: `已保存「${saved.scene}」（${saved.id}，v${saved.version}）`,
+            data: { item: saved },
+          };
+        }
+
+        case "rename": {
+          const itemId = typeof args.itemId === "string" ? args.itemId : typeof args.id === "string" ? args.id : "";
+          const expectedVersion = args.expectedVersion ?? args.version;
+          const updated = this.vault.rename(itemId, expectedVersion, args.scene, actor);
+          return {
+            ok: true,
+            text: `已重命名为「${updated.scene}」（${updated.id}，v${updated.version}）`,
+            data: { item: updated },
+          };
+        }
+
+        case "delete": {
+          const itemId = typeof args.itemId === "string" ? args.itemId : typeof args.id === "string" ? args.id : "";
+          const expectedVersion = args.expectedVersion ?? args.version;
+          const existing = this.vault.get(itemId);
+          if (existing.deletedAt !== null) throw new VaultError(404, "密钥已删除");
+          const allowed = await this.requestConfirmation(
+            sessionKey,
+            `删除密钥「${existing.scene}」（${existing.id}）`,
+            "删除后将移入最近删除，30 天内可在设置页恢复。",
+          );
+          if (!allowed) return { ok: false, error: "用户拒绝了密钥删除" };
+          const deleted = this.vault.softDelete(itemId, expectedVersion, actor);
+          return {
+            ok: true,
+            text: `已删除「${deleted.scene}」（${deleted.id}），30 天内可在设置页恢复。`,
+            data: { item: deleted },
+          };
+        }
+
+        default:
+          return { ok: false, error: `未知密钥命令：${command}` };
+      }
+    } catch (error) {
+      if (error instanceof VaultError) {
+        return { ok: false, error: error.message };
+      }
+      return { ok: false, error: "密钥操作失败" };
+    }
+  };
+}
