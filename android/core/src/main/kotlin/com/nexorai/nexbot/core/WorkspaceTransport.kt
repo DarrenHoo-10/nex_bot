@@ -239,8 +239,11 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         fun isAttachmentPreview(path: String, query: String?) = attachmentPreview.matches(path) && query == "preview=1"
         private val groupAvatarQuery = Regex("^id=[a-zA-Z0-9-]+&chat=[a-zA-Z0-9_-]+&v=[a-f0-9]{16}$")
         fun isGroupAvatar(path: String, query: String?) = path == "/api/feishu/group-avatar" && query != null && groupAvatarQuery.matches(query)
+        /** PATCH and DELETE exist only for editing and removing one secret item from the settings page. */
+        private val secretItemRoute = Regex("^/api/secrets/sec_[a-z2-7]{12}$")
         fun validate(path: String, method: String) {
             require(method in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) { "不支持的请求方法" }
+            require(method !in setOf("PATCH", "DELETE") || secretItemRoute.matches(path.substringBefore('?'))) { "不支持的请求方法" }
             require(path.startsWith("/api/") && !path.contains('\\') && !path.contains('#') && !path.any { it.code < 32 }) { "不支持的请求地址" }
             val route = path.substringBefore('?')
             require(!route.contains('%') && !route.contains("..") && !route.contains("//")) { "不支持的请求地址" }

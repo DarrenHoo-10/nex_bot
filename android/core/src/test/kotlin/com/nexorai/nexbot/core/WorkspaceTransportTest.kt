@@ -15,6 +15,11 @@ class WorkspaceTransportTest {
             assertFailsWith<IllegalArgumentException>(path) { WorkspaceTransport.validate(path, "POST") }
         }
         assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/state", "DELETE") }
+        assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/todos/t1", "PATCH") }
+        assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/secrets", "DELETE") }
+        // PATCH and DELETE only for one secret item (settings page edit and delete)
+        WorkspaceTransport.validate("/api/secrets/sec_abcdefgh2345?expectedVersion=3", "DELETE")
+        WorkspaceTransport.validate("/api/secrets/sec_abcdefgh2345", "PATCH")
         WorkspaceTransport.validate("/api/agents/messages?bot=a%2Fb", "GET")
     }
     @Test fun `only core image previews are served to the page`() {
