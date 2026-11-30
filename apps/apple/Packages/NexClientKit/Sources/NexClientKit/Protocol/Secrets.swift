@@ -48,6 +48,7 @@ public struct SecretField: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct SecretForm: Codable, Sendable, Hashable {
+    public static let maxFields = 8
     public var fields: [SecretField]
     public init(fields: [SecretField]) { self.fields = fields }
 }

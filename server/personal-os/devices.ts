@@ -14,6 +14,8 @@ import { Vault } from "./vault.ts";
 export const DEVICE_LEASE_MS = 30_000;
 /** Overall device call execution deadline (allows long-running commands up to 110 s without violating the 30 s take-lease CHECK constraint). */
 export const DEVICE_DEADLINE_MS = 120_000;
+/** Hard upper bound for transient per-call mask entries retained in memory. */
+const CALL_MASK_TTL_MS = DEVICE_DEADLINE_MS + 60_000;
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
@@ -27,8 +29,8 @@ export class DeviceGateway {
   vault?: Vault;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
   isExternalTask?: (taskId: string) => boolean;
-  /** Transient in-memory mask entries keyed by in-flight callId (never persisted). */
-  private readonly callMasks = new Map<string, MaskEntry[]>();
+  /** Transient in-memory mask entries keyed by in-flight callId (never persisted, bounded by TTL). */
+  private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
@@ -41,7 +43,13 @@ export class DeviceGateway {
   /** Calls to one device run one at a time; parallel tool calls wait their turn instead of failing. */
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly heartbeatTimer: NodeJS.Timeout;
+  pruneExpiredCallMasks(currentTime = now()) {
+    for (const [callId, record] of this.callMasks) {
+      if (record.expiresAt <= currentTime) this.callMasks.delete(callId);
+    }
+  }
   heartbeat() {
+    this.pruneExpiredCallMasks();
     for (const ws of this.sockets.values()) {
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
@@ -81,6 +89,12 @@ export class DeviceGateway {
     if (old) {
       this.connectionSupported.delete(old);
       old.close();
+      for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
+        clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
+        this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+        this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+        pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+      }
     }
     // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
@@ -153,7 +167,7 @@ export class DeviceGateway {
           if (!call || event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
           const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
           if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
-          let maskEntries = this.callMasks.get(callId);
+          let maskEntries = this.callMasks.get(callId)?.entries;
           this.callMasks.delete(callId);
           if (!maskEntries && typeof call.arguments_json === "string") {
             try {
@@ -193,6 +207,7 @@ export class DeviceGateway {
         }
         if (event.type === "unknown") {
           const callId = text(event.callId, 100);
+          this.callMasks.delete(callId);
           this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=?", callId, deviceId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=?", callId, deviceId);
           const pending = this.pending.get(callId);
@@ -294,7 +309,10 @@ export class DeviceGateway {
       this.store.insert("device_grants", { id: grantId, ...this.store.scope(), bot_id: call.bot_id, device_id: deviceId, local_grant_id: "shared", local_policy_version: local.policy_version, scope_json: local.scope_json, status: "active", created_at: issued, expires_at: deadline });
       this.store.insert("device_calls", { id: call.id, ...this.store.scope(), bot_id: call.bot_id, device_id: deviceId, grant_id: grantId, local_grant_id: "shared", grant_version: 1, local_policy_version: local.policy_version, status: "delivered", delivery_count: 1, lease_seq: 1, lease_issued_at: issued, lease_expires_at: leaseExpires, deadline_at: deadline, created_at: issued - 1 });
     });
-    if (maskEntries && maskEntries.length > 0) this.callMasks.set(String(call.id), maskEntries);
+    if (maskEntries && maskEntries.length > 0) {
+      this.pruneExpiredCallMasks(issued);
+      this.callMasks.set(String(call.id), { entries: maskEntries, expiresAt: issued + CALL_MASK_TTL_MS });
+    }
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(String(call.id));
@@ -314,6 +332,7 @@ export class DeviceGateway {
       const ws = this.sockets.get(String(call.device_id));
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
       const pending = this.pending.get(String(call.id));
+      this.callMasks.delete(String(call.id));
       if (pending) { clearTimeout(pending.timer); this.pending.delete(String(call.id)); pending.reject(new Error("用户停止了设备执行，等待设备确认结果")); }
     }
   }
@@ -343,5 +362,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

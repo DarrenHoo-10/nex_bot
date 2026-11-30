@@ -296,5 +296,6 @@ final class SecretsTests: XCTestCase {
         let lines = masked.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         XCTAssertEqual(lines.count, 3)
         XCTAssertEqual(lines[1], "•••••")
+        XCTAssertEqual(SecretForm.maxFields, 8)
     }
 }

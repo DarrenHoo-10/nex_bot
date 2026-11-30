@@ -443,6 +443,17 @@ export class Vault {
         if (pendingCount >= SECRET_MAX_PENDING_FILL_PER_CONV) {
           throw new VaultError(429, `当前对话待填写的密钥卡片已达上限（${SECRET_MAX_PENDING_FILL_PER_CONV} 张）`);
         }
+      } else if (requester.startsWith("cli:")) {
+        const pendingCount = Number(
+          this.store.get(
+            "SELECT COUNT(*) n FROM vault_requests WHERE kind='fill' AND status='pending' AND requester=? AND expires_at>?",
+            requester,
+            ts,
+          )?.n ?? 0,
+        );
+        if (pendingCount >= SECRET_MAX_PENDING_FILL_PER_CONV) {
+          throw new VaultError(429, `当前会话待填写的密钥卡片已达上限（${SECRET_MAX_PENDING_FILL_PER_CONV} 张）`);
+        }
       }
 
       this.store.insert("vault_requests", {

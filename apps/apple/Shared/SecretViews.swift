@@ -1189,7 +1189,7 @@ private struct SecretEditSheet: View {
                             Label("添加字段", systemImage: "plus")
                                 .font(.system(size: 12, weight: .medium))
                         }
-                        .disabled(saving || fields.count >= 20)
+                        .disabled(saving || fields.count >= SecretForm.maxFields)
                     }
 
                     ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
@@ -1329,7 +1329,7 @@ private struct SecretEditSheet: View {
     }
 
     private func addField() {
-        guard fields.count < 20 else { return }
+        guard fields.count < SecretForm.maxFields else { return }
         var index = fields.count + 1
         while fields.contains(where: { $0.key == "field_\(index)" }) { index += 1 }
         fields.append(SecretField(key: "field_\(index)", label: "字段 \(index)", type: .password, required: false))

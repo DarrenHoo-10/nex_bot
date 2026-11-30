@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
-import type {
-  SecretCardView,
-  SecretEventView,
-  SecretField,
-  SecretFieldType,
-  SecretItemSummary,
+import {
+  SECRET_MAX_FIELDS,
+  type SecretCardView,
+  type SecretEventView,
+  type SecretField,
+  type SecretFieldType,
+  type SecretItemSummary,
 } from "../../shared/secrets";
 import {
   createRevealTicket,
@@ -225,7 +226,7 @@ export function SecretsSettings({
   };
 
   const addEditField = () => {
-    if (!editing || editing.fields.length >= 20) return;
+    if (!editing || editing.fields.length >= SECRET_MAX_FIELDS) return;
     let index = editing.fields.length + 1;
     while (editing.fields.some((f) => f.key === `field_${index}`)) index++;
     setEditing({
@@ -274,7 +275,7 @@ export function SecretsSettings({
           <div className="secrets-edit-fields">
             <div className="secrets-edit-fields-head">
               <span>字段</span>
-              <button type="button" className="secret-btn" disabled={saving || editing.fields.length >= 20} onClick={addEditField}>
+              <button type="button" className="secret-btn" disabled={saving || editing.fields.length >= SECRET_MAX_FIELDS} onClick={addEditField}>
                 <Plus size={13} />添加字段
               </button>
             </div>

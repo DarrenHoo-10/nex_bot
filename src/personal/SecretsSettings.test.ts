@@ -126,4 +126,37 @@ describe("SecretsSettings P1-7 & P1-12", () => {
 
     expect(mocks.restoreSecret).toHaveBeenCalledWith(deletedItem.id, 7);
   });
+
+  it("P2-1: caps added fields in settings editor at SECRET_MAX_FIELDS (8)", async () => {
+    const eightFieldItem: SecretItemSummary = {
+      ...multilineItem,
+      id: "sec_eightfields2",
+      scene: "八字段密钥",
+      form: {
+        fields: Array.from({ length: 8 }, (_, i) => ({
+          key: `f${i + 1}`,
+          label: `字段${i + 1}`,
+          type: "password" as const,
+          required: false,
+        })),
+      },
+    };
+    mocks.listSecrets.mockResolvedValueOnce({ items: [eightFieldItem], deleted: [] });
+
+    await act(async () => {
+      root.render(createElement(SecretsSettings, { active: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    const editBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("编辑"));
+    expect(editBtn).toBeTruthy();
+    await act(async () => { editBtn!.click(); });
+
+    const addBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("添加字段"));
+    expect(addBtn).toBeTruthy();
+    expect(addBtn!.disabled).toBe(true);
+    expect(container.querySelectorAll(".secrets-edit-row")).toHaveLength(8);
+  });
 });
