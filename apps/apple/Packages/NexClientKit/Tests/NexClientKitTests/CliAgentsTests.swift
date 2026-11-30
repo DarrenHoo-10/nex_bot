@@ -73,7 +73,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.unwrapPastedContent("what is pasted_content?"), "what is pasted_content?")
     }
 
-    func testTranslatableRepliesAndEnglishDetection() {
+    func testTranslatableRepliesAndEnglishDetection() throws {
         let streaming = [
             CliItem(id: "u1", ts: 1, kind: .user, text: "fix"),
             CliItem(id: "a1", ts: 2, kind: .assistant, text: "Checking files first."),
