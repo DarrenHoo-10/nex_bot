@@ -302,7 +302,8 @@ export class DeviceNode {
       else if (capability === "device.computer") {
         if (!this.config.computer) throw new Error("目标设备未提供屏幕控制执行器");
         const op = text(args.operation, 80);
-        const params: Record<string, unknown> = { ...((args.parameters as Record<string, unknown>) ?? {}) };
+        const rawParams = args.parameters && typeof args.parameters === "object" ? (args.parameters as Record<string, unknown>) : undefined;
+        const params: Record<string, unknown> = { ...rawParams };
         if (typeof secretMaterial?.text === "string" && (op === "type_text" || op === "set_value")) {
           if (typeof params.text === "string" && parseExactSecretTemplate(params.text)) {
             params.text = secretMaterial.text;
@@ -392,8 +393,8 @@ export class DeviceNode {
       // stdin pipe can leave PowerShell (or a command reading stdin) waiting
       // until the lease expires, even with -NonInteractive.
       const env = process.platform === "win32"
-        ? { ...windowsCommandEnvironment(), ...(extraEnv ?? {}) }
-        : { ...posixCommandEnvironment(), ...(extraEnv ?? {}) };
+        ? { ...windowsCommandEnvironment(), ...extraEnv }
+        : { ...posixCommandEnvironment(), ...extraEnv };
       const child = process.platform === "win32"
         ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env })
         : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
