@@ -1,0 +1,1332 @@
+import SwiftUI
+import NexClientKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+import UniformTypeIdentifiers
+#endif
+
+// MARK: - Platform Sensitive Clipboard & Capture Protection
+
+@MainActor
+enum SecretPasteboard {
+    private static var clearTask: Task<Void, Never>?
+
+    static func copySensitive(_ value: String) {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        let capturedChangeCount = pb.changeCount
+        clearTask?.cancel()
+        clearTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            if NSPasteboard.general.changeCount == capturedChangeCount {
+                NSPasteboard.general.clearContents()
+            }
+        }
+        #else
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: value]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(30)]
+        )
+        #endif
+    }
+}
+
+@MainActor
+final class SecretRevealProtector {
+    static let shared = SecretRevealProtector()
+    private var activeCount = 0
+
+    func acquire() {
+        activeCount += 1
+        #if os(macOS)
+        if activeCount == 1 {
+            for window in NSApp.windows {
+                window.sharingType = .none
+            }
+        }
+        #endif
+    }
+
+    func release() {
+        guard activeCount > 0 else { return }
+        activeCount -= 1
+        #if os(macOS)
+        if activeCount == 0 {
+            for window in NSApp.windows {
+                window.sharingType = .readOnly
+            }
+        }
+        #endif
+    }
+}
+
+// MARK: - Shared Helpers
+
+private enum SecretFormatting {
+    static func countdown(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        return String(format: "%d:%02d", clamped / 60, clamped % 60)
+    }
+
+    static func shortClock(_ timestampMs: Int?) -> String {
+        guard let timestampMs, timestampMs > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000)
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+
+    static func relative(_ timestampMs: Int?) -> String {
+        guard let timestampMs, timestampMs > 0 else { return "尚未使用" }
+        let diff = Int(Date().timeIntervalSince1970 * 1000) - timestampMs
+        if diff < 60_000 { return "刚刚" }
+        if diff < 3_600_000 { return "\(diff / 60_000) 分钟前" }
+        if diff < 86_400_000 { return "\(diff / 3_600_000) 小时前" }
+        let days = diff / 86_400_000
+        if days < 30 { return "\(days) 天前" }
+        let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000)
+        let f = DateFormatter()
+        f.dateFormat = "yyyy/M/d"
+        return f.string(from: date)
+    }
+
+    static func eventTime(_ timestampMs: Int) -> String {
+        let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000)
+        let f = DateFormatter()
+        f.dateFormat = "M/d HH:mm"
+        return f.string(from: date)
+    }
+
+    static func actionLabel(_ action: String) -> String {
+        switch action {
+        case "create": "创建"
+        case "update": "更新"
+        case "rename": "改名"
+        case "use": "使用"
+        case "reveal": "查看"
+        case "delete": "删除"
+        case "restore": "恢复"
+        case "purge": "彻底清理"
+        default: action
+        }
+    }
+
+    static func actorLabel(_ actor: String) -> String {
+        if actor.hasPrefix("user:") { return "本人" }
+        if actor.hasPrefix("bot:") { return "Agent \(actor.dropFirst(4).prefix(6))" }
+        if actor.hasPrefix("cli-session:") { return "NexAgent" }
+        return actor
+    }
+
+    static func validateFill(card: SecretCardView, values: [String: String]) -> [String: String] {
+        var errors: [String: String] = [:]
+        for field in card.form.fields {
+            let trimmed = (values[field.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if field.required == true && !card.update {
+                    errors[field.key] = "请填写「\(field.label)」"
+                }
+                continue
+            }
+            if field.type == .email {
+                if !trimmed.contains("@") || trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+                    errors[field.key] = "「\(field.label)」不是有效的邮箱地址"
+                }
+            } else if field.type == .url {
+                guard let url = URL(string: trimmed),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      url.host?.isEmpty == false
+                else {
+                    errors[field.key] = "「\(field.label)」须为 http 或 https 地址"
+                    continue
+                }
+            }
+        }
+        return errors
+    }
+}
+
+// MARK: - Unified Secret Card Panel (Chat + NexAgent + Settings)
+
+struct SecretCardPanel: View {
+    let card: SecretCardView
+    let client: CoreClient
+    var compact: Bool = false
+    var autoReveal: Bool = false
+    var onChanged: (() -> Void)? = nil
+    var onBurned: (() -> Void)? = nil
+
+    var body: some View {
+        switch card.kind {
+        case .fill:
+            SecretFillCardView(card: card, client: client, compact: compact, onChanged: onChanged)
+        case .reveal:
+            SecretRevealCardView(
+                card: card,
+                client: client,
+                compact: compact,
+                autoReveal: autoReveal,
+                onChanged: onChanged,
+                onBurned: onBurned
+            )
+        }
+    }
+}
+
+// MARK: - Fill Card
+
+struct SecretFillCardView: View {
+    let card: SecretCardView
+    let client: CoreClient
+    var compact: Bool = false
+    var onChanged: (() -> Void)? = nil
+
+    @State private var status: SecretRequestStatus
+    @State private var values: [String: String]
+    @State private var visibleKeys: Set<String> = []
+    @State private var fieldErrors: [String: String] = [:]
+    @State private var errorMessage: String?
+    @State private var submitting = false
+
+    init(card: SecretCardView, client: CoreClient, compact: Bool = false, onChanged: (() -> Void)? = nil) {
+        self.card = card
+        self.client = client
+        self.compact = compact
+        self.onChanged = onChanged
+        _status = State(initialValue: card.status)
+        var initial: [String: String] = [:]
+        for field in card.form.fields {
+            initial[field.key] = card.update ? "" : (field.default ?? "")
+        }
+        _values = State(initialValue: initial)
+    }
+
+    private var collapsedStatusText: String? {
+        switch status {
+        case .provided: "已保存"
+        case .dismissed: "已取消"
+        case .superseded: "已替换"
+        case .expired: "已过期"
+        case .pending, .revealed: nil
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let doneText = collapsedStatusText {
+                collapsedRow(doneText)
+            } else {
+                formCard
+            }
+        }
+        .onChange(of: card.status) { _, newStatus in
+            status = newStatus
+            if newStatus != .pending {
+                clearSensitiveState()
+            }
+        }
+        .onDisappear { clearSensitiveState() }
+    }
+
+    private func collapsedRow(_ label: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "key.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.brand)
+            Text(card.scene)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Theme.foreground)
+                .lineLimit(1)
+            Text("· \(label)")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+    }
+
+    private var formCard: some View {
+        VStack(alignment: .leading, spacing: compact ? 10 : 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(card.scene)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                if card.update {
+                    Text("更新")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.brandInk)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.brandSoft, in: Capsule())
+                }
+                Spacer(minLength: 0)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(card.form.fields) { field in
+                    fieldInput(field)
+                }
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.danger)
+            }
+
+            HStack(spacing: 8) {
+                Button(submitting ? "保存中…" : "保存") { submit() }
+                    .buttonStyle(ConversationActionButtonStyle(tone: .dark, size: .compact))
+                Button("取消") { dismiss() }
+                    .buttonStyle(ConversationActionButtonStyle(tone: .light, size: .compact))
+                if submitting {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .disabled(submitting)
+        }
+        .padding(compact ? 12 : 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong))
+    }
+
+    @ViewBuilder
+    private func fieldInput(_ field: SecretField) -> some View {
+        let placeholder = card.update ? "不修改" : (field.placeholder ?? "")
+        let isShown = visibleKeys.contains(field.key)
+        let binding = Binding<String>(
+            get: { values[field.key] ?? "" },
+            set: { newValue in
+                values[field.key] = newValue
+                fieldErrors.removeValue(forKey: field.key)
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                Text(field.label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.foreground)
+                if field.required == true && !card.update {
+                    Text("*").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.danger)
+                }
+            }
+
+            switch field.type {
+            case .password:
+                HStack(spacing: 6) {
+                    Group {
+                        if isShown {
+                            TextField(placeholder, text: binding)
+                        } else {
+                            SecureField(placeholder, text: binding)
+                        }
+                    }
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, design: .monospaced))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                    Button { toggleVisibility(field.key) } label: {
+                        Image(systemName: isShown ? "eye.slash" : "eye")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isShown ? "隐藏\(field.label)" : "显示\(field.label)")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+
+            case .multiline:
+                VStack(alignment: .trailing, spacing: 4) {
+                    if isShown {
+                        TextEditor(text: binding)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 68, maxHeight: 120)
+                            .padding(6)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+                    } else {
+                        HStack(spacing: 6) {
+                            SecureField(placeholder.isEmpty ? "多行密钥内容" : placeholder, text: binding)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                            Button { toggleVisibility(field.key) } label: {
+                                Image(systemName: "eye")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("展开编辑\(field.label)")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+                    }
+                    if isShown {
+                        Button("隐藏") { toggleVisibility(field.key) }
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.muted)
+                            .buttonStyle(.plain)
+                    }
+                }
+
+            case .text, .email, .url:
+                TextField(placeholder, text: binding)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(field.type == .email ? .emailAddress : field.type == .url ? .URL : .default)
+                    #endif
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+            }
+
+            if let fieldError = fieldErrors[field.key] {
+                Text(fieldError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+    }
+
+    private func toggleVisibility(_ key: String) {
+        if visibleKeys.contains(key) {
+            visibleKeys.remove(key)
+        } else {
+            visibleKeys.insert(key)
+        }
+    }
+
+    private func clearSensitiveState() {
+        values.removeAll()
+        visibleKeys.removeAll()
+        fieldErrors.removeAll()
+    }
+
+    private func submit() {
+        guard !submitting else { return }
+        errorMessage = nil
+        let errors = SecretFormatting.validateFill(card: card, values: values)
+        fieldErrors = errors
+        guard errors.isEmpty else { return }
+
+        var payload: [String: String] = [:]
+        for field in card.form.fields {
+            let value = values[field.key] ?? ""
+            if card.update && value.isEmpty { continue }
+            payload[field.key] = value
+        }
+
+        submitting = true
+        Task {
+            do {
+                _ = try await client.submitSecretRequest(requestId: card.requestId, values: payload)
+                clearSensitiveState()
+                status = .provided
+                onChanged?()
+            } catch {
+                let err = CoreError.wrap(error)
+                errorMessage = err.message
+                if err.status == 409 && err.message.contains("过期") {
+                    clearSensitiveState()
+                    status = .expired
+                }
+            }
+            submitting = false
+        }
+    }
+
+    private func dismiss() {
+        guard !submitting else { return }
+        errorMessage = nil
+        submitting = true
+        Task {
+            do {
+                try await client.dismissSecretRequest(requestId: card.requestId)
+                clearSensitiveState()
+                status = .dismissed
+                onChanged?()
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+            submitting = false
+        }
+    }
+}
+
+// MARK: - Reveal Card (30s Self-Destruct)
+
+struct SecretRevealCardView: View {
+    private struct RevealedState {
+        var values: [String: String]
+        var expiresAt: Date
+        var revealedAtMs: Int
+    }
+
+    let card: SecretCardView
+    let client: CoreClient
+    var compact: Bool = false
+    var autoReveal: Bool = false
+    var onChanged: (() -> Void)? = nil
+    var onBurned: (() -> Void)? = nil
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var status: SecretRequestStatus
+    @State private var revealed: RevealedState?
+    @State private var remainingSeconds = 30
+    @State private var burnedAtMs: Int?
+    @State private var otherDeviceNotice: String?
+    @State private var copiedKey: String?
+    @State private var loading = false
+    @State private var errorMessage: String?
+    @State private var holdingProtection = false
+    @State private var countdownTask: Task<Void, Never>?
+    @State private var copyFeedbackTask: Task<Void, Never>?
+    @State private var autoTriggered = false
+
+    init(
+        card: SecretCardView,
+        client: CoreClient,
+        compact: Bool = false,
+        autoReveal: Bool = false,
+        onChanged: (() -> Void)? = nil,
+        onBurned: (() -> Void)? = nil
+    ) {
+        self.card = card
+        self.client = client
+        self.compact = compact
+        self.autoReveal = autoReveal
+        self.onChanged = onChanged
+        self.onBurned = onBurned
+        _status = State(initialValue: card.status)
+        _burnedAtMs = State(initialValue: card.decidedAt)
+    }
+
+    var body: some View {
+        Group {
+            if let revealed {
+                openCard(revealed)
+                    #if os(iOS)
+                    .redacted(reason: scenePhase == .active ? [] : .placeholder)
+                    #endif
+            } else if status == .revealed {
+                collapsedRow(revealedCollapsedText)
+            } else if status != .pending {
+                collapsedRow(nonPendingStatusText)
+            } else {
+                pendingCard
+            }
+        }
+        .onChange(of: card.status) { _, newStatus in
+            if revealed == nil && newStatus != .pending {
+                status = newStatus
+                if let decidedAt = card.decidedAt { burnedAtMs = decidedAt }
+            }
+        }
+        #if os(iOS)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active && revealed != nil {
+                burn()
+            }
+        }
+        #else
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+            if revealed != nil { burn() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            if revealed != nil { burn() }
+        }
+        #endif
+        .task {
+            if autoReveal && !autoTriggered && status == .pending && revealed == nil {
+                autoTriggered = true
+                await performReveal()
+            }
+        }
+        .onDisappear {
+            countdownTask?.cancel()
+            copyFeedbackTask?.cancel()
+            if revealed != nil {
+                revealed = nil
+                copiedKey = nil
+            }
+            releaseProtectionIfNeeded()
+        }
+    }
+
+    private var revealedCollapsedText: String {
+        if let otherDeviceNotice { return otherDeviceNotice }
+        if burnedAtMs == nil, let device = card.decidedDevice, !device.isEmpty {
+            return "已在 \(device) 查看"
+        }
+        let clock = SecretFormatting.shortClock(burnedAtMs)
+        return clock.isEmpty ? "已查看 · 已焚毁" : "已查看 \(clock) · 已焚毁"
+    }
+
+    private var nonPendingStatusText: String {
+        switch status {
+        case .expired: "已过期"
+        case .dismissed: "已取消"
+        case .superseded: "已替换"
+        default: "已关闭"
+        }
+    }
+
+    private func collapsedRow(_ label: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "key.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.brand)
+            Text(card.scene)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Theme.foreground)
+                .lineLimit(1)
+            Text("· \(label)")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+    }
+
+    private var pendingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(card.scene)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                Spacer(minLength: 4)
+            }
+
+            let labels = card.form.fields.map(\.label).joined(separator: " · ")
+            if !labels.isEmpty {
+                Text(labels)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.muted)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.danger)
+            }
+
+            HStack(spacing: 8) {
+                Button(loading ? "读取中…" : "查看") {
+                    Task { await performReveal() }
+                }
+                .buttonStyle(ConversationActionButtonStyle(tone: .dark, size: .compact))
+                .disabled(loading)
+                if loading { ProgressView().controlSize(.small) }
+            }
+        }
+        .padding(compact ? 12 : 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong))
+    }
+
+    private func openCard(_ state: RevealedState) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(card.scene)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(SecretFormatting.countdown(remainingSeconds))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.approval)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.approvalSoft, in: Capsule())
+                Button("隐藏") { burn() }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(card.form.fields) { field in
+                    let val = state.values[field.key] ?? ""
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(field.label)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                            .frame(minWidth: 64, alignment: .leading)
+                        Text(val.isEmpty ? "（空）" : val)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(Theme.foreground)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if !val.isEmpty {
+                            Button { copy(key: field.key, value: val) } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: copiedKey == field.key ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10.5))
+                                    Text(copiedKey == field.key ? "已复制" : "复制")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundStyle(copiedKey == field.key ? Theme.success : Theme.brandInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Theme.secondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+        .padding(compact ? 12 : 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.6)))
+    }
+
+    private func performReveal() async {
+        guard !loading, revealed == nil else { return }
+        errorMessage = nil
+        loading = true
+        defer { loading = false }
+
+        do {
+            let result = try await client.revealSecretRequest(requestId: card.requestId)
+            let ttlMs = result.ttlMs > 0 ? result.ttlMs : 30_000
+            let expiresAt = Date().addingTimeInterval(Double(ttlMs) / 1000)
+            remainingSeconds = Int(ceil(Double(ttlMs) / 1000))
+            revealed = RevealedState(values: result.values, expiresAt: expiresAt, revealedAtMs: result.revealedAt)
+            acquireProtectionIfNeeded()
+            startCountdown(until: expiresAt)
+            onChanged?()
+        } catch {
+            let err = CoreError.wrap(error)
+            if err.status == 409 {
+                if err.message.contains("过期") {
+                    status = .expired
+                } else {
+                    otherDeviceNotice = err.message
+                    status = .revealed
+                }
+                onChanged?()
+            } else {
+                errorMessage = err.message
+            }
+        }
+    }
+
+    private func startCountdown(until expiresAt: Date) {
+        countdownTask?.cancel()
+        countdownTask = Task { @MainActor in
+            while !Task.isCancelled {
+                let left = expiresAt.timeIntervalSinceNow
+                if left <= 0 {
+                    burn()
+                    return
+                }
+                remainingSeconds = max(1, Int(ceil(left)))
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private func burn() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        if let current = revealed {
+            burnedAtMs = current.revealedAtMs
+            status = .revealed
+            revealed = nil
+        }
+        copiedKey = nil
+        releaseProtectionIfNeeded()
+        onBurned?()
+    }
+
+    private func acquireProtectionIfNeeded() {
+        guard !holdingProtection else { return }
+        holdingProtection = true
+        SecretRevealProtector.shared.acquire()
+    }
+
+    private func releaseProtectionIfNeeded() {
+        guard holdingProtection else { return }
+        holdingProtection = false
+        SecretRevealProtector.shared.release()
+    }
+
+    private func copy(key: String, value: String) {
+        SecretPasteboard.copySensitive(value)
+        copiedKey = key
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
+            if !Task.isCancelled && copiedKey == key {
+                copiedKey = nil
+            }
+        }
+    }
+}
+
+// MARK: - Settings › 密钥 Management View (Shared macOS & iOS)
+
+struct SecretsManagementView: View {
+    let workspace: WorkspaceStore
+    var active: Bool = true
+
+    @State private var query = ""
+    @State private var items: [SecretItemSummary] = []
+    @State private var deleted: [SecretItemSummary] = []
+    @State private var loading = false
+    @State private var errorMessage: String?
+    @State private var showDeleted = false
+    @State private var expandedID: String?
+    @State private var eventsByID: [String: [SecretEventView]] = [:]
+    @State private var revealCards: [String: SecretCardView] = [:]
+    @State private var editingItem: SecretItemSummary?
+    @State private var pendingDelete: SecretItemSummary?
+    @State private var searchTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            #if os(macOS)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("密钥").font(.system(size: 20, weight: .bold))
+                Rectangle().fill(Theme.border).frame(height: 1).padding(.top, 8)
+            }
+            #endif
+
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.muted)
+                    TextField("搜索场景或字段", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+
+                Text("\(items.count) 条")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.danger)
+            }
+
+            if loading && items.isEmpty {
+                ProgressView().controlSize(.small)
+            } else if items.isEmpty {
+                Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无密钥" : "无匹配结果")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(items) { item in
+                        secretItemRow(item)
+                    }
+                }
+            }
+
+            if !deleted.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { withAnimation(.easeOut(duration: 0.15)) { showDeleted.toggle() } } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showDeleted ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("最近删除（\(deleted.count)）")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showDeleted {
+                        VStack(spacing: 8) {
+                            ForEach(deleted) { item in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.scene)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(Theme.foreground)
+                                        Text(item.form.fields.map(\.label).joined(separator: " · "))
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Theme.muted)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("恢复") { restore(item) }
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(Theme.brandInk)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .buttonStyle(.plain)
+                                }
+                                .padding(12)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .onChange(of: active, initial: true) { _, isActive in
+            if isActive {
+                Task { await load(query) }
+            }
+        }
+        .onChange(of: query) { _, newValue in
+            guard active else { return }
+            searchTask?.cancel()
+            searchTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                await load(newValue)
+            }
+        }
+        .sheet(item: $editingItem) { item in
+            SecretEditSheet(item: item, workspace: workspace) {
+                editingItem = nil
+                Task { await load(query) }
+            } onCancel: {
+                editingItem = nil
+            }
+        }
+        .confirmationDialog(
+            "删除密钥？",
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDelete
+        ) { item in
+            Button("删除「\(item.scene)」", role: .destructive) {
+                pendingDelete = nil
+                delete(item)
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { item in
+            Text("「\(item.scene)」将移入最近删除，30 天内可恢复。")
+        }
+    }
+
+    private func secretItemRow(_ item: SecretItemSummary) -> some View {
+        let isExpanded = expandedID == item.id
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Button { toggleDetail(item) } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.scene)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Theme.foreground)
+                            HStack(spacing: 6) {
+                                Text(item.form.fields.map(\.label).joined(separator: " · "))
+                                Text("·")
+                                Text(SecretFormatting.relative(item.lastUsedAt))
+                            }
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 6) {
+                    smallActionButton("查看", symbol: "eye") { reveal(item) }
+                    smallActionButton("编辑", symbol: "pencil") { editingItem = item }
+                    smallActionButton("删除", symbol: "trash", danger: true) { pendingDelete = item }
+                }
+            }
+
+            if let card = revealCards[item.id] {
+                SecretCardPanel(
+                    card: card,
+                    client: workspace.client,
+                    compact: true,
+                    autoReveal: true,
+                    onBurned: { revealCards.removeValue(forKey: item.id) }
+                )
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    let events = eventsByID[item.id] ?? []
+                    if events.isEmpty {
+                        Text("暂无使用记录").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(events) { ev in
+                            HStack(spacing: 8) {
+                                Text(SecretFormatting.eventTime(ev.createdAt))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Theme.muted)
+                                Text(SecretFormatting.actionLabel(ev.action))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.foreground)
+                                Text(SecretFormatting.actorLabel(ev.actor))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.muted)
+                                if let sink = ev.sink, !sink.isEmpty {
+                                    Text(sink)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Theme.muted)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.leading, 16)
+            }
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+    }
+
+    private func smallActionButton(_ title: String, symbol: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 11))
+                Text(title).font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(danger ? Theme.danger : Theme.foreground)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func load(_ search: String) async {
+        loading = true
+        errorMessage = nil
+        do {
+            let result = try await workspace.listSecrets(query: search)
+            items = result.items
+            deleted = result.deleted
+        } catch {
+            errorMessage = CoreError.wrap(error).message
+        }
+        loading = false
+    }
+
+    private func reveal(_ item: SecretItemSummary) {
+        errorMessage = nil
+        Task {
+            do {
+                let ticket = try await workspace.createRevealTicket(id: item.id)
+                revealCards[item.id] = ticket.card
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+        }
+    }
+
+    private func toggleDetail(_ item: SecretItemSummary) {
+        if expandedID == item.id {
+            expandedID = nil
+            return
+        }
+        expandedID = item.id
+        Task {
+            do {
+                let detail = try await workspace.getSecret(id: item.id)
+                eventsByID[item.id] = detail.events
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+        }
+    }
+
+    private func delete(_ item: SecretItemSummary) {
+        errorMessage = nil
+        Task {
+            do {
+                _ = try await workspace.deleteSecret(id: item.id, expectedVersion: item.version)
+                revealCards.removeValue(forKey: item.id)
+                if expandedID == item.id { expandedID = nil }
+                await load(query)
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+        }
+    }
+
+    private func restore(_ item: SecretItemSummary) {
+        errorMessage = nil
+        Task {
+            do {
+                _ = try await workspace.restoreSecret(id: item.id)
+                await load(query)
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+        }
+    }
+}
+
+// MARK: - Edit Sheet
+
+private struct SecretEditSheet: View {
+    let item: SecretItemSummary
+    let workspace: WorkspaceStore
+    let onSaved: () -> Void
+    let onCancel: () -> Void
+
+    @State private var scene: String
+    @State private var fields: [SecretField]
+    @State private var values: [String: String] = [:]
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    init(item: SecretItemSummary, workspace: WorkspaceStore, onSaved: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        self.item = item
+        self.workspace = workspace
+        self.onSaved = onSaved
+        self.onCancel = onCancel
+        _scene = State(initialValue: item.scene)
+        _fields = State(initialValue: item.form.fields)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("场景").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        TextField("场景名称", text: $scene)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13.5))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    HStack {
+                        Text("字段").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Spacer()
+                        Button { addField() } label: {
+                            Label("添加字段", systemImage: "plus")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .disabled(saving || fields.count >= 20)
+                    }
+
+                    ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                TextField("字段名", text: Binding(
+                                    get: { fields[index].label },
+                                    set: { fields[index].label = $0 }
+                                ))
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                                Picker("", selection: Binding(
+                                    get: { fields[index].type },
+                                    set: { fields[index].type = $0 }
+                                )) {
+                                    ForEach(SecretFieldType.allCases, id: \.self) { type in
+                                        Text(type.title).tag(type)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 112)
+
+                                if fields.count > 1 {
+                                    Button {
+                                        let removed = fields.remove(at: index)
+                                        values.removeValue(forKey: removed.key)
+                                    } label: {
+                                        Image(systemName: "trash").foregroundStyle(Theme.danger)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("标识", text: Binding(
+                                    get: { fields[index].key },
+                                    set: { nextKey in
+                                        let oldKey = fields[index].key
+                                        fields[index].key = nextKey
+                                        if let existing = values.removeValue(forKey: oldKey) {
+                                            values[nextKey] = existing
+                                        }
+                                    }
+                                ))
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .frame(maxWidth: 130)
+
+                                Group {
+                                    if field.type == .password {
+                                        SecureField("留空不修改", text: Binding(
+                                            get: { values[field.key] ?? "" },
+                                            set: { values[field.key] = $0 }
+                                        ))
+                                    } else {
+                                        TextField("留空不修改", text: Binding(
+                                            get: { values[field.key] ?? "" },
+                                            set: { values[field.key] = $0 }
+                                        ))
+                                    }
+                                }
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                        }
+                        .padding(10)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+                    }
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.danger)
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("编辑密钥")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { values.removeAll(); onCancel() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "保存中…" : "保存") { save() }
+                        .disabled(saving || scene.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 380)
+        #endif
+        .onDisappear { values.removeAll() }
+    }
+
+    private func addField() {
+        guard fields.count < 20 else { return }
+        var index = fields.count + 1
+        while fields.contains(where: { $0.key == "field_\(index)" }) { index += 1 }
+        fields.append(SecretField(key: "field_\(index)", label: "字段 \(index)", type: .password, required: false))
+    }
+
+    private func save() {
+        guard !saving else { return }
+        errorMessage = nil
+        var cleaned: [String: String] = [:]
+        for field in fields {
+            if let v = values[field.key], !v.isEmpty {
+                cleaned[field.key] = v
+            }
+        }
+        saving = true
+        Task {
+            do {
+                _ = try await workspace.patchSecret(
+                    id: item.id,
+                    expectedVersion: item.version,
+                    scene: scene.trimmingCharacters(in: .whitespacesAndNewlines),
+                    form: SecretForm(fields: fields),
+                    values: cleaned.isEmpty ? nil : cleaned
+                )
+                values.removeAll()
+                onSaved()
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+            saving = false
+        }
+    }
+}

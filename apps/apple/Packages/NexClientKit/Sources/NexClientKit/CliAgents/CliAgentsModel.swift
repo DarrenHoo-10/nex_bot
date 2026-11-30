@@ -101,6 +101,8 @@ public final class CliAgentsModel {
         notificationsOn = defaults.string(forKey: Self.notifyDefault) == "1"
     }
 
+    public var currentClient: CoreClient { clientProvider() }
+
     nonisolated static func currentMs() -> Int { Int(Date().timeIntervalSince1970 * 1000) }
 
     // MARK: Derived

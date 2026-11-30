@@ -27,6 +27,7 @@ struct SettingsView: View {
                         pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
                         pane(.stats) { AgentStatsView(client: ws.client, devices: [], active: category == .stats) }
                         pane(.connectors) { SettingsConnectorsPane(workspace: ws) }
+                        pane(.secrets) { scroll { SecretsManagementView(workspace: ws, active: category == .secrets) } }
                         pane(.devices) { SettingsDevicesPane(workspace: ws) }
                         pane(.about) { scroll { AboutSettingsPane(workspace: ws) } }
                     }

@@ -644,6 +644,15 @@ private struct MessageRow: View {
             marker(direction)
         } else if message.a2aDirection == "replied", message.role == "assistant" {
             repliedCard
+        } else if let secretCard = message.secretCard {
+            AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SecretCardPanel(card: secretCard, client: workspace.client) {
+                        Task { await workspace.refresh() }
+                    }
+                    meta
+                }
+            }
         } else if message.role == "system" {
             VStack(alignment: .leading) {
                 if !message.streamProgress.isEmpty { MoreContent { MarkdownText(source: message.streamProgress) } }
@@ -782,7 +791,7 @@ private struct MessageRow: View {
         }
     }
 
-    private var canAct: Bool { ["user", "assistant", "peer"].contains(message.role) }
+    private var canAct: Bool { ["user", "assistant", "peer"].contains(message.role) && message.secretCard == nil }
 
     private var actions: some View {
         HStack(spacing: 10) {

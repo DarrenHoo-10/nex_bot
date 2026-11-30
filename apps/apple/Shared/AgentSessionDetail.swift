@@ -2012,7 +2012,9 @@ struct AgentRequestCard: View {
     var body: some View {
         let state = model.cardState(record)
         let open = state == .pending
-        if !open {
+        if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
+            SecretCardPanel(card: card, client: model.currentClient, compact: true)
+        } else if !open {
             resolvedPill(state)
         } else if request.kind == .question {
             questionIsland
