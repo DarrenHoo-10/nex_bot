@@ -25,6 +25,7 @@ import { todoSchema } from "./todo-schema.ts";
 import { cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
+import { vaultSchema } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -690,6 +691,10 @@ CREATE TABLE personal_connector_deliveries (
       CREATE INDEX bot_custom_avatars_created ON bot_custom_avatars(created_at);`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 64, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=65")) this.transaction(() => {
+      this.db.exec(vaultSchema);
+      this.insert("schema_migrations", { version: 65, checksum: hash(vaultSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
