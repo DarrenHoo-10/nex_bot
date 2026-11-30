@@ -113,8 +113,9 @@ export class JobModule {
     if (job.stopped_at !== null) throw new Error("后台任务已停止，不能再补充");
     const value = text(content, 30_000), client = text(clientId, 100);
     const session = sessionId ?? String(this.currentTask(job)?.authorized_session_id ?? this.store.session);
+    const inputRole = via === "system" ? "system" : "user";
     const taskId = this.store.transaction(() => {
-      const taskId = this.store.accept(String(job.conversation_id), value, client, session);
+      const taskId = this.store.accept(String(job.conversation_id), value, client, session, undefined, inputRole);
       this.store.run("INSERT OR IGNORE INTO agent_task_links(task_id,bot_id,origin,source_key) VALUES(?,?,'job',?)", taskId, job.bot_id, `job-task:${taskId}`);
       if (job.todo_id && !ownsTodo) {
         const todo = this.store.get("SELECT status,task_id FROM todos WHERE id=? AND deleted_at IS NULL AND (task_id IS NULL OR task_id IN (SELECT id FROM tasks WHERE conversation_id=?))", job.todo_id, job.conversation_id);
@@ -126,7 +127,7 @@ export class JobModule {
       if (via === "direct") this.agents.publish(String(job.bot_id), "user", "message", value, `job-input:${job.id}:${client}`, taskId);
       return taskId;
     });
-    this.runtime.input(String(job.conversation_id), value, client, session);
+    this.runtime.input(String(job.conversation_id), value, client, session, inputRole);
     return { jobId: String(job.id), taskId };
   }
   /** Stops a job for good: no more input, its unfinished round is cancelled and its leases are released. */

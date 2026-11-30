@@ -694,8 +694,8 @@ extension WorkspaceStore {
         try await act(refresh: false) { try await client.deleteSecret(id: id, expectedVersion: expectedVersion) }
     }
 
-    public func restoreSecret(id: String) async throws -> SecretItemSummary {
-        try await act(refresh: false) { try await client.restoreSecret(id: id) }
+    public func restoreSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await act(refresh: false) { try await client.restoreSecret(id: id, expectedVersion: expectedVersion) }
     }
 
     public func createRevealTicket(id: String) async throws -> SecretTicketResponse {

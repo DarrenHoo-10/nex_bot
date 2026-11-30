@@ -124,7 +124,6 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var bridgePort: WebMessagePort? = null
     private data class Save(val id: String, val bytes: ByteArray)
     private var save: Save? = null
-    private var sensitiveClipboardJob: Job? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -411,25 +410,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         }
     }
     private fun copySensitive(value: String) {
-        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText("NexBot", value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            clip.description.extras = PersistableBundle().apply {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
-        }
-        manager.setPrimaryClip(clip)
-        sensitiveClipboardJob?.cancel()
-        sensitiveClipboardJob = scope.launch {
-            delay(30_000)
-            runCatching {
-                val current = manager.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-                if (current == value) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) manager.clearPrimaryClip()
-                    else manager.setPrimaryClip(ClipData.newPlainText("NexBot", ""))
-                }
-            }
-        }
+        SensitiveClipboardCleaner.copyAndScheduleClear(context.applicationContext, value)
     }
     private fun setContentProtection(on: Boolean) {
         val window = (context as? ComponentActivity)?.window ?: return
@@ -479,7 +460,38 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; setContentProtection(false); sensitiveClipboardJob?.cancel(); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+}
+
+/**
+ * Process-scoped sensitive clipboard cleaner: survives AndroidWorkspace close so closing
+ * the WebView screen never cancels the 30-second auto-clear of copied secrets.
+ */
+private object SensitiveClipboardCleaner {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var clearJob: Job? = null
+
+    fun copyAndScheduleClear(appContext: Context, value: String) {
+        val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText("NexBot", value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        manager.setPrimaryClip(clip)
+        clearJob?.cancel()
+        clearJob = appScope.launch {
+            delay(30_000)
+            runCatching {
+                val current = manager.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()
+                if (current == value) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) manager.clearPrimaryClip()
+                    else manager.setPrimaryClip(ClipData.newPlainText("NexBot", ""))
+                }
+            }
+        }
+    }
 }
 
 internal fun openWorkspaceExternal(context: Context, url: String) {

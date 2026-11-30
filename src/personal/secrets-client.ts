@@ -88,8 +88,11 @@ export function deleteSecret(id: string, expectedVersion: number): Promise<Secre
   );
 }
 
-export function restoreSecret(id: string): Promise<SecretItemSummary> {
-  return secretFetch<SecretItemSummary>(`secrets/${encodeURIComponent(id)}/restore`, { method: "POST", body: {} });
+export function restoreSecret(id: string, expectedVersion: number): Promise<SecretItemSummary> {
+  return secretFetch<SecretItemSummary>(`secrets/${encodeURIComponent(id)}/restore`, {
+    method: "POST",
+    body: { expectedVersion },
+  });
 }
 
 export function createRevealTicket(id: string): Promise<SecretTicketResponse> {

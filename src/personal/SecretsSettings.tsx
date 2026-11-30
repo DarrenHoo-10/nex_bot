@@ -15,7 +15,7 @@ import {
   patchSecret,
   restoreSecret,
 } from "./secrets-client";
-import { SecretRevealCard } from "./components/SecretCards";
+import { SecretMaskedTextarea, SecretRevealCard } from "./components/SecretCards";
 
 const FIELD_TYPES: Array<{ value: SecretFieldType; label: string }> = [
   { value: "password", label: "密钥/密码" },
@@ -68,6 +68,7 @@ interface EditDraft {
   scene: string;
   fields: SecretField[];
   values: Record<string, string>;
+  visible: Record<string, boolean>;
 }
 
 export function SecretsSettings({
@@ -143,6 +144,7 @@ export function SecretsSettings({
       scene: item.scene,
       fields: item.form.fields.map((f) => ({ ...f })),
       values: {},
+      visible: {},
     });
   };
 
@@ -215,7 +217,7 @@ export function SecretsSettings({
   const handleRestore = async (item: SecretItemSummary) => {
     setError("");
     try {
-      await restoreSecret(item.id);
+      await restoreSecret(item.id, item.version);
       await load(query);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "恢复失败");
@@ -321,16 +323,38 @@ export function SecretsSettings({
                 >
                   {FIELD_TYPES.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                 </select>
-                <input
-                  type={field.type === "password" ? "password" : "text"}
-                  value={editing.values[field.key] ?? ""}
-                  aria-label={`${field.label} 新值`}
-                  placeholder="不修改"
-                  autoComplete="new-password"
-                  disabled={saving}
-                  className="secret-input secrets-edit-val"
-                  onChange={(e) => setEditing({ ...editing, values: { ...editing.values, [field.key]: e.target.value } })}
-                />
+                {field.type === "multiline" ? (
+                  <SecretMaskedTextarea
+                    name={field.key}
+                    value={editing.values[field.key] ?? ""}
+                    placeholder="不修改"
+                    label={field.label}
+                    ariaLabel={`${field.label} 新值`}
+                    disabled={saving}
+                    shown={!!editing.visible[field.key]}
+                    className="secrets-edit-val"
+                    onToggleShown={() =>
+                      setEditing({
+                        ...editing,
+                        visible: { ...editing.visible, [field.key]: !editing.visible[field.key] },
+                      })
+                    }
+                    onChange={(nextVal) =>
+                      setEditing({ ...editing, values: { ...editing.values, [field.key]: nextVal } })
+                    }
+                  />
+                ) : (
+                  <input
+                    type={field.type === "password" ? "password" : "text"}
+                    value={editing.values[field.key] ?? ""}
+                    aria-label={`${field.label} 新值`}
+                    placeholder="不修改"
+                    autoComplete="new-password"
+                    disabled={saving}
+                    className="secret-input secrets-edit-val"
+                    onChange={(e) => setEditing({ ...editing, values: { ...editing.values, [field.key]: e.target.value } })}
+                  />
+                )}
                 {editing.fields.length > 1 ? (
                   <button
                     type="button"

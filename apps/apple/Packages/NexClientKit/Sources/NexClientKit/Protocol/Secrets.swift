@@ -221,3 +221,38 @@ public struct SecretRevealResponse: Codable, Sendable, Hashable {
     public var revealedAt: Int
     public var ttlMs: Int
 }
+
+/// Tracks foreground validity across an in-flight reveal request and display window.
+public struct SecretRevealGuard: Sendable, Hashable {
+    private(set) public var generation: Int = 0
+
+    public init() {}
+
+    /// Starts a reveal request only when the app is currently active in the foreground.
+    public mutating func begin(isForeground: Bool) -> Int? {
+        guard isForeground else { return nil }
+        generation &+= 1
+        return generation
+    }
+
+    /// Invalidates any in-flight reveal request (called on background, resign active, screen sleep, or disappear).
+    public mutating func invalidate() {
+        generation &+= 1
+    }
+
+    /// Returns true only when the request was never invalidated AND the app is still in the foreground.
+    public func canDisplay(token: Int, isForeground: Bool) -> Bool {
+        token == generation && isForeground
+    }
+}
+
+/// Masks every non-newline character while preserving exact line breaks for multiline secret fields.
+public enum SecretMultilineMask {
+    public static func mask(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        return text
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { String(repeating: "•", count: $0.count) }
+            .joined(separator: "\n")
+    }
+}

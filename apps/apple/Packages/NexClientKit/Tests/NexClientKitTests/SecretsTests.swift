@@ -197,6 +197,11 @@ final class SecretsTests: XCTestCase {
                     "deletedAt": 500,
                 ])
             case ("POST", "/api/secrets/sec-1/restore"):
+                let body = (try? JSONSerialization.jsonObject(with: request.body ?? Data())) as? [String: Any]
+                let expected = body?["expectedVersion"] as? Int
+                if expected != 3 {
+                    return .json(["error": "密钥版本已变化，请刷新后重试"], status: 409)
+                }
                 return .json([
                     "id": "sec-1",
                     "scene": "OpenAI 生产",
@@ -248,11 +253,48 @@ final class SecretsTests: XCTestCase {
 
         let deleted = try await store.deleteSecret(id: "sec-1", expectedVersion: 2)
         XCTAssertNotNil(deleted.deletedAt)
-        let restored = try await store.restoreSecret(id: "sec-1")
+
+        // P1-12: stale restore version fails with 409; current version succeeds
+        do {
+            _ = try await store.restoreSecret(id: "sec-1", expectedVersion: 1)
+            XCTFail("Stale restore must fail with 409")
+        } catch {
+            XCTAssertEqual(CoreError.wrap(error).status, 409)
+        }
+        let restored = try await store.restoreSecret(id: "sec-1", expectedVersion: deleted.version)
         XCTAssertNil(restored.deletedAt)
 
         let submitted = try await store.submitSecretRequest(requestId: "req-f1", values: ["api_key": "sk-new"])
         XCTAssertEqual(submitted.itemId, "sec-1")
         try await store.dismissSecretRequest(requestId: "req-f2")
+    }
+
+    func testRevealGuardInvalidatesInFlightRequestWhenLeavingForeground() throws {
+        var guardState = SecretRevealGuard()
+        // Cannot begin reveal while already in background
+        XCTAssertNil(guardState.begin(isForeground: false))
+
+        // Begin in foreground, then resign active / enter background before response arrives
+        let token = try XCTUnwrap(guardState.begin(isForeground: true))
+        XCTAssertTrue(guardState.canDisplay(token: token, isForeground: true))
+        guardState.invalidate()
+        // Even if app later returns to foreground, the invalidated in-flight response must not render
+        XCTAssertFalse(guardState.canDisplay(token: token, isForeground: true))
+        XCTAssertFalse(guardState.canDisplay(token: token, isForeground: false))
+
+        // Fresh foreground request still fails if app is not foreground when response arrives
+        let token2 = try XCTUnwrap(guardState.begin(isForeground: true))
+        XCTAssertFalse(guardState.canDisplay(token: token2, isForeground: false))
+        XCTAssertTrue(guardState.canDisplay(token: token2, isForeground: true))
+    }
+
+    func testMultilineMaskPreservesLineBreaksWithoutLeakingCharacters() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nLINE2\n-----END PRIVATE KEY-----"
+        let masked = SecretMultilineMask.mask(pem)
+        XCTAssertFalse(masked.contains("BEGIN"))
+        XCTAssertFalse(masked.contains("LINE2"))
+        let lines = masked.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines[1], "•••••")
     }
 }

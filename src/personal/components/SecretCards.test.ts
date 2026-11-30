@@ -59,6 +59,8 @@ let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  Object.defineProperty(document, "hidden", { configurable: true, value: false });
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
   resetRevealProtectionForTests();
   Object.values(mocks).forEach((fn) => fn.mockReset());
   container = document.createElement("div");
@@ -214,5 +216,46 @@ describe("SecretRevealCard", () => {
       container.querySelector<HTMLButtonElement>("button")!.click();
     });
     expect(container.textContent).toContain("已在 MacBook Pro 查看");
+  });
+
+  it("P1-5: discards late reveal response if page moved to background while request was in flight", async () => {
+    const secretValue = "sk_live_canary_inflight_bg_99999";
+    let resolveReveal!: (val: unknown) => void;
+    mocks.revealSecretRequest.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveReveal = resolve; }),
+    );
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+
+    await act(async () => {
+      root.render(createElement(SecretRevealCard, { card: revealCard }));
+    });
+    // Click 查看 (request now in flight)
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("button")!.click();
+    });
+
+    // User switches to background BEFORE server responds
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    // Even if user switches back or stays hidden, the invalidated in-flight response must NEVER display plaintext
+    await act(async () => {
+      resolveReveal({
+        itemId: revealCard.itemId,
+        scene: revealCard.scene,
+        form: revealCard.form,
+        values: { api_key: secretValue },
+        revealedAt: Date.now(),
+        ttlMs: 30_000,
+      });
+      await Promise.resolve();
+    });
+
+    expect(container.innerHTML).not.toContain(secretValue);
+    expect(container.textContent).toContain("已焚毁");
   });
 });

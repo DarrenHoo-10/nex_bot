@@ -112,6 +112,7 @@ export class TaskRuntime {
   agentExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   onResult?: (task: Row, role: string, content: string, source: string) => void;
   onSettled?: (taskId: string) => void;
+  onIdle?: () => void;
   onDelegation?: (link: Row, completed: boolean) => void;
   prepareConversation?: (conversationId:string)=>void;
   agentHistory?: (botId: string, taskId: string) => string;
@@ -190,9 +191,9 @@ export class TaskRuntime {
     for (const run of this.maintenance.values()) if (plan.bots.includes(run.botId)) this.abortRun(run);
     for (const bot of plan.bots) for (const runtime of this.store.all("SELECT id FROM runtime_sessions WHERE bot_id=?", bot)) { this.projection.clear(String(runtime.id)); this.failures.clearRuntime(String(runtime.id)); }
   }
-  input(conversationId: string, content: string, clientId: string, sessionId = this.store.session) {
+  input(conversationId: string, content: string, clientId: string, sessionId = this.store.session, role: "user" | "system" = "user") {
     this.stopMaintenance(conversationId);
-    const taskId = this.store.accept(conversationId, content, clientId, sessionId), worker = this.workers.get(taskId);
+    const taskId = this.store.accept(conversationId, content, clientId, sessionId, undefined, role), worker = this.workers.get(taskId);
     if (worker && !worker.child.killed) {
       for (const input of this.store.pending(taskId)) worker.child.send({ type: "steer", input: this.inputRecord(input) });
       for (const [callId, pending] of this.pendingReplies) if (pending.worker === worker) {
@@ -303,6 +304,7 @@ export class TaskRuntime {
         this.completeDelegations();
         for (const t of this.store.all("SELECT id FROM tasks WHERE status='queued' AND ended_at IS NULL ORDER BY created_at")) this.kick(String(t.id));
         if (current) this.scheduleMaintenance(String(current.conversation_id));
+        setImmediate(() => { if (!this.closing) this.onIdle?.(); });
       }
       this.changed();
     });
@@ -1567,6 +1569,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.store.run("UPDATE tasks SET status=?,result_summary=?,ended_at=?,version=version+1 WHERE id=? AND ended_at IS NULL", status, result, now(), taskId);
       this.onSettled?.(taskId);
     });
+    setImmediate(() => { if (!this.closing) this.onIdle?.(); });
   }
   fail(worker: Running, error: unknown) {
     if (worker.finished) return;

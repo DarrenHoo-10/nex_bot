@@ -148,7 +148,7 @@ describe("Vault service and migration 65", () => {
         vault.resolve([{ itemId: submitted.itemId, field: "api_key" }], "bot:1", "exec", "app"),
       ).toThrow(/已删除/);
 
-      const restored = vault.restore(submitted.itemId, "user:sess-1");
+      const restored = vault.restore(submitted.itemId, deleted.version, "user:sess-1");
       expect(restored.deletedAt).toBeNull();
       expect(restored.version).toBe(6);
       expect(vault.list()).toHaveLength(1);

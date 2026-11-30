@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
-import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText } from "../../../shared/secrets.ts";
+import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, secretRefsIn } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -273,9 +273,7 @@ export class FeishuModule {
   /** 判断任务（含后台任务或委派子任务）是否源自飞书外部渠道。 */
   isExternalTask(taskId: string): boolean {
     if (!taskId) return false;
-    if (this.mappingFor(taskId)) return true;
-    const root = this.runtime.taskRoot(taskId);
-    return root !== taskId && !!this.mappingFor(root);
+    return !!this.mappingFor(taskId);
   }
 
   /** 对发往飞书的载荷统一做外部渠道脱敏，命中时只记审计次数，不记内容。 */
@@ -345,22 +343,60 @@ export class FeishuModule {
   }
 
   /**
-   * 任务对应的飞书来源会话：任务本身来自飞书消息；或者它是后台任务（含其委派子任务），派发它的主人任务来自飞书。
+   * 任务对应的飞书来源会话：沿委派父/根任务和后台任务的来源任务一路追溯到起点，访问过的任务去重防循环。
    * 飞书里直接回复回报消息时，后台任务这一轮本身就有映射。
    */
   private mappingFor(taskId: string): Row | undefined {
     const select = "SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1";
-    const direct = this.store.get(select, taskId);
-    if (direct) return direct;
-    // Queued inputs retain the source receipt until their task is accepted.
-    const input = this.store.get("SELECT client_id FROM agent_topic_inputs WHERE task_id=?", taskId);
-    if (input) {
-      const candidate = this.store.all("SELECT * FROM personal_feishu_messages WHERE state='routed' AND task_id IS NULL").find((m) => `feishu:${hash(`${m.app_id}:${m.chat_id}:${m.message_id}`)}` === input.client_id);
-      if (candidate) { this.store.run("UPDATE personal_feishu_messages SET task_id=? WHERE app_id=? AND chat_id=? AND message_id=?", taskId,candidate.app_id,candidate.chat_id,candidate.message_id); return { ...candidate, task_id:taskId }; }
+    const visited = new Set<string>();
+    const queue: string[] = [taskId];
+    const enqueue = (candidate: unknown) => {
+      if (typeof candidate === "string" && candidate && !visited.has(candidate)) {
+        queue.push(candidate);
+      }
+    };
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (!current || visited.has(current)) continue;
+      visited.add(current);
+
+      const direct = this.store.get(select, current);
+      if (direct) return direct;
+
+      // Queued inputs retain the source receipt until their task is accepted.
+      const input = this.store.get("SELECT client_id FROM agent_topic_inputs WHERE task_id=?", current);
+      if (input) {
+        const candidate = this.store
+          .all("SELECT * FROM personal_feishu_messages WHERE state='routed' AND task_id IS NULL")
+          .find((m) => `feishu:${hash(`${m.app_id}:${m.chat_id}:${m.message_id}`)}` === input.client_id);
+        if (candidate) {
+          this.store.run(
+            "UPDATE personal_feishu_messages SET task_id=? WHERE app_id=? AND chat_id=? AND message_id=?",
+            current,
+            candidate.app_id,
+            candidate.chat_id,
+            candidate.message_id,
+          );
+          return { ...candidate, task_id: current };
+        }
+      }
+
+      // Walk delegation ancestors (parent & root tasks).
+      const link = this.store.get("SELECT parent_task_id, root_task_id FROM a2a_messages WHERE child_task_id=? LIMIT 1", current);
+      if (link) {
+        enqueue(link.parent_task_id);
+        enqueue(link.root_task_id);
+      }
+      // Walk background job origin task.
+      const job = this.store.get(
+        "SELECT j.origin_task_id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=? LIMIT 1",
+        current,
+      );
+      if (job) {
+        enqueue(job.origin_task_id);
+      }
     }
-    const root = this.runtime.taskRoot(taskId), job = this.jobOf(taskId);
-    if (!job) return undefined;
-    return (root !== taskId ? this.store.get(select, root) : undefined) ?? (job.origin_task_id ? this.store.get(select, String(job.origin_task_id)) : undefined);
+    return undefined;
   }
 
   /** 后台任务这一轮的标题；不是后台任务时为空。 */
@@ -1521,13 +1557,26 @@ export class FeishuModule {
     } finally { this.draining = false;for(const resolve of this.drainWaiters)resolve();this.drainWaiters.clear(); }
   }
 
+  /** 判断待审批调用是否涉及密钥（仅允许在 NexBot 应用内查看和审批，飞书不展示参数与场景名）。 */
+  private isSecretApproval(toolName: unknown, argumentsJson: unknown, snapshotJson: unknown): boolean {
+    if (typeof toolName === "string" && toolName.startsWith("secret.")) return true;
+    const snap = record(safeJson(snapshotJson));
+    if (snap.secretOriginMismatch === true || snap.rememberDisabled === true) return true;
+    if (typeof argumentsJson === "string" && argumentsJson.includes("{{secret:")) return true;
+    try {
+      return secretRefsIn(safeJson(argumentsJson)).length > 0;
+    } catch {
+      return true;
+    }
+  }
+
   /** 有飞书来源任务等待审批时发审批卡片；changed() 触发，去重靠 outbound 表。 */
   scanApprovals() {
     if (this.closed || this.scanning) return;
     this.scanning = true;
     void (async () => {
       try {
-        const rows = this.store.all("SELECT a.id approval_id,a.argument_hash,t.tool_name,t.arguments_json,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND a.expires_at>? AND NOT EXISTS(SELECT 1 FROM personal_feishu_outbound o WHERE o.source_key='approval:'||a.id) ORDER BY a.created_at", now());
+        const rows = this.store.all("SELECT a.id approval_id,a.argument_hash,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND a.expires_at>? AND NOT EXISTS(SELECT 1 FROM personal_feishu_outbound o WHERE o.source_key='approval:'||a.id) ORDER BY a.created_at", now());
         for (const row of rows) {
           const mapping = this.mappingFor(String(row.task_id));
           if (!mapping) continue;
@@ -1537,12 +1586,13 @@ export class FeishuModule {
           if (!app || app.enabled !== 1) continue;
           const privateDestination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_type='p2p' AND actor_open_id=? AND enabled=1",mapping.app_id,app.owner_open_id);
           if (!privateDestination) continue;
-          const args = JSON.stringify(record(safeJson(row.arguments_json))).slice(0, 800);
-          const card = markdownCard(`${job ? `后台任务「${String(job.title)}」\n` : ""}请求批准：${String(row.tool_name)}\n${args}`, [
-            { text: "同意", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "allow" }, style: "primary" },
-            { text: "拒绝", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "deny" } },
-            { text: "停止任务", value: { kind: "stop", taskId: row.task_id } },
-          ]);
+          const card = this.isSecretApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json)
+            ? markdownCard("有一项涉及密钥的操作需要审批，请在 NexBot 应用内处理。")
+            : markdownCard(`${job ? `后台任务「${String(job.title)}」\n` : ""}请求批准：${String(row.tool_name)}\n${JSON.stringify(record(safeJson(row.arguments_json))).slice(0, 800)}`, [
+                { text: "同意", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "allow" }, style: "primary" },
+                { text: "拒绝", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "deny" } },
+                { text: "停止任务", value: { kind: "stop", taskId: row.task_id } },
+              ]);
           this.store.run("INSERT OR IGNORE INTO personal_feishu_outbound(source_key,app_id,chat_id,created_at) VALUES(?,?,?,?)",sourceKey,mapping.app_id,privateDestination.chat_id,now());
           this.enqueuePart({source:sourceKey,appId:String(mapping.app_id),chatId:String(privateDestination.chat_id),conversationId:String(mapping.conversation_id),content:card,actor:String(app.owner_open_id),audience:"private",part:0});
           void this.flushOutbox();
@@ -1563,7 +1613,10 @@ export class FeishuModule {
       if (!operator || operator !== String(app.owner_open_id ?? "")) return { toast: { type: "error", content: "仅主人可以操作" } };
       if (value.kind === "approval") {
         const approvalId = typeof value.id === "string" ? value.id : "", digest = typeof value.hash === "string" ? value.hash : "";
-        const task = this.store.get("SELECT t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.id=?",approvalId);
+        const task = this.store.get("SELECT t.task_id,t.tool_name,t.arguments_json,t.authorization_snapshot_json FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.id=?",approvalId);
+        if (task && this.isSecretApproval(task.tool_name, task.arguments_json, task.authorization_snapshot_json)) {
+          return { toast: { type: "error", content: "涉及密钥的审批请在 NexBot 应用内处理" } };
+        }
         const mapping = task ? this.mappingFor(String(task.task_id)) : undefined;
         if (!mapping || mapping.app_id !== appId || !await this.channelAuthorize({id:String(task!.task_id)})) return { toast: {type:"error",content:"授权已变化"} };
         try {

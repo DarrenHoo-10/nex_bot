@@ -89,6 +89,7 @@ export async function createPersonalApp(options: AppOptions) {
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
   let secretEventHook: { onSubmit: (res: SubmitResult) => void; onDismiss: (res: DismissResult) => void; onReveal: (requestId: string) => void } | undefined;
+  let scheduleVaultWakeups: (() => void) | undefined;
   const endEventStream = (response: ServerResponse, revoked: boolean) => {
     streams.delete(response);
     incrementalStreams.delete(response);
@@ -118,7 +119,7 @@ export async function createPersonalApp(options: AppOptions) {
     }
     feishu?.scanApprovals();
   };
-  const changed = () => { sync.revision++; broadcast(); };
+  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
   const vault = new Vault(store, changed);
   const runtime = new TaskRuntime(store, changed);
   runtime.vault = vault;
@@ -224,6 +225,91 @@ export async function createPersonalApp(options: AppOptions) {
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
+  const inFlightWakeups = new Set<string>();
+  let wakeupScheduled = false;
+  const drainVaultWakeups = async () => {
+    if (closing) return;
+    const rows = vault.pendingWakeups();
+    for (const row of rows) {
+      if (closing) break;
+      const requestId = String(row.request_id);
+      if (inFlightWakeups.has(requestId)) continue;
+      const kind = String(row.target_kind);
+      const targetId = String(row.target_id);
+      const content = String(row.content);
+      const sourceKey = String(row.source_key);
+      const attempts = Number(row.attempts ?? 0);
+
+      if (kind === "bot") {
+        const activeBot = store.get(
+          "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'",
+          targetId,
+          store.workspace,
+          store.owner,
+        );
+        if (!activeBot) {
+          vault.markWakeupDead(requestId);
+          continue;
+        }
+        const rawConv = row.conversation_id ? String(row.conversation_id) : null;
+        const targetConv = rawConv && (
+          store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", rawConv, targetId) ||
+          store.get("SELECT id FROM conversations WHERE id=? AND bot_id=? AND status='open'", rawConv, targetId)
+        )
+          ? rawConv
+          : String(store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", targetId)?.conversation_id ?? "");
+        if (!targetConv) {
+          vault.markWakeupDead(requestId);
+          continue;
+        }
+        if (
+          store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey) ||
+          store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)
+        ) {
+          vault.markWakeupDelivered(requestId);
+          continue;
+        }
+        // Deliver only when the target conversation is idle (no unfinished task / live worker).
+        const busyTask = store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", targetConv);
+        if (busyTask) continue;
+        try {
+          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
+          if (delivered) vault.markWakeupDelivered(requestId);
+          else vault.markWakeupDead(requestId);
+        } catch {
+          vault.rescheduleWakeup(requestId, attempts);
+        }
+        continue;
+      }
+
+      if (kind === "cli") {
+        if (cliSecrets.hasFillWaiter(requestId)) continue;
+        inFlightWakeups.add(requestId);
+        void cliSecrets
+          .deliverWakeup(requestId, targetId, content, sourceKey)
+          .then((delivered) => {
+            if (delivered) vault.markWakeupDelivered(requestId);
+          })
+          .catch(() => {
+            vault.rescheduleWakeup(requestId, attempts);
+          })
+          .finally(() => {
+            inFlightWakeups.delete(requestId);
+          });
+      }
+    }
+  };
+  scheduleVaultWakeups = () => {
+    if (closing || wakeupScheduled || !vault.hasPendingWakeups()) return;
+    wakeupScheduled = true;
+    setImmediate(() => {
+      wakeupScheduled = false;
+      void drainVaultWakeups();
+    });
+  };
+  runtime.onIdle = () => {
+    if (!closing && vault.hasPendingWakeups()) void drainVaultWakeups();
+  };
   secretEventHook = {
     onSubmit: (submitted) => cliSecrets.onSubmit(submitted),
     onDismiss: (dismissed) => cliSecrets.onDismiss(dismissed),
@@ -741,7 +827,8 @@ export async function createPersonalApp(options: AppOptions) {
               json(response, 200, item); return;
             }
             if (sub === "restore" && request.method === "POST") {
-              const item = vault.restore(itemId, `user:${session.id}`);
+              const payload = await readOptionalSecretBody();
+              const item = vault.restore(itemId, payload.expectedVersion, `user:${session.id}`);
               json(response, 200, item); return;
             }
             if (sub === "reveal-ticket" && request.method === "POST") {
@@ -757,23 +844,14 @@ export async function createPersonalApp(options: AppOptions) {
             if (!await authenticate(token)) { json(response, 401, { error: "登录已失效，请重新登录" }); return; }
             if (action === "submit") {
               const submitted = vault.submit(rid, payload.values, vaultSession);
-              if (submitted.requester.startsWith("bot:")) {
-                const botId = submitted.requester.slice(4);
-                const fieldKeys = submitted.form.fields.map((f) => f.key).join(", ");
-                const wakeupText = `[密钥已保存] 「${submitted.scene}」${submitted.itemId} 字段：${fieldKeys}`;
-                try { agents.systemInput(botId, submitted.conversationId, wakeupText, `secret-submit:${submitted.requestId}`, String(session.id)); } catch { /* model may be unconfigured */ }
-              }
               secretEventHook?.onSubmit(submitted);
+              void drainVaultWakeups();
               json(response, 200, { ok: true, requestId: submitted.requestId, itemId: submitted.itemId, scene: submitted.scene, version: submitted.version }); return;
             }
             if (action === "dismiss") {
               const dismissed = vault.dismiss(rid, vaultSession);
-              if (dismissed.kind === "fill" && dismissed.requester.startsWith("bot:")) {
-                const botId = dismissed.requester.slice(4);
-                const wakeupText = `[用户取消了密钥填写] 「${dismissed.scene}」`;
-                try { agents.systemInput(botId, dismissed.conversationId, wakeupText, `secret-dismiss:${dismissed.requestId}`, String(session.id)); } catch { /* model may be unconfigured */ }
-              }
               secretEventHook?.onDismiss(dismissed);
+              void drainVaultWakeups();
               json(response, 200, { ok: true, requestId: dismissed.requestId }); return;
             }
             if (action === "reveal") {
@@ -1194,8 +1272,10 @@ export async function createPersonalApp(options: AppOptions) {
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) jobs.recover(); }, 60_000); jobRecovery.unref();
   const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
+  const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
   vault.purge();
   runtime.startRecovered();
+  void drainVaultWakeups();
   runtime.scheduleStartupMaintenance();
   routines.start();
   monitors.start();
@@ -1209,7 +1289,7 @@ export async function createPersonalApp(options: AppOptions) {
   if(!options.accountWorkspaces) feishu.start();
   return { server, store, vault, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await heartbeatJob;
     routines.close();

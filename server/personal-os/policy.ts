@@ -214,7 +214,10 @@ function validateSecretReferences(store: CoreStore, action: string, args: Record
       }
     };
     if (args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)) {
-      for (const value of Object.values(args.headers as Record<string, unknown>)) {
+      for (const [headerName, value] of Object.entries(args.headers as Record<string, unknown>)) {
+        if (secretRefsIn(headerName).length > 0) {
+          throw new Error("该参数不支持密钥引用");
+        }
         checkTemplateOnly(value);
       }
     }

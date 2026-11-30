@@ -150,6 +150,7 @@ struct SecretPatchBody: Encodable {
     let values: [String: String]?
 }
 struct SecretDeleteBody: Encodable { let expectedVersion: Int }
+struct SecretRestoreBody: Encodable { let expectedVersion: Int }
 struct SecretSubmitBody: Encodable { let values: [String: String] }
 struct RespondBody: Encodable {
     let transaction: LoginTransaction; let password: String
@@ -250,8 +251,11 @@ extension CoreClient {
         )
     }
 
-    public func restoreSecret(id: String) async throws -> SecretItemSummary {
-        try await post("/api/secrets/\(Self.encodedPathSegment(id))/restore", body: EmptyBody())
+    public func restoreSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await post(
+            "/api/secrets/\(Self.encodedPathSegment(id))/restore",
+            body: SecretRestoreBody(expectedVersion: expectedVersion)
+        )
     }
 
     public func createRevealTicket(id: String) async throws -> SecretTicketResponse {

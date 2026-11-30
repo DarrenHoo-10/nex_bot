@@ -182,9 +182,11 @@ describe("M3: HTTP API, card message projection, wakeups, and policy/catalog", (
     });
     expect(delRes.status).toBe(200);
 
+    const delJson = (await delRes.json()) as { version: number };
     const restoreRes = await fetch(`${app.origin}/api/secrets/${submitJson.itemId}/restore`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
+      headers,
+      body: JSON.stringify({ expectedVersion: delJson.version }),
     });
     expect(restoreRes.status).toBe(200);
 

@@ -256,7 +256,7 @@ export class AgentModule {
     if (!targetConv) return null;
     if (this.store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)) return null;
     const taskId = this.store.transaction(() => {
-      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId);
+      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, undefined, "system");
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", acceptedTaskId, botId, "owner", `owner-task:${acceptedTaskId}`);
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
@@ -264,7 +264,7 @@ export class AgentModule {
       this.publish(botId, "system", "activity", content, sourceKey, acceptedTaskId, null, now(), targetConv);
       return acceptedTaskId;
     });
-    this.runtime.input(targetConv, content, sourceKey, sessionId);
+    this.runtime.input(targetConv, content, sourceKey, sessionId, "system");
     this.runtime.changed();
     return { taskId, conversationId: targetConv };
   }

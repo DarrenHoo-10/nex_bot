@@ -59,3 +59,24 @@ ${["INSERT", "UPDATE", "DELETE"].flatMap((op) =>
   ),
 ).join("\n")}
 `;
+
+// Migration 66: optimistic lock version on update fill cards + durable wakeup queue (never alter migration 65 checksum).
+export const vaultSchemaV66 = `
+ALTER TABLE vault_requests ADD COLUMN expected_version INTEGER;
+
+CREATE TABLE IF NOT EXISTS vault_wakeups (
+  request_id TEXT PRIMARY KEY,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('bot','cli')),
+  target_id TEXT NOT NULL,
+  conversation_id TEXT,
+  content TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','delivered','dead')) DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  delivered_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS vault_wakeups_pending ON vault_wakeups(status, next_at);
+`;

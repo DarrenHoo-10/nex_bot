@@ -355,44 +355,13 @@ struct SecretFillCardView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
 
             case .multiline:
-                VStack(alignment: .trailing, spacing: 4) {
-                    if isShown {
-                        TextEditor(text: binding)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .frame(minHeight: 68, maxHeight: 120)
-                            .padding(6)
-                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
-                    } else {
-                        HStack(spacing: 6) {
-                            SecureField(placeholder.isEmpty ? "多行密钥内容" : placeholder, text: binding)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13, design: .monospaced))
-                                #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                #endif
-                            Button { toggleVisibility(field.key) } label: {
-                                Image(systemName: "eye")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Theme.muted)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("展开编辑\(field.label)")
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
-                    }
-                    if isShown {
-                        Button("隐藏") { toggleVisibility(field.key) }
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.muted)
-                            .buttonStyle(.plain)
-                    }
-                }
+                SecretMultilineEditor(
+                    text: binding,
+                    placeholder: placeholder.isEmpty ? "多行密钥内容" : placeholder,
+                    fieldLabel: field.label,
+                    isShown: isShown,
+                    onToggleShown: { toggleVisibility(field.key) }
+                )
 
             case .text, .email, .url:
                 TextField(placeholder, text: binding)
@@ -475,7 +444,12 @@ struct SecretFillCardView: View {
                 status = .dismissed
                 onChanged?()
             } catch {
-                errorMessage = CoreError.wrap(error).message
+                let err = CoreError.wrap(error)
+                errorMessage = err.message
+                if err.status == 409 && err.message.contains("过期") {
+                    clearSensitiveState()
+                    status = .expired
+                }
             }
             submitting = false
         }
@@ -511,6 +485,8 @@ struct SecretRevealCardView: View {
     @State private var countdownTask: Task<Void, Never>?
     @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var autoTriggered = false
+    @State private var revealGuard = SecretRevealGuard()
+    @State private var isMounted = true
 
     init(
         card: SecretCardView,
@@ -553,18 +529,24 @@ struct SecretRevealCardView: View {
         }
         #if os(iOS)
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active && revealed != nil {
-                burn()
+            if phase != .active {
+                invalidateAndBurn()
             }
         }
         #else
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            invalidateAndBurn()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
-            if revealed != nil { burn() }
+            invalidateAndBurn()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
-            if revealed != nil { burn() }
+            invalidateAndBurn()
         }
         #endif
+        .onAppear {
+            isMounted = true
+        }
         .task {
             if autoReveal && !autoTriggered && status == .pending && revealed == nil {
                 autoTriggered = true
@@ -572,6 +554,8 @@ struct SecretRevealCardView: View {
             }
         }
         .onDisappear {
+            isMounted = false
+            revealGuard.invalidate()
             countdownTask?.cancel()
             copyFeedbackTask?.cancel()
             if revealed != nil {
@@ -723,14 +707,39 @@ struct SecretRevealCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.6)))
     }
 
+    private var isAppForeground: Bool {
+        #if os(iOS)
+        return scenePhase == .active
+        #else
+        return NSApplication.shared.isActive && !NSApplication.shared.isHidden
+        #endif
+    }
+
+    private func invalidateAndBurn() {
+        revealGuard.invalidate()
+        if revealed != nil {
+            burn()
+        }
+    }
+
     private func performReveal() async {
         guard !loading, revealed == nil else { return }
+        guard let token = revealGuard.begin(isForeground: isAppForeground) else { return }
         errorMessage = nil
         loading = true
         defer { loading = false }
 
         do {
             let result = try await client.revealSecretRequest(requestId: card.requestId)
+            guard isMounted && revealGuard.canDisplay(token: token, isForeground: isAppForeground) else {
+                burnedAtMs = result.revealedAt
+                status = .revealed
+                revealed = nil
+                copiedKey = nil
+                onChanged?()
+                onBurned?()
+                return
+            }
             let ttlMs = result.ttlMs > 0 ? result.ttlMs : 30_000
             let expiresAt = Date().addingTimeInterval(Double(ttlMs) / 1000)
             remainingSeconds = Int(ceil(Double(ttlMs) / 1000))
@@ -739,6 +748,7 @@ struct SecretRevealCardView: View {
             startCountdown(until: expiresAt)
             onChanged?()
         } catch {
+            guard isMounted else { return }
             let err = CoreError.wrap(error)
             if err.status == 409 {
                 if err.message.contains("过期") {
@@ -1125,7 +1135,7 @@ struct SecretsManagementView: View {
         errorMessage = nil
         Task {
             do {
-                _ = try await workspace.restoreSecret(id: item.id)
+                _ = try await workspace.restoreSecret(id: item.id, expectedVersion: item.version)
                 await load(query)
             } catch {
                 errorMessage = CoreError.wrap(error).message
@@ -1145,6 +1155,7 @@ private struct SecretEditSheet: View {
     @State private var scene: String
     @State private var fields: [SecretField]
     @State private var values: [String: String] = [:]
+    @State private var visibleKeys: Set<String> = []
     @State private var saving = false
     @State private var errorMessage: String?
 
@@ -1216,7 +1227,7 @@ private struct SecretEditSheet: View {
                                 }
                             }
 
-                            HStack(spacing: 8) {
+                            HStack(alignment: field.type == .multiline ? .top : .center, spacing: 8) {
                                 TextField("标识", text: Binding(
                                     get: { fields[index].key },
                                     set: { nextKey in
@@ -1224,6 +1235,9 @@ private struct SecretEditSheet: View {
                                         fields[index].key = nextKey
                                         if let existing = values.removeValue(forKey: oldKey) {
                                             values[nextKey] = existing
+                                        }
+                                        if visibleKeys.remove(oldKey) != nil {
+                                            visibleKeys.insert(nextKey)
                                         }
                                     }
                                 ))
@@ -1238,28 +1252,47 @@ private struct SecretEditSheet: View {
                                 .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .frame(maxWidth: 130)
 
-                                Group {
-                                    if field.type == .password {
-                                        SecureField("留空不修改", text: Binding(
+                                if field.type == .multiline {
+                                    SecretMultilineEditor(
+                                        text: Binding(
                                             get: { values[field.key] ?? "" },
                                             set: { values[field.key] = $0 }
-                                        ))
-                                    } else {
-                                        TextField("留空不修改", text: Binding(
-                                            get: { values[field.key] ?? "" },
-                                            set: { values[field.key] = $0 }
-                                        ))
+                                        ),
+                                        placeholder: "留空不修改",
+                                        fieldLabel: field.label,
+                                        isShown: visibleKeys.contains(field.key),
+                                        onToggleShown: {
+                                            if visibleKeys.contains(field.key) {
+                                                visibleKeys.remove(field.key)
+                                            } else {
+                                                visibleKeys.insert(field.key)
+                                            }
+                                        }
+                                    )
+                                } else {
+                                    Group {
+                                        if field.type == .password {
+                                            SecureField("留空不修改", text: Binding(
+                                                get: { values[field.key] ?? "" },
+                                                set: { values[field.key] = $0 }
+                                            ))
+                                        } else {
+                                            TextField("留空不修改", text: Binding(
+                                                get: { values[field.key] ?? "" },
+                                                set: { values[field.key] = $0 }
+                                            ))
+                                        }
                                     }
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    #endif
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                #endif
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             }
                         }
                         .padding(10)
@@ -1281,7 +1314,7 @@ private struct SecretEditSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { values.removeAll(); onCancel() }
+                    Button("取消") { values.removeAll(); visibleKeys.removeAll(); onCancel() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "保存中…" : "保存") { save() }
@@ -1292,7 +1325,7 @@ private struct SecretEditSheet: View {
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 380)
         #endif
-        .onDisappear { values.removeAll() }
+        .onDisappear { values.removeAll(); visibleKeys.removeAll() }
     }
 
     private func addField() {
@@ -1327,6 +1360,69 @@ private struct SecretEditSheet: View {
                 errorMessage = CoreError.wrap(error).message
             }
             saving = false
+        }
+    }
+}
+
+/// Shared masked multiline editor used by both fill cards and settings edit sheet.
+/// Keeps a real `TextEditor` active underneath an opaque masked overlay so pasting
+/// multiline private keys always preserves newlines without exposing plaintext.
+private struct SecretMultilineEditor: View {
+    @Binding var text: String
+    let placeholder: String
+    let fieldLabel: String
+    let isShown: Bool
+    let onToggleShown: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $text)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                    .padding(.trailing, 26)
+                    .padding(6)
+
+                if !isShown {
+                    ScrollView {
+                        Text(text.isEmpty ? placeholder : SecretMultilineMask.mask(text))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(text.isEmpty ? Theme.muted : Theme.foreground)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.trailing, 26)
+                            .padding(10)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(Theme.secondary)
+                    .allowsHitTesting(false)
+                } else if text.isEmpty {
+                    Text(placeholder)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.trailing, 26)
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(minHeight: 72, maxHeight: 132)
+            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+
+            Button(action: onToggleShown) {
+                Image(systemName: isShown ? "eye.slash" : "eye")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(4)
+            .accessibilityLabel(isShown ? "隐藏\(fieldLabel)" : "显示\(fieldLabel)")
         }
     }
 }

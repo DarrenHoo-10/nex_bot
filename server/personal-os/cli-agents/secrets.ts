@@ -140,6 +140,28 @@ export class CliSecretService {
     };
   }
 
+  /** Returns true while an in-memory `--wait` call is actively waiting for this fill card. */
+  hasFillWaiter(requestId: string): boolean {
+    return this.fillWaiters.has(requestId);
+  }
+
+  /** Delivers one durable CLI wakeup via workbench queue; returns true on acceptance. */
+  async deliverWakeup(requestId: string, sessionKeyRaw: string, text: string, sourceKey: string): Promise<boolean> {
+    if (this.fillWaiters.has(requestId)) return false;
+    if (!parseCliKey(sessionKeyRaw)) {
+      this.vault.markWakeupDead(requestId);
+      return false;
+    }
+    const sessionKey = asKey(sessionKeyRaw);
+    await this.workbench.submit(`secret:${requestId}`, sessionKey, {
+      text,
+      delivery: "queue",
+      clientMessageId: sourceKey,
+      requestId: sourceKey,
+    });
+    return true;
+  }
+
   /** Called from HTTP `/api/secret-requests/:id/submit`. */
   onSubmit(submitted: SubmitResult): void {
     const sessionKey = parseSessionKeyFromRequester(submitted.requester);
@@ -147,23 +169,12 @@ export class CliSecretService {
     if (waiter) {
       this.fillWaiters.delete(submitted.requestId);
       clearTimeout(waiter.timer);
+      this.vault.markWakeupDelivered(submitted.requestId);
       waiter.resolve({ status: "provided", submitted });
     }
     if (sessionKey && submitted.cliRequestId) {
       this.hub.notifyRequestResolved(sessionKey, submitted.cliRequestId, "nexbot");
       this.hub.notifyRequestsChanged(sessionKey);
-    }
-    // Wake the CLI session if it didn't block on `--wait`.
-    if (sessionKey && !waiter) {
-      const text = `[NexBot] 密钥「${submitted.scene}」已保存（${submitted.itemId}），用 nex secret run 使用`;
-      void this.workbench
-        .submit(`secret:${submitted.requestId}`, sessionKey, {
-          text,
-          delivery: "queue",
-          clientMessageId: `secret-submit:${submitted.requestId}`,
-          requestId: `secret-submit:${submitted.requestId}`,
-        })
-        .catch(() => { /* session may have ended */ });
     }
   }
 
@@ -174,22 +185,12 @@ export class CliSecretService {
     if (waiter) {
       this.fillWaiters.delete(dismissed.requestId);
       clearTimeout(waiter.timer);
+      this.vault.markWakeupDelivered(dismissed.requestId);
       waiter.resolve({ status: "dismissed" });
     }
     if (sessionKey && dismissed.cliRequestId) {
       this.hub.notifyRequestResolved(sessionKey, dismissed.cliRequestId, "nexbot");
       this.hub.notifyRequestsChanged(sessionKey);
-    }
-    if (sessionKey && !waiter && dismissed.kind === "fill") {
-      const text = `[NexBot] 用户取消了密钥「${dismissed.scene}」的填写`;
-      void this.workbench
-        .submit(`secret:${dismissed.requestId}`, sessionKey, {
-          text,
-          delivery: "queue",
-          clientMessageId: `secret-dismiss:${dismissed.requestId}`,
-          requestId: `secret-dismiss:${dismissed.requestId}`,
-        })
-        .catch(() => { /* ignore */ });
     }
   }
 
@@ -318,15 +319,16 @@ export class CliSecretService {
           if (!SECRET_ID_RE.test(rawId)) throw new VaultError(400, "密钥 ID 格式无效");
           const item = this.vault.get(rawId);
           if (item.deletedAt !== null) throw new VaultError(404, "密钥已删除");
-          const requestedFields =
-            Array.isArray(args.fields) && args.fields.length > 0
-              ? args.fields.map((entry) => String(entry).trim()).filter(Boolean)
-              : item.form.fields.map((f) => f.key);
+          const hasExplicitFields = Array.isArray(args.fields) && args.fields.length > 0;
+          const requestedFields = hasExplicitFields
+            ? (args.fields as unknown[]).map((entry) => String(entry).trim()).filter(Boolean)
+            : item.form.fields.map((f) => f.key);
           const refs: SecretRef[] = requestedFields.map((field) => ({ itemId: rawId, field }));
-          const resolved = this.vault.resolve(refs, actor, "cli-run", "app");
+          const resolved = this.vault.resolve(refs, actor, "cli-run", "app", null, { skipEmpty: !hasExplicitFields });
           const values: Record<string, string> = {};
           for (const field of requestedFields) {
-            values[field] = resolved.material.get(`${rawId}.${field}`) ?? "";
+            const val = resolved.material.get(`${rawId}.${field}`);
+            if (val !== undefined) values[field] = val;
           }
           return {
             ok: true,

@@ -282,16 +282,22 @@ export function secretRefsIn(value: unknown): SecretRef[] {
     seen.add(key);
     refs.push({ itemId, field });
   };
+  const scanString = (str: string) => {
+    ANY_REF_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ANY_REF_RE.exec(str)) !== null) {
+      const itemId = match[1] ?? match[3];
+      const field = match[2] ?? match[4];
+      if (itemId && field) add(itemId, field);
+    }
+  };
   const walk = (node: unknown, depth: number) => {
-    if (depth > 32 || node == null) return;
+    if (depth > 32) {
+      throw new Error("参数嵌套层级超过限制");
+    }
+    if (node == null) return;
     if (typeof node === "string") {
-      ANY_REF_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = ANY_REF_RE.exec(node)) !== null) {
-        const itemId = match[1] ?? match[3];
-        const field = match[2] ?? match[4];
-        if (itemId && field) add(itemId, field);
-      }
+      scanString(node);
       return;
     }
     if (Array.isArray(node)) {
@@ -299,7 +305,8 @@ export function secretRefsIn(value: unknown): SecretRef[] {
       return;
     }
     if (typeof node === "object") {
-      for (const child of Object.values(node as Record<string, unknown>)) {
+      for (const [k, child] of Object.entries(node as Record<string, unknown>)) {
+        scanString(k);
         walk(child, depth + 1);
       }
     }

@@ -59,6 +59,58 @@ function validateClientFill(card: SecretCardView, values: Record<string, string>
   return errors;
 }
 
+export function SecretMaskedTextarea({
+  id,
+  name,
+  value,
+  placeholder,
+  label,
+  ariaLabel,
+  disabled = false,
+  shown,
+  onToggleShown,
+  onChange,
+  className = "",
+}: {
+  id?: string;
+  name?: string;
+  value: string;
+  placeholder?: string;
+  label: string;
+  ariaLabel?: string;
+  disabled?: boolean;
+  shown: boolean;
+  onToggleShown: () => void;
+  onChange: (value: string) => void;
+  className?: string;
+}) {
+  return (
+    <div className={`secret-multiline-wrap ${className}`.trim()}>
+      <textarea
+        id={id}
+        name={name}
+        rows={3}
+        value={value}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        autoComplete="off"
+        spellCheck={false}
+        disabled={disabled}
+        className={`secret-input secret-textarea ${shown ? "" : "is-masked"}`}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <button
+        type="button"
+        className="secret-eye-btn"
+        aria-label={shown ? `隐藏${label}` : `显示${label}`}
+        onClick={onToggleShown}
+      >
+        {shown ? <EyeOff size={15} /> : <Eye size={15} />}
+      </button>
+    </div>
+  );
+}
+
 export function SecretFillCard({
   card,
   onChanged,
@@ -157,6 +209,10 @@ export function SecretFillCard({
       onChanged?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "取消失败，请重试");
+      if (cause instanceof SecretApiError && cause.status === 409 && cause.message.includes("过期")) {
+        setStatus("expired");
+        setValues({});
+      }
     } finally {
       setSubmitting(false);
     }
@@ -176,31 +232,20 @@ export function SecretFillCard({
           {field.required && !card.update ? <span className="secret-required" aria-hidden="true">*</span> : null}
         </label>
         {field.type === "multiline" ? (
-          <div className="secret-multiline-wrap">
-            <textarea
-              id={inputId}
-              name={field.key}
-              rows={3}
-              value={val}
-              placeholder={placeholder}
-              autoComplete="off"
-              spellCheck={false}
-              disabled={submitting}
-              className={`secret-input secret-textarea ${isShown ? "" : "is-masked"}`}
-              onChange={(e) => {
-                setValues((prev) => ({ ...prev, [field.key]: e.target.value }));
-                if (fieldError) setFieldErrors((prev) => { const next = { ...prev }; delete next[field.key]; return next; });
-              }}
-            />
-            <button
-              type="button"
-              className="secret-eye-btn"
-              aria-label={isShown ? `隐藏${field.label}` : `显示${field.label}`}
-              onClick={() => setVisible((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
-            >
-              {isShown ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-          </div>
+          <SecretMaskedTextarea
+            id={inputId}
+            name={field.key}
+            value={val}
+            placeholder={placeholder}
+            label={field.label}
+            disabled={submitting}
+            shown={isShown}
+            onToggleShown={() => setVisible((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
+            onChange={(nextVal) => {
+              setValues((prev) => ({ ...prev, [field.key]: nextVal }));
+              if (fieldError) setFieldErrors((prev) => { const next = { ...prev }; delete next[field.key]; return next; });
+            }}
+          />
         ) : field.type === "password" ? (
           <div className="secret-password-wrap">
             <input
@@ -301,8 +346,14 @@ export function SecretRevealCard({
   const [error, setError] = useState("");
   const autoTriggered = useRef(false);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const revealEpochRef = useRef(0);
+
+  const isForeground = () =>
+    typeof document === "undefined" || (!document.hidden && document.visibilityState === "visible");
 
   const burn = useCallback(() => {
+    revealEpochRef.current += 1;
     setRevealed((current) => {
       if (!current) return null;
       setBurnedAt(current.revealedAt);
@@ -320,6 +371,35 @@ export function SecretRevealCard({
     }
   }, [card.requestId, card.status, card.decidedAt, revealed]);
 
+  // Track foreground visibility from the moment a reveal request starts through the entire display window.
+  useEffect(() => {
+    if (!loading && !revealed) return;
+    const onBackground = () => {
+      if (typeof document !== "undefined" && (document.hidden || document.visibilityState !== "visible")) {
+        revealEpochRef.current += 1;
+        if (revealed) burn();
+      }
+    };
+    const onPageHide = () => {
+      revealEpochRef.current += 1;
+      if (revealed) burn();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onBackground);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", onPageHide);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onBackground);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", onPageHide);
+      }
+    };
+  }, [loading, revealed, burn]);
+
   useEffect(() => {
     if (!revealed) return;
     setRevealProtection(true);
@@ -333,41 +413,47 @@ export function SecretRevealCard({
     };
     updateRemaining();
     const timer = setInterval(updateRemaining, 250);
-    const onVisibility = () => {
-      if (typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden")) {
-        burn();
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
     return () => {
       clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
-      }
       setRevealProtection(false);
     };
   }, [revealed, burn]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      revealEpochRef.current += 1;
       if (copiedTimer.current) clearTimeout(copiedTimer.current);
     };
   }, []);
 
   const handleReveal = useCallback(async () => {
     if (loading || revealed) return;
+    if (!isForeground()) return;
     setError("");
     setLoading(true);
+    const requestEpoch = ++revealEpochRef.current;
     try {
       const result = await revealSecretRequest(card.requestId);
+      if (!mountedRef.current || revealEpochRef.current !== requestEpoch || !isForeground()) {
+        if (mountedRef.current) {
+          setBurnedAt(result.revealedAt);
+          setStatus("revealed");
+          setRevealed(null);
+          setCopiedKey(null);
+          onChanged?.();
+          onBurned?.();
+        }
+        return;
+      }
       const ttlMs = result.ttlMs > 0 ? result.ttlMs : SECRET_REVEAL_DISPLAY_MS;
       const expiresAt = Date.now() + ttlMs;
       setRemainingSec(Math.ceil(ttlMs / 1000));
       setRevealed({ values: result.values, expiresAt, revealedAt: result.revealedAt });
       onChanged?.();
     } catch (cause) {
+      if (!mountedRef.current) return;
       if (cause instanceof SecretApiError && cause.status === 409) {
         if (cause.message.includes("过期")) {
           setStatus("expired");
@@ -380,9 +466,9 @@ export function SecretRevealCard({
         setError(cause instanceof Error ? cause.message : "查看失败，请重试");
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
-  }, [card.requestId, loading, revealed, onChanged]);
+  }, [card.requestId, loading, revealed, onChanged, onBurned]);
 
   useEffect(() => {
     if (autoReveal && !autoTriggered.current && status === "pending" && !revealed) {

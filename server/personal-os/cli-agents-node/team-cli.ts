@@ -440,6 +440,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
 const MUTATING = new Set(["start", "send", "reply", "stop", "done", "ask", "report", "escalate"]);
@@ -860,6 +861,7 @@ async function runSecretCli(rawArgv) {
       }
     } else {
       for (const [k, v] of Object.entries(secretValues)) {
+        if (v === undefined || v === null || v === "") continue;
         const envName = k.toUpperCase().replace(/[^A-Z0-9_]/g, "_");
         if (/^[A-Z_][A-Z0-9_]*$/.test(envName)) childEnv[envName] = String(v);
       }
@@ -868,12 +870,44 @@ async function runSecretCli(rawArgv) {
     const errMasker = new StreamMasker(maskEntries);
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
-    const exitCode = await new Promise((resolve) => {
+    const writeAndFlush = (stream, chunk) => new Promise((resolve) => {
+      if (!chunk) {
+        if (stream.writableLength === 0) { resolve(); return; }
+        stream.write("", () => resolve());
+        return;
+      }
+      stream.write(chunk, () => resolve());
+    });
+    const outcome = await new Promise((resolve) => {
       const child = spawn(cmd[0], cmd.slice(1), {
         stdio: ["inherit", "pipe", "pipe"],
         env: childEnv,
         shell: false,
       });
+      let childEnded = false;
+      const forwardSignals = process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+      const signalHandlers = [];
+      for (const sig of forwardSignals) {
+        const handler = () => {
+          if (!childEnded && child.pid) {
+            try { child.kill(sig); } catch { /* child may already be gone */ }
+          }
+        };
+        signalHandlers.push([sig, handler]);
+        process.on(sig, handler);
+      }
+      const onProcessExit = () => {
+        if (!childEnded && child.pid) {
+          try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        }
+      };
+      process.once("exit", onProcessExit);
+      const cleanupSignals = () => {
+        process.off("exit", onProcessExit);
+        for (const [sig, handler] of signalHandlers) {
+          process.off(sig, handler);
+        }
+      };
       child.stdout.on("data", (chunk) => {
         const masked = outMasker.push(outDecoder.write(chunk));
         if (masked) process.stdout.write(masked);
@@ -882,23 +916,43 @@ async function runSecretCli(rawArgv) {
         const masked = errMasker.push(errDecoder.write(chunk));
         if (masked) process.stderr.write(masked);
       });
-      child.on("error", (err) => {
-        const tailErr = errMasker.push(errDecoder.end()) + errMasker.flush();
-        if (tailErr) process.stderr.write(tailErr);
-        const msg = applyCompiled(err instanceof Error ? err.message : String(err), compileMasker(maskEntries)).text;
-        process.stderr.write(\`执行命令失败: \${msg}\\n\`);
-        resolve(127);
+      child.on("exit", () => {
+        childEnded = true;
       });
-      child.on("close", (code, signal) => {
-        const tailOut = outMasker.push(outDecoder.end()) + outMasker.flush();
-        if (tailOut) process.stdout.write(tailOut);
+      child.on("error", async (err) => {
+        childEnded = true;
+        cleanupSignals();
         const tailErr = errMasker.push(errDecoder.end()) + errMasker.flush();
-        if (tailErr) process.stderr.write(tailErr);
-        resolve(typeof code === "number" ? code : signal ? 1 : 0);
+        const msg = applyCompiled(err instanceof Error ? err.message : String(err), compileMasker(maskEntries)).text;
+        await writeAndFlush(process.stderr, \`\${tailErr}执行命令失败: \${msg}\\n\`);
+        resolve({ code: 127, signal: null });
+      });
+      child.on("close", async (code, signal) => {
+        childEnded = true;
+        cleanupSignals();
+        const tailOut = outMasker.push(outDecoder.end()) + outMasker.flush();
+        const tailErr = errMasker.push(errDecoder.end()) + errMasker.flush();
+        await Promise.all([
+          writeAndFlush(process.stdout, tailOut),
+          writeAndFlush(process.stderr, tailErr),
+        ]);
+        resolve({ code: typeof code === "number" ? code : null, signal: signal || null });
       });
     });
     for (const k of Object.keys(secretValues)) delete secretValues[k];
-    process.exit(exitCode);
+    if (outcome.signal) {
+      if (process.platform !== "win32") {
+        try {
+          process.kill(process.pid, outcome.signal);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          /* fall through to numeric exit code */
+        }
+      }
+      const sigNum = (os.constants && os.constants.signals && os.constants.signals[outcome.signal]) || 0;
+      process.exit(sigNum > 0 ? 128 + sigNum : 1);
+    }
+    process.exit(typeof outcome.code === "number" ? outcome.code : 0);
   }
 
   const parsedSecret = parseNexSecretArgs(rawArgv);

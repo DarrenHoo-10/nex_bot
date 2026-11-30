@@ -389,6 +389,7 @@ export class Vault {
     const card = this.store.transaction(() => {
       this.expirePending(ts);
       let itemId: string | null = null;
+      let expectedVersion: number | null = null;
       let scene: string;
       let form: SecretForm;
 
@@ -402,6 +403,7 @@ export class Vault {
             throw new VaultError(409, "密钥版本已变化，请重新查询");
           }
         }
+        expectedVersion = Number(existing.version);
         scene = input.scene !== undefined && input.scene !== null ? wrapValidation(() => validateScene(input.scene)) : String(existing.scene);
         const dup = this.findDuplicateScene(scene, itemId);
         if (dup) throw new VaultError(409, `已有同名场景 ${String(dup.id)}`, "duplicate_scene");
@@ -447,6 +449,7 @@ export class Vault {
         id: requestId,
         kind: "fill",
         item_id: itemId,
+        expected_version: expectedVersion,
         scene,
         form_json: JSON.stringify(form),
         requester,
@@ -533,6 +536,10 @@ export class Vault {
         itemId = String(req.item_id);
         const existing = this.liveItem(itemId);
         if (!existing) throw new VaultError(404, "密钥不存在或已删除");
+        const expectedVersion = req.expected_version != null ? Number(req.expected_version) : Number(existing.version);
+        if (Number(existing.version) !== expectedVersion) {
+          throw new VaultError(409, "密钥版本已变化，请重新发起填写");
+        }
         const existingForm = JSON.parse(String(existing.form_json)) as SecretForm;
         const existingKeys = new Set(existingForm.fields.map((field) => field.key));
         const addedKeys = new Set(form.fields.filter((field) => !existingKeys.has(field.key)).map((field) => field.key));
@@ -541,16 +548,19 @@ export class Vault {
           validateSecretValues(form, rawValues, { isUpdate: true, existing: existingValues, addedKeys }),
         );
         const ciphertext = this.encryptValues(itemId, merged);
-        this.store.run("UPDATE secrets SET ciphertext=? WHERE id=?", ciphertext, existing.secret_ref);
-        version = Number(existing.version) + 1;
-        this.store.run(
-          "UPDATE vault_items SET scene=?, form_json=?, version=?, updated_at=? WHERE id=?",
+        version = expectedVersion + 1;
+        const itemUpdated = this.store.run(
+          "UPDATE vault_items SET scene=?, form_json=?, version=version+1, updated_at=? WHERE id=? AND version=? AND deleted_at IS NULL",
           scene,
           JSON.stringify(form),
-          version,
           ts,
           itemId,
+          expectedVersion,
         );
+        if (itemUpdated.changes !== 1) {
+          throw new VaultError(409, "密钥版本已变化，请重新发起填写");
+        }
+        this.store.run("UPDATE secrets SET ciphertext=? WHERE id=?", ciphertext, existing.secret_ref);
         this.audit(itemId, actor, "update", { toolCallId: req.tool_call_id ? String(req.tool_call_id) : null, channel: "app" });
       } else {
         if (this.liveCount() >= SECRET_MAX_ITEMS) {
@@ -581,14 +591,42 @@ export class Vault {
       }
 
       const updated = this.store.run(
-        "UPDATE vault_requests SET status='provided', item_id=?, decided_by_session_id=?, decided_device=?, decided_at=? WHERE id=? AND status='pending'",
+        "UPDATE vault_requests SET status='provided', item_id=?, decided_by_session_id=?, decided_device=?, decided_at=? WHERE id=? AND status='pending' AND expires_at>?",
         itemId,
         session.sessionId,
         session.deviceName ?? null,
         ts,
         requestId,
+        ts,
       );
       if (updated.changes !== 1) throw new VaultError(409, "该填写卡片已处理或已失效");
+
+      const requester = String(req.requester);
+      const conversationId = req.conversation_id ? String(req.conversation_id) : null;
+      if (requester.startsWith("bot:")) {
+        const fieldKeys = form.fields.map((f) => f.key).join(", ");
+        this.enqueueWakeupInTx(
+          requestId,
+          "bot",
+          requester.slice(4),
+          conversationId,
+          `[密钥已保存] 「${scene}」${itemId} 字段：${fieldKeys}`,
+          session.sessionId,
+          `secret-submit:${requestId}`,
+          ts,
+        );
+      } else if (requester.startsWith("cli:")) {
+        this.enqueueWakeupInTx(
+          requestId,
+          "cli",
+          requester.slice(4),
+          null,
+          `[NexBot] 密钥「${scene}」已保存（${itemId}），用 nex secret run 使用`,
+          session.sessionId,
+          `secret-submit:${requestId}`,
+          ts,
+        );
+      }
 
       return {
         requestId,
@@ -596,8 +634,8 @@ export class Vault {
         scene,
         form,
         version,
-        requester: String(req.requester),
-        conversationId: req.conversation_id ? String(req.conversation_id) : null,
+        requester,
+        conversationId,
         cliRequestId: req.cli_request_id ? String(req.cli_request_id) : null,
         update: isUpdate,
       };
@@ -610,29 +648,132 @@ export class Vault {
 
   dismiss(requestId: string, session: VaultSession): DismissResult {
     const ts = this.now();
+    let expiredPending = false;
     const result = this.store.transaction(() => {
       const req = this.store.get("SELECT * FROM vault_requests WHERE id=?", requestId);
       if (!req) throw new VaultError(404, "请求卡片不存在");
-      if (req.status !== "pending") throw new VaultError(409, "该卡片已处理或已失效");
       const updated = this.store.run(
-        "UPDATE vault_requests SET status='dismissed', decided_by_session_id=?, decided_device=?, decided_at=? WHERE id=? AND status='pending'",
+        "UPDATE vault_requests SET status='dismissed', decided_by_session_id=?, decided_device=?, decided_at=? WHERE id=? AND status='pending' AND expires_at>?",
         session.sessionId,
         session.deviceName ?? null,
         ts,
         requestId,
+        ts,
       );
-      if (updated.changes !== 1) throw new VaultError(409, "该卡片已处理或已失效");
+      if (updated.changes !== 1) {
+        if (req.status === "pending" && Number(req.expires_at) <= ts) {
+          expiredPending = true;
+          return null;
+        }
+        throw new VaultError(409, "该卡片已处理或已失效");
+      }
+      const kind = String(req.kind) as SecretRequestKind;
+      const scene = String(req.scene ?? "");
+      const requester = String(req.requester);
+      const conversationId = req.conversation_id ? String(req.conversation_id) : null;
+      if (kind === "fill") {
+        if (requester.startsWith("bot:")) {
+          this.enqueueWakeupInTx(
+            requestId,
+            "bot",
+            requester.slice(4),
+            conversationId,
+            `[用户取消了密钥填写] 「${scene}」`,
+            session.sessionId,
+            `secret-dismiss:${requestId}`,
+            ts,
+          );
+        } else if (requester.startsWith("cli:")) {
+          this.enqueueWakeupInTx(
+            requestId,
+            "cli",
+            requester.slice(4),
+            null,
+            `[NexBot] 用户取消了密钥「${scene}」的填写`,
+            session.sessionId,
+            `secret-dismiss:${requestId}`,
+            ts,
+          );
+        }
+      }
       return {
         requestId,
-        kind: String(req.kind) as SecretRequestKind,
-        scene: String(req.scene ?? ""),
-        requester: String(req.requester),
-        conversationId: req.conversation_id ? String(req.conversation_id) : null,
+        kind,
+        scene,
+        requester,
+        conversationId,
         cliRequestId: req.cli_request_id ? String(req.cli_request_id) : null,
       };
     });
+    if (expiredPending || !result) {
+      this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending' AND expires_at<=?", requestId, ts);
+      this.changed();
+      throw new VaultError(409, "该卡片已过期");
+    }
     this.changed();
     return result;
+  }
+
+  private enqueueWakeupInTx(
+    requestId: string,
+    targetKind: "bot" | "cli",
+    targetId: string,
+    conversationId: string | null,
+    content: string,
+    sessionId: string,
+    sourceKey: string,
+    ts: number,
+  ): void {
+    this.store.run(
+      "INSERT OR IGNORE INTO vault_wakeups(request_id,target_kind,target_id,conversation_id,content,session_id,source_key,status,attempts,next_at,created_at,delivered_at) VALUES(?,?,?,?,?,?,?,'pending',0,?,?,NULL)",
+      requestId,
+      targetKind,
+      targetId,
+      conversationId,
+      content,
+      sessionId,
+      sourceKey,
+      ts,
+      ts,
+    );
+  }
+
+  pendingWakeups(limit = 50, ts = this.now()): Row[] {
+    return this.store.all(
+      "SELECT * FROM vault_wakeups WHERE status='pending' AND next_at<=? ORDER BY created_at ASC LIMIT ?",
+      ts,
+      limit,
+    );
+  }
+
+  hasPendingWakeups(): boolean {
+    return Boolean(this.store.get("SELECT 1 FROM vault_wakeups WHERE status='pending' LIMIT 1"));
+  }
+
+  markWakeupDelivered(requestId: string): void {
+    this.store.run(
+      "UPDATE vault_wakeups SET status='delivered', delivered_at=? WHERE request_id=? AND status='pending'",
+      this.now(),
+      requestId,
+    );
+  }
+
+  markWakeupDead(requestId: string): void {
+    this.store.run(
+      "UPDATE vault_wakeups SET status='dead' WHERE request_id=? AND status='pending'",
+      requestId,
+    );
+  }
+
+  rescheduleWakeup(requestId: string, currentAttempts: number): void {
+    const nextAttempts = currentAttempts + 1;
+    const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(currentAttempts, 5));
+    this.store.run(
+      "UPDATE vault_wakeups SET attempts=?, next_at=? WHERE request_id=? AND status='pending'",
+      nextAttempts,
+      this.now() + delayMs,
+      requestId,
+    );
   }
 
   revealOnce(requestId: string, session: VaultSession): RevealResult {
@@ -860,23 +1001,31 @@ export class Vault {
     return summary;
   }
 
-  restore(rawItemId: string, actor: string): SecretItemSummary {
+  restore(rawItemId: string, expectedVersionRaw: unknown, actor: string): SecretItemSummary {
     const itemId = parseItemId(rawItemId);
+    const expectedVersion = parseVersion(expectedVersionRaw);
     const ts = this.now();
     const summary = this.store.transaction(() => {
       const existing = this.anyItem(itemId);
       if (!existing) throw new VaultError(404, "密钥不存在");
       if (existing.deleted_at === null) throw new VaultError(409, "该密钥未删除");
+      if (Number(existing.version) !== expectedVersion) {
+        throw new VaultError(409, "密钥版本已变化，请刷新后重试");
+      }
       if (this.liveCount() >= SECRET_MAX_ITEMS) {
         throw new VaultError(400, `密钥数量已达上限（${SECRET_MAX_ITEMS} 条）`);
       }
       const dup = this.findDuplicateScene(String(existing.scene), itemId);
       if (dup) throw new VaultError(409, `已有同名场景 ${String(dup.id)}，请先修改现有场景名`, "duplicate_scene");
-      this.store.run(
-        "UPDATE vault_items SET deleted_at=NULL, version=version+1, updated_at=? WHERE id=? AND deleted_at IS NOT NULL",
+      const updated = this.store.run(
+        "UPDATE vault_items SET deleted_at=NULL, version=version+1, updated_at=? WHERE id=? AND version=? AND deleted_at IS NOT NULL",
         ts,
         itemId,
+        expectedVersion,
       );
+      if (updated.changes !== 1) {
+        throw new VaultError(409, "密钥版本已变化，请刷新后重试");
+      }
       this.audit(itemId, actor, "restore", { channel: "app" });
       return this.rowToSummary(this.liveItem(itemId)!);
     });
@@ -1002,6 +1151,7 @@ export class Vault {
     sink: "exec" | "fetch" | "type" | "cli-run",
     channel: "app" | "feishu",
     toolCallId?: string | null,
+    options?: { skipEmpty?: boolean },
   ): { material: Map<string, string>; mask: MaskEntry[]; scenes: string[] } {
     const material = new Map<string, string>();
     const mask: MaskEntry[] = [];
@@ -1020,10 +1170,11 @@ export class Vault {
         loaded.set(ref.itemId, item);
       }
       const fieldDef = item.form.fields.find((field) => field.key === ref.field);
-      if (!fieldDef) throw new VaultError(400, "密钥字段不存在");
+      if (!fieldDef) throw new VaultError(400, `密钥字段「${ref.field}」不存在`);
       const value = item.values[ref.field];
       if (typeof value !== "string" || value.length === 0) {
-        throw new VaultError(400, "密钥字段不存在");
+        if (options?.skipEmpty) continue;
+        throw new VaultError(400, `密钥字段「${ref.field}」为空或不存在`);
       }
       const key = `${ref.itemId}.${ref.field}`;
       material.set(key, value);

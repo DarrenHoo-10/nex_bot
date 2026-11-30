@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { format } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage, type DeviceCliMessage } from "../../shared/cli-agents.ts";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
@@ -184,6 +185,37 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
       rmSync(hookDir, { recursive: true, force: true });
     });
 
+    // Capture all in-process Core & DeviceNode console and stderr/stdout diagnostic logs for canary scanning
+    const capturedLogs: string[] = [];
+    const origConsole = {
+      log: console.log,
+      info: console.info,
+      warn: console.warn,
+      error: console.error,
+      debug: console.debug,
+    };
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      console[level] = (...args: unknown[]) => {
+        capturedLogs.push(`[console.${level}] ${format(...args)}`);
+        origConsole[level](...args);
+      };
+    }
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      capturedLogs.push(`[stderr] ${typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")}`);
+      return (origStderrWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+    process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      capturedLogs.push(`[stdout] ${typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")}`);
+      return (origStdoutWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stdout.write;
+    cleanup.push(() => {
+      Object.assign(console, origConsole);
+      process.stderr.write = origStderrWrite;
+      process.stdout.write = origStdoutWrite;
+    });
+
     const echoSame = await startEchoServer(canary);
     const echoOther = await startEchoServer();
     const fakeHindsight = await startFakeHindsight();
@@ -225,6 +257,9 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
         await app.close();
       }
     });
+    // Hold WAL checkpoints until our explicit live -wal forensic scan runs
+    app.store.db.exec("PRAGMA wal_autocheckpoint=0;");
+    app.runtime.projection.db.exec("PRAGMA wal_autocheckpoint=0;");
 
     app.store.saveConfig({ provider: "openai", endpoint: `${fakeModel.origin}/v1`, model: "fixture-m8", apiKey: "synthetic-only" });
     const bot1 = app.store.createBot("密钥主助手", "测试主助手");
@@ -256,6 +291,7 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     const paired = app.gateway.pair("M8-NodePC");
     const nodeStore = new CoreStore(nodeDir, randomBytes(32), "node-tok-m8");
     const node = new DeviceNode(nodeStore, () => {}, false);
+    node.journal.exec("PRAGMA wal_autocheckpoint=0;");
     let nodeClosed = false;
     cleanup.push(async () => {
       if (!nodeClosed) {
@@ -566,6 +602,8 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
       body: JSON.stringify({ expectedVersion: 2 }),
     });
     expect(delRes.status).toBe(200);
+    const delJson = (await delRes.json()) as { version: number };
+    expect(delJson.version).toBe(3);
     expect(() =>
       evaluateTool(app.store, bot1, {
         action: "web.fetch",
@@ -577,7 +615,7 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     const restoreRes = await fetch(`${app.origin}/api/secrets/${itemId}/restore`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({}),
+      body: JSON.stringify({ expectedVersion: delJson.version }),
     });
     expect(restoreRes.status).toBe(200);
 
@@ -662,6 +700,8 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     await until(() => !app.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot1), 10_000, "feishu turn 2 idle");
 
     expect(echoSame.received.some((r) => r.path === "/v1/feishu-internal" && r.auth === `Bearer ${canary}`)).toBe(true);
+    // Exercise non-IM Feishu OpenAPI path so fakeFeishu.apiCalls also has real samples for forensic scan
+    await app.feishu.requestForApp("cli_fake", "POST", "/open-apis/docx/v1/documents", { title: "M8 Canary Check" });
 
     const detailAfterFs = app.vault.get(itemId);
     expect(detailAfterFs.events.some((e) => e.actor === `bot:${bot1}` && e.action === "use")).toBe(true);
@@ -804,24 +844,45 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     expect(finalDetail.events.some((e) => e.actor.startsWith("cli-session:") && e.sink === "cli-run")).toBe(true);
 
     // =========================================================================
-    // 6. Canary Forensic Full-Text & Binary Scan across ALL storage & wire artifacts
+    // 6. Canary Forensic Full-Text & Binary Scan across ALL storage, WAL, wire & log artifacts
     // =========================================================================
     await app.runtime.memory.ledger.flush();
     const stateSnapshot = await (await fetch(`${app.origin}/api/state`, { headers: { Authorization: `Bearer ${token}` } })).text();
     const msgBot1 = await (await fetch(`${app.origin}/api/agents/messages?bot=${bot1}`, { headers: { Authorization: `Bearer ${token}` } })).text();
     const msgBot2 = await (await fetch(`${app.origin}/api/agents/messages?bot=${bot2}`, { headers: { Authorization: `Bearer ${token}` } })).text();
+    const auditLogRows = app.store.all("SELECT action, entity_type, entity_id, details_json FROM audit_records");
+    const nodeCallRows = node.journal.prepare("SELECT * FROM node_calls").all();
 
     sseController.abort();
     await ssePromise;
 
-    // Scan live SQLite files (including -wal/-shm BEFORE closing!)
+    // Assert every target -wal file actually exists and is non-empty BEFORE checkpoint/close!
+    const coreWalPath = path.join(coreDir, "core.db-wal");
+    const nodeWalPath = path.join(nodeDir, "node", "node.db-wal");
+    const runtimeDbPath = path.join(coreDir, "runtime.db");
+    const runtimeWalPath = path.join(coreDir, "runtime.db-wal");
+    expect(existsSync(coreWalPath)).toBe(true);
+    expect(statSync(coreWalPath).size).toBeGreaterThan(0);
+    expect(existsSync(nodeWalPath)).toBe(true);
+    expect(statSync(nodeWalPath).size).toBeGreaterThan(0);
+    expect(existsSync(runtimeDbPath)).toBe(true);
+    expect(statSync(runtimeDbPath).size).toBeGreaterThan(0);
+    if (existsSync(runtimeWalPath)) {
+      expect(statSync(runtimeWalPath).size).toBeGreaterThan(0);
+    }
+
+    // Scan live SQLite files (including un-checkpointed -wal/-shm BEFORE closing!)
     const liveFiles = [...listFilesRecursive(coreDir), ...listFilesRecursive(nodeDir)];
-    expect(liveFiles.length).toBeGreaterThan(0);
+    expect(liveFiles.length).toBeGreaterThanOrEqual(4);
     for (const file of liveFiles) {
       assertNoCanaryInBuffer(`live:${path.basename(file)}`, readFileSync(file), canaries);
     }
 
-    // Close Core & Node cleanly (flushes WAL -> main DB) and re-scan every persisted file!
+    // Trigger controlled WAL checkpoint before clean shutdown, then re-scan every persisted file!
+    node.journal.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    app.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    app.runtime.projection.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
     nodeClosed = true;
     await node.close();
     nodeStore.close();
@@ -829,15 +890,36 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     await app.close();
 
     const closedFiles = [...listFilesRecursive(coreDir), ...listFilesRecursive(nodeDir)];
-    expect(closedFiles.some((f) => path.basename(f) === "core.db")).toBe(true);
-    expect(closedFiles.some((f) => path.basename(f) === "node.db")).toBe(true);
+    expect(closedFiles.some((f) => path.basename(f) === "core.db" && statSync(f).size > 0)).toBe(true);
+    expect(closedFiles.some((f) => path.basename(f) === "node.db" && statSync(f).size > 0)).toBe(true);
+    expect(closedFiles.some((f) => path.basename(f) === "runtime.db" && statSync(f).size > 0)).toBe(true);
     for (const file of closedFiles) {
       assertNoCanaryInBuffer(`closed:${path.basename(file)}`, readFileSync(file), canaries);
     }
 
-    // Scan every wire / integration capture
+    // Assert every single scanned wire/state/log sink actually had non-empty samples!
     expect(fakeHindsight.requests.length).toBeGreaterThan(0);
+    expect(fakeHindsight.requests.some((r) => r.body.length > 0)).toBe(true);
     expect(sseFrames.length).toBeGreaterThan(0);
+    expect(sseFrames.join("\n").length).toBeGreaterThan(0);
+    expect(stateSnapshot.length).toBeGreaterThan(0);
+    expect(msgBot1.length).toBeGreaterThan(0);
+    expect(msgBot1).toContain("验证完成，请在上方卡片查看");
+    expect(msgBot2.length).toBeGreaterThan(0);
+    expect(msgBot2).toContain("跨域名单次批准完成");
+    expect(fakeFeishu.sent.length).toBeGreaterThan(0);
+    expect(fakeFeishu.apiCalls.length).toBeGreaterThan(0);
+    expect(reqCmd.stdout.length).toBeGreaterThan(0);
+    expect(runRes.stdout.length).toBeGreaterThan(0);
+    expect(runRes.stderr.length).toBeGreaterThan(0);
+    expect(cliWakeups.length).toBeGreaterThan(0);
+    expect(auditLogRows.length).toBeGreaterThan(0);
+    expect(nodeCallRows.length).toBeGreaterThan(0);
+
+    // Emit a benign probe through console.info to verify log-capture wiring is active, then scan all captured logs
+    console.info("[m8-canary-scan] core+node log capture verified");
+    expect(capturedLogs.length).toBeGreaterThan(0);
+
     assertNoCanaryInText("fakeHindsight payloads", JSON.stringify(fakeHindsight.requests), canaries);
     assertNoCanaryInText("SSE /api/events stream", sseFrames.join("\n"), canaries);
     assertNoCanaryInText("GET /api/state", stateSnapshot, canaries);
@@ -846,6 +928,9 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     assertNoCanaryInText("fakeFeishu.sent", JSON.stringify(fakeFeishu.sent), canaries);
     assertNoCanaryInText("fakeFeishu.apiCalls", JSON.stringify(fakeFeishu.apiCalls), canaries);
     assertNoCanaryInText("nex secret request output", reqCmd.stdout + reqCmd.stderr, canaries);
+    assertNoCanaryInText("Core audit_records", JSON.stringify(auditLogRows), canaries);
+    assertNoCanaryInText("Node node_calls", JSON.stringify(nodeCallRows), canaries);
+    assertNoCanaryInText("Captured Core & Node process logs", capturedLogs.join("\n"), canaries);
   }, 60_000);
 
   it("redacts deliberate model exfiltration before Feishu outbound delivery and audits count only", async () => {
