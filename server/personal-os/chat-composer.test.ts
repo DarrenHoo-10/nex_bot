@@ -138,6 +138,46 @@ it("serves the original GIF frames in compact previews for both new and old chat
   }
 }, 60000);
 
+it("saves explicitly requested images from the current conversation without ingesting image-only messages", async () => {
+  const f = await fixture();
+  const gif = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBFAABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtcAAAAASUVORK5CYII=";
+  const { body: first } = await f.api("attachments", { botId: f.bot, name: "请把我入库.gif", data: gif });
+  const { body: second } = await f.api("attachments", { botId: f.bot, name: "截图.png", data: png });
+  const save = (id: string, attachmentId: string, metadata = {}) => ({
+    id, name: "broker", args: JSON.stringify({ action: "sticker.save", attachmentId, ...metadata }),
+  });
+  const result = (call: string) => JSON.parse(String(f.app.store.get("SELECT result_json FROM tool_calls WHERE provider_tool_call_id=?", call)?.result_json ?? "{}")) as Record<string, unknown>;
+  const send = async (clientId: string, data: Record<string, unknown>) => {
+    const sent = await f.api("agents/input", { botId: f.bot, clientId, ...data });
+    expect(sent.status).toBe(202);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", sent.body.taskId)?.status === "succeeded");
+  };
+
+  f.model.scripts.push({ kind: "openai-tool", calls: [save("photo-only", first.id)] }, { kind: "openai-text", text: "收到了两张图" });
+  await send("image-only", { attachments: [first.id, second.id] });
+  expect(result("photo-only")).toMatchObject({ error: expect.stringContaining("明确说明") });
+  expect(f.app.feishu.stickers.list()).toHaveLength(0);
+
+  f.model.scripts.push({ kind: "openai-tool", calls: [
+    save("save-gif", first.id, { name: "庆祝", tags: ["开心"], usageHint: "完成时使用" }),
+    save("save-png", second.id),
+    save("save-duplicate", first.id),
+  ] }, { kind: "openai-text", text: "两张图片已入库" });
+  await send("request-sticker-save", { text: "把刚才的两张图片都收进表情包库" });
+  expect(result("save-gif")).toMatchObject({ ok: true, created: true, name: "庆祝" });
+  expect(result("save-png")).toMatchObject({ ok: true, created: true, name: "截图" });
+  expect(result("save-duplicate")).toMatchObject({ ok: true, created: false, stickerId: result("save-gif").stickerId });
+  expect(f.app.feishu.stickers.list()).toHaveLength(2);
+  const stored = f.app.feishu.stickers.getImage(String(result("save-gif").stickerId));
+  expect(stored?.mime).toBe("image/gif");
+  expect(stored?.bytes.toString("base64")).toBe(gif);
+
+  f.model.scripts.push({ kind: "openai-tool", calls: [save("save-other-topic", first.id)] }, { kind: "openai-text", text: "无法读取其他对话附件" });
+  await send("different-topic", { text: "把图片收进表情包库", newConversation: true });
+  expect(result("save-other-topic")).toMatchObject({ error: expect.stringContaining("当前对话") });
+}, 60000);
+
 it("bounds uploads, rejects missing/stolen references and exposes images as model image content",async () => {
   const f=await fixture();
   for (const data of ["bad!",Buffer.alloc(5*1024*1024+1).toString("base64")]) expect((await f.api("attachments",{botId:f.bot,name:"big.txt",data})).status).toBe(400);

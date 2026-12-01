@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { ChatFiles, withoutAttachmentReference } from "../chat-files.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "../store.ts";
 
 export interface FeishuStickerView {
@@ -32,6 +33,49 @@ function sniffMime(bytes: Uint8Array): string | undefined {
   if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
   if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
   return undefined;
+}
+
+/** Import only an image a person sent in the current NexBot conversation. */
+export async function saveChatSticker(
+  store: CoreStore,
+  task: { id: string; botId: string; conversationId: string },
+  args: Record<string, unknown>,
+  reauthorize: () => Promise<void>,
+) {
+  const fileId = text(args.attachmentId, 100);
+  const files = new ChatFiles(store);
+  const assertSource = () => {
+    const request = store.get(`
+      SELECT m.id,m.seq,m.content FROM agent_messages m
+      JOIN agent_task_links l ON l.task_id=m.task_id AND l.origin='owner'
+      WHERE m.task_id=? AND m.bot_id=? AND m.conversation_id=? AND m.role='user' AND m.kind='message'
+        AND m.source_key LIKE 'agent-input:%'
+        AND NOT EXISTS(SELECT 1 FROM personal_feishu_messages f WHERE f.task_id=m.task_id)
+        AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id)
+      ORDER BY m.seq DESC LIMIT 1`, task.id, task.botId, task.conversationId);
+    const instruction = request && store.all("SELECT id FROM chat_attachments WHERE message_id=?", request.id)
+      .reduce((content, file) => withoutAttachmentReference(content, String(file.id)), String(request.content)).trim();
+    if (!request || !instruction) throw new Error("请在 NexBot 聊天中明确说明要把图片加入表情包库");
+
+    const attachment = files.authorize(fileId, task.botId);
+    const source = store.get("SELECT seq FROM agent_messages WHERE id=? AND bot_id=? AND conversation_id=? AND role='user' AND kind='message'",
+      attachment.message_id, task.botId, task.conversationId);
+    if (!source || Number(source.seq) > Number(request.seq)) throw new Error("请选择当前对话中你已发送的图片");
+    if (Number(attachment.size) > MAX_STICKER_BYTES) throw new Error("表情包图片不能超过 10 MB");
+    if (!ALLOWED_MIMES.has(String(attachment.mime)) && attachment.mime !== "application/octet-stream") throw new Error("请选择 PNG、JPG、WebP 或 GIF 图片");
+    return attachment;
+  };
+  assertSource();
+  const { bytes } = await files.file(fileId, task.botId);
+  await reauthorize();
+  const attachment = assertSource();
+  if (!sniffMime(bytes)) throw new Error("请选择 PNG、JPG、WebP 或 GIF 图片");
+  const suggestedName = String(attachment.name).replace(/\.[^.]+$/, "").trim().slice(0, 80);
+  const name = args.name === undefined ? suggestedName || "表情包" : text(args.name, 80);
+  const { sticker, created } = new FeishuStickerStore(store).create({
+    name, bytes, tags: args.tags, usageHint: typeof args.usageHint === "string" ? args.usageHint : undefined,
+  });
+  return { ok: true, stickerId: sticker.id, name: sticker.name, created };
 }
 
 export function normalizeTags(raw: unknown): string[] {
