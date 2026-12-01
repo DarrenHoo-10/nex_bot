@@ -21,7 +21,20 @@ function fixture() {
   const store=new CoreStore(dir,randomBytes(32),'synthetic');
   let owner='ou_owner',sequence=0,failAt=0;
   const sent:Array<{method:string,path:string,body:Record<string,unknown>}>=[];
-  const send=vi.fn((_bot:string,_text:string,_client:string,_session:string,options:{conversationId?:string})=>({taskId:`task-${++sequence}`,conversationId:options.conversationId??`conversation-${sequence}`,messageId:`input-${sequence}`}));
+  const send=vi.fn((_bot:string,_text:string,_client:string,_session:string,options:{conversationId?:string;newConversation?:boolean;audience?:string;sourceContext?:Record<string,unknown>})=>{
+    // mirror production: a new conversation is a real conversation row that also
+    // becomes an agent topic, so a later alias lookup (child-before-root) still
+    // finds it as a topic and the returned id matches what the module records
+    if (options.newConversation) {
+      const row = store.get('SELECT id FROM bots WHERE id=?', String(_bot)) ?? store.get('SELECT id FROM bots');
+      if (!row) throw new Error('fixture has no bot');
+      const bot = String(row.id);
+      var conversationId = store.createConversation(bot, `conversation-${sequence+1}`);
+      store.run('INSERT INTO agent_topics(conversation_id,bot_id,audience,source_context,created_at) VALUES(?,?,?,?,?)',
+        conversationId,bot,options.audience==='public'?'public':'private',JSON.stringify(options.sourceContext??{}),Date.now());
+    }
+    return {taskId:`task-${++sequence}`,conversationId:options.conversationId??conversationId!,messageId:`input-${sequence}`};
+  });
   const createTopic=vi.fn(()=>{const bot=store.get('SELECT id FROM bots')??{id:store.createBot('fixture')};return {id:store.createConversation(String(bot.id),`report-${++sequence}`)};});
   const agents={send,createTopic,publish:vi.fn()} as unknown as AgentModule;
   const runtime={taskRoot:(id:string)=>id} as unknown as TaskRuntime;
@@ -38,6 +51,15 @@ function fixture() {
   let pubSeq = 0;
   const publishReply = (taskId: string, text: string) => {
     const msgId = `pub-${++pubSeq}`;
+    // agent_messages.task_id references tasks(id), so the routing task must
+    // exist even though the send mock only records the mapping
+    const session = store.get('SELECT id FROM user_sessions LIMIT 1')!;
+    if (!store.get('SELECT id FROM tasks WHERE id=?', taskId)) {
+      const conversation = store.createConversation(botId, `task-${taskId}`);
+      const now = Date.now();
+      store.run('INSERT INTO tasks(id,workspace_id,owner_user_id,conversation_id,bot_id,initiated_by_session_id,authorized_session_id,objective,status,legacy_max_model_calls,legacy_max_tool_calls,legacy_token_budget,legacy_deadline_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        taskId, store.workspace, store.owner, conversation, botId, session.id, session.id, 'fixture', 'queued', 1, 1, 1, now + 1, now);
+    }
     store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES(?,?,?,?,?,'assistant','message',?,?,?,?)",
       msgId, botId, store.workspace, store.owner, pubSeq, text, taskId, `answer:${msgId}`, Date.now());
     channel.onPublished(botId, { messageId: msgId });

@@ -161,6 +161,11 @@ describe("FeishuModule Jev mode & atomic tools", () => {
 
     // Fallback reply on onPublished must be suppressed because task-1 already took atomic Feishu actions.
     const beforeCount = sent.length;
+    // agent_messages.task_id references tasks(id): create the routing task row first
+    const taskSession = store.get("SELECT id FROM user_sessions LIMIT 1")!;
+    const taskConversation = store.createConversation(botId, "jev-task");
+    store.run("INSERT INTO tasks(id,workspace_id,owner_user_id,conversation_id,bot_id,initiated_by_session_id,authorized_session_id,objective,status,legacy_max_model_calls,legacy_max_tool_calls,legacy_token_budget,legacy_deadline_at,created_at) VALUES('task-1',?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      store.workspace, store.owner, taskConversation, botId, taskSession.id, taskSession.id, "fixture", "queued", 1, 1, 1, Date.now() + 1, Date.now());
     store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES('pub-1',?,?,?,1,'assistant','message','内部收尾总结','task-1','answer:1',?)", botId, store.workspace, store.owner, Date.now());
     channel.onPublished(botId, { messageId: "pub-1" });
     await settle();
