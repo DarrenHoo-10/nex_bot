@@ -696,8 +696,15 @@ export async function createPersonalApp(options: AppOptions) {
         await serveCliImage(imageId, async () => (await authenticate(token))?.user_id === store.owner, String(session.id));
         return;
       }
+      const deletedBot = (id: string | null) => !!id && !!store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'", id);
+      // Clients reconnect with their remembered selection. On these read-only bootstrap routes a deleted one is
+      // dropped, so the client receives the live roster and moves on instead of being locked out (all shipped clients).
+      if (request.method === "GET" && (url.pathname === "/api/state" || url.pathname === "/api/events")
+        && (deletedBot(url.searchParams.get("bot")) || deletedBot(url.searchParams.get("botId")))) {
+        for (const key of ["bot", "botId", "conversationId"]) url.searchParams.delete(key);
+      }
       const targetBot = url.searchParams.get("botId") ?? url.searchParams.get("bot");
-      if(targetBot && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",targetBot)) throw new IdentityError(404,"助手不存在");
+      if(deletedBot(targetBot)) throw new IdentityError(404,"助手不存在");
       if (url.pathname.startsWith("/api/bots/lifecycle/")) {
         if (session.user_id !== store.owner) throw new IdentityError(403,"无权管理助手");
         const operations = "/api/bots/lifecycle/operations/";
