@@ -44,6 +44,7 @@ targetTemplates:
       - path: ../Shared/WorkspaceSurface.swift
       - path: ../Shared/AgentSessionsView.swift
       - path: ../Shared/AgentSessionDetail.swift
+      - path: ../Shared/SecretViews.swift
       - path: ../Shared/AgentMessageTimeline.swift
       - path: ../Shared/AgentTeamViews.swift
       - path: ../Shared/AgentWorkbenchInspector.swift
@@ -91,6 +92,7 @@ targets:
     sources:
       - path: ../NexBotMac/ApprovalCard.swift
       - path: ../NexBotMac/ChatModelMenu.swift
+      - path: ../NexBotMac/FormParts.swift
       - path: ../NexBotMac/ModelPicker.swift
       - path: ../NexBotMac/ViewSupport.swift
   RenderiOS:

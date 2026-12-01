@@ -13,18 +13,20 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
         let payload: Any
         switch url.path {
         case "/api/cli-agents":
-            let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach"]]
-            func session(_ id: String, _ title: String, _ state: String, _ cwd: String, _ at: Int, context: [String: Any]? = nil, engine: String = "claude") -> [String: Any] {
+            let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex", "agy"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach"]]
+            func session(_ id: String, _ title: String, _ state: String, _ cwd: String, _ at: Int, context: [String: Any]? = nil, engine: String = "claude", liveIn: String? = nil) -> [String: Any] {
                 var s: [String: Any] = ["key": "win:\(engine):\(id)", "deviceId": "win", "hidden": false, "online": true, "engine": engine, "nativeId": id, "configDir": "",
                                         "cwd": cwd, "title": title, "state": state, "lastActivityAt": at, "repoRoot": cwd.components(separatedBy: "/.claude/").first ?? cwd]
                 if let context { s["context"] = context }
+                if let liveIn { s["liveIn"] = liveIn }
                 return s
             }
             payload = ["devices": [["id": "win", "name": "darren-win-1", "online": true, "cliAgents": cap]],
                        "sessions": [session("s1", "NexAgent 模型选择与新建会话", "running", "D:/ProgrammingProjects/nex_bot", 1_800_000_009_000, context: ["used": 776256, "window": 1000000]),
                                     session("s2", "整理发布说明", "waiting", "D:/ProgrammingProjects/nex_bot/.claude/worktrees/zen", 1_800_000_008_000, context: ["used": 42000, "window": 200000]),
                                     session("s3", "邮箱服务添加域名", "stopped", "D:/ProgrammingProjects/nex_mail", 1_800_000_007_000),
-                                    session("s4", "a-stock-data 借鉴", "idle", "D:/ProgrammingProjects/nex_stock", 1_800_000_006_000, engine: "codex")],
+                                    session("s4", "a-stock-data 借鉴", "idle", "D:/ProgrammingProjects/nex_stock", 1_800_000_006_000, engine: "codex"),
+                                    session("s5", "桌面端打开的会话", "idle", "D:/ProgrammingProjects/nex_bot", 1_800_000_005_000, engine: "agy", liveIn: "desktop")],
                        "requests": []]
         case "/api/cli-agents/models":
             payload = ["current": "sonnet[1m]", "models": [["id": "opus", "label": "Opus"], ["id": "sonnet", "label": "Sonnet"], ["id": "auto/claude-opus-5-5[1m]", "label": "Claude Opus 5.5 · routing group"]]]
@@ -55,7 +57,7 @@ final class AgentRenderingTests: XCTestCase {
         let client = CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic", session: session)
         let model = CliAgentsModel(client: { client }, defaults: UserDefaults(suiteName: "agent-render-\(UUID().uuidString)")!)
         await model.refresh()
-        XCTAssertEqual(model.sessions.count, 4)
+        XCTAssertEqual(model.sessions.count, 5)
         return model
     }
 
@@ -79,6 +81,26 @@ final class AgentRenderingTests: XCTestCase {
         let view = AgentDirectoryBrowser(model: model, deviceId: .constant("win"), start: AgentDirChoice(path: "D:/ProgrammingProjects/nex_bot", create: false)) { _ in }
             .background(Theme.card)
         try await snapshot(view, name: "agent-folder-browser", size: CGSize(width: 440, height: 460), wait: 700)
+    }
+
+    @MainActor func testDesktopSessionKeepsComposer() async throws {
+        let model = try await model()
+        let workspace = WorkspaceStore(client: CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic", session: CoreClient.makeSession(protocolClasses: [AgentFixtureProtocol.self])))
+        let view = AgentSessionDetail(model: model, workspace: workspace, key: "win:agy:s5", openAssistant: { _ in }, onKeyChange: { _ in })
+            .background(Theme.card)
+        try await snapshot(view, name: "agent-desktop-session-composer", size: CGSize(width: 760, height: 560), wait: 900)
+    }
+
+    @MainActor func testLaunchRendersLocalImage() async throws {
+        let model = try await model()
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAH0lEQVR4nGNQndtFEH1ujyOIGEYNGjVo1KBRgygzCACuuFsf4G36ZgAAAABJRU5ErkJggg=="))
+        let image = CliImageUpload(name: "local-shot.png", data: png)
+        let key = model.launch(CliLaunchRequest(deviceId: "win", engine: .claude, cwd: "D:/ProgrammingProjects/nex_bot", images: [image]))
+        let launch = try XCTUnwrap(model.launches.first { $0.key == key })
+        XCTAssertEqual(launch.phase, .starting)
+        XCTAssertEqual(CliLaunches.messagePreview(launch.request.message, images: launch.request.images), "")
+        let view = AgentLaunchDetail(model: model, launch: launch).background(Theme.card)
+        try await snapshot(view, name: "agent-launch-local-image", size: CGSize(width: 760, height: 560), wait: 600)
     }
 
     /// A running session: the working dots under the reply, the context ring in the box.

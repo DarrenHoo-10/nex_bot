@@ -120,6 +120,7 @@ export function formatTpsNumber(tps: number | null | undefined): string {
 }
 
 function normalizeProviderId(harnessId: string, windowProvider?: string): string {
+  if (/^(agy|antigravity)$/i.test(harnessId)) return "gemini";
   const raw = (windowProvider || harnessId || "").toLowerCase();
   if (raw.includes("gemini") || raw.includes("antigravity") || raw === "agy") return "gemini";
   if (raw.includes("claude")) return "claude";
@@ -185,7 +186,7 @@ export function buildQuotaProviders(
 
   for (const device of orderedDevices) {
     for (const agent of device.agents ?? []) {
-      if (!agent.windows?.length) continue;
+      if (!agent.windows?.length || agent.status === "stale" || agent.status === "expired") continue;
       for (const win of agent.windows) {
         const providerId = normalizeProviderId(agent.harnessId, win.provider);
         const existing = byProvider.get(providerId);

@@ -608,6 +608,7 @@ export class TokenDanceClient {
           byInstallation.set(dev.tokendanceInstallationId, dev);
         }
       }
+      const now = Date.now();
       const devices: CliStatsQuotaDeviceGroup[] = (res.devices ?? []).map((group) => {
         const coreDev = byInstallation.get(group.installationId);
         const rawAgents = group.quotas ?? group.agents ?? [];
@@ -617,28 +618,7 @@ export class TokenDanceClient {
           deviceName: coreDev?.name ?? group.deviceName ?? undefined,
           osType: group.osType || coreDev?.platform || "unknown",
           online: coreDev?.online,
-          agents: rawAgents.map((agent) => ({
-            harnessId: agent.harnessId,
-            observedAt:
-              typeof agent.observedAt === "number"
-                ? new Date(agent.observedAt > 1e12 ? agent.observedAt : agent.observedAt * 1000).toISOString()
-                : String(agent.observedAt ?? ""),
-            plan: agent.planName ?? agent.plan ?? undefined,
-            status: agent.status,
-            windows: (agent.windows ?? []).map((w) => ({
-              label:
-                w.label ||
-                w.windowKey ||
-                (w.windowMinutes === 300 ? "five_hour" : w.windowMinutes === 10080 ? "weekly" : `${w.windowMinutes}m`),
-              provider: w.provider,
-              usedPercent: w.usedPercent,
-              windowMinutes: w.windowMinutes,
-              resetsAt: w.resetsAt,
-              burnRatePerHour: w.burnRatePerHour ?? null,
-              projectedExhaustAt: w.projectedExhaustAt ?? null,
-              pace: w.pace ?? "idle",
-            })),
-          })),
+          agents: rawAgents.map((agent) => quotaSnapshot(agent, now)),
         };
       });
       return { configured: true, devices };
@@ -893,6 +873,36 @@ interface RawQuotasResponse {
     quotas?: RawQuotaAgent[];
     agents?: RawQuotaAgent[];
   }>;
+}
+
+function quotaEpochMs(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? (value > 1e12 ? value : value * 1000) : undefined;
+}
+
+function quotaSnapshot(agent: RawQuotaAgent, now: number): CliStatsQuotaDeviceGroup["agents"][number] {
+  const observed = typeof agent.observedAt === "number" ? quotaEpochMs(agent.observedAt) : Date.parse(agent.observedAt);
+  const sampledAt = new Date(observed ?? NaN);
+  const age = now - sampledAt.getTime();
+  const reported = agent.windows ?? [];
+  const windows = age >= 3 * 24 * 60 * 60_000 ? [] : reported.filter(window => (quotaEpochMs(window.resetsAt) ?? Infinity) > now);
+  const expired = reported.length > 0 && windows.length === 0;
+  const stale = windows.length > 0 && (!Number.isFinite(age) || age >= 30 * 60_000 || age < -5 * 60_000);
+  return {
+    harnessId: agent.harnessId,
+    observedAt: Number.isFinite(age) ? sampledAt.toISOString() : "",
+    plan: agent.planName ?? agent.plan ?? undefined,
+    status: expired ? "expired" : stale ? "stale" : agent.status,
+    windows: windows.map(w => ({
+      label: w.label || w.windowKey || (w.windowMinutes === 300 ? "five_hour" : w.windowMinutes === 10080 ? "weekly" : `${w.windowMinutes}m`),
+      provider: w.provider,
+      usedPercent: w.usedPercent,
+      windowMinutes: w.windowMinutes,
+      resetsAt: w.resetsAt,
+      burnRatePerHour: stale ? null : w.burnRatePerHour ?? null,
+      projectedExhaustAt: stale ? null : w.projectedExhaustAt ?? null,
+      pace: stale ? "idle" : w.pace ?? "idle",
+    })),
+  };
 }
 
 function beijingDateRangeDays(days: number): { from: string; to: string } {

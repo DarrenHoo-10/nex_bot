@@ -706,6 +706,7 @@ public struct CliForkResult: Sendable, Hashable, Decodable {
 
 public struct CliLaunchEcho: Sendable {
     public let text: String
+    public var localImages: [CliImageUpload] = []
     public var nativeQueued = false
 }
 

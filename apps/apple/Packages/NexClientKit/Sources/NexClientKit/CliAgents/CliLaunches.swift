@@ -153,7 +153,8 @@ public enum CliLaunches {
     public static let keyPrefix = "launch-"
 
     public static func messagePreview(_ text: String, images: [CliImageUpload]) -> String {
-        ([text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.map { ($0.isVideo ? "视频：" : "图片：") + $0.name }).filter { !$0.isEmpty }.joined(separator: "\n")
+        ([text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.filter(\.isVideo).map { "视频：" + $0.name })
+            .filter { !$0.isEmpty }.joined(separator: "\n")
     }
     public static let efforts: [CliEngine: [String]] = [
         .claude: ["low", "medium", "high", "xhigh", "max"],

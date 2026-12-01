@@ -48,7 +48,7 @@ export interface Launch extends LaunchRequest {
 }
 
 /** A first message the real session's pane shows until its transcript has it. */
-export interface LaunchEcho { text: string; at: number; nativeQueued?: boolean }
+export interface LaunchEcho { text: string; at: number; images?: readonly File[]; nativeQueued?: boolean }
 
 /** Ids that make a retry the same request: the device reuses the worktree, Core the message. */
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
@@ -155,7 +155,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
       const files = launch.files ?? [];
       if (launch.message.trim() || files.length) {
         patch(launch.id, { phase: "sending", error: undefined });
-        echoes.current.set(target, { text: attachmentPreview(launch.message, files), at: launch.createdAt });
+        echoes.current.set(target, { ...attachmentPreview(launch.message, files), at: launch.createdAt });
         const key = target;
         const upload = launch.attach ? (file: File) => uploadAttachment(key, file) : false;
         if (!attempt.files) attempt.files = files.map((file) => ({ id: crypto.randomUUID(), file }));

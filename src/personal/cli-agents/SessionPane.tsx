@@ -10,13 +10,13 @@ import { ModelFailureDialog } from "./ModelFailureDialog";
 import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
-import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type PermissionChoice} from "./composer-additions";
+import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
 import { Composer, NATIVE_QUEUED_NOTE, type LaunchChoice } from "./Composer";
 import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState } from "./composer-telemetry";
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
-import { askedSession, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import type { GuideMessage } from "./transcript";
@@ -142,7 +142,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry)),
     [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry],
   );
-  const [uploadPreview, setUploadPreview] = useState<string | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
   // handled cards show their outcome for a moment, then leave the space above the box
   const cards = shownCards(requests, now);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
@@ -285,6 +285,9 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   }
 
   async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string) {
+    // Let the device report the actual failure. A workbench send could instead
+    // park this message in the outbox when the device or channel is unavailable.
+    const direct = !review && session.state !== "stopped" && composerMode(shown).kind === "blocked";
     const options = { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) };
     const pendingMode = !review && permission?.pending ? permission.mode : undefined;
     if(session.state==="stopped" && !resumedKey.current){
@@ -295,14 +298,14 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
       if (pendingMode) tookPermission(resumedKey.current, pendingMode);
     }
     const key=resumedKey.current??session.key;
-    if (!review && managedProtocol && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
+    if (!direct && !review && managedProtocol && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
       applied.current = JSON.stringify(launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
     // a Claude in a NexBot terminal takes the change at once, typed as its own commands
-    if(delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
+    if(!direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
       const before = JSON.parse(applied.current) as LaunchChoice;
       for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
         await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
@@ -310,7 +313,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
       markApplied(key, launch);
     }
     // an edited message replaces the one the agent is still on: that turn stops first
-    if(revision && !review && session.state==="running"){
+    if(revision && !direct && !review && session.state==="running"){
       try { await interruptSession(key); } catch { /* the resend still goes */ }
     }
     let result: unknown;
@@ -319,7 +322,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     } else {
       // the workbench contract: ids make a double click one message, a revision
       // keeps the link to the original, and the delivery follows the selector
-      result=await sendMessage(key, text, {
+      result=await sendMessage(key, text, direct ? undefined : {
         delivery: delivery ?? "send",
         clientMessageId: crypto.randomUUID(),
         requestId: crypto.randomUUID(),
@@ -430,7 +433,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
       {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView key={session.key} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} guides={guides} queueEntries={queue?.entries} pending={[...visibleEchoes.filter(row => !guides.some(guide => guide.id === row.queueId)), ...(uploadPreview ? [{ id: "upload", text: uploadPreview }] : [])]} deliveryLabel={deliveryLabel} working={working} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+        <TranscriptView key={session.key} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} guides={guides} queueEntries={queue?.entries} pending={[...visibleEchoes.filter(row => !guides.some(guide => guide.id === row.queueId)), ...(uploadPreview ? [{ id: "upload", ...uploadPreview }] : [])]} deliveryLabel={deliveryLabel} working={working} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}

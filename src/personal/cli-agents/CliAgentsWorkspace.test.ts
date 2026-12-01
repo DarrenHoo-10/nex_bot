@@ -298,11 +298,23 @@ describe("session pane", () => {
     expect(text()).toContain("已加载 1");
   });
 
-  it("blocks the composer with a reason when the session runs elsewhere", async () => {
-    await mount({ devices: [device()], sessions: [session({ liveIn: "terminal", terminal: undefined })] }, "dev1:claude:s1");
+  it.each([
+    [session({ engine: "agy", liveIn: "desktop", terminal: undefined }), "not_in_terminal", "会话无法从这里发送"],
+    [session({ online: false, state: "running" }), "device_offline", "电脑离线"],
+  ] as const)("shows an error only after a direct send is rejected (%s)", async (row, code, reason) => {
+    fixture.sendMessage.mockRejectedValueOnce(new CliApiError(reason, code, 409, reason));
+    await mount({ devices: [device({ online: row.online })], sessions: [row] }, row.key);
     expect(container.querySelector("[role=tablist]")).toBeNull();
-    expect(container.querySelector("[data-testid=cli-composer]")?.textContent).toBe("在电脑上运行");
-    expect(container.querySelector("textarea")).toBeNull();
+    const composer = container.querySelector("[data-testid=cli-composer]")!;
+    const input = composer.querySelector("textarea")!;
+    await typeText(input, "试着发送");
+    expect(composer.querySelector("[role=alert], .cli-composer-note")).toBeNull();
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "试着发送", undefined);
+    expect(composer.querySelector("[role=alert]")?.textContent).toBe(reason);
+    expect(input.value).toBe("试着发送");
+    expect(fixture.interruptSession).not.toHaveBeenCalled();
   });
 
   it("continues a stopped session only on send and delivers to the returned key", async () => {
@@ -970,6 +982,31 @@ describe("new session", () => {
     await click(container.querySelector('.cli-side button[title="手机新会话"]'));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector('[data-testid="cli-assistant"]')?.textContent).toContain("检查好了");
+  });
+
+  it("shows an image-only first message locally before launch and upload finish", async () => {
+    let started!: (value: { key: string }) => void;
+    let uploaded!: (value: { path: string }) => void;
+    fixture.startSession.mockReturnValueOnce(new Promise(resolve => { started = resolve; }));
+    fixture.uploadAttachment.mockReturnValueOnce(new Promise(resolve => { uploaded = resolve; }));
+    await mount({ devices: [capable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    const png = new File([new Uint8Array([137, 80, 78, 71])], "local-shot.png", { type: "image/png" });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [png], items: [] } });
+    await act(async () => { page.querySelector("textarea")!.dispatchEvent(paste); });
+    await click(page.querySelector('button[type="submit"]'));
+    const pane = container.querySelector("[data-testid=cli-launch]")!;
+    for (let i = 0; i < 10 && !pane.querySelector(".message-media img"); i++) await flush();
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(pane.textContent).not.toContain(png.name);
+    expect(fixture.uploadAttachment).not.toHaveBeenCalled();
+
+    await act(async () => started({ key: "dev1:claude:new-image" }));
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    await act(async () => uploaded({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" }));
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:new-image", "![local-shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)", expect.objectContaining({ delivery: "send" }));
   });
 
   it("browses up and down, and creates a typed folder that does not exist", async () => {

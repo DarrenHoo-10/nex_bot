@@ -46,6 +46,7 @@ struct AgentLaunchDetail: View {
     var body: some View {
         let row = CliLaunches.row(launch)
         let preview = CliLaunches.messagePreview(launch.request.message, images: launch.request.images)
+        let localImages = launch.request.images.filter { !$0.isVideo }
         let status: String = switch launch.phase {
         case .starting: "正在启动"
         case .sending: "正在发送"
@@ -62,7 +63,9 @@ struct AgentLaunchDetail: View {
             // laid out like any conversation: the message, then the agent's reply slot
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !preview.isEmpty { AgentEchoBubble(text: preview, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                    if !preview.isEmpty || !localImages.isEmpty {
+                        AgentEchoBubble(text: preview, localImages: localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo)
+                    }
                     if case .failed(let reason) = launch.phase {
                         VStack(alignment: .leading, spacing: 6) {
                             AgentByline(engine: launch.request.engine)
@@ -137,6 +140,7 @@ struct AgentWorkingRow: View {
 /// The user's message, as the transcript shows one.
 struct AgentEchoBubble: View {
     let text: String
+    var localImages: [CliImageUpload] = []
     let loadImage: (String) async throws -> Data
     var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
@@ -144,7 +148,7 @@ struct AgentEchoBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 40)
-            AgentImageMessage(text: text, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+            AgentImageMessage(text: text, localImages: localImages, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
         }
     }
 }

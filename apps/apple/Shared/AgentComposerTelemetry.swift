@@ -97,6 +97,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     }
 
     private static func normalizeProviderKey(harnessId: String, provider: String?) -> String {
+        if ["agy", "antigravity"].contains(harnessId.lowercased()) { return "gemini" }
         let raw = (provider?.isEmpty == false ? provider! : harnessId).lowercased()
         if raw.contains("gemini") || raw.contains("antigravity") || raw == "agy" { return "gemini" }
         if raw.contains("claude") { return "claude" }
@@ -150,7 +151,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         var order: [String] = []
         var grouped: [String: [AgentQuotaWindowInfo]] = [:]
         for device in ordered {
-            for agent in device.agents {
+            for agent in device.agents where agent.status != "stale" && agent.status != "expired" {
                 for win in agent.windows {
                     let key = normalizeProviderKey(harnessId: agent.harnessId, provider: win.provider)
                     let used = min(100, max(0, Int(win.usedPercent.rounded())))
