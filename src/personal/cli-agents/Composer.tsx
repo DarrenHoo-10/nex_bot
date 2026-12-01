@@ -9,6 +9,7 @@ import { mediaFilesFromClipboard } from "../transcript-session";
 import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
+import { useAnchoredPopover } from "../components/anchored-popover";
 import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
@@ -129,13 +130,19 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const realQueue = !draft && showsQueue ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
   const draftRef=useRef<HTMLTextAreaElement>(null);
   const formRef=useRef<HTMLFormElement>(null);
+  const contextPanel = useRef<HTMLDivElement>(null);
+  useAnchoredPopover(
+    panel === "context", contextPanel, () => formRef.current,
+    () => Array.from(formRef.current?.querySelectorAll('[data-panel-trigger="context"]') ?? []),
+    () => setPanel(null), 448, "end", true,
+  );
   useEffect(()=>{
     if(!panel)return;
     if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
     // A press anywhere but the open panel and the button that opened it closes the panel, the
     // message field included. The CLI model menu is its own popover and closes itself.
     const dismiss=(e:Event)=>{
-      if(panel==="model"&&!review)return;
+      if(panel==="context"||(panel==="model"&&!review))return;
       const form=formRef.current,target=e.target as Node;
       const triggers=form?Array.from(form.querySelectorAll(`[data-panel-trigger="${panel}"]`)):[];
       const inside=[form?.querySelector(".na-compose-pop"),...triggers,panel==="skill"?draftRef.current:null];
@@ -456,7 +463,11 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           }
         }}
       />
-      {panel && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
+      {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
+        popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>
+        <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>
+      </div>}
+      {panel && panel !== "context" && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
         {panel==="add" && <div className="na-add-menu" role="group" onKeyDown={event=>{
           if(event.key!=="ArrowDown" && event.key!=="ArrowUp")return;
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
@@ -470,7 +481,6 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");

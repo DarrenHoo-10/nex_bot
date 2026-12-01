@@ -4779,12 +4779,16 @@
 
   /* Context + Liquid Test Tube + Quota Popover */
   .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
-    left: auto;
-    right: 8px;
-    bottom: calc(100% + 12px);
-    width: auto;
-    min-width: 248px;
-    max-width: min(444px, calc(100vw - 24px));
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    min-width: 0;
+    max-width: calc(100vw - 24px);
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar) transparent;
     padding: 14px;
     border-radius: 18px;
     border: 1px solid var(--na-line-strong);
@@ -4795,7 +4799,7 @@
   }
   .na-stage .cli-app .na-context-detail.na-ctx-card {
     display: grid;
-    grid-template-columns: 112px minmax(226px, 276px);
+    grid-template-columns: 112px minmax(0, 1fr);
     gap: 16px;
     padding: 0;
     align-items: stretch;
@@ -4974,6 +4978,7 @@
   /* Right Details Column */
   .na-stage .cli-app .na-ctx-main {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     min-width: 0;
     align-content: start;
@@ -5037,9 +5042,8 @@
     font-weight: 580;
     font-variant-numeric: tabular-nums;
     text-align: right;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   /* Provider Quota Switcher & Progress Bars */
@@ -5052,6 +5056,7 @@
   }
   .na-stage .cli-app .na-ctx-quota-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -5087,6 +5092,8 @@
   }
   .na-stage .cli-app .na-ctx-provider-tabs {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     align-items: center;
     padding: 2px;
     border-radius: 999px;
@@ -5161,10 +5168,20 @@
   }
   @media (max-width: 460px) {
     .na-stage .cli-app .na-context-detail.na-ctx-card {
-      grid-template-columns: minmax(0, 1fr);
+      grid-template-columns: 96px minmax(0, 1fr);
+      gap: 10px;
     }
     .na-stage .cli-app .na-tube-col {
-      display: none;
+      align-self: start;
+      padding-inline: 6px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      row-gap: 3px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-track {
+      grid-column: 1 / -1;
+      grid-row: 2;
     }
   }
   @media (prefers-reduced-motion: reduce) {

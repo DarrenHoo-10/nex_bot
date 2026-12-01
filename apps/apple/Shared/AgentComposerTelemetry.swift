@@ -489,19 +489,32 @@ struct AgentTelemetryPopover: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
-        HStack(alignment: .top, spacing: 14) {
-            liquidTubeColumn
-                .frame(width: 108)
-            detailsColumn
-                .frame(width: 248)
+        ViewThatFits(in: .vertical) {
+            popoverContent.fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical) { popoverContent }
+                .scrollIndicators(.visible)
         }
-        .padding(14)
+        .frame(idealWidth: 424, maxWidth: 448, maxHeight: 420)
         .background(Theme.nexAgentSurface)
         .onAppear {
             if selectedProviderId.isEmpty {
                 selectedProviderId = telemetry?.preferredProviderId ?? telemetry?.providers.first?.id ?? ""
             }
         }
+    }
+
+    private var popoverContent: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                liquidTubeColumn.frame(width: 108)
+                detailsColumn.frame(minWidth: 238, maxWidth: .infinity)
+            }
+            HStack(alignment: .top, spacing: 8) {
+                liquidTubeColumn.frame(width: 94)
+                detailsColumn
+            }
+        }
+        .padding(14)
     }
 
     private var liquidTubeColumn: some View {
@@ -694,8 +707,7 @@ struct AgentTelemetryPopover: View {
             Text(value)
                 .fontWeight(.medium)
                 .foregroundStyle(Theme.nexAgentInk)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .multilineTextAlignment(.trailing)
         }
         .font(.system(size: 12).monospacedDigit())
     }
