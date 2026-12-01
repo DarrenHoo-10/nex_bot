@@ -15,6 +15,7 @@ import NexClientKit
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
+    var showsInspectorToggle = true
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.controlActiveState) private var activeState
@@ -139,8 +140,10 @@ struct ConversationView: View {
                     .foregroundStyle(Theme.identityAccent).padding(.horizontal, 12).frame(height: 28)
                     .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 240)
                 }
-                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
+                if showsInspectorToggle {
+                    let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                    RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
+                }
             }
         }
         .padding(.horizontal, 2).frame(height: 64)
@@ -479,8 +482,8 @@ private struct MessageList: View {
         }
         .environment(\.openURL, OpenURLAction { url in
             if let path = ChatLinks.path(from: url) {
-                let id = botID, ws = workspace, ui = ui
-                Task { @MainActor in AgentUI.shared.previewFile(path, botID: id, workspace: ws, ui: ui) }
+                let id = botID
+                Task { @MainActor in AgentUI.shared.previewFile(path, botID: id) }
                 return .handled
             }
             if let link = ChatLinks.attachment(from: url) {
@@ -734,7 +737,7 @@ private struct MessageRow: View {
                     if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
                     if !message.toolSteps.isEmpty {
                         InlineToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
-                            AgentUI.shared.previewFile(path, botID: botID, workspace: workspace, ui: ui)
+                            AgentUI.shared.previewFile(path, botID: botID)
                         }
                     }
                 }

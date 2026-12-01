@@ -84,7 +84,7 @@ struct ChatView: View {
                 case "quote": if let m = conv.messages.last(where: { ["assistant", "user", "peer"].contains($0.role) && !$0.content.isEmpty }) {
                     quote = QuoteDraft(author: m.role == "user" ? "我" : (bot?.name ?? "Agent"), text: m.content)
                 }
-                case "filechip": Task { await openFile(arg) }
+                case "filechip": openFile(arg)
                 case "toolstep": if let step = conv.messages.reversed().compactMap({ $0.toolSteps.last }).first { Task { await openStep(step) } }
                 case "chatmemory": showMemory = true
                 default: break
@@ -109,7 +109,7 @@ struct ChatView: View {
                     .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
                     .environment(\.openURL, OpenURLAction { url in
                         if let path = ChatLinks.path(from: url) {
-                            Task { await openFile(path) }
+                            openFile(path)
                             return .handled
                         }
                         if let link = ChatLinks.attachment(from: url) {
@@ -287,7 +287,7 @@ struct ChatView: View {
                            hasJobReply: hasJobReply,
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
-                           onOpenFile: { path in Task { await openFile(path) } },
+                           onOpenFile: { path in openFile(path) },
                            onOpenPeer: { nav.openChat($0) },
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
@@ -525,14 +525,13 @@ struct ChatView: View {
         do { try await workspace.decide(approval, allow: allow, remember: remember) } catch { errorText = message(of: error) }
     }
 
-    /// Opens a file chip's preview in the detail 工作 tab.
-    private func openFile(_ path: String) async {
-        do { show(try await workspace.previewFile(path: path)) } catch { errorText = message(of: error) }
+    private func openFile(_ path: String) {
+        nav.push(.file(bot: botID, path: path))
     }
 
     /// A tool step: `device.read` opens its file, others the call preview (local fallback when unavailable).
     private func openStep(_ step: ToolStep) async {
-        if step.toolName == "device.read", !step.summary.isEmpty { await openFile(step.summary); return }
+        if step.toolName == "device.read", !step.summary.isEmpty { openFile(step.summary); return }
         do { show(try await workspace.previewTool(callID: step.id)) } catch { show(.fallback(step: step)) }
     }
 

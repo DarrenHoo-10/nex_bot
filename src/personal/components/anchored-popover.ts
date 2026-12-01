@@ -2,11 +2,31 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
 
 const activePopover = new WeakMap<Document, () => void>();
 
+function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | "end") {
+  // Follow keyboard insets, but let the user pinch to magnify the card.
+  const visual = window.visualViewport;
+  const viewport = visual && visual.scale <= 1 ? visual : null;
+  const left = (viewport?.offsetLeft ?? 0) + 12;
+  const top = (viewport?.offsetTop ?? 0) + 12;
+  const width = Math.max(1, (viewport?.width ?? innerWidth) - 24);
+  const height = Math.max(1, (viewport?.height ?? innerHeight) - 24);
+  // Use the whole viewport before reducing the size of an unusually tall card.
+  const scale = Math.min(1, width / Math.max(1, el.offsetWidth), height / Math.max(1, el.offsetHeight));
+  const panelWidth = el.offsetWidth * scale, panelHeight = el.offsetHeight * scale;
+  const above = anchor.top - 6 - panelHeight;
+  const below = anchor.bottom + 6;
+  const preferredTop = above >= top || below + panelHeight > top + height ? above : below;
+  const preferredLeft = align === "end" ? anchor.right - panelWidth : anchor.left;
+  el.style.scale = String(scale);
+  el.style.left = `${Math.max(left, Math.min(preferredLeft, left + width - panelWidth))}px`;
+  el.style.top = `${Math.max(top, Math.min(preferredTop, top + height - panelHeight))}px`;
+}
+
 /**
  * Shows one anchored popover per document, next to its anchor and within the viewport.
  * Opening another popover or activating something outside the panel and its triggers calls `close`.
  */
-export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" = 320, align: "start" | "end" = "start", focusPanel = false, sheet = false): void {
+export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" = 320, align: "start" | "end" = "start", focusPanel = false, layout: "anchored" | "sheet" | "full-content" = "anchored"): void {
   const latest = useRef({ anchor, inside, close });
   latest.current = { anchor, inside, close };
   useLayoutEffect(() => {
@@ -20,12 +40,16 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
     if (focusPanel) el.focus({ preventScroll: true });
     let observer: ResizeObserver | null = null;
     let onResize: (() => void) | null = null;
-    if (sheet) {
+    if (layout === "sheet") {
       clearInline();
     } else {
       const position = () => {
         const box = latest.current.anchor()?.getBoundingClientRect(); if (!box) return;
         if (width !== "content") el.style.width = `${Math.min(width, innerWidth - 24)}px`;
+        if (layout === "full-content") {
+          positionFullContent(el, box, align);
+          return;
+        }
         const below = innerHeight - box.bottom - 12, above = box.top - 12, down = below >= Math.min(el.scrollHeight, 420) || below >= above;
         el.style.maxHeight = `${Math.max(120, down ? below : above)}px`;
         const left = align === "end" ? box.right - el.offsetWidth : box.left;
@@ -35,13 +59,19 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       position();
       observer = new ResizeObserver(position);
       observer.observe(el);
+      if (layout === "full-content") {
+        const trigger = latest.current.anchor();
+        if (trigger) observer.observe(trigger);
+        window.visualViewport?.addEventListener("resize", position);
+        window.visualViewport?.addEventListener("scroll", position);
+      }
       onResize = position;
       window.addEventListener("resize", position);
     }
     const outside = (event: Event) => {
       const target = event.target as Node;
       // Clicking the native ::backdrop of a top-layer sheet dispatches on the popover element itself.
-      if (sheet && target === el && "clientX" in event && "clientY" in event) {
+      if (layout === "sheet" && target === el && "clientX" in event && "clientY" in event) {
         const { clientX, clientY } = event as MouseEvent;
         if (clientX || clientY) {
           const box = el.getBoundingClientRect();
@@ -61,10 +91,15 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       if (activePopover.get(doc) === dismiss) activePopover.delete(doc);
       observer?.disconnect();
       if (onResize) window.removeEventListener("resize", onResize);
+      if (layout === "full-content" && onResize) {
+        window.visualViewport?.removeEventListener("resize", onResize);
+        window.visualViewport?.removeEventListener("scroll", onResize);
+        el.style.scale = "";
+      }
       doc.removeEventListener("pointerdown", outside, true);
       doc.removeEventListener("click", outside, true);
       clearInline();
       if (el.isConnected) el.hidePopover();
     };
-  }, [open, panel, width, align, focusPanel, sheet]);
+  }, [open, panel, width, align, focusPanel, layout]);
 }

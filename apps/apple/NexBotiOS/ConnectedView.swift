@@ -21,7 +21,8 @@ struct ConnectedView: View {
     }
 
     private var chatVisible: Bool {
-        !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
+        if case .file? = nav.path.last { return false }
+        return !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
 
     var body: some View {

@@ -735,6 +735,17 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 69, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=70")) this.transaction(() => {
+      const schema = `CREATE TABLE file_annotations (
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, revision TEXT NOT NULL,
+        id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, ciphertext TEXT NOT NULL,
+        PRIMARY KEY(bot_id,revision,id)
+      ) STRICT;
+      CREATE TRIGGER delete_bot_file_annotations AFTER UPDATE OF status ON bots WHEN NEW.status='deleted'
+        BEGIN DELETE FROM file_annotations WHERE bot_id=NEW.id; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 70, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

@@ -2455,6 +2455,7 @@ private struct AgentComposer: View {
     @State private var editingNoteId: String?
     @State private var editingNoteBody = ""
     @State private var notesActionError = ""
+    @State private var clearingNotes = false
     @State private var catalog = CliModelCatalog(models: [])
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
     @FocusState private var composerFocused: Bool
@@ -2703,40 +2704,29 @@ private struct AgentComposer: View {
                                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
                                 }
                                 if !notes.isEmpty {
-                                    Button {
-                                        if showingNotesPopover {
-                                            showingNotesPopover = false
+                                    HStack(spacing: 3) {
+                                        Button {
                                             editingNoteId = nil
-                                        } else {
                                             notesActionError = ""
-                                            showingNotesPopover = true
-                                        }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "text.bubble")
-                                                .font(.system(size: 12.5))
-                                                .foregroundStyle(Theme.nexAgentMuted)
-                                            Text("\(notes.count) 条注释")
+                                            showingNotesPopover.toggle()
+                                        } label: {
+                                            Label("\(notes.count) 条注释", systemImage: "text.bubble")
                                                 .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(Theme.nexAgentInk)
-                                            if showingNotesPopover {
-                                                Image(systemName: "xmark")
-                                                    .font(.system(size: 8.5, weight: .bold))
-                                                    .foregroundStyle(Theme.nexAgentSurface)
-                                                    .frame(width: 17, height: 17)
-                                                    .background(Theme.nexAgentInk, in: Circle())
-                                            }
                                         }
-                                        .padding(.leading, 10)
-                                        .padding(.trailing, showingNotesPopover ? 6 : 11)
-                                        .padding(.vertical, 5)
-                                        .background(Theme.nexAgentSurface, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong))
+                                        .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) { composerNotesPopover }
+                                        Button {
+                                            Task { await clearComposerNotes() }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
+                                        }
+                                        .accessibilityLabel("清除待发送注释")
+                                        .help("清除待发送注释")
                                     }
                                     .buttonStyle(.plain)
-                                    .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) {
-                                        composerNotesPopover
-                                    }
+                                    .disabled(clearingNotes)
+                                    .padding(.leading, 10).padding(.trailing, 2)
+                                    .background(Theme.nexAgentSurface, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong).allowsHitTesting(false))
                                 }
                             }
                         }
@@ -2793,7 +2783,7 @@ private struct AgentComposer: View {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
                     }
                     .buttonStyle(.plain).foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
-                    .disabled(!canSend).accessibilityLabel("发送")
+                    .disabled(!canSend || clearingNotes).accessibilityLabel("发送")
                 }
             }
             .padding(.horizontal, 10).padding(.bottom, 8)
@@ -2827,6 +2817,8 @@ private struct AgentComposer: View {
 
     private var composerNotesPopover: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {
+            Button("清除待发送注释") { Task { await clearComposerNotes() } }
+                .disabled(clearingNotes).padding(.horizontal, 16).padding(.top, 10)
             if !notesActionError.isEmpty {
                 Text(notesActionError)
                     .font(.caption)
@@ -2959,6 +2951,18 @@ private struct AgentComposer: View {
                 notesActionError = CliErrorText.text(for: error, fallback: "注释更新失败")
             }
         }
+    }
+
+    private func clearComposerNotes() async {
+        guard !clearingNotes else { return }
+        clearingNotes = true
+        defer { clearingNotes = false }
+        for note in notes {
+            await deletePopoverNote(note)
+            if !notesActionError.isEmpty { showingNotesPopover = true; return }
+        }
+        showingNotesPopover = false
+        editingNoteId = nil
     }
 
     private func deletePopoverNote(_ note: CliNote) async {

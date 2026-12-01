@@ -20,6 +20,7 @@
 @import "./components/model-picker.css" layer(legacy);
 @import "./components/model-menu.css" layer(legacy);
 @import "./components/html-preview.css" layer(legacy);
+@import "./components/chat-file-reader.css" layer(components);
 @import "./components/q-avatar.css" layer(legacy);
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
@@ -3440,16 +3441,11 @@
   .cli-app .na-notes-chip:hover {
     background: var(--secondary, var(--na-inset));
   }
-  .na-notes-chip-close {
-    display: inline-grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    margin-left: 2px;
-    border-radius: 999px;
-    background: var(--foreground, #111827);
-    color: var(--card, #ffffff);
-  }
+  .na-stage .cli-app .na-notes-chip { padding: 0 3px 0 0; gap: 0; }
+  .na-notes-chip button { display: inline-flex; align-items: center; justify-content: center; color: inherit; background: transparent; border: 0; cursor: pointer; }
+  .na-notes-chip .na-notes-chip-toggle { gap: 6px; padding: 0 6px 0 10px; height: 100%; }
+  .na-notes-chip .na-notes-chip-close { width: 24px; height: 24px; padding: 0; border-radius: 50%; }
+  .na-notes-chip .na-notes-chip-close:hover { background: var(--secondary); }
 
   .na-message-box .na-compose-pop[data-panel="notes"] {
     left: 12px;
@@ -4795,12 +4791,16 @@
 
   /* Context + Liquid Test Tube + Quota Popover */
   .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
-    left: auto;
-    right: 8px;
-    bottom: calc(100% + 12px);
-    width: auto;
-    min-width: 248px;
-    max-width: min(444px, calc(100vw - 24px));
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    min-width: 0;
+    width: 448px;
+    max-width: calc(100vw - 24px);
+    max-height: none;
+    height: max-content;
+    overflow: visible;
+    transform-origin: top left;
     padding: 14px;
     border-radius: 18px;
     border: 1px solid var(--na-line-strong);
@@ -4811,7 +4811,7 @@
   }
   .na-stage .cli-app .na-context-detail.na-ctx-card {
     display: grid;
-    grid-template-columns: 112px minmax(226px, 276px);
+    grid-template-columns: 112px minmax(0, 1fr);
     gap: 16px;
     padding: 0;
     align-items: stretch;
@@ -4990,6 +4990,7 @@
   /* Right Details Column */
   .na-stage .cli-app .na-ctx-main {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     min-width: 0;
     align-content: start;
@@ -5053,9 +5054,8 @@
     font-weight: 580;
     font-variant-numeric: tabular-nums;
     text-align: right;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   /* Provider Quota Switcher & Progress Bars */
@@ -5068,6 +5068,7 @@
   }
   .na-stage .cli-app .na-ctx-quota-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -5103,6 +5104,8 @@
   }
   .na-stage .cli-app .na-ctx-provider-tabs {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     align-items: center;
     padding: 2px;
     border-radius: 999px;
@@ -5137,7 +5140,7 @@
   }
   .na-stage .cli-app .na-ctx-qbar-label {
     color: var(--na-muted);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .na-stage .cli-app .na-ctx-qbar-track {
     height: 6px;
@@ -5164,6 +5167,20 @@
     white-space: nowrap;
   }
 
+  @media (min-width: 620px) and (max-height: 500px) {
+    .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"]:has(.na-ctx-rows):has(.na-ctx-quota-box) {
+      width: 700px;
+    }
+    .na-stage .cli-app .na-ctx-main:has(.na-ctx-rows):has(.na-ctx-quota-box) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 16px;
+      align-items: start;
+    }
+    .na-stage .cli-app .na-ctx-main > :is(.na-ctx-top, .na-ctx-bar, small) {
+      grid-column: 1 / -1;
+    }
+  }
+
   @media (max-width: 600px) {
     .na-stage .cli-app .na-tel-pills {
       display: none;
@@ -5177,10 +5194,20 @@
   }
   @media (max-width: 460px) {
     .na-stage .cli-app .na-context-detail.na-ctx-card {
-      grid-template-columns: minmax(0, 1fr);
+      grid-template-columns: 96px minmax(0, 1fr);
+      gap: 10px;
     }
     .na-stage .cli-app .na-tube-col {
-      display: none;
+      align-self: start;
+      padding-inline: 6px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      row-gap: 3px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-track {
+      grid-column: 1 / -1;
+      grid-row: 2;
     }
   }
   @media (prefers-reduced-motion: reduce) {

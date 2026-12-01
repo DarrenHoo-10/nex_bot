@@ -508,19 +508,39 @@ struct AgentTelemetryPopover: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
-        HStack(alignment: .top, spacing: 14) {
-            liquidTubeColumn
-                .frame(width: 108)
-            detailsColumn
-                .frame(width: 248)
+        ViewThatFits(in: .vertical) {
+            popoverContent.fixedSize(horizontal: false, vertical: true)
+            GeometryReader { available in
+                let height = available.size.height
+                popoverContent
+                    .frame(width: available.size.width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .visualEffect { content, geometry in
+                        content.scaleEffect(min(1, height / max(1, geometry.size.height)), anchor: .top)
+                    }
+            }
         }
-        .padding(14)
+        .frame(idealWidth: 448, maxWidth: 448)
         .background(Theme.nexAgentSurface)
         .onAppear {
             if selectedProviderId.isEmpty {
                 selectedProviderId = telemetry?.preferredProviderId ?? telemetry?.providers.first?.id ?? ""
             }
         }
+    }
+
+    private var popoverContent: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                liquidTubeColumn.frame(width: 108)
+                detailsColumn.frame(minWidth: 238, maxWidth: .infinity)
+            }
+            HStack(alignment: .top, spacing: 8) {
+                liquidTubeColumn.frame(width: 94)
+                detailsColumn
+            }
+        }
+        .padding(14)
     }
 
     private var liquidTubeColumn: some View {
@@ -681,7 +701,7 @@ struct AgentTelemetryPopover: View {
                         }
                     }
 
-                    ForEach(activeProvider.windows.prefix(3)) { win in
+                    ForEach(activeProvider.windows) { win in
                         HStack(spacing: 8) {
                             Text(win.label)
                                 .font(.system(size: 11))
@@ -713,8 +733,7 @@ struct AgentTelemetryPopover: View {
             Text(value)
                 .fontWeight(.medium)
                 .foregroundStyle(Theme.nexAgentInk)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .multilineTextAlignment(.trailing)
         }
         .font(.system(size: 12).monospacedDigit())
     }
