@@ -10,8 +10,12 @@ export function requestBody(request: IncomingMessage) {
       for await (const raw of request) {
         const buffer = Buffer.from(raw as Uint8Array); size += buffer.length;
         const route = request.url?.split("?")[0];
-        const limit = route === "/api/attachments" ? 36_000_000 : route === "/api/bots/avatars" ? 15_000_000 : 256_000;
-        if (size > limit) throw new Error(route === "/api/bots/avatars" ? "图片不能超过 10 MB" : "请求过大");
+        const limit = route === "/api/attachments" || route === "/api/feishu/stickers/import"
+          ? 36_000_000
+          : route === "/api/bots/avatars" || route === "/api/feishu/stickers/create"
+            ? 15_000_000
+            : 256_000;
+        if (size > limit) throw new Error(route === "/api/bots/avatars" || route === "/api/feishu/stickers/create" ? "图片不能超过 10 MB" : "请求过大");
         buffers.push(buffer);
       }
       const parsed: unknown = JSON.parse(Buffer.concat(buffers).toString("utf8"));

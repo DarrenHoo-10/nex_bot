@@ -1,0 +1,309 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { hash, id, now, text, type CoreStore, type Row } from "../store.ts";
+
+export interface FeishuStickerView {
+  id: string;
+  name: string;
+  tags: string[];
+  usageHint: string;
+  sourceKind: "feishu_sticker" | "local_image";
+  hasImage: boolean;
+  imageUrl: string | null;
+  useCount: number;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const MAX_STICKER_BYTES = 10 * 1024 * 1024;
+const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function extForMime(mime: string) {
+  if (mime === "image/jpeg") return "jpg";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/gif") return "gif";
+  return "png";
+}
+
+function sniffMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return undefined;
+}
+
+export function normalizeTags(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[,，、\n\r]+/)
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    const clean = String(item ?? "").trim().slice(0, 32);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function parseTags(raw: unknown): string[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && !!v.trim()) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function decodeBase64Image(raw: string): { bytes: Buffer; mime: string } {
+  let payload = raw.trim();
+  let declaredMime: string | undefined;
+  const dataUri = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(payload);
+  if (dataUri) {
+    declaredMime = dataUri[1]!.toLowerCase();
+    if (declaredMime === "image/jpg") declaredMime = "image/jpeg";
+    payload = payload.slice(dataUri[0].length);
+  }
+  const bytes = Buffer.from(payload, "base64");
+  if (!bytes.length) throw new Error("图片内容为空");
+  if (bytes.length > MAX_STICKER_BYTES) throw new Error("表情包图片不能超过 10 MB");
+  const sniffed = sniffMime(bytes);
+  const mime = sniffed ?? declaredMime ?? "";
+  if (!ALLOWED_MIMES.has(mime)) throw new Error("仅支持 PNG / JPG / WebP / GIF 格式图片");
+  return { bytes, mime };
+}
+
+/** Workspace-wide shared Feishu sticker library with per-app resource key cache. */
+export class FeishuStickerStore {
+  constructor(private readonly store: CoreStore) {}
+
+  private dir() {
+    const target = path.join(this.store.dir, "feishu-stickers");
+    mkdirSync(target, { recursive: true });
+    return target;
+  }
+
+  private resolveLocalPath(rel: unknown): string | undefined {
+    if (typeof rel !== "string" || !rel || rel.includes("..") || path.isAbsolute(rel)) return undefined;
+    const full = path.join(this.dir(), rel);
+    return existsSync(full) ? full : undefined;
+  }
+
+  private toView(row: Row): FeishuStickerView {
+    const stickerId = String(row.id);
+    const hasImage = !!this.resolveLocalPath(row.local_path);
+    return {
+      id: stickerId,
+      name: String(row.name),
+      tags: parseTags(row.tags_json),
+      usageHint: String(row.usage_hint ?? ""),
+      sourceKind: row.source_kind === "feishu_sticker" ? "feishu_sticker" : "local_image",
+      hasImage,
+      imageUrl: hasImage ? `/api/feishu/stickers/image?id=${encodeURIComponent(stickerId)}&v=${Number(row.updated_at)}` : null,
+      useCount: Number(row.use_count ?? 0),
+      lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  list(): FeishuStickerView[] {
+    return this.store.all("SELECT * FROM feishu_stickers ORDER BY use_count DESC, created_at DESC").map((row) => this.toView(row));
+  }
+
+  get(stickerId: string): FeishuStickerView | undefined {
+    const row = this.store.get("SELECT * FROM feishu_stickers WHERE id=?", stickerId);
+    return row ? this.toView(row) : undefined;
+  }
+
+  getImage(stickerId: string): { bytes: Buffer; mime: string } | undefined {
+    const row = this.store.get("SELECT local_path,mime FROM feishu_stickers WHERE id=?", stickerId);
+    if (!row) return undefined;
+    const full = this.resolveLocalPath(row.local_path);
+    if (!full) return undefined;
+    return { bytes: readFileSync(full), mime: String(row.mime || "image/png") };
+  }
+
+  getKeys(stickerId: string, appId: string): { stickerFileKey?: string; imageKey?: string } {
+    const row = this.store.get("SELECT sticker_file_key,image_key FROM feishu_sticker_keys WHERE sticker_id=? AND app_id=?", stickerId, appId);
+    return {
+      ...(typeof row?.sticker_file_key === "string" && row.sticker_file_key ? { stickerFileKey: row.sticker_file_key } : {}),
+      ...(typeof row?.image_key === "string" && row.image_key ? { imageKey: row.image_key } : {}),
+    };
+  }
+
+  setKey(stickerId: string, appId: string, keys: { stickerFileKey?: string; imageKey?: string }) {
+    const existing = this.getKeys(stickerId, appId);
+    this.store.run(
+      `INSERT INTO feishu_sticker_keys(sticker_id,app_id,sticker_file_key,image_key,updated_at) VALUES(?,?,?,?,?)
+       ON CONFLICT(sticker_id,app_id) DO UPDATE SET
+         sticker_file_key=COALESCE(excluded.sticker_file_key, feishu_sticker_keys.sticker_file_key),
+         image_key=COALESCE(excluded.image_key, feishu_sticker_keys.image_key),
+         updated_at=excluded.updated_at`,
+      stickerId,
+      appId,
+      keys.stickerFileKey ?? existing.stickerFileKey ?? null,
+      keys.imageKey ?? existing.imageKey ?? null,
+      now(),
+    );
+  }
+
+  create(input: {
+    name: string;
+    tags?: unknown;
+    usageHint?: string;
+    dataBase64?: string;
+    bytes?: Buffer;
+    mime?: string;
+    sourceKind?: "feishu_sticker" | "local_image";
+    appId?: string;
+    stickerFileKey?: string;
+    imageKey?: string;
+  }): { sticker: FeishuStickerView; created: boolean } {
+    const name = text(input.name, 80);
+    const tags = normalizeTags(input.tags);
+    const usageHint = typeof input.usageHint === "string" ? input.usageHint.trim().slice(0, 200) : "";
+    let image: { bytes: Buffer; mime: string } | undefined;
+    if (input.bytes && input.bytes.length > 0) {
+      if (input.bytes.length > MAX_STICKER_BYTES) throw new Error("表情包图片不能超过 10 MB");
+      const mime = sniffMime(input.bytes) ?? (input.mime && ALLOWED_MIMES.has(input.mime) ? input.mime : undefined);
+      if (mime && ALLOWED_MIMES.has(mime)) image = { bytes: input.bytes, mime };
+    } else if (typeof input.dataBase64 === "string" && input.dataBase64.trim()) {
+      image = decodeBase64Image(input.dataBase64);
+    }
+    const sourceKind: "feishu_sticker" | "local_image" = input.sourceKind === "feishu_sticker" || (!!input.stickerFileKey && !image) ? "feishu_sticker" : "local_image";
+    if (!image && !input.stickerFileKey && !input.imageKey) throw new Error("请提供表情包图片或飞书表情标识");
+    const contentHash = image
+      ? hash(image.bytes.toString("base64"))
+      : input.stickerFileKey
+        ? hash(`feishu_sticker:${input.stickerFileKey}`)
+        : hash(`feishu_image:${input.imageKey}`);
+
+    const duplicate = this.store.get("SELECT * FROM feishu_stickers WHERE content_hash=?", contentHash);
+    if (duplicate) {
+      const existingId = String(duplicate.id);
+      if (input.appId && (input.stickerFileKey || input.imageKey)) {
+        this.setKey(existingId, input.appId, { stickerFileKey: input.stickerFileKey, imageKey: input.imageKey });
+      }
+      return { sticker: this.toView(duplicate), created: false };
+    }
+
+    const stickerId = id();
+    const ts = now();
+    let localRel: string | null = null;
+    if (image) {
+      localRel = `${stickerId}.${extForMime(image.mime)}`;
+      writeFileSync(path.join(this.dir(), localRel), image.bytes);
+    }
+    this.store.transaction(() => {
+      this.store.insert("feishu_stickers", {
+        id: stickerId,
+        name,
+        tags_json: JSON.stringify(tags),
+        usage_hint: usageHint,
+        source_kind: sourceKind,
+        local_path: localRel,
+        mime: image?.mime ?? "image/png",
+        content_hash: contentHash,
+        use_count: 0,
+        last_used_at: null,
+        created_at: ts,
+        updated_at: ts,
+      });
+      if (input.appId && (input.stickerFileKey || input.imageKey)) {
+        this.setKey(stickerId, input.appId, { stickerFileKey: input.stickerFileKey, imageKey: input.imageKey });
+      }
+    });
+    return { sticker: this.get(stickerId)!, created: true };
+  }
+
+  update(stickerId: string, patch: { name?: unknown; tags?: unknown; usageHint?: unknown }): FeishuStickerView {
+    const existing = this.store.get("SELECT * FROM feishu_stickers WHERE id=?", text(stickerId, 100));
+    if (!existing) throw new Error("表情包不存在");
+    const name = patch.name !== undefined ? text(patch.name, 80) : String(existing.name);
+    const tagsJson = patch.tags !== undefined ? JSON.stringify(normalizeTags(patch.tags)) : String(existing.tags_json);
+    const usageHint = patch.usageHint !== undefined
+      ? (typeof patch.usageHint === "string" ? patch.usageHint.trim().slice(0, 200) : "")
+      : String(existing.usage_hint ?? "");
+    this.store.run("UPDATE feishu_stickers SET name=?,tags_json=?,usage_hint=?,updated_at=? WHERE id=?", name, tagsJson, usageHint, now(), existing.id);
+    return this.get(String(existing.id))!;
+  }
+
+  remove(stickerId: string) {
+    const existing = this.store.get("SELECT id,local_path FROM feishu_stickers WHERE id=?", text(stickerId, 100));
+    if (!existing) throw new Error("表情包不存在");
+    const full = this.resolveLocalPath(existing.local_path);
+    this.store.run("DELETE FROM feishu_stickers WHERE id=?", existing.id);
+    if (full) rmSync(full, { force: true });
+    return { ok: true };
+  }
+
+  recordUse(stickerId: string) {
+    this.store.run("UPDATE feishu_stickers SET use_count=use_count+1,last_used_at=? WHERE id=?", now(), stickerId);
+  }
+
+  /**
+   * Scores stickers by exact name (highest) > exact tag > substring/character overlap.
+   * Returns undefined when nothing overlaps, so the bot can pick explicitly from available stickers.
+   */
+  match(query: string): FeishuStickerView | undefined {
+    const q = query.trim().toLowerCase();
+    if (!q) return undefined;
+    const rows = this.list();
+    if (!rows.length) return undefined;
+    const tokens = q.split(/[\s,，、/]+/).filter(Boolean);
+    const chars = [...new Set(q.replace(/[\s,，、/]+/g, ""))];
+    let best: { sticker: FeishuStickerView; score: number } | undefined;
+    for (const sticker of rows) {
+      const name = sticker.name.toLowerCase();
+      const tags = sticker.tags.map((t) => t.toLowerCase());
+      const hint = sticker.usageHint.toLowerCase();
+      let score = 0;
+      if (name === q) score += 1000;
+      else if (tags.includes(q)) score += 700;
+      else {
+        if (name.includes(q) || q.includes(name)) score += 350;
+        for (const tag of tags) {
+          if (tag === q) score += 700;
+          else if (tag.includes(q) || q.includes(tag)) score += 260;
+        }
+        if (hint && (hint.includes(q) || q.includes(hint))) score += 160;
+        for (const tok of tokens) {
+          if (tok.length < 1) continue;
+          if (name === tok) score += 200;
+          else if (name.includes(tok)) score += 120;
+          if (tags.includes(tok)) score += 180;
+          else if (tags.some((t) => t.includes(tok))) score += 90;
+          if (hint.includes(tok)) score += 60;
+        }
+        if (score === 0 && chars.length >= 2) {
+          const corpus = `${name} ${tags.join(" ")} ${hint}`;
+          let overlap = 0;
+          for (const ch of chars) if (corpus.includes(ch)) overlap++;
+          if (overlap >= 2) score += overlap * 25;
+        }
+      }
+      if (score > 0 && (!best || score > best.score)) best = { sticker, score };
+    }
+    return best?.sticker;
+  }
+
+  /** Compact sticker index injected into Feishu task context. */
+  catalogSummary(limit = 40): Array<{ id: string; name: string; tags: string[]; usage: string }> {
+    return this.list().slice(0, limit).map((item) => ({
+      id: item.id,
+      name: item.name,
+      tags: item.tags,
+      usage: item.usageHint,
+    }));
+  }
+}

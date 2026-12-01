@@ -156,8 +156,7 @@ public final class WorkspaceStore {
     public var pendingApprovalCount: Int { approvals.count }
     public func bot(_ id: String) -> Bot? { state?.bots.first { $0.id == id } }
     public func hasTopics(for botID: String) -> Bool {
-        if let bot = bot(botID), bot.topicCount > 0 { return true }
-        return state?.feishu?.apps.contains(where: { $0.botID == botID }) == true
+        (bot(botID)?.topicCount ?? 0) > 0
     }
 
     @ObservationIgnored private let timing: SyncTiming
@@ -624,7 +623,6 @@ public final class WorkspaceStore {
             let needsTopics = target == nil && (
                 hasTopics(for: current)
                 || (nextBot?.topicCount ?? 0) > 0
-                || next.feishu?.apps.contains(where: { $0.botID == current }) == true
             )
             var nextTopics: [FinanceTopic] = []
             if needsTopics {

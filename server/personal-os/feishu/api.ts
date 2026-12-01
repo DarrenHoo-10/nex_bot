@@ -63,7 +63,7 @@ export class FeishuApi {
     this.tokens.set(app.appId, { token, expiresAt: Date.now() + expire * 1000 });
     return token;
   }
-  async request<T = Record<string, unknown>>(app: FeishuCredentials, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown, beforeSend?: () => void): Promise<T> {
+  async request<T = Record<string, unknown>>(app: FeishuCredentials, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, beforeSend?: () => void): Promise<T> {
     for (let attempt = 0;; attempt++) {
       await this.gate(app.appId).wait();
       const token = await this.tenantToken(app);
@@ -122,8 +122,59 @@ export class FeishuApi {
     }, beforeSend);
   }
 
+  /** Uploads an image for message delivery (POST /open-apis/im/v1/images) and returns its image_key. */
+  async uploadImage(app: FeishuCredentials, bytes: Uint8Array<ArrayBuffer>, mime: string, filename = "sticker.png", beforeSend?: () => void): Promise<string> {
+    for (let attempt = 0;; attempt++) {
+      await this.gate(app.appId).wait();
+      const token = await this.tenantToken(app);
+      const form = new FormData();
+      form.set("image_type", "message");
+      form.set("image", new Blob([bytes], { type: mime }), filename);
+      beforeSend?.();
+      const response = await this.fetchImpl(`${feishuOrigins(app.brand).open}/open-apis/im/v1/images`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+        signal: AbortSignal.timeout(20_000),
+      }).catch(async (error) => { if (attempt >= 1) throw error; await sleep(500 * 2 ** attempt); return undefined; });
+      if (!response) continue;
+      const payload = record(await response.json().catch(() => ({})));
+      const code = Number(payload.code ?? 0);
+      const imageKey = typeof record(payload.data).image_key === "string" ? String(record(payload.data).image_key) : "";
+      if (response.ok && code === 0 && imageKey) return imageKey;
+      if (tenantTokenInvalid.has(code) && attempt < 1) { this.tokens.delete(app.appId); continue; }
+      throw new FeishuApiError(code || response.status, String(payload.msg ?? "上传飞书图片失败"), response.status, payload);
+    }
+  }
+
+  /** Downloads a message image or file resource (GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}). */
+  async downloadMessageResource(app: FeishuCredentials, messageId: string, fileKey: string, type: "image" | "file", maxBytes = 10 * 1024 * 1024): Promise<{ bytes: Buffer; mime: string }> {
+    for (let attempt = 0;; attempt++) {
+      await this.gate(app.appId).wait();
+      const token = await this.tenantToken(app);
+      const response = await this.fetchImpl(
+        `${feishuOrigins(app.brand).open}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=${encodeURIComponent(type)}`,
+        { method: "GET", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
+      ).catch(async (error) => { if (attempt >= 1) throw error; await sleep(500 * 2 ** attempt); return undefined; });
+      if (!response) continue;
+      const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!response.ok || contentType.includes("application/json")) {
+        const payload = record(await response.json().catch(() => ({})));
+        const code = Number(payload.code ?? response.status);
+        if (tenantTokenInvalid.has(code) && attempt < 1) { this.tokens.delete(app.appId); continue; }
+        throw new FeishuApiError(code, String(payload.msg ?? `HTTP ${response.status}`), response.status, payload);
+      }
+      const len = Number(response.headers.get("content-length") ?? 0);
+      if (len > maxBytes) { await response.body?.cancel(); throw new Error("飞书资源超过大小限制"); }
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length > maxBytes) throw new Error("飞书资源超过大小限制");
+      const mime = contentType.startsWith("image/") ? contentType : sniffImageMime(buf) ?? "application/octet-stream";
+      return { bytes: buf, mime };
+    }
+  }
+
   /** 用户身份调用：与 request 相同的限流与重试，Bearer 换成 user_access_token。 */
-  async userRequest<T = Record<string, unknown>>(app: FeishuCredentials, userToken: string, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown, beforeSend?: () => void): Promise<T> {
+  async userRequest<T = Record<string, unknown>>(app: FeishuCredentials, userToken: string, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, beforeSend?: () => void): Promise<T> {
     for (let attempt = 0;; attempt++) {
       await this.gate(app.appId).wait();
       beforeSend?.();
@@ -183,3 +234,11 @@ export class FeishuApi {
 }
 
 export interface UserTokenGrant { accessToken: string; refreshToken: string; expiresAt: number; refreshExpiresAt: number; scope: string[] }
+
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return undefined;
+}

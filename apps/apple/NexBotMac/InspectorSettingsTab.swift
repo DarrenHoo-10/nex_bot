@@ -14,6 +14,10 @@ struct InspectorSettingsTab: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("助手设置").font(.system(size: 12, weight: .bold))
 
+            group("名称") {
+                NameField(workspace: workspace, botID: botID)
+            }
+
             group("关于") {
                 IdentityField(workspace: workspace, botID: botID)
             }
@@ -82,6 +86,68 @@ struct InspectorSettingsTab: View {
 
 fileprivate extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+/// Inline bot name (web `BotName`): click to rename in place. Return saves, Esc cancels.
+private struct NameField: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    @State private var editing = false
+    @State private var draft = ""
+    @State private var pending = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    private var bot: Bot? { workspace.bot(botID) }
+    private var currentName: String { bot?.name ?? "" }
+    private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Group { if editing { editor } else { display } }
+    }
+
+    private var display: some View {
+        Button { draft = currentName; error = nil; editing = true } label: {
+            Text(currentName)
+                .font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("修改助手名称")
+        .fieldCard()
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("输入助手名称", text: $draft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .focused($focused).disabled(pending)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+                .accessibilityLabel("助手名称")
+                .onSubmit { save() }
+                .onKeyPress(.escape) { if !pending { editing = false }; return .handled }
+            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            HStack(spacing: 8) {
+                MBButton(title: pending ? "保存中…" : "保存", kind: .primary, busy: pending, enabled: !trimmed.isEmpty, action: save)
+                MBButton(title: "取消", enabled: !pending) { editing = false }
+            }
+        }
+        .onAppear { focused = true }
+    }
+
+    private func save() {
+        guard !pending, !trimmed.isEmpty, let bot else { return }
+        pending = true; error = nil
+        let nextName = String(trimmed.prefix(80))
+        Task {
+            defer { pending = false }
+            do { try await workspace.updateIdentity(botID: botID, name: nextName, instructions: bot.instructions); editing = false }
+            catch { self.error = message(of: error) }
+        }
+    }
 }
 
 /// Inline bot identity (web `BotIdentity`): shows the instructions, click to edit in place. ⌘↩ saves, Esc cancels.

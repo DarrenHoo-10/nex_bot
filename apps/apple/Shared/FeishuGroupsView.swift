@@ -245,21 +245,109 @@ private struct FeishuGroupEditor: View {
     @State private var trigger: String
     @State private var replyMode: String
     @State private var context: String
+    @State private var aliasesText: String
+    @State private var directThresholdText: String
+    @State private var banterEnabled: Bool
+    @State private var banterThresholdText: String
+    @State private var jevContextCount: Int
+    @State private var botContextCount: Int
+    @State private var shortAckMaxLen: Int
+    @State private var stopwordsText: String
+    @State private var ignoreMentionOthers: Bool
+    @State private var ignoreOtherBots: Bool
+    @State private var advancedOpen = false
     @State private var busy = false
     @State private var errorText: String?
 
     init(workspace: WorkspaceStore, app: FeishuAppView, group: FeishuGroup, cancel: @escaping () -> Void, saved: @escaping (FeishuGroup) -> Void) {
         self.workspace = workspace; self.app = app; self.group = group; self.cancel = cancel; self.saved = saved
-        _trigger = State(initialValue: group.trigger); _replyMode = State(initialValue: group.replyMode); _context = State(initialValue: group.context)
+        let jev = group.jevConfig
+        _trigger = State(initialValue: group.trigger)
+        _replyMode = State(initialValue: group.replyMode)
+        _context = State(initialValue: group.context)
+        _aliasesText = State(initialValue: jev.aliases.joined(separator: ", "))
+        _directThresholdText = State(initialValue: String(format: "%.2f", jev.directThreshold))
+        _banterEnabled = State(initialValue: jev.banterEnabled)
+        _banterThresholdText = State(initialValue: String(format: "%.2f", jev.banterThreshold))
+        _jevContextCount = State(initialValue: jev.jevContextCount)
+        _botContextCount = State(initialValue: jev.botContextCount)
+        _shortAckMaxLen = State(initialValue: jev.shortAckMaxLen)
+        _stopwordsText = State(initialValue: jev.shortAckStopwords.joined(separator: ", "))
+        _ignoreMentionOthers = State(initialValue: jev.ignoreMentionOthers)
+        _ignoreOtherBots = State(initialValue: jev.ignoreOtherBots)
     }
 
-    private var dirty: Bool { !group.claimed || trigger != group.trigger || replyMode != group.replyMode || context != group.context }
+    private func splitList(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var draftJevConfig: FeishuJevConfig {
+        let base = group.jevConfig
+        let direct = Double(directThresholdText.trimmingCharacters(in: .whitespaces)) ?? base.directThreshold
+        let banter = Double(banterThresholdText.trimmingCharacters(in: .whitespaces)) ?? base.banterThreshold
+        return FeishuJevConfig(
+            aliases: splitList(aliasesText),
+            directThreshold: min(0.99, max(0.05, direct)),
+            banterThreshold: min(1.0, max(0.05, banter)),
+            banterEnabled: banterEnabled,
+            jevContextCount: min(20, max(1, jevContextCount)),
+            botContextCount: min(30, max(1, botContextCount)),
+            shortAckMaxLen: min(10, max(0, shortAckMaxLen)),
+            shortAckStopwords: splitList(stopwordsText),
+            ignoreMentionOthers: ignoreMentionOthers,
+            ignoreOtherBots: ignoreOtherBots
+        )
+    }
+
+    private var jevDirty: Bool { draftJevConfig != group.jevConfig }
+    private var dirty: Bool { !group.claimed || trigger != group.trigger || replyMode != group.replyMode || context != group.context || jevDirty }
 
     private var canOpen: Bool { group.claimed || (app.ownerBound && app.enabled) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             setting("回复时机", options: FeishuGroup.triggers, selection: $trigger)
+            if trigger == "jev" {
+                if !group.jevKeyConfigured {
+                    Text("未配置 TYPESAFE_API_KEY，当前仅 @ 与回复触发。")
+                        .font(.caption).foregroundStyle(Theme.danger).padding(.bottom, 6)
+                }
+                Divider().overlay(Theme.border)
+                Text("群内别名").font(.subheadline.weight(.medium)).padding(.top, 8).padding(.bottom, 4)
+                TextField("可选，逗号分隔，例如：Man, 暴躁老哥", text: $aliasesText)
+                    .font(.subheadline).textFieldStyle(.roundedBorder).disabled(busy)
+                    .accessibilityLabel("群内别名")
+                DisclosureGroup("高级规则", isExpanded: $advancedOpen) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("点名/追问阈值").font(.caption).foregroundStyle(Theme.muted)
+                                TextField("0.35", text: $directThresholdText).font(.subheadline).textFieldStyle(.roundedBorder).disabled(busy)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("插科打诨阈值").font(.caption).foregroundStyle(Theme.muted)
+                                TextField("0.81", text: $banterThresholdText).font(.subheadline).textFieldStyle(.roundedBorder).disabled(busy || !banterEnabled)
+                            }
+                        }
+                        Stepper("Jev 上下文条数：\(jevContextCount)", value: $jevContextCount, in: 1...20).font(.caption).disabled(busy)
+                        Stepper("助手上下文条数：\(botContextCount)", value: $botContextCount, in: 1...30).font(.caption).disabled(busy)
+                        Stepper("短应答字数上限：\(shortAckMaxLen)", value: $shortAckMaxLen, in: 0...10).font(.caption).disabled(busy)
+                        Toggle("允许插科打诨", isOn: $banterEnabled).font(.caption).disabled(busy)
+                        Toggle("只 @ 别人时不插话", isOn: $ignoreMentionOthers).font(.caption).disabled(busy)
+                        Toggle("忽略其他机器人", isOn: $ignoreOtherBots).font(.caption).disabled(busy)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("短应答过滤词").font(.caption).foregroundStyle(Theme.muted)
+                            TextField("逗号分隔", text: $stopwordsText, axis: .vertical)
+                                .font(.caption).textFieldStyle(.roundedBorder).lineLimit(1...3).disabled(busy)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+                .padding(.vertical, 8)
+            }
             Divider().overlay(Theme.border)
             if group.isTopicGroup {
                 HStack {
@@ -322,7 +410,8 @@ private struct FeishuGroupEditor: View {
     private func save() async {
         busy = true; errorText = nil
         defer { busy = false }
-        do { saved(try await workspace.saveFeishuGroup(appID: app.id, group: group, trigger: trigger, replyInThread: replyMode == "thread", context: context.trimmingCharacters(in: .whitespacesAndNewlines))) }
+        let jevPayload: FeishuJevConfig? = (trigger == "jev" || jevDirty) ? draftJevConfig : nil
+        do { saved(try await workspace.saveFeishuGroup(appID: app.id, group: group, trigger: trigger, replyInThread: replyMode == "thread", context: context.trimmingCharacters(in: .whitespacesAndNewlines), jevConfig: jevPayload)) }
         catch { errorText = error.localizedDescription }
     }
 }

@@ -2280,6 +2280,10 @@ private struct AgentComposer: View {
     @State private var showingSkills = false
     @State private var skillQuery = ""
     @State private var showingModels = false
+    @State private var showingNotesPopover = false
+    @State private var editingNoteId: String?
+    @State private var editingNoteBody = ""
+    @State private var notesActionError = ""
     @State private var catalog = CliModelCatalog(models: [])
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
     @FocusState private var composerFocused: Bool
@@ -2412,6 +2416,12 @@ private struct AgentComposer: View {
         .onChange(of: files) { _, value in AgentDrafts.files[session.key] = value.isEmpty ? nil : value }
         .onChange(of: goal) { _, value in AgentDrafts.goals[session.key] = value }
         .onChange(of: chosenModel) { _, name in AgentDrafts.models[session.key] = name }
+        .onChange(of: notes.isEmpty) { _, empty in
+            if empty {
+                showingNotesPopover = false
+                editingNoteId = nil
+            }
+        }
         .sheet(isPresented: $showingSkills) {
             ChatSkillPicker(
                 load: { try await model.skills(deviceId: session.deviceId, engine: session.engine, cwd: session.cwd, key: session.key) },
@@ -2497,16 +2507,40 @@ private struct AgentComposer: View {
                                     .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
                                 }
                                 if !notes.isEmpty {
-                                    Button(action: onOpenNotes) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "note.text").font(.system(size: 11))
-                                            Text("\(notes.count) 条注释").font(.system(size: 11.5, weight: .medium))
+                                    Button {
+                                        if showingNotesPopover {
+                                            showingNotesPopover = false
+                                            editingNoteId = nil
+                                        } else {
+                                            notesActionError = ""
+                                            showingNotesPopover = true
                                         }
-                                        .foregroundStyle(Theme.nexAgentAccent)
-                                        .padding(.horizontal, 8).padding(.vertical, 4)
-                                        .background(Theme.nexAgentSoft, in: Capsule())
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "text.bubble")
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(Theme.nexAgentMuted)
+                                            Text("\(notes.count) 条注释")
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(Theme.nexAgentInk)
+                                            if showingNotesPopover {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .foregroundStyle(Theme.nexAgentSurface)
+                                                    .frame(width: 17, height: 17)
+                                                    .background(Theme.nexAgentInk, in: Circle())
+                                            }
+                                        }
+                                        .padding(.leading, 10)
+                                        .padding(.trailing, showingNotesPopover ? 6 : 11)
+                                        .padding(.vertical, 5)
+                                        .background(Theme.nexAgentSurface, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong))
                                     }
                                     .buttonStyle(.plain)
+                                    .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) {
+                                        composerNotesPopover
+                                    }
                                 }
                             }
                         }
@@ -2593,6 +2627,161 @@ private struct AgentComposer: View {
             }
         }
         .shadow(color: composerFocused ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: composerFocused ? 6 : 8, y: 2)
+    }
+
+    private var composerNotesPopover: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            if !notesActionError.isEmpty {
+                Text(notesActionError)
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+            }
+            ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                if index > 0 {
+                    Divider().overlay(Theme.nexAgentBorder)
+                }
+                HStack(alignment: .top, spacing: 10) {
+                    Text("\(index + 1).")
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(minWidth: 18, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("所选文本:")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                        Text(note.quote)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(4)
+                        Text("用户评论:")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .padding(.top, 8)
+                        if editingNoteId == note.id {
+                            HStack(spacing: 6) {
+                                TextField("编辑注释", text: $editingNoteBody)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                                    .onSubmit { Task { await saveEditedNote(note) } }
+                                Button {
+                                    Task { await saveEditedNote(note) }
+                                } label: {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(Theme.nexAgentSurface)
+                                        .frame(width: 24, height: 24)
+                                        .background(Theme.nexAgentInk, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(editingNoteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityLabel("保存注释")
+                                Button {
+                                    editingNoteId = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("取消编辑")
+                            }
+                            .padding(.top, 2)
+                        } else {
+                            Text(note.body)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Theme.nexAgentInk)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        Button {
+                            if editingNoteId == note.id {
+                                editingNoteId = nil
+                            } else {
+                                notesActionError = ""
+                                editingNoteId = note.id
+                                editingNoteBody = note.body
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .help("编辑")
+                        .accessibilityLabel("编辑注释 \(index + 1)")
+                        Button {
+                            Task { await deletePopoverNote(note) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除")
+                        .accessibilityLabel("删除注释 \(index + 1)")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        }
+        return ViewThatFits(in: .vertical) {
+            rows.fixedSize(horizontal: false, vertical: true)
+            ScrollView { rows }
+        }
+        .frame(minWidth: 308, idealWidth: 360, maxWidth: 392)
+        .frame(maxHeight: 360)
+        .background(Theme.nexAgentSurface)
+        .presentationCompactAdaptation(.popover)
+    }
+
+    private func saveEditedNote(_ note: CliNote) async {
+        let trimmed = editingNoteBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        notesActionError = ""
+        do {
+            let updated = try await model.updateNote(id: note.id, expectedVersion: note.version, body: trimmed)
+            if let idx = notes.firstIndex(where: { $0.id == note.id }) { notes[idx] = updated }
+            editingNoteId = nil
+        } catch {
+            let wrapped = CoreError.wrap(error)
+            if wrapped.status == 409 || wrapped.code == "conflict",
+               let latest = try? await model.notes(for: session.key) {
+                notes = latest
+                notesActionError = "注释已在其他端更新，请重新编辑"
+            } else {
+                notesActionError = CliErrorText.text(for: error, fallback: "注释更新失败")
+            }
+        }
+    }
+
+    private func deletePopoverNote(_ note: CliNote) async {
+        notesActionError = ""
+        do {
+            try await model.deleteNote(id: note.id, expectedVersion: note.version)
+            notes.removeAll { $0.id == note.id }
+            if editingNoteId == note.id { editingNoteId = nil }
+            if notes.isEmpty { showingNotesPopover = false }
+        } catch {
+            let wrapped = CoreError.wrap(error)
+            if wrapped.status == 409 || wrapped.code == "conflict",
+               let latest = try? await model.notes(for: session.key) {
+                notes = latest
+                notesActionError = "注释已在其他端更新，已刷新列表"
+            } else {
+                notesActionError = CliErrorText.text(for: error, fallback: "注释删除失败")
+            }
+        }
     }
 
     @ViewBuilder

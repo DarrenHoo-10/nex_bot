@@ -77,7 +77,11 @@ struct InspectorView: View {
                 .contentShape(Circle())
             }
             .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
-            Text(bot?.name ?? "").font(.system(size: 17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+            Button { AgentUI.shared.editIdentity(botID) } label: {
+                Text(bot?.name ?? "").font(.system(size: 17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("修改名称").accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
                 Circle().fill(heroDot).frame(width: 7, height: 7)
                     .overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))

@@ -473,28 +473,109 @@ struct AgentImageMessage: View {
                 ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path) }
                 if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14.5) }
             }
-        } else if caption.isEmpty {
-            OutlineFlow(spacing: 6, trailing: true) {
-                ForEach(images, id: \.path) { item in
-                    mediaTile(name: item.name, path: item.path)
-                }
-            }
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                if !images.isEmpty {
-                    OutlineFlow(spacing: 6, trailing: false) {
-                        ForEach(images, id: \.path) { item in
-                            mediaTile(name: item.name, path: item.path)
+            let parsedAnn = CliTranscript.parseSentAnnotations(caption)
+            let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
+            VStack(alignment: .trailing, spacing: 6) {
+                if bodyText.isEmpty {
+                    if !images.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: true) {
+                            ForEach(images, id: \.path) { item in
+                                mediaTile(name: item.name, path: item.path)
+                            }
                         }
                     }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !images.isEmpty {
+                            OutlineFlow(spacing: 6, trailing: false) {
+                                ForEach(images, id: \.path) { item in
+                                    mediaTile(name: item.name, path: item.path)
+                                }
+                            }
+                        }
+                        AgentUserCaptionView(caption: bodyText)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(
+                        LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: Bubble.user
+                    )
                 }
-                AgentUserCaptionView(caption: caption)
+                if !parsedAnn.annotations.isEmpty {
+                    AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
+                }
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(
-                LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: Bubble.user
-            )
+        }
+    }
+}
+
+private struct AgentSentAnnotationsPill: View {
+    let annotations: [CliSentAnnotation]
+    @State private var open = false
+
+    var body: some View {
+        Button {
+            open.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                Text("\(annotations.count) 条注释")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Theme.nexAgentSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong))
+            .shadow(color: Theme.shadowInk.opacity(0.06), radius: 4, y: 1)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            let rows = VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(annotations.enumerated()), id: \.offset) { index, ann in
+                    if index > 0 {
+                        Divider().overlay(Theme.nexAgentBorder)
+                    }
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("\(index + 1).")
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(minWidth: 18, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("所选文本:")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                            Text(ann.quote)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .lineLimit(4)
+                                .textSelection(.enabled)
+                            Text("用户评论:")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.top, 8)
+                            Text(ann.body)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                }
+            }
+            ViewThatFits(in: .vertical) {
+                rows.fixedSize(horizontal: false, vertical: true)
+                ScrollView { rows }
+            }
+            .frame(minWidth: 300, idealWidth: 348, maxWidth: 380)
+            .frame(maxHeight: 360)
+            .background(Theme.nexAgentSurface)
+            .presentationCompactAdaptation(.popover)
         }
     }
 }

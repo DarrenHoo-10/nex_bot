@@ -41,7 +41,7 @@ import { ImageLightbox } from "./components/ImageLightbox";
 import { closeTopLayer } from "./android-back";
 import { isImageFileName, isVideoFileName, parseMessageMedia, type MessageImage } from "./message-media";
 import { useModelChoice } from "./components/use-model-choice";
-import { BotIdentity } from "./components/BotIdentity";
+import { BotIdentity, BotName } from "./components/BotIdentity";
 import { RoutineDetail, routineSchedule, routineEnded } from "./components/RoutineDetail";
 import { RoutineOccurrenceDetail } from "./components/RoutineOccurrenceDetail";
 import { JobChat } from "./components/JobChat";
@@ -186,6 +186,7 @@ export function AgentDesktop() {
   };
   const [financeBotId,setFinanceBotId]=useState<string>();
   const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
+  const pendingCreatedBotId = useRef<string | undefined>(undefined);
   const bot = state?.bots.find((entry) => entry.id === botId);
   const connections = state?.connections ?? [];
   const defaultConnection = connections.find((item) => item.isDefault);
@@ -193,10 +194,10 @@ export function AgentDesktop() {
   const modelSelection = useModelChoice(botId, bot, {
     connectionId: selectedConnection?.id ?? "", model: str(bot?.selected_model), reasoning: (bot?.selected_reasoning ?? null) as ReasoningChoice | null,
   }, connections);
-  // topics are the finance assistant's; other assistants with Feishu, forked CLI threads or existing topics show topic cards while keeping their main chat continuous
+  // topics are the finance assistant's; other assistants enter topic mode only when they have forked CLI threads or existing topics
   const [forkBotId, setForkBotId] = useState<string>();
   const finance = Boolean(financeBotId && financeBotId === botId);
-  const topicMode = finance || Boolean(botId && (forkBotId === botId || Number(bot?.topic_count) > 0 || state?.feishu?.apps.some((app) => app.botId === botId)));
+  const topicMode = finance || Boolean(botId && (forkBotId === botId || Number(bot?.topic_count) > 0));
   const [topicId, setTopicId] = useState<string>();
   const [topics,setTopics] = useState<FinanceTopic[]>([]);
   const [olderEnd,setOlderEnd] = useState(false);
@@ -527,7 +528,7 @@ export function AgentDesktop() {
       let pendingJump: { key: string; kind: UnreadJumpTarget["kind"]; id: string } | undefined;
       if (!target) {
         const nextBot = next.bots.find((entry) => entry.id === current);
-        const needsTopics = !conversation && Boolean(topicMode || Number(nextBot?.topic_count ?? 0) > 0 || next.feishu?.apps.some((app) => app.botId === current));
+        const needsTopics = !conversation && Boolean(topicMode || Number(nextBot?.topic_count ?? 0) > 0);
         let entry = unreadEntry.current?.key === draftKey ? unreadEntry.current : { key: draftKey, state: "await-fresh" as const, readSeq: 0, mainUnread: 0, topicUnread: 0 };
         if (entry.state === "await-fresh") {
           if (conversation) {
@@ -712,7 +713,15 @@ export function AgentDesktop() {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [reload, offline, chatVisible, botId, conversation, draftKey, markRead]);
-  useEffect(() => { if (state && !state.bots.some((b) => b.id === botId)) setBotId(str(state.bots[0]?.id)); }, [state, botId]);
+  useEffect(() => {
+    if (!state) return;
+    if (state.bots.some((b) => b.id === botId)) {
+      if (pendingCreatedBotId.current === botId) pendingCreatedBotId.current = undefined;
+      return;
+    }
+    if (pendingCreatedBotId.current && pendingCreatedBotId.current === botId) return;
+    setBotId(str(state.bots[0]?.id));
+  }, [state, botId]);
   const armChatEntry = useCallback((targetBotId: string, targetConversation: string | undefined, targetKey: string) => {
     scrolledUnreadKey.current = "";
     scrolledBottomKey.current = "";
@@ -1030,6 +1039,7 @@ export function AgentDesktop() {
   };
   const closeDialog = useCallback(() => setDialog(null), []);
   const select = useCallback((target: string) => {
+    if (pendingCreatedBotId.current && pendingCreatedBotId.current !== target) pendingCreatedBotId.current = undefined;
     const hadHistoryTarget = !!historyTarget.current;
     setTopicId(undefined);
     if (hadHistoryTarget && target === selected.current) latestMessages();
@@ -1176,7 +1186,9 @@ export function AgentDesktop() {
   const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} dark={dark} connected={connected} userName={userDisplayName} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onTheme={() => setDark((value) => !value)} onLogout={signOut} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const dialogOverlay = dialog === "create-bot" ? <CreateBotDialog onClose={closeDialog} onCreated={id => {
-    closeDialog(); void reload().then(() => select(id)).catch(cause => setError(userErrorText(cause)));
+    pendingCreatedBotId.current = id;
+    closeDialog();
+    select(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null;
 
   if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} onSwitchMode={() => navigate("agent")} onOpenStats={() => openSettings("stats")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
@@ -1196,7 +1208,7 @@ export function AgentDesktop() {
           : <button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button>}</div>
         {page === "agent" && bot
           ? <AssistantSwitcher key={botId} assistants={state.bots} activeId={botId} onSelect={select}>
-              <Avatar bot={bot} allBots={state.bots} size={30} state={avatarState} animate/>
+              <Avatar bot={bot} allBots={state.bots} size={30}/>
               <strong>{bot.name}</strong>
             </AssistantSwitcher>
           : <div className="contact-heading who"><strong>{page === "settings" ? (!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置") : "你的 Agent"}</strong></div>}
@@ -1316,7 +1328,7 @@ export function AgentDesktop() {
     {page === "agent" && bot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
         <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${bot.name} 的头像`} onClick={editAvatar}><span className="hero-halo"><Avatar bot={bot} allBots={state.bots} size={96} state={avatarState} animate/></span></button>
-        <strong>{bot.name}</strong>
+        <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${bot.name} 的名称`} onClick={() => editBot(bot)}>{bot.name}</button>
         <span className="hero-state" data-state={avatarState}><i/>{heroState}</span>
       </div>
 
@@ -1356,6 +1368,13 @@ export function AgentDesktop() {
         {tab === "settings" ? <>
 
           <section className="agent-configuration"><h2>助手设置</h2><div>          <div className="ds-field-group">
+            <div className="ds-field-label">名称</div>
+            <div className="ds-field-card">
+              <BotName key={str(bot.id)} bot={bot} refresh={reload}/>
+            </div>
+          </div>
+
+          <div className="ds-field-group">
             <div className="ds-field-label">关于</div>
             <div className="ds-field-card">
               <BotIdentity key={str(bot.id)} bot={bot} refresh={reload}/>

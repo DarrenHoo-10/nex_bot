@@ -361,7 +361,7 @@ export class CliAgentSupervisor {
   private onTurn(event: CliTurnEvent) {
     if (this.closed) return;
     // A question card raised for an earlier turn is stale: the session moved on.
-    // Scope to supervisor triage cards so team boundary confirmations survive turn end.
+    // Scope to supervisor triage cards so other Core requests survive turn end.
     this.hub.closeCoreRequests(event.key, "terminal", TRIAGE_TOOL);
     // A different turn than the one an action waits for means someone or something moved on.
     for (const row of this.store.all("SELECT id,turn,ended_at FROM cli_agent_supervision_actions WHERE session_key=? AND status='pending'", event.key)) {

@@ -34,7 +34,15 @@ function fixture() {
   }});
   cleanups.push(async()=>{await channel.close();store.close();if(path.dirname(dir)!==os.tmpdir()||!path.basename(dir).startsWith('feishu-ledger-'))throw new Error('cleanup');rmSync(dir,{recursive:true,force:true});});
   const event=(id:string,chat='chat',parentId?:string,group=false,actor='ou_owner')=>messageEvent({messageId:id,chatId:chat,parentId,chatType:group?'group':'p2p',senderOpenId:actor,content:JSON.stringify({text:'question'}),...(group?{mentions:[{id:{open_id:'ou_fake_bot'},key:'@bot'}]}:{})});
-  return {store,channel,send,createTopic,sent,event,revoke:()=>{owner='revoked';},fail:(at:number)=>{failAt=at;}};
+  const botId = store.createBot('fixture');
+  let pubSeq = 0;
+  const publishReply = (taskId: string, text: string) => {
+    const msgId = `pub-${++pubSeq}`;
+    store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES(?,?,?,?,?,'assistant','message',?,?,?,?)",
+      msgId, botId, store.workspace, store.owner, pubSeq, text, taskId, `answer:${msgId}`, Date.now());
+    channel.onPublished(botId, { messageId: msgId });
+  };
+  return {store,channel,send,createTopic,sent,event,publishReply,revoke:()=>{owner='revoked';},fail:(at:number)=>{failAt=at;}};
 }
 
 describe('Feishu durable routing and SDK boundary',()=>{
@@ -55,7 +63,10 @@ describe('Feishu durable routing and SDK boundary',()=>{
   it('commits before ACK and routes independent roots plus every chunk alias to its original topic',async()=>{
     const f=fixture();f.channel.receiveMessage('cli_fake',f.event('a'));
     expect(f.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='a'")?.state).toBe('pending');
-    await settle();f.channel.receiveMessage('cli_fake',f.event('b'));await settle();
+    await settle();
+    f.publishReply('task-1', 'first answer');
+    await settle();
+    f.channel.receiveMessage('cli_fake',f.event('b'));await settle();
     expect(f.send.mock.calls[0][4]).toMatchObject({newConversation:true});
     expect(f.send.mock.calls[1][4]).toMatchObject({newConversation:true});
     const alias=f.store.get("SELECT * FROM feishu_topic_aliases WHERE alias='out-1'")!;
@@ -200,9 +211,12 @@ describe('Feishu durable routing and SDK boundary',()=>{
     await settle();
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.send.mock.calls[0][1]).toBe('> 引用消息：@郭桂林 后面想给nexbot加个休闲模块\n\n记一个待办');
+    f.publishReply('task-1', '已记下');
+    await settle();
     const posts=f.sent.filter((entry)=>entry.method==='POST');
     expect(posts[0].path).toBe('/open-apis/im/v1/messages/om_quote/reply');
     expect(posts[0].body.reply_in_thread).toBeUndefined();
+    expect(posts[0].body.msg_type).toBe('text');
     expect(f.store.get("SELECT root_id,inline FROM personal_feishu_messages WHERE message_id='om_quote'")).toEqual({root_id:'om_quote',inline:1});
     expect(f.store.get("SELECT * FROM feishu_topic_aliases WHERE alias='om_orig'")).toBeUndefined();
 
@@ -225,9 +239,11 @@ describe('Feishu durable routing and SDK boundary',()=>{
       mentions:[{key:'@_bot',id:{open_id:'ou_fake_bot'},name:'开发助手'}],
     }));
     await settle();
+    f.publishReply('task-2', '开话题已记下');
+    await settle();
     const postsThread=f.sent.filter((entry)=>entry.method==='POST');
     expect(postsThread.at(-1)?.path).toBe('/open-apis/im/v1/messages/om_quote_thread/reply');
-    expect(postsThread.at(-1)?.body).toMatchObject({reply_in_thread:true});
+    expect(postsThread.at(-1)?.body).toMatchObject({reply_in_thread:true,msg_type:'text'});
     expect(f.store.get("SELECT root_id,inline FROM personal_feishu_messages WHERE message_id='om_quote_thread'")).toEqual({root_id:'om_quote_thread',inline:0});
     expect(f.store.get("SELECT * FROM feishu_topic_aliases WHERE alias='om_orig'")).toBeUndefined();
 
@@ -239,9 +255,11 @@ describe('Feishu durable routing and SDK boundary',()=>{
       mentions:[{key:'@_bot',id:{open_id:'ou_fake_bot'},name:'开发助手'}],
     }));
     await settle();
+    f.publishReply('task-3', '话题首帖答复');
+    await settle();
     const postsAfter=f.sent.filter((entry)=>entry.method==='POST');
     expect(postsAfter.at(-1)?.path).toBe('/open-apis/im/v1/messages/om_topic_root/reply');
-    expect(postsAfter.at(-1)?.body).toMatchObject({reply_in_thread:true});
+    expect(postsAfter.at(-1)?.body).toMatchObject({reply_in_thread:true,msg_type:'text'});
     expect(f.store.get("SELECT root_id FROM feishu_topic_aliases WHERE alias='omt_topic_root'")?.root_id).toBe('om_topic_root');
   });
 

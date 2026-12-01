@@ -106,9 +106,10 @@ struct AgentAvatar: View {
             case .custom(let id):
                 CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace)
             }
-            if displayedState != .idle {
+            if displayedState != .idle && !(appearance.isQ && size > 48) {
+                let badgeSize = min(10, max(7, size * 0.2))
                 Circle().fill(badgeColor)
-                    .frame(width: max(7, size * 0.2), height: max(7, size * 0.2))
+                    .frame(width: badgeSize, height: badgeSize)
                     .overlay(Circle().stroke(Theme.background, lineWidth: 2))
             }
         }

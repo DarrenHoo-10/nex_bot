@@ -48,7 +48,9 @@ import {
   parseCliSessionWire,
   parseCoreCliMessage,
   parseDeviceCliMessage,
+  parseSentAnnotations,
   parseServerMessage,
+  summarizeUserMessage,
   SUMMARY_MAX,
   TERM_DEFAULT,
   TERM_LIMITS,
@@ -1135,5 +1137,32 @@ describe("records and permission modes", () => {
     expect(cliPermissionModes("claude", [])).toEqual([]);
     expect(cliPermissionLabel("codex", "ask")).toBe("默认");
     expect(cliPermissionLabel("claude", "plan")).toBe("计划模式");
+  });
+});
+
+describe("parseSentAnnotations", () => {
+  it("extracts one or more serialized annotations and leaves plain text and side-chat quotes alone", () => {
+    expect(parseSentAnnotations("普通消息")).toEqual({ text: "普通消息", annotations: [] });
+    expect(parseSentAnnotations("引用「某段代码」\n\n这是什么意思？")).toEqual({
+      text: "引用「某段代码」\n\n这是什么意思？",
+      annotations: [],
+    });
+
+    const twoOnly = "引用「端客户端预览版已发布，」\n注释：注释\n\n引用「录验收、Android CI 均已通过。手机」\n注释：222";
+    expect(parseSentAnnotations(twoOnly)).toEqual({
+      text: "",
+      annotations: [
+        { quote: "端客户端预览版已发布，", body: "注释" },
+        { quote: "录验收、Android CI 均已通过。手机", body: "222" },
+      ],
+    });
+    expect(summarizeUserMessage(twoOnly)).toBe("2 条注释");
+
+    const mixed = "请按注释修改\n\n引用「第一行\n第二行」\n注释：改成简洁文案\n\n附件：a.txt\n/tmp/a.txt";
+    expect(parseSentAnnotations(mixed)).toEqual({
+      text: "请按注释修改\n\n附件：a.txt\n/tmp/a.txt",
+      annotations: [{ quote: "第一行\n第二行", body: "改成简洁文案" }],
+    });
+    expect(summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar")).toBe("请按注释修改 · 1 条注释");
   });
 });

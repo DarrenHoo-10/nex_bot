@@ -110,11 +110,10 @@ struct ConversationView: View {
 
     /// The floating capsule switches conversations. The inspector has its own toggle on the right.
     private var header: some View {
-        let state = workspace.companionState(botID)
-        return ZStack {
+        ZStack {
             Button { switchingAssistant.toggle() } label: {
                 HStack(spacing: 7) {
-                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 30, animated: preferences.motionEnabled) }
+                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
                     Text(bot?.name ?? "NexBot").font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
                 }
                 .padding(.leading, 5).padding(.trailing, 10).padding(.vertical, 4)

@@ -68,7 +68,7 @@ final class FinanceTopicsTests:XCTestCase {
         XCTAssertFalse(store.hasTopics(for: "plain"))
         XCTAssertTrue(store.hasTopics(for: "forked"))
         XCTAssertEqual(store.bot("forked")?.topicUnreadCount, 2)
-        XCTAssertTrue(store.hasTopics(for: "feishu-bot"))
+        XCTAssertFalse(store.hasTopics(for: "feishu-bot"))
         store.stop()
     }
 

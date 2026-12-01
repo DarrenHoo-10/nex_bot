@@ -691,6 +691,19 @@ export async function createPersonalApp(options: AppOptions) {
         response.end(request.method === "HEAD" ? undefined : avatar.bytes); return;
       }
       if(url.pathname === "/api/feishu/groups" && request.method === "GET") {json(response,200,await feishu.groups({id:url.searchParams.get("id")??""}));return;}
+      if (url.pathname === "/api/feishu/stickers" && request.method === "GET") { json(response, 200, { stickers: feishu.stickers.list() }); return; }
+      if (isReadMethod && url.pathname === "/api/feishu/stickers/image") {
+        const stickerId = text(url.searchParams.get("id"), 100);
+        const image = feishu.stickers.getImage(stickerId);
+        if (!image) { json(response, 404, { error: "表情包图片不存在" }); return; }
+        response.writeHead(200, { "Content-Type": image.mime, "Content-Length": image.bytes.length, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff", "Vary": "Cookie, Authorization" });
+        response.end(request.method === "HEAD" ? undefined : image.bytes); return;
+      }
+      if (url.pathname === "/api/feishu/jev/defaults" && request.method === "GET") { json(response, 200, feishu.jevDefaults()); return; }
+      if (url.pathname === "/api/feishu/jev/decisions" && request.method === "GET") {
+        json(response, 200, { decisions: feishu.jevDecisions({ id: url.searchParams.get("id") ?? "", chatId: url.searchParams.get("chat") ?? undefined, limit: url.searchParams.get("limit") ?? undefined }) });
+        return;
+      }
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
       if (url.pathname === "/api/state") {
         const requested = url.searchParams.get("view");
@@ -878,6 +891,45 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/feishu/user-auth/cancel") { feishu.cancelUserAuth(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/feishu/receiver") { json(response, 200, feishu.changeReceiver(data)); return; }
       if (url.pathname === "/api/feishu/groups/save") { json(response, 200, feishu.saveGroup(data)); return; }
+      if (url.pathname === "/api/feishu/jev/defaults") { json(response, 200, feishu.saveJevDefaults(data)); return; }
+      if (url.pathname === "/api/feishu/stickers/create") {
+        const created = feishu.stickers.create({
+          name: String(data.name ?? ""),
+          tags: data.tags,
+          usageHint: typeof data.usageHint === "string" ? data.usageHint : "",
+          dataBase64: typeof data.data === "string" ? data.data : undefined,
+          stickerFileKey: typeof data.stickerFileKey === "string" ? data.stickerFileKey : undefined,
+          appId: typeof data.appId === "string" ? data.appId : undefined,
+        });
+        changed(); json(response, 200, created); return;
+      }
+      if (url.pathname === "/api/feishu/stickers/update") {
+        const updated = feishu.stickers.update(String(data.id ?? ""), { name: data.name, tags: data.tags, usageHint: data.usageHint });
+        changed(); json(response, 200, { sticker: updated }); return;
+      }
+      if (url.pathname === "/api/feishu/stickers/delete") {
+        const result = feishu.stickers.remove(String(data.id ?? ""));
+        changed(); json(response, 200, result); return;
+      }
+      if (url.pathname === "/api/feishu/stickers/import") {
+        const items = Array.isArray(data.items) ? data.items : [];
+        let createdCount = 0, existingCount = 0;
+        const results = [];
+        for (const rawItem of items.slice(0, 100)) {
+          const item = rawItem && typeof rawItem === "object" ? rawItem as Record<string, unknown> : {};
+          const res = feishu.stickers.create({
+            name: String(item.name ?? ""),
+            tags: item.tags,
+            usageHint: typeof item.usageHint === "string" ? item.usageHint : typeof item.usage === "string" ? item.usage : "",
+            dataBase64: typeof item.data === "string" ? item.data : typeof item.imageBase64 === "string" ? item.imageBase64 : undefined,
+            stickerFileKey: typeof item.stickerFileKey === "string" ? item.stickerFileKey : typeof item.fileKey === "string" ? item.fileKey : undefined,
+            appId: typeof item.appId === "string" ? item.appId : typeof data.appId === "string" ? data.appId : undefined,
+          });
+          if (res.created) createdCount++; else existingCount++;
+          results.push(res.sticker);
+        }
+        changed(); json(response, 200, { created: createdCount, existing: existingCount, stickers: results }); return;
+      }
       if (url.pathname === "/api/feishu/toggle") { json(response, 200, await feishu.toggle(data)); return; }
       if (url.pathname === "/api/feishu/delete") { json(response, 200, await feishu.remove(data)); return; }
       if (url.pathname === "/api/models/images") {

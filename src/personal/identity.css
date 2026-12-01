@@ -34,7 +34,8 @@
 .rk-workspace .agent-configuration > div { padding-top: 10px; }
 
 /* Appearance changes remain a draft until explicitly applied. */
-.rk-workspace .modal:has(.identity-picker) { width: min(760px, calc(100vw - 32px)); padding: 26px; }
+.rk-workspace .modal:has(.identity-picker) { width: min(760px, calc(100vw - 32px)); padding: 26px; display: flex; flex-direction: column; overflow: hidden; }
+.identity-picker { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .identity-editor-body { display: grid; grid-template-columns: 230px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 26px; margin-top: 25px; height: min(560px, calc(100dvh - 240px)); min-height: 0; }
 .identity-preview { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 28px 15px; background: var(--secondary); border-radius: 16px; min-width: 0; }
 .identity-preview > strong { font-size: 16px; margin: 24px 0 7px; }
@@ -116,15 +117,19 @@
 .rk-workspace .graphic-avatar-option:hover { background: var(--secondary); }
 .rk-workspace .graphic-avatar-option[aria-pressed="true"] { border-color: var(--identity-accent); background: color-mix(in srgb, var(--identity-accent) 7%, var(--card)); }
 @media (max-width: 720px) {
-  .identity-editor-body { grid-template-columns: 1fr; grid-template-rows: none; gap: 18px; margin-top: 18px; height: auto; max-height: min(560px, calc(100dvh - 260px)); overflow-y: auto; }
-  .identity-options { min-height: auto; overflow: visible; padding: 2px; }
+  .identity-picker > .modal-heading, .identity-picker > .avatar-picker-footer { flex: none; }
+  .identity-editor-body { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; flex: 1; height: auto; max-height: none; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+  .identity-options { flex-shrink: 0; min-height: auto; overflow: visible; padding: 2px; }
+  .custom-avatar-section { padding-bottom: 14px; margin-bottom: 14px; }
   .graphic-picker-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .identity-preview { padding: 20px 12px; }
+  .identity-preview { flex-shrink: 0; padding: 16px 12px; overflow: hidden; }
   .identity-preview > .agent-glyph { width: 72px !important; height: 72px !important; }
-  .identity-preview > strong { margin-top: 12px; }
-  .identity-state-picker { max-width: 260px; margin-top: 14px; }
-  .identity-preview > small { margin-top: 10px; }
-  .avatar-picker-footer { flex-wrap: wrap; }
+  .identity-preview > .agent-glyph.q-agent-avatar { width: 120px !important; height: 120px !important; }
+  .identity-preview > strong { margin-top: 10px; }
+  .identity-state-picker { max-width: 260px; margin-top: 12px; }
+  .identity-preview > small { margin-top: 8px; }
+  .q-character-grid .q-avatar-option > .agent-glyph { width: 68px !important; height: 68px !important; }
+  .avatar-picker-footer { flex-wrap: wrap; padding-top: 14px; margin-top: 14px; }
   .avatar-picker-footer > span { font-size: 10px; }
   .avatar-picker-footer > div { margin-left: auto; }
 }
@@ -135,9 +140,14 @@
 .rk-workspace[data-dark="1"] { --identity-accent: #6bb6a7; }
 
 /* Assistant details: direct profile actions and a compact, independently toggled schedule list. */
-.rk-workspace .profile-avatar-button:focus-visible, .rk-workspace .routine-summary:focus-visible, .rk-workspace .bot-identity-link:focus-visible { outline: 2px solid #3566ed; outline-offset: 3px; }
+.rk-workspace .profile-avatar-button:focus-visible, .rk-workspace .profile-name-button:focus-visible, .rk-workspace .routine-summary:focus-visible, .rk-workspace .bot-identity-link:focus-visible { outline: 2px solid #3566ed; outline-offset: 3px; }
+.rk-workspace .profile-name-button { margin: 2px 0 0; padding: 2px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--foreground); font: inherit; font-size: 17px; font-weight: 600; letter-spacing: -.3px; line-height: 1.3; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
+.rk-workspace .profile-name-button:hover { background: var(--secondary); }
 .rk-workspace .bot-identity-link { display: block; width: 100%; padding: 4px 0; border: 0; background: transparent; color: var(--muted-foreground); text-align: left; font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rk-workspace .bot-identity-link.bot-name-link { color: var(--foreground); font-weight: 500; }
 .rk-workspace .bot-identity-link:hover { color: var(--foreground); }
+.rk-workspace .bot-identity-editor input { display: block; width: 100%; box-sizing: border-box; padding: 8px 12px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 10px; font: inherit; font-size: 13px; line-height: 1.5; }
+.rk-workspace .bot-identity-editor input:focus { outline: 2px solid #3566ed; outline-offset: 1px; }
 .rk-workspace .bot-identity-editor textarea { display: block; width: 100%; box-sizing: border-box; min-height: 130px; max-height: 360px; resize: vertical; padding: 10px 12px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 10px; font: inherit; font-size: 13px; line-height: 1.7; }
 .rk-workspace .bot-identity-editor textarea:focus { outline: 2px solid #3566ed; outline-offset: 1px; }
 .rk-workspace .bot-identity-editor .actions { margin-top: 10px; }

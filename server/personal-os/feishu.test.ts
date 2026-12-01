@@ -151,7 +151,7 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
     await until(() => f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("好的，已收到")));
     expect(f.fake.sent[0]).toMatchObject({ path: "reply" });
-    expect(f.fake.sent[0].body).toMatchObject({ receive_id: "oc_chat1", msg_type: "interactive",reply_in_thread:true });
+    expect(f.fake.sent[0].body).toMatchObject({ receive_id: "oc_chat1", msg_type: "text", reply_in_thread: true });
   }, 60_000);
 
   it("dedupes message_id, ignores strangers and unmentioned group text, handles group mention", async () => {
@@ -498,10 +498,10 @@ describe("feishu connector in disposable Core", () => {
     const system = JSON.stringify(f.model.requests.at(-1)?.body);
     expect(system).toContain("回答先给结论");
     const topics = (await f.api(`agents/topics?bot=${encodeURIComponent(String(f.bot.id))}`)).body as { topics: Array<{ conversationId: string; title: string; audience: string; sourceContext: Record<string, unknown> }> };
-    expect(topics.topics.find((topic) => topic.conversationId === routed[0].conversation_id)).toMatchObject({ audience: "public", sourceContext: { chatName: "投研群" } });
+    expect(topics.topics).toHaveLength(0);
   }, 60_000);
 
-  it("applies ambient trigger and toggles group thread replies without altering assistant conversations", async () => {
+  it("applies ambient trigger and toggles group thread replies in sync with NexBot topic mode", async () => {
     const f = await fixture();
     await f.connectFake();
     await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
@@ -525,12 +525,15 @@ describe("feishu connector in disposable Core", () => {
     expect(conversation("om_t2")).toBe(conversation("om_t1"));
     expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_t1'")?.inline).toBe(0);
 
-    // Enabling replyInThread switches top-level group replies to open Feishu threads.
+    // Enabling replyInThread switches top-level group replies to open Feishu threads and NexBot topics.
     expect((await f.api("feishu/groups/save", { id, chatId: "oc_mix", trigger: "ambient", replyInThread: true, context: "", version: 2 })).status).toBe(200);
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m3", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "开启话题回复" }) }));
     await until(() => f.fake.sent.some((entry) => entry.path === "reply" && entry.targetId === "om_m3"));
     expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_m3'")?.inline).toBe(0);
     expect(f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_m3")?.body).toMatchObject({ reply_in_thread: true });
+    const topicsAfter = (await f.api(`agents/topics?bot=${encodeURIComponent(String(f.bot.id))}`)).body as { topics: Array<{ conversationId: string; audience: string; sourceContext: Record<string, unknown> }> };
+    expect(topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_m1"))).toBeUndefined();
+    expect(topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_m3"))).toMatchObject({ audience: "public", sourceContext: { chatName: "混合群" } });
   }, 60_000);
 
   it("requires an @ in every message when the group's trigger is 'always'", async () => {
@@ -622,22 +625,20 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "failed");
 
     expect(f.app.store.all("SELECT id FROM conversations WHERE title='通道通知'")).toHaveLength(0);
-    expect(f.app.store.all("SELECT conversation_id FROM agent_topics WHERE bot_id=?", f.bot.id)).toHaveLength(1);
+    expect(f.app.store.all("SELECT conversation_id FROM agent_topics WHERE bot_id=?", f.bot.id)).toHaveLength(0);
     expect(f.app.store.all("SELECT id FROM feishu_delivery_parts WHERE chat_id='oc_err' AND content LIKE '%出错了%'")).toHaveLength(0);
   }, 60_000);
 
-  it("includes Feishu respond-first plan guidance and patches interim plan text onto the placeholder before final reply", async () => {
+  it("includes Feishu interaction and atomic tool guidance and delivers ordinary replies as plain text without forced placeholder cards", async () => {
     const f = await fixture();
     await f.connectFake();
-    let releaseFinal!: () => void;
-    const holdFinal = new Promise<void>((resolve) => { releaseFinal = resolve; });
     f.model.scripts.push(
       {
         kind: "openai-tool",
         text: "收到，初步方案：1. 更新助手名称；2. 回报确认结果。",
         calls: [{ id: "rename-with-plan", name: "broker", args: JSON.stringify({ action: "agent.update", botId: f.bot.id, name: "响应助手" }) }],
       },
-      { kind: "openai-text", text: "已完成改名，当前名字为响应助手。", waitFor: holdFinal },
+      { kind: "openai-text", text: "已完成改名，当前名字为响应助手。" },
     );
     f.fake.deliver("cli_fake", messageEvent({
       messageId: "om_plan_1",
@@ -647,15 +648,18 @@ describe("feishu connector in disposable Core", () => {
     }));
     await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_plan_1'")?.task_id);
     const taskId = String(f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_plan_1'")!.task_id);
-    expect(f.app.runtime.systemPrompt(taskId)).toContain("飞书交互规范");
-    expect(f.app.runtime.systemPrompt(taskId)).toContain("初步方案");
+    const prompt = f.app.runtime.systemPrompt(taskId);
+    expect(prompt).toContain("飞书交互规范");
+    expect(prompt).toContain("初步方案");
+    expect(prompt).toContain("feishu_send");
+    expect(prompt).toContain("feishu_sticker");
 
-    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("初步方案")));
-    releaseFinal();
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
-    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("已完成改名")));
-    const patches = f.fake.sent.filter((entry) => entry.path === "patch");
-    expect(JSON.stringify(patches.at(-1)?.body)).toContain("已完成改名");
+    await until(() => f.fake.sent.some((entry) => entry.path === "reply" && JSON.stringify(entry.body).includes("已完成改名")));
+    const replies = f.fake.sent.filter((entry) => entry.path === "reply" && entry.targetId === "om_plan_1");
+    expect(replies).toHaveLength(1);
+    expect(replies[0].body).toMatchObject({ msg_type: "text" });
+    expect(JSON.stringify(replies[0].body)).toContain("已完成改名");
   }, 60_000);
 
   it("replies inline by default on a group quote-reply, opens a thread on the user message when enabled, attaches API-fetched quoted context, and injects group history guidance", async () => {
@@ -696,10 +700,11 @@ describe("feishu connector in disposable Core", () => {
     expect(inlineRow.root_id).toBe("om_inline_quote");
     expect(inlineRow.inline).toBe(1);
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", inlineTaskId)?.status === "succeeded");
-    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("直接回复：已记录待办")));
+    await until(() => f.fake.sent.some((entry) => entry.path === "reply" && entry.targetId === "om_inline_quote" && JSON.stringify(entry.body).includes("直接回复：已记录待办")));
 
     const inlineReply = f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_inline_quote");
     expect(inlineReply?.body.reply_in_thread).toBeUndefined();
+    expect(inlineReply?.body.msg_type).toBe("text");
     expect(f.model.requests[0]?.body).toContain("@郭桂林 后面想给nexbot加个休闲模块");
     expect(f.model.requests[0]?.body).toContain("记一个待办");
 
@@ -735,10 +740,10 @@ describe("feishu connector in disposable Core", () => {
     expect(firstRow.root_id).toBe("om_user_quote");
     expect(firstRow.inline).toBe(0);
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
-    await until(() => f.fake.sent.some((entry) => entry.path === "patch" && JSON.stringify(entry.body).includes("话题回复：已记录待办")));
+    await until(() => f.fake.sent.some((entry) => entry.path === "reply" && entry.targetId === "om_user_quote" && JSON.stringify(entry.body).includes("话题回复：已记录待办")));
 
     const threadReply = f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_user_quote");
-    expect(threadReply?.body).toMatchObject({ reply_in_thread: true });
+    expect(threadReply?.body).toMatchObject({ reply_in_thread: true, msg_type: "text" });
 
     // Follow-up inside the newly opened thread joins the same topic without duplicating the quote.
     f.fake.deliver("cli_fake", messageEvent({

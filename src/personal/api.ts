@@ -3,7 +3,46 @@ import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView } from 
 export type { ConnectorTool, ConnectorView } from "../../shared/personal-connectors";
 export interface FeishuAppView { id: string; appId: string; brand: string; status: string; error: string | null; ownerBound: boolean; botId: string; botName: string; enabled: boolean; version: number; userAuthorized: boolean; userScopes: string[]; userExpiresAt: number | null; name?: string | null; avatarUrl?: string | null; profileStatus?: string | null; groupCount?: number }
 export interface FeishuState { job?: { stage: string; url?: string; scanPath?: string; expiresAt?: number; error?: string }; userAuth?: { id?: string; stage: string; url?: string; expiresAt?: number; error?: string }; apps: FeishuAppView[] }
-export interface FeishuGroupView { chatId: string; name: string | null; avatarUrl?: string | null; kind: "group" | "topic"; members: number | null; claimed: boolean; trigger: "always" | "topic" | "ambient" | "never"; replyInThread: boolean; context: string; version: number }
+export interface FeishuJevConfigView {
+  aliases: string[];
+  directThreshold: number;
+  banterThreshold: number;
+  banterEnabled: boolean;
+  jevContextCount: number;
+  botContextCount: number;
+  shortAckMaxLen: number;
+  shortAckStopwords: string[];
+  ignoreMentionOthers: boolean;
+  ignoreOtherBots: boolean;
+}
+export interface FeishuStickerView {
+  id: string;
+  name: string;
+  tags: string[];
+  usageHint: string;
+  sourceKind: "feishu_sticker" | "local_image";
+  hasImage: boolean;
+  imageUrl: string | null;
+  useCount: number;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface FeishuGroupView {
+  chatId: string;
+  name: string | null;
+  avatarUrl?: string | null;
+  kind: "group" | "topic";
+  members: number | null;
+  claimed: boolean;
+  trigger: "always" | "topic" | "ambient" | "never" | "jev";
+  replyInThread: boolean;
+  context: string;
+  jevConfig?: FeishuJevConfigView;
+  jevOverrides?: Partial<FeishuJevConfigView>;
+  jevKeyConfigured?: boolean;
+  version: number;
+}
 export type RecordRow = Record<string, string | number | null>;
 export interface MemoryPluginState {
   providers: Array<{ id: string; name: string; protocol: string }>;

@@ -83,6 +83,89 @@ public struct FeishuState: Codable, Sendable, Hashable {
     public var needsPolling: Bool { job?.isRunning == true || userAuth?.isRunning == true }
 }
 
+public struct FeishuJevConfig: Codable, Sendable, Equatable {
+    public var aliases: [String]
+    public var directThreshold: Double
+    public var banterThreshold: Double
+    public var banterEnabled: Bool
+    public var jevContextCount: Int
+    public var botContextCount: Int
+    public var shortAckMaxLen: Int
+    public var shortAckStopwords: [String]
+    public var ignoreMentionOthers: Bool
+    public var ignoreOtherBots: Bool
+
+    public static let defaultStopwords = [
+        "好的", "收到", "哈哈", "哈哈哈", "哈哈哈哈", "ok", "好", "嗯", "嗯嗯",
+        "谢谢", "666", "牛", "是的", "对", "行", "哦", "哦哦",
+    ]
+
+    public static let defaults = FeishuJevConfig(
+        aliases: [],
+        directThreshold: 0.35,
+        banterThreshold: 0.81,
+        banterEnabled: true,
+        jevContextCount: 5,
+        botContextCount: 8,
+        shortAckMaxLen: 2,
+        shortAckStopwords: defaultStopwords,
+        ignoreMentionOthers: true,
+        ignoreOtherBots: true
+    )
+
+    public init(
+        aliases: [String] = [],
+        directThreshold: Double = 0.35,
+        banterThreshold: Double = 0.81,
+        banterEnabled: Bool = true,
+        jevContextCount: Int = 5,
+        botContextCount: Int = 8,
+        shortAckMaxLen: Int = 2,
+        shortAckStopwords: [String] = FeishuJevConfig.defaultStopwords,
+        ignoreMentionOthers: Bool = true,
+        ignoreOtherBots: Bool = true
+    ) {
+        self.aliases = aliases
+        self.directThreshold = directThreshold
+        self.banterThreshold = banterThreshold
+        self.banterEnabled = banterEnabled
+        self.jevContextCount = jevContextCount
+        self.botContextCount = botContextCount
+        self.shortAckMaxLen = shortAckMaxLen
+        self.shortAckStopwords = shortAckStopwords
+        self.ignoreMentionOthers = ignoreMentionOthers
+        self.ignoreOtherBots = ignoreOtherBots
+    }
+
+    init(object: [String: JSONValue]?) {
+        guard let object else { self = .defaults; return }
+        let d = Self.defaults
+        self.aliases = object["aliases"]?.arrayValue?.compactMap(\.stringValue) ?? d.aliases
+        self.directThreshold = object["directThreshold"]?.doubleValue ?? d.directThreshold
+        self.banterThreshold = object["banterThreshold"]?.doubleValue ?? d.banterThreshold
+        self.banterEnabled = object["banterEnabled"]?.boolValue ?? d.banterEnabled
+        self.jevContextCount = object["jevContextCount"]?.intValue ?? d.jevContextCount
+        self.botContextCount = object["botContextCount"]?.intValue ?? d.botContextCount
+        self.shortAckMaxLen = object["shortAckMaxLen"]?.intValue ?? d.shortAckMaxLen
+        self.shortAckStopwords = object["shortAckStopwords"]?.arrayValue?.compactMap(\.stringValue) ?? d.shortAckStopwords
+        self.ignoreMentionOthers = object["ignoreMentionOthers"]?.boolValue ?? d.ignoreMentionOthers
+        self.ignoreOtherBots = object["ignoreOtherBots"]?.boolValue ?? d.ignoreOtherBots
+    }
+}
+
+public struct FeishuSticker: Decodable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let name: String
+    public let tags: [String]
+    public let usageHint: String
+    public let sourceKind: String
+    public let hasImage: Bool
+    public let imageUrl: String?
+    public let useCount: Int
+}
+public struct FeishuStickerList: Decodable, Sendable { public let stickers: [FeishuSticker] }
+public struct FeishuStickerSaved: Decodable, Sendable { public let sticker: FeishuSticker }
+
 /// One Feishu group the app's bot is in, with its reply mode and the owner's context (`GET /api/feishu/groups`).
 public struct FeishuGroup: RowBacked {
     public var avatarPath: String? { row.string("avatarUrl") }
@@ -100,6 +183,8 @@ public struct FeishuGroup: RowBacked {
     public var replyInThread: Bool { row.bool("replyInThread") ?? false }
     public var replyMode: String { replyInThread ? "thread" : "inline" }
     public var context: String { row.string("context") ?? "" }
+    public var jevConfig: FeishuJevConfig { FeishuJevConfig(object: row["jevConfig"]?.objectValue) }
+    public var jevKeyConfigured: Bool { row.bool("jevKeyConfigured") ?? true }
     public var version: Int { row.int("version") ?? 1 }
 
     public static let triggers: [(id: String, title: String, hint: String)] = [
@@ -107,6 +192,7 @@ public struct FeishuGroup: RowBacked {
         ("topic", "话题内免 @", "它参与过的话题里不用 @"),
         ("ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"),
         ("never", "全部回复", "回复群里每条消息"),
+        ("jev", "智能插话（Jev）", "结合前 5 条上下文判断是否需要回复"),
     ]
     public static let replyModes: [(id: String, title: String, hint: String)] = [
         ("inline", "直接回复", "直接引用回复，不开话题"),

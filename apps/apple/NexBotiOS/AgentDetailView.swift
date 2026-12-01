@@ -12,11 +12,12 @@ struct AgentDetailView: View {
     @State private var busyTask: String?
 
     enum Sheet: Identifiable {
-        case avatar, routine(Routine), occurrence(RoutineOccurrence), job(String)
+        case avatar, identity, routine(Routine), occurrence(RoutineOccurrence), job(String)
         var id: String {
             switch self {
             case .occurrence(let o): "occurrence-\(o.id)"
             case .avatar: "avatar"
+            case .identity: "identity"
             case .routine(let r): "routine-\(r.id)"
             case .job(let id): "job-\(id)"
             }
@@ -52,6 +53,7 @@ struct AgentDetailView: View {
             switch sheet {
             case .occurrence(let o): RoutineOccurrenceDetailView(workspace: workspace, occurrence: o)
             case .avatar: AvatarPickerSheet(workspace: workspace, botID: botID)
+            case .identity: AgentEditorSheet(workspace: workspace, botID: botID)
             case .routine(let routine): RoutinePlanDetailView(workspace: workspace, routine: routine)
             case .job(let id): JobDetailView(workspace: workspace, jobID: id)
             }
@@ -101,7 +103,12 @@ struct AgentDetailView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("更换 \(bot.name) 的头像")
             }
-            Text(bot?.name ?? "").font(.system(size: 20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+            Button { sheet = .identity } label: {
+                Text(bot?.name ?? "").font(.system(size: 20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
                 Circle().fill(heroDot).frame(width: 7, height: 7).overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
                 Text(heroState).font(.footnote).foregroundStyle(Theme.muted).lineLimit(1)

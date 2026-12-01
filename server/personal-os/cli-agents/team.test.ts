@@ -2,7 +2,7 @@
 // pure `nex` command validation, worktree trust / codexEmptyComposer fixes,
 // session pipe + `nex.mjs` + `nex-mcp.mjs` + `hook.mjs nex_pre`, SQLite migration 62,
 // end-to-end flows 9.1 & 9.2, `--after` dependencies, worker `start` refusal,
-// 6th-worker cap, boundary confirmation card, silent-worker nudge/escalation,
+// 6th-worker cap, prompt-level boundary rules, silent-worker nudge/escalation,
 // disconnect/reconnect no-loss/no-dup delivery, HTTP routes, WebSocket `cli.team`
 // & `workbench` streaming, and cascade archive/restore.
 import { spawn } from "node:child_process";
@@ -683,7 +683,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.archivedOps.some((op) => op.ref === codexRef && op.archived)).toBe(true);
   });
 
-  it("handles --after dependencies, boundary confirmation card, silent-worker nudge/escalation, and disconnect/reconnect with no lost or duplicated mail", async () => {
+  it("handles --after dependencies, prompt-level boundary rules, silent-worker nudge/escalation, and disconnect/reconnect with no lost or duplicated mail", async () => {
     const f = await fixture();
     const dev = await connectDevice(f);
     const leadRef: CliSessionRef = "agy:lead-2";
@@ -731,17 +731,18 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await dev.teamCall(w2Ref, "report", { outcome: "succeeded", body: "后端完成" })).ok).toBe(true);
     await until(() => dev.started.length === 3, "downstream --after worker auto-launched");
     const w3Ref = dev.started[2]!.ref as CliSessionRef;
+    await until(() => dev.sentTexts.some((s) => s.ref === w3Ref && s.text.includes("跑集成测试")), "w3 initial task delivered");
+    await wait(30);
 
-    // Boundary-word protection: lead sends "git push" instruction -> held & raises Core confirmation card
-    const boundarySend = await dev.teamCall(leadRef, "send", { worker: "agy-2", body: "请执行 git push 推送到远程主分支" });
-    expect(boundarySend.ok).toBe(true);
-    expect(boundarySend.data?.held).toBe(true);
-    const boundaryReq = await until(() => f.app.cliHub.requests(leadKey).find((r) => r.tool === "nexbot:team:boundary"), "boundary confirmation card");
-    expect(dev.sentTexts.some((s) => s.ref === w3Ref && s.text.includes("git push"))).toBe(false);
-    // User denies boundary request -> message never delivered to worker
-    await f.app.cliHub.answer("owner", boundaryReq.id, "deny");
-    await wait(80);
-    expect(dev.sentTexts.some((s) => s.ref === w3Ref && s.text.includes("git push"))).toBe(false);
+    // High-risk boundary actions are enforced via prompt soft constraints (no keyword interception card).
+    const softBoundarySend = await dev.teamCall(leadRef, "send", {
+      worker: "agy-2",
+      body: "注意：不推送、不合并到主分支、不删除分支，也不要执行 git push",
+    });
+    expect(softBoundarySend.ok).toBe(true);
+    expect(softBoundarySend.data?.held).toBeUndefined();
+    expect(f.app.cliHub.requests(leadKey).find((r) => r.tool === "nexbot:team:boundary")).toBeUndefined();
+    await until(() => dev.sentTexts.some((s) => s.ref === w3Ref && s.text.includes("不删除分支")), "soft-boundary message delivered");
 
     // Pause -> Disconnect device -> Worker reports -> Resume & Reconnect -> delivered ONCE (no loss, no dup!)
     const runId = (await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`)).data.runs[0].id as string;
@@ -772,7 +773,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.sentTexts.filter((s) => s.ref === leadRef && s.text.includes("联调 100% 通过-唯一回执"))).toHaveLength(1);
   });
 
-  it("blocks nex task on held/denied initial boundary tasks, keeps boundary card alive across lead turn-end, respects pause for --after workers, and survives reconnect stopped flash", async () => {
+  it("enforces high-risk boundary rules via prompts without blocking nex task, cleans up legacy boundary cards on recover, respects pause for --after workers, and survives reconnect stopped flash", async () => {
     const f = await fixture();
     const dev = await connectDevice(f);
     const leadRef: CliSessionRef = "claude:lead-3";
@@ -792,34 +793,44 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }], { full: true });
     await until(() => f.app.cliHub.session(leadKey), "lead-3 registered");
 
-    // 1. Initial task containing boundary action: held -> nex task blocked, lead turn-end keeps card alive, deny settles worker & still blocks nex task
-    const startBoundary = await dev.teamCall(leadRef, "start", {
+    // 1. High-risk boundaries are enforced via lead guide & worker rules (soft constraint), not keyword interception.
+    const guideRes = await dev.teamCall(leadRef, "guide");
+    expect(guideRes.ok).toBe(true);
+    expect(guideRes.text).toContain("高风险边界动作");
+    expect(guideRes.text).toContain("git push");
+
+    const startSoft = await dev.teamCall(leadRef, "start", {
       agent: "codex",
-      title: "发布上线",
-      body: "执行 git push 并部署到生产环境",
+      title: "本地改动",
+      body: "完成实现，注意不要推送、不合并到主分支、不删除分支",
     });
-    expect(startBoundary.ok).toBe(true);
-    expect(startBoundary.data?.held).toBe(true);
-    const boundaryWorkerRef = dev.started[0]!.ref as CliSessionRef;
-    const heldCard = await until(() => f.app.cliHub.requests(leadKey).find((r) => r.tool === "nexbot:team:boundary"), "initial boundary card");
+    expect(startSoft.ok).toBe(true);
+    expect(startSoft.data?.held).toBeUndefined();
+    const softWorkerRef = dev.started[0]!.ref as CliSessionRef;
+    expect(f.app.cliHub.requests(leadKey).find((r) => r.tool === "nexbot:team:boundary")).toBeUndefined();
 
-    // Worker calling `nex task` while held MUST NOT receive the spec
-    const taskWhileHeld = await dev.teamCall(boundaryWorkerRef, "task");
-    expect(taskWhileHeld.ok).toBe(false);
-    expect(taskWhileHeld.text ?? "").not.toContain("git push");
+    // Worker calling `nex task` receives both the prompt soft-constraint rules and the task spec.
+    const taskRes = await dev.teamCall(softWorkerRef, "task");
+    expect(taskRes.ok).toBe(true);
+    expect(taskRes.text).toContain("严禁擅自执行高风险/不可逆外部操作");
+    expect(taskRes.text).toContain("不删除分支");
 
-    // Lead ending its turn MUST NOT clear the team boundary card (supervisor only closes nexbot:triage)
-    dev.turn(leadRef, 1);
-    await wait(60);
-    expect(f.app.cliHub.requests(leadKey).some((r) => r.id === heldCard.id)).toBe(true);
+    // Stopping a worker cancels its task and blocks subsequent `nex task`.
+    expect((await dev.teamCall(leadRef, "stop", { worker: "codex-1" })).ok).toBe(true);
+    const taskAfterStop = await dev.teamCall(softWorkerRef, "task");
+    expect(taskAfterStop.ok).toBe(false);
+    expect(taskAfterStop.text ?? "").not.toContain("不删除分支");
 
-    // Simulate Core restart losing in-memory map: answering card still works via persisted SQLite request id
-    (f.app.cliTeams as unknown as { boundaryHoldRequests: Map<string, string> }).boundaryHoldRequests.clear();
-    await f.app.cliHub.answer("owner", heldCard.id, "deny");
-    await wait(60);
-    const taskAfterDeny = await dev.teamCall(boundaryWorkerRef, "task");
-    expect(taskAfterDeny.ok).toBe(false);
-    expect(taskAfterDeny.text ?? "").not.toContain("git push");
+    // Legacy boundary confirmation cards left over from prior versions are closed cleanly on recover().
+    const legacyCardId = f.app.cliHub.addCoreRequest(leadKey, {
+      tool: "nexbot:team:boundary",
+      summary: "legacy boundary card",
+      questions: [{ header: "边界动作确认", question: "legacy", options: [{ label: "允许发送", description: "allow" }] }],
+      expiresAt: Date.now() + 60_000,
+    });
+    expect(legacyCardId).toBeTruthy();
+    f.app.cliTeams.recover();
+    expect(f.app.cliHub.requests(leadKey).some((r) => r.id === legacyCardId)).toBe(false);
 
     // 2. Paused run MUST NOT launch downstream --after worker when upstream reports; resume launches it
     const upstream = await dev.teamCall(leadRef, "start", { agent: "agy", title: "上游", body: "上游实现" });

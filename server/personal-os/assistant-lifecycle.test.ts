@@ -15,7 +15,7 @@ it("previews, fences and clears only the confirmed assistant across reset, repla
  let app=await createPersonalApp(options);
  const api=async(route:string,body?:unknown)=>{
    const result=await fetch(app.origin+"/api/"+route,{method:body?"POST":"GET",headers:{Authorization:"Bearer fixture-only","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
-   return {status:result.status,value:await result.json() as {replacementId:string;blocked:boolean;previewId:string;status:string;counts:{messages:number};results:unknown[]}};
+   return {status:result.status,value:await result.json() as {replacementId:string;blocked:boolean;blockers?:string[];stoppable?:boolean;previewId:string;status:string;counts:{messages:number};results:unknown[]}};
  };
  try {
    const a=app.store.createBot("A","A instructions"),b=app.store.createBot("B");
@@ -27,8 +27,17 @@ it("previews, fences and clears only the confirmed assistant across reset, repla
    app.store.saveConfig({provider:"openai",endpoint:"http://127.0.0.1:1/v1",model:"fixture",apiKey:"synthetic"});
    const conversation=app.store.createConversation(a,"private-A");
    const task=app.store.accept(conversation,"private-A","old-input");
-   expect((await preview("reset_memory")).blocked).toBe(true);
+   const blocked=await preview("reset_memory");
+   expect(blocked.blocked).toBe(true);
+   expect(blocked.stoppable).toBe(true);
+   expect(blocked.blockers?.length).toBeGreaterThan(0);
    app.runtime.cancel(task,"fixture");
+   const runtimeId=String(app.store.get("SELECT id FROM runtime_sessions WHERE conversation_id=?",conversation)!.id);
+   const model=app.store.modelConfig();
+   app.store.insert("task_runs",{id:"fixture-run",task_id:task,...app.store.scope(),conversation_id:conversation,bot_id:a,runtime_session_id:runtimeId,run_no:99,worker_instance_id:"fixture-worker",model_connection_id:model.connectionId,model_connection_version:model.version,model_id:model.model,status:"interrupted",started_at:1,ended_at:2});
+   app.store.insert("tool_calls",{id:"fixture-unknown-call",task_id:task,run_id:"fixture-run",...app.store.scope(),conversation_id:conversation,bot_id:a,runtime_session_id:runtimeId,assistant_entry_id:"fixture-entry",provider_tool_call_id:"fixture-call",tool_name:"device.exec",tool_version:"1",target_kind:"device",target_id:"fixture-device",arguments_json:"{}",canonical_envelope:"{}",argument_hash:"0".repeat(64),status:"unknown",created_at:1});
+   expect((await preview("reset_memory")).blocked).toBe(false);
+   expect((await preview("delete")).blocked).toBe(false);
    const memory=app.runtime.memory;
    const privateDoc=memory.write(a,{title:"private-A",content:"private-A"});
    const shared=memory.write(a,{title:"shared",content:"shared-text",scope:"workspace"});

@@ -2492,12 +2492,93 @@ export function isPlainUserMessageParts(parts: readonly CliUserMessagePart[]): b
   return parts.length === 1 && parts[0].kind === "text" && parts[0].segments.length === 1 && parts[0].segments[0].kind === "text";
 }
 
+export interface CliSentAnnotation {
+  quote: string;
+  body: string;
+}
+
+const ANNOTATION_OPEN = "引用「";
+const ANNOTATION_MID = "」\n注释：";
+const ANNOTATION_ATTACHMENT_BREAK = /\n\n(?=(?:附件|文件|图片|视频)：)/;
+
+function findNextAnnotationOpen(text: string, from: number): number {
+  let searchFrom = from;
+  while (searchFrom < text.length) {
+    const idx = text.indexOf(ANNOTATION_OPEN, searchFrom);
+    if (idx === -1) return -1;
+    const atBoundary = idx === 0 || (idx >= 2 && text.slice(idx - 2, idx) === "\n\n");
+    if (atBoundary) {
+      const midAt = text.indexOf(ANNOTATION_MID, idx + ANNOTATION_OPEN.length);
+      if (midAt !== -1) {
+        const between = text.slice(idx + ANNOTATION_OPEN.length, midAt);
+        if (!between.includes("\n\n" + ANNOTATION_OPEN)) return idx;
+      }
+    }
+    searchFrom = idx + ANNOTATION_OPEN.length;
+  }
+  return -1;
+}
+
+/** Splits serialized inline annotations (`引用「...」\n注释：...`) out of a sent user message
+ * while leaving side-chat quotes (`引用「...」\n\n...`) and plain text untouched. */
+export function parseSentAnnotations(raw: string): { text: string; annotations: CliSentAnnotation[] } {
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  if (!normalized.includes(ANNOTATION_OPEN) || !normalized.includes(ANNOTATION_MID)) {
+    return { text: raw, annotations: [] };
+  }
+  const annotations: CliSentAnnotation[] = [];
+  const textChunks: string[] = [];
+  let cursor = 0;
+
+  while (cursor < normalized.length) {
+    const openAt = findNextAnnotationOpen(normalized, cursor);
+    if (openAt === -1) {
+      const rest = normalized.slice(cursor).trim();
+      if (rest) textChunks.push(rest);
+      break;
+    }
+
+    const before = normalized.slice(cursor, openAt).trim();
+    if (before) textChunks.push(before);
+
+    const quoteStart = openAt + ANNOTATION_OPEN.length;
+    const midAt = normalized.indexOf(ANNOTATION_MID, quoteStart);
+    const quote = normalized.slice(quoteStart, midAt);
+    const bodyStart = midAt + ANNOTATION_MID.length;
+
+    let bodyEnd = normalized.length;
+    const nextOpen = findNextAnnotationOpen(normalized, bodyStart);
+    if (nextOpen !== -1) bodyEnd = Math.min(bodyEnd, nextOpen - 2);
+    const attachMatch = ANNOTATION_ATTACHMENT_BREAK.exec(normalized.slice(bodyStart));
+    if (attachMatch) bodyEnd = Math.min(bodyEnd, bodyStart + attachMatch.index);
+
+    const body = normalized.slice(bodyStart, bodyEnd).trim();
+    if (body) {
+      annotations.push({ quote, body });
+    } else {
+      const verbatim = normalized.slice(openAt, bodyEnd).trim();
+      if (verbatim) textChunks.push(verbatim);
+    }
+
+    cursor = bodyEnd;
+    while (cursor < normalized.length && normalized[cursor] === "\n") cursor++;
+  }
+
+  if (!annotations.length) return { text: raw, annotations: [] };
+  return { text: textChunks.join("\n\n"), annotations };
+}
+
 /** Clean preview of a user message for session titles and timelines:
  * unwraps `<pasted_content>` and prefers the user's own reply over reply/quote markup. */
 export function summarizeUserMessage(text: string): string {
   const unwrapped = unwrapPastedContent(text);
-  if (!hasUserQuoteMarkup(unwrapped)) return unwrapped;
-  const parts = parseUserMessageParts(unwrapped);
+  const parsedAnn = parseSentAnnotations(unwrapped);
+  const source = parsedAnn.annotations.length ? parsedAnn.text : unwrapped;
+  if (!source) return parsedAnn.annotations.length ? `${parsedAnn.annotations.length} 条注释` : "";
+  if (!hasUserQuoteMarkup(source)) {
+    return parsedAnn.annotations.length ? `${source} · ${parsedAnn.annotations.length} 条注释` : source;
+  }
+  const parts = parseUserMessageParts(source);
   const textChunks: string[] = [];
   let firstQuote = "";
   let sawChip = false;
@@ -2517,9 +2598,9 @@ export function summarizeUserMessage(text: string): string {
     }
     if (pieceParts.length) textChunks.push(pieceParts.join(" "));
   }
-  if (textChunks.length) return textChunks.join(" ");
-  if (firstQuote) return firstQuote;
-  return sawChip ? "引用消息" : "";
+  const summary = textChunks.length ? textChunks.join(" ") : firstQuote || (sawChip ? "引用消息" : "");
+  if (!summary && parsedAnn.annotations.length) return `${parsedAnn.annotations.length} 条注释`;
+  return parsedAnn.annotations.length ? `${summary} · ${parsedAnn.annotations.length} 条注释` : summary;
 }
 
 /** Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …").

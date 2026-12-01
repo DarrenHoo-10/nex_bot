@@ -26,6 +26,93 @@ export const feishuTools = [
     inputSchema: { type: "object", properties: { operation: { type: "string", enum: ["list", "upsert"] }, appId: { type: "string" }, chatId: { type: "string" }, instanceId: { type: "string" }, kinds: { type: "array", items: { type: "string" } }, scenarios: { type: "array", items: { type: "string" } }, audience: { type: "string", enum: ["private", "public"] }, enabled: { type: "boolean" }, version: { type: "integer" } }, required: ["operation"] },
     annotations: { readOnlyHint: false },
   },
+  {
+    name: "feishu_send",
+    description: "在当前飞书会话发送消息（限定当前会话，免审批）。普通回复优先用 format='text'；复杂分析、汇报、汇总或长结构化内容才用 format='card'。传 reply_to（某条 message_id）可引用回复该消息；不传则直接往群里单独发消息。传 mentions 可 @ 群成员（填姓名或 open_id）。调用后本轮不再自动重发最终文本。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string" },
+        format: { type: "string", enum: ["text", "post", "card"] },
+        reply_to: { type: "string" },
+        mentions: { type: "array", items: { type: "string" } },
+        reply_in_thread: { type: "boolean" },
+      },
+      required: ["content"],
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "feishu_react",
+    description: "给当前飞书会话的某条消息添加表情反应（如 THUMBSUP、ClownFace、JIAYI、LAUGH、HEART、APPLAUSE、OK、DONE）。不传 message_id 时默认对当前触发消息点表情。调用后本轮不再自动重发最终文本。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        emoji_type: { type: "string" },
+        message_id: { type: "string" },
+      },
+      required: ["emoji_type"],
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "feishu_sticker",
+    description: "从全局表情包库中按名称或标签挑一张发到当前飞书会话（优先原生表情包，失败自动转图片）。传 reply_to 引用某条消息回复，不传则单独发到群里。调用后本轮不再自动重发最终文本。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        sticker_id: { type: "string" },
+        reply_to: { type: "string" },
+      },
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "feishu_silence",
+    description: "显式决定本次在飞书保持沉默、不发任何消息（例如插科打诨触发但觉得没好梗时）。调用后本轮不会向飞书发送任何回复。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string" },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "feishu_sticker_manage",
+    description: "管理全局飞书表情包库（查看列表、修改名称/标签/适用场景、删除；仅限主人私聊或 NexBot 内操作）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: { type: "string", enum: ["list", "update", "delete"] },
+        sticker_id: { type: "string" },
+        name: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        usage_hint: { type: "string" },
+      },
+      required: ["operation"],
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "feishu_group_config",
+    description: "动态查看或调整飞书群聊触发规则与 Jev 门禁参数（别名、阈值、上下文条数、停用词、插科打诨开关、近期 Jev 判定分数），修改实时生效无需重启。仅限主人私聊或 NexBot 内操作。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: { type: "string", enum: ["get", "update_group", "update_defaults", "decisions"] },
+        chat_id: { type: "string" },
+        trigger: { type: "string", enum: ["always", "topic", "ambient", "never", "jev"] },
+        reply_in_thread: { type: "boolean" },
+        context: { type: "string" },
+        jev_config: { type: "object", additionalProperties: true },
+        limit: { type: "integer" },
+      },
+      required: ["operation"],
+    },
+    annotations: { readOnlyHint: false },
+  },
 ] as const;
 
 export const feishuToolNames = feishuTools.map((tool) => tool.name);

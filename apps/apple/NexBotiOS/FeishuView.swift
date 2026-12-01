@@ -63,6 +63,7 @@ struct FeishuDetailView: View {
                     }
                     .padding(.horizontal, 14).cardStyle()
                 }
+                FeishuStickersView(workspace: workspace)
                 FeishuDeliveryView(workspace: workspace)
             }
             .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)

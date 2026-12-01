@@ -53,6 +53,7 @@ it("summarises a group's reply mode and labels Feishu topics by their group", as
   const { topicSource } = await import("./FinanceTopics");
   const group = { chatId: "oc_1", name: "投研群", kind: "group" as const, members: 5, claimed: true, trigger: "ambient" as const, replyInThread: false, context: "先给结论", version: 2 };
   expect(feishuGroupSummary(group)).toBe("普通群 · 5 人 · 默认应答 · 直接回复 · 已设上下文");
+  expect(feishuGroupSummary({ ...group, trigger: "jev" })).toBe("普通群 · 5 人 · 智能插话（Jev） · 直接回复 · 已设上下文");
   expect(feishuGroupSummary({ ...group, replyInThread: true })).toBe("普通群 · 5 人 · 默认应答 · 开话题回复 · 已设上下文");
   expect(feishuGroupSummary({ ...group, kind: "topic", claimed: false })).toBe("话题群 · 5 人 · 未开放");
   expect(feishuGroupSummary({ ...group, kind: "topic", claimed: true })).toBe("话题群 · 5 人 · 默认应答 · 已设上下文");

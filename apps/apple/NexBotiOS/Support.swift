@@ -9,7 +9,7 @@ extension WorkspaceStore {
         CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection != .resyncing)
     }
 
-    /// `animated: nil` follows the web sidebar: move only while thinking or working. Chat header and detail pass `true`.
+    /// `animated: nil` follows the web sidebar: move only while thinking or working. Detail passes `true`.
     func avatar(of bot: Bot, size: CGFloat, animated: Bool? = nil) -> some View {
         WorkspaceAgentAvatar(workspace: self, bot: bot, size: size, animated: animated)
     }

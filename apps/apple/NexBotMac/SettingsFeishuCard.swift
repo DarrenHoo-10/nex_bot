@@ -59,6 +59,7 @@ struct SettingsFeishuCard: View {
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
             .padding(.top, 18)
         }
+        FeishuStickersView(workspace: workspace).padding(.top, 18)
         FeishuDeliveryView(workspace: workspace).padding(.top, 18)
     }
 

@@ -354,6 +354,16 @@ public enum CliUserMessagePart: Sendable, Hashable {
     case text([CliUserInlineSegment])
 }
 
+public struct CliSentAnnotation: Sendable, Hashable {
+    public let quote: String
+    public let body: String
+
+    public init(quote: String, body: String) {
+        self.quote = quote
+        self.body = body
+    }
+}
+
 public enum CliTranscript {
     public static func backgroundTaskTitle(_ item: CliItem) -> String? {
         let name = item.name.lowercased().split(separator: ".").last.map(String.init) ?? ""
@@ -793,12 +803,114 @@ public enum CliTranscript {
         return true
     }
 
+    private static let annotationOpen = "引用「"
+    private static let annotationMid = "」\n注释："
+
+    private static func findNextAnnotationOpen(in text: String, from start: String.Index) -> String.Index? {
+        var searchStart = start
+        while searchStart < text.endIndex {
+            guard let openRange = text.range(of: annotationOpen, range: searchStart..<text.endIndex) else {
+                return nil
+            }
+            let idx = openRange.lowerBound
+            let atBoundary: Bool
+            if idx == text.startIndex {
+                atBoundary = true
+            } else if let prev1 = text.index(idx, offsetBy: -1, limitedBy: text.startIndex),
+                      let prev2 = text.index(prev1, offsetBy: -1, limitedBy: text.startIndex),
+                      text[prev2..<idx] == "\n\n" {
+                atBoundary = true
+            } else {
+                atBoundary = false
+            }
+            if atBoundary,
+               let midRange = text.range(of: annotationMid, range: openRange.upperBound..<text.endIndex) {
+                let between = text[openRange.upperBound..<midRange.lowerBound]
+                if !between.contains("\n\n" + annotationOpen) {
+                    return idx
+                }
+            }
+            searchStart = openRange.upperBound
+        }
+        return nil
+    }
+
+    /// Splits serialized inline annotations (`引用「...」\n注释：...`) out of a sent user message
+    /// while leaving side-chat quotes (`引用「...」\n\n...`) and plain text untouched (same rule as the web client).
+    public static func parseSentAnnotations(_ raw: String) -> (text: String, annotations: [CliSentAnnotation]) {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard normalized.contains(annotationOpen), normalized.contains(annotationMid) else {
+            return (raw, [])
+        }
+        var annotations: [CliSentAnnotation] = []
+        var textChunks: [String] = []
+        var cursor = normalized.startIndex
+
+        while cursor < normalized.endIndex {
+            guard let openAt = findNextAnnotationOpen(in: normalized, from: cursor) else {
+                let rest = normalized[cursor...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { textChunks.append(rest) }
+                break
+            }
+
+            let before = normalized[cursor..<openAt].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !before.isEmpty { textChunks.append(before) }
+
+            let quoteStart = normalized.index(openAt, offsetBy: annotationOpen.count)
+            guard let midRange = normalized.range(of: annotationMid, range: quoteStart..<normalized.endIndex) else {
+                let rest = normalized[openAt...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { textChunks.append(rest) }
+                break
+            }
+            let quote = String(normalized[quoteStart..<midRange.lowerBound])
+            let bodyStart = midRange.upperBound
+
+            var bodyEnd = normalized.endIndex
+            if let nextOpen = findNextAnnotationOpen(in: normalized, from: bodyStart),
+               let sepStart = normalized.index(nextOpen, offsetBy: -2, limitedBy: bodyStart) {
+                bodyEnd = min(bodyEnd, sepStart)
+            }
+            if let attachRange = normalized.range(
+                of: #"\n\n(?=(?:附件|文件|图片|视频)：)"#,
+                options: .regularExpression,
+                range: bodyStart..<normalized.endIndex
+            ) {
+                bodyEnd = min(bodyEnd, attachRange.lowerBound)
+            }
+
+            let body = normalized[bodyStart..<bodyEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                annotations.append(CliSentAnnotation(quote: quote, body: body))
+            } else {
+                let verbatim = normalized[openAt..<bodyEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !verbatim.isEmpty { textChunks.append(verbatim) }
+            }
+
+            cursor = bodyEnd
+            while cursor < normalized.endIndex, normalized[cursor] == "\n" {
+                cursor = normalized.index(after: cursor)
+            }
+        }
+
+        guard !annotations.isEmpty else { return (raw, []) }
+        return (textChunks.joined(separator: "\n\n"), annotations)
+    }
+
     /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>` and prefers
     /// the user's own reply text over quote/reply markup (same rule as the web client).
     public static func summarizeUserMessage(_ text: String) -> String {
         let unwrapped = unwrapPastedContent(text)
-        guard hasUserQuoteMarkup(unwrapped) else { return unwrapped }
-        let parts = parseUserMessageParts(unwrapped)
+        let parsedAnn = parseSentAnnotations(unwrapped)
+        let source = parsedAnn.annotations.isEmpty ? unwrapped : parsedAnn.text
+        if source.isEmpty {
+            return parsedAnn.annotations.isEmpty ? "" : "\(parsedAnn.annotations.count) 条注释"
+        }
+        guard hasUserQuoteMarkup(source) else {
+            return parsedAnn.annotations.isEmpty ? source : "\(source) · \(parsedAnn.annotations.count) 条注释"
+        }
+        let parts = parseUserMessageParts(source)
         var textChunks: [String] = []
         var firstQuote = ""
         var sawChip = false
@@ -829,9 +941,18 @@ public enum CliTranscript {
                 }
             }
         }
-        if !textChunks.isEmpty { return textChunks.joined(separator: " ") }
-        if !firstQuote.isEmpty { return firstQuote }
-        return sawChip ? "引用消息" : ""
+        let summary: String
+        if !textChunks.isEmpty {
+            summary = textChunks.joined(separator: " ")
+        } else if !firstQuote.isEmpty {
+            summary = firstQuote
+        } else {
+            summary = sawChip ? "引用消息" : ""
+        }
+        if summary.isEmpty, !parsedAnn.annotations.isEmpty {
+            return "\(parsedAnn.annotations.count) 条注释"
+        }
+        return parsedAnn.annotations.isEmpty ? summary : "\(summary) · \(parsedAnn.annotations.count) 条注释"
     }
 
     private static func appendUserTextChunk(_ rawChunk: String, into parts: inout [CliUserMessagePart]) {

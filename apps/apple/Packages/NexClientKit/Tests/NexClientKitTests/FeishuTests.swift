@@ -106,6 +106,14 @@ final class FeishuTests: XCTestCase {
         XCTAssertEqual(j["id"] as? String, "f1"); XCTAssertEqual(j["chatId"] as? String, "oc_1"); XCTAssertEqual(j["trigger"] as? String, "ambient")
         XCTAssertEqual(j["replyInThread"] as? Bool, true); XCTAssertEqual(j["context"] as? String, "先给结论"); XCTAssertEqual(j["version"] as? Int, 1)
         XCTAssertEqual(saved.summary, "普通群 · 5 人 · 默认应答 · 开话题回复 · 已设上下文")
+        let jevGroup = FeishuGroup(row: [
+            "chatId": "oc_jev", "name": "吹水群", "kind": "group", "members": 6, "claimed": true,
+            "trigger": "jev", "replyInThread": false, "context": "", "version": 1,
+            "jevConfig": .object(["aliases": .array([.string("Man")]), "directThreshold": .number(0.35), "banterThreshold": .number(0.81), "jevContextCount": .number(5), "botContextCount": .number(8)]),
+        ])
+        XCTAssertEqual(jevGroup.summary, "普通群 · 6 人 · 智能插话（Jev） · 直接回复")
+        XCTAssertEqual(jevGroup.jevConfig.aliases, ["Man"])
+        XCTAssertEqual(jevGroup.jevConfig.botContextCount, 8)
     }
 
     func testFeishuGuardsWithoutApp() async throws {

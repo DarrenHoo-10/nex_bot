@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { MoreHorizontal, Plus } from "lucide-react";
 import { FeishuDeliverySettings } from "./FeishuDeliverySettings";
+import { FeishuStickersPanel } from "./FeishuStickersPanel";
 import { api, type FeishuAppView, type FeishuState, type State } from "./api";
 
 export const feishuStatusText: Record<string, string> = { idle: "未连接", preparing: "正在生成二维码", qr: "等待扫码", connected: "已连接", busy: "已在其他位置连接", disabled: "已停用", error: "连接异常" };
@@ -124,6 +125,7 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
     {apps.length > 0 && <div className="connector-profile-section"><h3>我的应用</h3><div className="connector-surface feishu-apps">
       {apps.map((app) => <AppRow key={app.id} app={app} busy={!!busy} open={() => onOpenApp?.(app.id)} act={action} userAuth={feishu.userAuth}/>)}
     </div></div>}
+    <FeishuStickersPanel/>
     <FeishuDeliverySettings revision={state.feishu} onSharedAvailable={setSharedAvailable}/>
   </section>;
 }

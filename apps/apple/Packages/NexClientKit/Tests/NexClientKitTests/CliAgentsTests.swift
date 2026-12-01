@@ -686,4 +686,29 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/restore").first?.json["key"] as? String, "d1:codex:act")
         XCTAssertEqual(core.recorded("/api/cli-agents/sessions/delete").first?.json["key"] as? String, "d1:codex:act")
     }
+
+    func testParseSentAnnotations() {
+        let plain = CliTranscript.parseSentAnnotations("普通消息")
+        XCTAssertEqual(plain.text, "普通消息")
+        XCTAssertTrue(plain.annotations.isEmpty)
+
+        let sideChat = CliTranscript.parseSentAnnotations("引用「某段代码」\n\n这是什么意思？")
+        XCTAssertEqual(sideChat.text, "引用「某段代码」\n\n这是什么意思？")
+        XCTAssertTrue(sideChat.annotations.isEmpty)
+
+        let twoOnly = "引用「端客户端预览版已发布，」\n注释：注释\n\n引用「录验收、Android CI 均已通过。手机」\n注释：222"
+        let parsed = CliTranscript.parseSentAnnotations(twoOnly)
+        XCTAssertEqual(parsed.text, "")
+        XCTAssertEqual(parsed.annotations, [
+            CliSentAnnotation(quote: "端客户端预览版已发布，", body: "注释"),
+            CliSentAnnotation(quote: "录验收、Android CI 均已通过。手机", body: "222"),
+        ])
+        XCTAssertEqual(CliTranscript.summarizeUserMessage(twoOnly), "2 条注释")
+
+        let mixed = "请按注释修改\n\n引用「第一行\n第二行」\n注释：改成简洁文案\n\n附件：a.txt\n/tmp/a.txt"
+        let parsedMixed = CliTranscript.parseSentAnnotations(mixed)
+        XCTAssertEqual(parsedMixed.text, "请按注释修改\n\n附件：a.txt\n/tmp/a.txt")
+        XCTAssertEqual(parsedMixed.annotations, [CliSentAnnotation(quote: "第一行\n第二行", body: "改成简洁文案")])
+        XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
+    }
 }

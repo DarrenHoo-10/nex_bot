@@ -10,6 +10,7 @@ export const feishuTriggers: Option<FeishuGroupView["trigger"]>[] = [
   ["topic", "话题内免 @", "它参与过的话题里不用 @"],
   ["ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"],
   ["never", "全部回复", "回复群里每条消息"],
+  ["jev", "智能插话（Jev）", "结合前 5 条上下文判断是否需要回复"],
 ];
 export const feishuReplyModes: Option<"inline" | "thread">[] = [
   ["inline", "直接回复", "直接引用回复，不开话题"],
@@ -117,13 +118,69 @@ function GroupSettingSelect<T extends string>({ title, options, value, onChange,
   </div>;
 }
 
+const DEFAULT_STOPWORDS = "好的, 收到, 哈哈, 哈哈哈, 哈哈哈哈, ok, 好, 嗯, 嗯嗯, 谢谢, 666, 牛, 是的, 对, 行, 哦, 哦哦";
+function parseListInput(raw: string) {
+  return raw.split(/[,，、\n\r]+/).map(s => s.trim()).filter(Boolean);
+}
+
 function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; group: FeishuGroupView; saved(group: FeishuGroupView): void; cancel(): void }) {
-  const [draft, setDraft] = useState({ trigger: group.trigger, replyInThread: !!group.replyInThread, context: group.context });
+  const initialJev = group.jevConfig;
+  const initialAliases = (initialJev?.aliases ?? []).join(", ");
+  const initialStopwords = (initialJev?.shortAckStopwords ?? []).join(", ") || DEFAULT_STOPWORDS;
+  const [draft, setDraft] = useState({
+    trigger: group.trigger,
+    replyInThread: !!group.replyInThread,
+    context: group.context,
+    aliases: initialAliases,
+    directThreshold: initialJev?.directThreshold ?? 0.35,
+    banterEnabled: initialJev?.banterEnabled ?? true,
+    banterThreshold: initialJev?.banterThreshold ?? 0.81,
+    jevContextCount: initialJev?.jevContextCount ?? 5,
+    botContextCount: initialJev?.botContextCount ?? 8,
+    shortAckMaxLen: initialJev?.shortAckMaxLen ?? 2,
+    shortAckStopwords: initialStopwords,
+    ignoreMentionOthers: initialJev?.ignoreMentionOthers ?? true,
+    ignoreOtherBots: initialJev?.ignoreOtherBots ?? true,
+  });
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const dirty = !group.claimed || draft.trigger !== group.trigger || draft.replyInThread !== !!group.replyInThread || draft.context !== group.context;
+  const jevDirty = draft.aliases !== initialAliases
+    || draft.directThreshold !== (initialJev?.directThreshold ?? 0.35)
+    || draft.banterEnabled !== (initialJev?.banterEnabled ?? true)
+    || draft.banterThreshold !== (initialJev?.banterThreshold ?? 0.81)
+    || draft.jevContextCount !== (initialJev?.jevContextCount ?? 5)
+    || draft.botContextCount !== (initialJev?.botContextCount ?? 8)
+    || draft.shortAckMaxLen !== (initialJev?.shortAckMaxLen ?? 2)
+    || draft.shortAckStopwords !== initialStopwords
+    || draft.ignoreMentionOthers !== (initialJev?.ignoreMentionOthers ?? true)
+    || draft.ignoreOtherBots !== (initialJev?.ignoreOtherBots ?? true);
+  const dirty = !group.claimed || draft.trigger !== group.trigger || draft.replyInThread !== !!group.replyInThread || draft.context !== group.context || jevDirty;
   const save = async () => {
     setBusy(true); setError("");
-    try { saved(await api<FeishuGroupView>("feishu/groups/save", { id: app.id, chatId: group.chatId, version: group.version, ...draft })); }
+    try {
+      const payload: Record<string, unknown> = {
+        id: app.id,
+        chatId: group.chatId,
+        version: group.version,
+        trigger: draft.trigger,
+        replyInThread: draft.replyInThread,
+        context: draft.context,
+      };
+      if (draft.trigger === "jev" || jevDirty) {
+        payload.jevConfig = {
+          aliases: parseListInput(draft.aliases),
+          directThreshold: draft.directThreshold,
+          banterEnabled: draft.banterEnabled,
+          banterThreshold: draft.banterThreshold,
+          jevContextCount: draft.jevContextCount,
+          botContextCount: draft.botContextCount,
+          shortAckMaxLen: draft.shortAckMaxLen,
+          shortAckStopwords: parseListInput(draft.shortAckStopwords),
+          ignoreMentionOthers: draft.ignoreMentionOthers,
+          ignoreOtherBots: draft.ignoreOtherBots,
+        };
+      }
+      saved(await api<FeishuGroupView>("feishu/groups/save", payload));
+    }
     catch (e) { setError(userErrorText(e, "保存失败")); }
     finally { setBusy(false); }
   };
@@ -134,6 +191,42 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
   }}>
     <GroupSettingSelect title="回复时机" options={feishuTriggers} value={draft.trigger} disabled={busy}
       onChange={trigger => setDraft({ ...draft, trigger })}/>
+    {draft.trigger === "jev" && <>
+      {group.jevKeyConfigured === false && <p className="connector-feedback is-error">未配置 TYPESAFE_API_KEY，当前仅 @ 与回复触发。</p>}
+      <div className="feishu-setting-context">
+        <label htmlFor={`aliases-${group.chatId}`}>群内别名</label>
+        <input id={`aliases-${group.chatId}`} type="text" className="feishu-setting-input" value={draft.aliases} disabled={busy}
+          placeholder="可选，逗号分隔，例如：Man, 暴躁老哥" onChange={event => setDraft({ ...draft, aliases: event.target.value })}/>
+      </div>
+      <details className="feishu-jev-advanced">
+        <summary>高级规则</summary>
+        <div className="feishu-jev-grid">
+          <label>点名/追问阈值<input type="number" min={0.05} max={0.99} step={0.01} value={draft.directThreshold} disabled={busy}
+            onChange={e => setDraft({ ...draft, directThreshold: Number(e.target.value) || 0.35 })}/></label>
+          <label>插科打诨阈值<input type="number" min={0.05} max={1} step={0.01} value={draft.banterThreshold} disabled={busy || !draft.banterEnabled}
+            onChange={e => setDraft({ ...draft, banterThreshold: Number(e.target.value) || 0.81 })}/></label>
+          <label>Jev 上下文条数<input type="number" min={1} max={20} step={1} value={draft.jevContextCount} disabled={busy}
+            onChange={e => setDraft({ ...draft, jevContextCount: Number(e.target.value) || 5 })}/></label>
+          <label>助手上下文条数<input type="number" min={1} max={30} step={1} value={draft.botContextCount} disabled={busy}
+            onChange={e => setDraft({ ...draft, botContextCount: Number(e.target.value) || 8 })}/></label>
+          <label>短应答字数上限<input type="number" min={0} max={10} step={1} value={draft.shortAckMaxLen} disabled={busy}
+            onChange={e => setDraft({ ...draft, shortAckMaxLen: Math.max(0, Number(e.target.value) || 0) })}/></label>
+        </div>
+        <div className="feishu-jev-toggles">
+          <label><input type="checkbox" checked={draft.banterEnabled} disabled={busy}
+            onChange={e => setDraft({ ...draft, banterEnabled: e.target.checked })}/> 允许插科打诨</label>
+          <label><input type="checkbox" checked={draft.ignoreMentionOthers} disabled={busy}
+            onChange={e => setDraft({ ...draft, ignoreMentionOthers: e.target.checked })}/> 只 @ 别人时不插话</label>
+          <label><input type="checkbox" checked={draft.ignoreOtherBots} disabled={busy}
+            onChange={e => setDraft({ ...draft, ignoreOtherBots: e.target.checked })}/> 忽略其他机器人</label>
+        </div>
+        <div className="feishu-setting-context">
+          <label htmlFor={`stopwords-${group.chatId}`}>短应答过滤词</label>
+          <input id={`stopwords-${group.chatId}`} type="text" className="feishu-setting-input" value={draft.shortAckStopwords} disabled={busy}
+            placeholder="逗号分隔" onChange={event => setDraft({ ...draft, shortAckStopwords: event.target.value })}/>
+        </div>
+      </details>
+    </>}
     {group.kind === "topic"
       ? <div className="feishu-setting-row"><span>回复方式</span><span className="feishu-setting-value">话题内回复</span></div>
       : <GroupSettingSelect title="回复方式" options={feishuReplyModes} value={draft.replyInThread ? "thread" : "inline"} disabled={busy}

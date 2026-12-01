@@ -18,11 +18,26 @@ export class AssistantLifecycle {
     const s = this.store;
     const target = s.get("SELECT name,version,(SELECT revision FROM bot_lifecycle_revisions WHERE bot_id=bots.id) revision FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", bot, s.workspace, s.owner);
     if (!target) throw new IdentityError(404, "助手不存在");
-    const busy = !!s.get("SELECT 1 FROM agent_topic_inputs WHERE bot_id=? AND status='pending'",bot)
-      || !!s.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot)
-      || !!s.get("SELECT id FROM tool_calls WHERE bot_id=? AND status='unknown' AND NOT EXISTS(SELECT 1 FROM call_reconciliations WHERE tool_call_id=tool_calls.id)",bot)
-      || [...s.attachmentJobs.keys()].some(key => s.get("SELECT 1 FROM chat_attachments WHERE id=? AND bot_id=?",key,bot));
-    return { target, revision:hash(canonical({bot,action,target})), busy };
+    const pendingTopicInputs = Number(s.get("SELECT count(*) n FROM agent_topic_inputs WHERE bot_id=? AND status='pending'", bot)!.n);
+    const openTasks = s.all("SELECT id,status,objective FROM tasks WHERE bot_id=? AND ended_at IS NULL ORDER BY created_at LIMIT 5", bot);
+    const openTaskCount = Number(s.get("SELECT count(*) n FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot)!.n);
+    // Only unknown tool calls on still-open tasks block lifecycle mutations; historic already-ended tasks have no reconciliation UI.
+    const unknownCalls = Number(s.get("SELECT count(*) n FROM tool_calls tc JOIN tasks t ON t.id=tc.task_id WHERE tc.bot_id=? AND tc.status='unknown' AND t.ended_at IS NULL AND NOT EXISTS(SELECT 1 FROM call_reconciliations WHERE tool_call_id=tc.id)", bot)!.n);
+    const attachmentJobs = [...s.attachmentJobs.keys()].filter(key => !!s.get("SELECT 1 FROM chat_attachments WHERE id=? AND bot_id=?", key, bot)).length;
+    const blockers: string[] = [];
+    if (openTaskCount > 0) {
+      const sample = openTasks[0];
+      const statusMap: Record<string, string> = { queued: "排队中", running: "执行中", awaiting_approval: "等你批准", paused: "已暂停", needs_reconciliation: "需核对结果", cancelling: "停止中" };
+      const statusLabel = statusMap[String(sample?.status ?? "")] ?? String(sample?.status ?? "");
+      const summary = String(sample?.objective ?? "").replace(/\s+/g, " ").trim().slice(0, 28);
+      blockers.push(`${openTaskCount} 个未结束任务${summary ? `（如「${summary}」· ${statusLabel}）` : statusLabel ? `（${statusLabel}）` : ""}`);
+    }
+    if (pendingTopicInputs > 0) blockers.push(`${pendingTopicInputs} 条排队中的话题消息`);
+    if (unknownCalls > 0) blockers.push(`${unknownCalls} 项待核对的工具调用`);
+    if (attachmentJobs > 0) blockers.push(`${attachmentJobs} 个处理中的附件`);
+    const busy = openTaskCount > 0 || pendingTopicInputs > 0 || unknownCalls > 0 || attachmentJobs > 0;
+    const stoppable = (openTaskCount > 0 || pendingTopicInputs > 0) && attachmentJobs === 0;
+    return { target, revision: hash(canonical({ bot, action, target })), busy, blockers, stoppable };
   }
   private counts(bot:string){
     const count=(table:string,filter="1")=>Number(this.store.get(`SELECT count(*) n FROM ${table} WHERE bot_id=? AND ${filter}`,bot)!.n);
@@ -35,12 +50,12 @@ export class AssistantLifecycle {
   preview(data: Record<string,unknown>) {
     const bot = text(data.botId,100), action = data.action;
     if (action !== "delete" && action !== "reset_memory") throw new Error("无效操作");
-    const { target, revision, busy } = this.scope(bot,action);
+    const { target, revision, busy, blockers, stoppable } = this.scope(bot,action);
     const counts=this.counts(bot);
     for (const [key,item] of this.previews) if (item.expires <= now()) this.previews.delete(key);
     const previewId=id();
     this.previews.set(previewId,{ bot,action,revision,expires:now()+60_000 });
-    return {previewId,name:target.name,counts,blocked:busy};
+    return {previewId,name:target.name,counts,blocked:busy,blockers,stoppable};
   }
   execute(data: Record<string,unknown>) {
     const s=this.store, request=text(data.requestId,100), preview=text(data.previewId,100);

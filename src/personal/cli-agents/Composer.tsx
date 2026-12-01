@@ -2,7 +2,7 @@
 // (and interrupt while running), continue a stopped session, or a plain hint
 // when the session cannot be driven from here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Undo2, Shield, ChevronRight } from "lucide-react";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
@@ -114,6 +114,9 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   }, [previewSkills, canListSkills, session.deviceId, session.engine, session.cwd, skillKey]);
   const [skill,setSkill]=useState("");
   const [editingQueue,setEditingQueue]=useState<{id:string;version:number;text:string}|null>(null);
+  const [editingNote,setEditingNote]=useState<{id:string;body:string}|null>(null);
+  const editingNoteRef=useRef(editingNote);
+  editingNoteRef.current=editingNote;
   const running=session.state==="running"&&!draft;
   const context=draft||starter?undefined:session.context;
   const [sentAt,setSentAt]=useState(0);
@@ -134,7 +137,14 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
       const inside=[form?.querySelector(".na-compose-pop"),...triggers,panel==="skill"?draftRef.current:null];
       if(!inside.some(node=>node?.contains(target)))setPanel(null);
     };
-    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setPanel(null);if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-trigger")?.focus();else draftRef.current?.focus()}};
+    const escape=(e:KeyboardEvent)=>{
+      if(e.key==="Escape"){
+        if(panel==="notes"&&editingNoteRef.current){setEditingNote(null);return}
+        setPanel(null);
+        if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-trigger")?.focus();
+        else draftRef.current?.focus();
+      }
+    };
     document.addEventListener("pointerdown",dismiss,true);
     document.addEventListener("click",dismiss,true);
     document.addEventListener("keydown",escape);
@@ -392,8 +402,33 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           </span> : null}
         </div>
       ))}
-      {skill?<button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button>:null}
-      {notes.length?<button className="na-skill-chip" type="button" data-panel-trigger="notes" title={notes.map(n=>n.quote+" — "+n.body).join("\n")} onClick={()=>setPanel(panel==="notes"?null:"notes")}>{notes.length} 条注释</button>:null}
+      {(skill || notes.length > 0) && (
+        <div className="na-composer-chips">
+          {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
+          {notes.length > 0 ? (
+            <button
+              className="na-notes-chip"
+              type="button"
+              data-panel-trigger="notes"
+              data-open={panel === "notes" ? "1" : undefined}
+              aria-expanded={panel === "notes"}
+              title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
+              onClick={() => {
+                if (panel === "notes") {
+                  setPanel(null);
+                  setEditingNote(null);
+                } else {
+                  setPanel("notes");
+                }
+              }}
+            >
+              <MessageSquareText size={14} aria-hidden="true"/>
+              <span>{notes.length} 条注释</span>
+              {panel === "notes" ? <span className="na-notes-chip-close" aria-hidden="true"><X size={10} strokeWidth={2.6}/></span> : null}
+            </button>
+          ) : null}
+        </div>
+      )}
       <textarea ref={draftRef} autoFocus={!!draft || !!starter} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
         placeholder={starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
@@ -416,7 +451,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           }
         }}
       />
-      {panel && (panel !== "model" || review) ? <div className="na-compose-pop" data-panel={panel}>
+      {panel && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
         {panel==="add" && <div className="na-add-menu" role="group" onKeyDown={event=>{
           if(event.key!=="ArrowDown" && event.key!=="ArrowUp")return;
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
@@ -439,7 +474,95 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           setPanel(null); draftRef.current?.focus();
         }}/>}
         {panel==="model"&&review?<><label>模型<select aria-label="模型" value={model} onChange={e=>configure(e.target.value,effort)}>{(review.models[session.engine]??[]).map(m=><option key={m}>{m}</option>)}</select></label><label>推理强度<select aria-label="推理强度" value={effort} onChange={e=>configure(model!,e.target.value)}><option>标准</option><option>高</option></select></label></>:null}
-        {panel==="notes"?notes.map(n=><div key={n.id}><b>{n.num}. {n.quote}</b><p>{n.body}</p><button type="button" onClick={()=>onNotes?.(notes.filter(v=>v.id!==n.id))}>移除</button></div>):null}
+        {panel === "notes" ? (
+          <div className="na-notes-list" role="list" aria-label="注释列表">
+            {notes.map((n, index) => {
+              const isEditing = editingNote?.id === n.id;
+              const commitEdit = () => {
+                if (!editingNote || editingNote.id !== n.id) return;
+                const trimmed = editingNote.body.trim();
+                if (!trimmed) return;
+                onNotes?.(notes.map((v) => (v.id === n.id ? { ...v, body: trimmed } : v)));
+                setEditingNote(null);
+              };
+              const removeNote = () => {
+                const next = notes.filter((v) => v.id !== n.id);
+                onNotes?.(next);
+                if (editingNote?.id === n.id) setEditingNote(null);
+                if (!next.length) setPanel(null);
+              };
+              return (
+                <div key={n.id} className="na-note-row" role="listitem">
+                  <span className="na-note-index">{index + 1}.</span>
+                  <div className="na-note-content">
+                    <div className="na-note-label">所选文本:</div>
+                    <div className="na-note-quote">{n.quote}</div>
+                    <div className="na-note-label is-comment">用户评论:</div>
+                    {isEditing ? (
+                      <div className="na-note-edit-row">
+                        <input
+                          type="text"
+                          autoFocus
+                          className="na-note-edit-input"
+                          aria-label="编辑注释内容"
+                          value={editingNote.body}
+                          onChange={(e) => setEditingNote({ id: n.id, body: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              commitEdit();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="na-note-edit-save"
+                          aria-label="保存注释"
+                          title="保存"
+                          disabled={!editingNote.body.trim()}
+                          onClick={commitEdit}
+                        >
+                          <Check size={13} strokeWidth={2.4}/>
+                        </button>
+                        <button
+                          type="button"
+                          className="na-note-edit-cancel"
+                          aria-label="取消编辑"
+                          title="取消"
+                          onClick={() => setEditingNote(null)}
+                        >
+                          <X size={13}/>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="na-note-comment">{n.body}</div>
+                    )}
+                  </div>
+                  <div className="na-note-row-actions">
+                    <button
+                      type="button"
+                      className="na-note-icon-btn"
+                      aria-label={`编辑注释 ${index + 1}`}
+                      title="编辑"
+                      onClick={() => setEditingNote(isEditing ? null : { id: n.id, body: n.body })}
+                    >
+                      <Pencil size={14}/>
+                    </button>
+                    <button
+                      type="button"
+                      className="na-note-icon-btn is-danger"
+                      aria-label={`删除注释 ${index + 1}`}
+                      title="删除"
+                      onClick={removeNote}
+                    >
+                      <Trash2 size={14}/>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>:null}
       <div className="cli-composer-actions">
         <>

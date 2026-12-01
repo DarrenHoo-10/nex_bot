@@ -3,13 +3,13 @@ import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
+import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { BOTTOM_FOLLOW_THRESHOLD, followBottomGrowth, useBottomFollowResize } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, Quote, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
+import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, MessageSquareText, Quote, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -435,35 +435,123 @@ function UserQuoteCard({ text }: { text: string }) {
   );
 }
 
+function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnnotation[] }) {
+  const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<"top" | "bottom">("top");
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const el = wrapRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const scrollHost = el.closest(".cli-transcript");
+      const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
+      setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
+    }
+    setOpen(true);
+  };
+
+  return (
+    <div ref={wrapRef} className="na-sent-annotations" data-open={open ? "1" : undefined}>
+      {open ? (
+        <div
+          className="na-sent-notes-popover"
+          data-placement={placement}
+          role="dialog"
+          aria-label="已发送注释"
+        >
+          <div className="na-notes-list is-readonly" role="list">
+            {annotations.map((ann, index) => (
+              <div key={`${index}-${ann.quote.slice(0, 24)}`} className="na-note-row" role="listitem">
+                <span className="na-note-index">{index + 1}.</span>
+                <div className="na-note-content">
+                  <div className="na-note-label">所选文本:</div>
+                  <div className="na-note-quote">{ann.quote}</div>
+                  <div className="na-note-label is-comment">用户评论:</div>
+                  <div className="na-note-comment">{ann.body}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <button
+        type="button"
+        className="na-sent-notes-pill"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <MessageSquareText size={14} aria-hidden="true"/>
+        <span>{annotations.length} 条注释</span>
+      </button>
+    </div>
+  );
+}
+
 function UserMessageContent({ text: raw }: { text: string }) {
   const text = unwrapPastedContent(raw);
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
-  const parts = useMemo(() => (caption ? parseUserMessageParts(caption) : []), [caption]);
-  // the pictures sit in the message's top-left corner; without words they stand on their own
-  if (!caption) return <MessageImages images={media.images} fitImage/>;
+  const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
+  const bodyText = parsedAnn.annotations.length ? parsedAnn.text : caption;
+  const parts = useMemo(() => (bodyText ? parseUserMessageParts(bodyText) : []), [bodyText]);
+  const hasBubble = !!bodyText || media.images.length > 0;
   const plain = parts.length === 0 || isPlainUserMessageParts(parts);
-  return <div className="cli-bubble" data-media={media.images.length ? true : undefined}>
+
+  // the pictures sit in the message's top-left corner; without words they stand on their own
+  const bubble = !hasBubble ? null : !bodyText ? (
     <MessageImages images={media.images} fitImage/>
-    {plain ? caption : (
-      <div className="na-user-parts">
-        {parts.map((part, index) => (
-          part.kind === "quote"
-            ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
-            : <div key={`t-${index}`} className="na-user-text">
-                {part.segments.map((seg, segIndex) => (
-                  seg.kind === "quoteChip"
-                    ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
-                        <Quote size={10} aria-hidden="true"/>
-                        <span>引用</span>
-                      </span>
-                    : <span key={`s-${segIndex}`}>{seg.text}</span>
-                ))}
-              </div>
-        ))}
-      </div>
-    )}
-  </div>;
+  ) : (
+    <div className="cli-bubble" data-media={media.images.length ? true : undefined}>
+      <MessageImages images={media.images} fitImage/>
+      {plain ? bodyText : (
+        <div className="na-user-parts">
+          {parts.map((part, index) => (
+            part.kind === "quote"
+              ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
+              : <div key={`t-${index}`} className="na-user-text">
+                  {part.segments.map((seg, segIndex) => (
+                    seg.kind === "quoteChip"
+                      ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
+                          <Quote size={10} aria-hidden="true"/>
+                          <span>引用</span>
+                        </span>
+                      : <span key={`s-${segIndex}`}>{seg.text}</span>
+                  ))}
+                </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  if (!parsedAnn.annotations.length) return bubble;
+  return (
+    <>
+      {bubble}
+      <SentAnnotationsPill annotations={parsedAnn.annotations}/>
+    </>
+  );
 }
 
 /** A message the user sent that the session's records do not hold yet. */

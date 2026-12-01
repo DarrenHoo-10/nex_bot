@@ -110,6 +110,23 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
       json({ code: 0, data: { name: chat.name, chat_mode: chat.mode === "topic" ? "topic" : "group", group_message_type: chat.mode === "topic" ? "thread" : "chat", user_count: String(chat.members ?? 3) } });
       return;
     }
+    const chatMembers = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
+    if (chatMembers && request.method === "GET") {
+      json({ code: 0, data: { items: [], has_more: false } });
+      return;
+    }
+    if (url.pathname === "/open-apis/im/v1/images" && request.method === "POST") {
+      sent.push({ path: "image_upload", body: payload });
+      json({ code: 0, msg: "success", data: { image_key: `img_fake_${sent.length}` } });
+      return;
+    }
+    const reactMatch = request.method === "POST" ? /^\/open-apis\/im\/v1\/messages\/([^/]+)\/reactions$/.exec(url.pathname) : null;
+    if (reactMatch) {
+      const targetId = decodeURIComponent(reactMatch[1]);
+      sent.push({ path: "react", targetId, body: payload });
+      json({ code: 0, msg: "success", data: { reaction_id: `react_${sent.length}` } });
+      return;
+    }
     if (url.pathname === "/open-apis/im/v1/messages" && url.searchParams.get("receive_id_type") === "chat_id") {
       sent.push({ path: "send", body: payload });
       json({ code: 0, msg: "success", data: { message_id: `om_out_${sent.length}` } });

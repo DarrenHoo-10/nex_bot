@@ -127,6 +127,13 @@ extension WorkspaceStore {
             return (data: result.data, filename: "")
         }.data
     }
+    public func feishuStickerImage(path: String) async throws -> Data {
+        guard path.hasPrefix("/api/feishu/stickers/image?") else { throw CoreError.invalidOrigin("表情包图片地址无效") }
+        return try await cachedAsset(path) {
+            let result = try await self.client.getData(path, timeout: 15)
+            return (data: result.data, filename: "")
+        }.data
+    }
     public func cachedTopicFeed(botID: String, conversationID: String, before: Int? = nil, at: Int? = nil) async throws -> Feed {
         guard let expected = sync else {
             return try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, at: at)
@@ -312,11 +319,23 @@ extension WorkspaceStore {
         }
         return result
     }
-    public func saveFeishuGroup(appID: String, group: FeishuGroup, trigger: String, replyInThread: Bool, context: String) async throws -> FeishuGroup {
+    public func saveFeishuGroup(appID: String, group: FeishuGroup, trigger: String, replyInThread: Bool, context: String, jevConfig: FeishuJevConfig? = nil) async throws -> FeishuGroup {
         let app = try feishuApp(appID)
-        let saved = try await act { try await client.feishuSaveGroup(id: app.id, chatID: group.chatID, trigger: trigger, replyInThread: replyInThread, context: context, version: group.version) }
+        let saved = try await act { try await client.feishuSaveGroup(id: app.id, chatID: group.chatID, trigger: trigger, replyInThread: replyInThread, context: context, version: group.version, jevConfig: jevConfig) }
         feishuGroupLists = feishuGroupLists.filter { !$0.key.hasPrefix(app.id + ":") }
         return saved
+    }
+    public func feishuStickers() async throws -> [FeishuSticker] {
+        try await act(refresh: false) { try await client.feishuStickers().stickers }
+    }
+    public func createFeishuSticker(name: String, tags: [String], usageHint: String, data: Data) async throws -> FeishuSticker {
+        try await act(refresh: false) { try await client.feishuCreateSticker(name: name, tags: tags, usageHint: usageHint, data: data).sticker }
+    }
+    public func updateFeishuSticker(id: String, name: String, tags: [String], usageHint: String) async throws -> FeishuSticker {
+        try await act(refresh: false) { try await client.feishuUpdateSticker(id: id, name: name, tags: tags, usageHint: usageHint).sticker }
+    }
+    public func deleteFeishuSticker(id: String) async throws {
+        try await act(refresh: false) { try await client.feishuDeleteSticker(id: id) }
     }
 
     public func startConnectorAuthorization(provider: String = "gmail", connectorID: String? = nil) async throws -> ConnectorOAuthAttempt {

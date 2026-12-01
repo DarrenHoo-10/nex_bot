@@ -15,6 +15,10 @@ struct AgentSettingsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
+            group("名称") {
+                NameField(workspace: workspace, botID: botID)
+            }
+
             group("关于") {
                 IdentityField(workspace: workspace, botID: botID)
             }
@@ -86,6 +90,64 @@ struct AgentSettingsTab: View {
             trailing()
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Inline bot name (web `BotName`): tap to rename in place with 保存 / 取消.
+private struct NameField: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    @State private var editing = false
+    @State private var draft = ""
+    @State private var pending = false
+    @State private var errorText: String?
+    @FocusState private var focused: Bool
+
+    private var bot: Bot? { workspace.bot(botID) }
+    private var currentName: String { bot?.name ?? "" }
+    private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Group { if editing { editor } else { display } }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+    }
+
+    private var display: some View {
+        Button { draft = currentName; errorText = nil; editing = true } label: {
+            Text(currentName)
+                .font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("修改助手名称")
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("输入助手名称", text: $draft)
+                .font(.subheadline).focused($focused).disabled(pending).submitLabel(.done)
+                .onSubmit { Task { await save() } }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+                .accessibilityLabel("助手名称")
+            if let errorText { Text(errorText).font(.footnote).foregroundStyle(Theme.danger) }
+            HStack(spacing: 8) {
+                Button(pending ? "保存中…" : "保存") { Task { await save() } }
+                    .buttonStyle(PillButtonStyle(primary: true)).disabled(pending || trimmed.isEmpty)
+                Button("取消") { editing = false }.buttonStyle(PillButtonStyle()).disabled(pending)
+            }
+        }
+        .onAppear { focused = true }
+    }
+
+    private func save() async {
+        guard !pending, !trimmed.isEmpty, let bot else { return }
+        pending = true; errorText = nil
+        defer { pending = false }
+        let nextName = String(trimmed.prefix(80))
+        do { try await workspace.updateIdentity(botID: botID, name: nextName, instructions: bot.instructions); editing = false }
+        catch { errorText = message(of: error) }
     }
 }
 

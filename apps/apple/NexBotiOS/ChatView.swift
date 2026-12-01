@@ -407,7 +407,7 @@ struct ChatView: View {
     private var titleView: some View {
         Button { switchingAssistant.toggle() } label: {
             HStack(spacing: 7) {
-                if let bot { workspace.avatar(of: bot, size: 28, animated: true) }
+                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 28) }
                 nameText
             }
             .padding(.leading, 5).padding(.trailing, 10).padding(.vertical, 4)

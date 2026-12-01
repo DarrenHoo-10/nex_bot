@@ -333,8 +333,8 @@ private struct AgentNotesPane: View {
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                             .padding(.top, 12)
                     } else {
-                        ForEach(notes) { note in
-                            noteCard(note)
+                        ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                            noteCard(note, index: index + 1)
                         }
                     }
                 }
@@ -390,59 +390,67 @@ private struct AgentNotesPane: View {
         }
     }
 
-    private func noteCard(_ note: CliNote) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("#\(note.num)")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Theme.nexAgentAccent)
-                Spacer()
+    private func noteCard(_ note: CliNote, index: Int) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(index).")
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Color(hex: 0x0B84FF))
+                .frame(minWidth: 18, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                if !note.quote.isEmpty {
+                    Text("所选文本:")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                    Text(note.quote)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(3)
+                }
+                Text("用户评论:")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.top, note.quote.isEmpty ? 0 : 6)
+                if editing?.id == note.id {
+                    if let remote = conflictRemoteBody {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("远端最新版本：").font(.caption2.weight(.semibold)).foregroundStyle(Theme.approval)
+                            Text(remote).font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    TextField("编辑注释", text: $editBody, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .padding(7)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8))
+                    HStack {
+                        Spacer()
+                        Button("取消") { editing = nil; conflictRemoteBody = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        Button("保存") { Task { await saveEdit(note) } }
+                            .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).controlSize(.mini)
+                            .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } else {
+                    Text(note.body).font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 4) {
                 Button {
                     editing = note; editBody = note.body
-                } label: { Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted) }
+                } label: { Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
                 .buttonStyle(.plain)
                 Button {
                     Task { await remove(note) }
-                } label: { Image(systemName: "trash").font(.system(size: 11)).foregroundStyle(Theme.danger.opacity(0.8)) }
+                } label: { Image(systemName: "trash").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
                 .buttonStyle(.plain)
             }
-            if !note.quote.isEmpty {
-                Text(note.quote)
-                    .font(.caption)
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .lineLimit(3)
-                    .padding(.leading, 8)
-                    .overlay(alignment: .leading) { Rectangle().fill(Theme.nexAgentAccent.opacity(0.55)).frame(width: 2) }
-            }
-            if editing?.id == note.id {
-                if let remote = conflictRemoteBody {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("远端最新版本：").font(.caption2.weight(.semibold)).foregroundStyle(Theme.approval)
-                        Text(remote).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    }
-                    .padding(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 6))
-                }
-                TextField("编辑笔记", text: $editBody, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .padding(6)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6))
-                HStack {
-                    Spacer()
-                    Button("取消") { editing = nil; conflictRemoteBody = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    Button("保存") { Task { await saveEdit(note) } }
-                        .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).controlSize(.mini)
-                        .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            } else {
-                Text(note.body).font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentInk)
-            }
         }
-        .padding(10)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
+        .padding(12)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
     }
 
     private func load() async {

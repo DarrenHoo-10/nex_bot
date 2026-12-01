@@ -9,6 +9,7 @@
 @keyframes sprite-leave{from{opacity:1}to{opacity:0}}
 @media(prefers-reduced-motion:reduce){.sprite-entering{animation:none}.sprite-leaving{display:none}}
 .agent-glyph.q-agent-avatar{position:relative;flex:none;background:transparent;overflow:visible}
+.agent-glyph.q-agent-avatar>.q-avatar{width:100%!important;height:100%!important}
 .rk-workspace .profile-avatar-button:has(.q-avatar){border:0;border-radius:0;box-shadow:none;background:none;outline-offset:3px}
 .rk-workspace .hero-halo:has(.q-avatar){width:210px;height:210px;border:0;border-radius:0;box-shadow:none;background:none}
 .rk-workspace .hero-halo:has(.q-avatar)::before,.rk-workspace .hero-halo:has(.q-avatar)::after{display:none}

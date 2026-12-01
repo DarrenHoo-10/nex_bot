@@ -192,6 +192,35 @@
 .feishu-setting-context { margin-top: 10px; }
 .feishu-setting-context label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 13px; }
 .rk-workspace .feishu-group-body textarea { display: block; width: 100%; min-height: 56px; padding: 7px 9px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); font: inherit; font-size: 12px; line-height: 1.5; resize: vertical; }
+.rk-workspace .feishu-setting-input { display: block; width: 100%; padding: 6px 9px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font: inherit; font-size: 12px; }
+.feishu-jev-advanced { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); font-size: 12px; }
+.feishu-jev-advanced > summary { cursor: pointer; font-weight: 500; user-select: none; }
+.feishu-jev-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px 10px; margin-top: 10px; }
+.feishu-jev-grid label { display: flex; flex-direction: column; gap: 4px; color: var(--muted-foreground); font-size: 11px; }
+.feishu-jev-grid input { padding: 5px 8px; border: 1px solid var(--input); border-radius: 7px; background: var(--background); color: var(--foreground); font: inherit; font-size: 12px; }
+.feishu-jev-toggles { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; }
+.feishu-jev-toggles label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+.feishu-stickers-section { margin-top: 22px; }
+.feishu-stickers-head-actions { display: flex; align-items: center; gap: 10px; }
+.feishu-stickers-head-actions > span { color: var(--muted-foreground); font-size: 12px; }
+.feishu-sticker-form { padding: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 10px; }
+.feishu-sticker-upload { display: flex; gap: 12px; align-items: flex-start; }
+.rk-workspace .feishu-sticker-pick { width: 76px; height: 76px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 0; border: 1px dashed var(--input); border-radius: 10px; background: var(--secondary); color: var(--muted-foreground); font-size: 11px; overflow: hidden; }
+.feishu-sticker-pick img { width: 100%; height: 100%; object-fit: cover; }
+.feishu-sticker-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.feishu-stickers-list { display: flex; flex-direction: column; }
+.feishu-sticker-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+.feishu-sticker-row:last-child { border-bottom: 0; }
+.feishu-sticker-thumb { width: 42px; height: 42px; flex-shrink: 0; display: grid; place-items: center; border-radius: 8px; overflow: hidden; background: var(--secondary); color: var(--muted-foreground); }
+.feishu-sticker-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.feishu-sticker-meta { flex: 1; min-width: 0; }
+.feishu-sticker-meta strong { display: block; font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-sticker-meta small { display: block; color: var(--muted-foreground); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-sticker-edit { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.feishu-sticker-row-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.feishu-sticker-count { font-size: 11px; color: var(--muted-foreground); min-width: 18px; text-align: right; margin-right: 4px; }
+.rk-workspace .feishu-sticker-row-actions button { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); }
+.rk-workspace .feishu-sticker-row-actions button:hover { background: var(--secondary); color: var(--foreground); }
 .feishu-group-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .feishu-group-footer .feishu-group-actions { margin: 0 0 0 auto; gap: 6px; }
 
