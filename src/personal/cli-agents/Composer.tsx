@@ -156,7 +156,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   },[panel,review]);
   const key = draft?.id ?? session.key;
   const [extra,setExtra]=useState(()=>getExtras(key));
-  const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),videoPicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
+  const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   function changeExtra(next:ComposerExtras){saveExtras(key,next);setExtra(next);setError("")}
   function addFiles(files:File[]){
     if(!files.length)return;
@@ -362,13 +362,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
       {!draft && !starter && companionsEnabled !== false ? (
         <PixelCompanions running={running} celebrateNonce={(celebrateNonce ?? 0) + localCelebrate} />
       ) : null}
-      <input type="file" hidden multiple ref={picker} aria-label="选择文件" onChange={e=>{
-        const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
-      }}/>
-      <input type="file" hidden multiple accept="image/*" ref={imagePicker} aria-label="选择图片" onChange={e=>{
-        const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
-      }}/>
-      <input type="file" hidden multiple accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov" ref={videoPicker} aria-label="选择视频" onChange={e=>{
+      <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
       {(extra.files.length > 0 || extra.restored.length > 0) && <div className="na-file-list">{extra.restored.map(entry=>{
@@ -467,9 +461,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           if(event.key!=="ArrowDown" && event.key!=="ArrowUp")return;
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
         }} aria-label="添加到消息">
-          <button type="button" onClick={()=>{setPanel(null);imagePicker.current?.click()}}><ImagePlus size={16}/><span>图片</span></button>
-          <button type="button" onClick={()=>{setPanel(null);videoPicker.current?.click()}}><Film size={16}/><span>视频</span></button>
-          <button type="button" onClick={()=>{setPanel(null);picker.current?.click()}}><Paperclip size={16}/><span>文件</span></button>
+          <button type="button" onClick={()=>{setPanel(null);picker.current?.click()}}><Paperclip size={16}/><span>添加附件</span></button>
           {(session.engine === "codex" || session.engine === "claude" || session.engine === "zcode") && <button type="button" onClick={() => { setSlashSearch(false); setPanel("skill"); }}><BookOpen size={16}/><span>技能</span></button>}
           <button type="button" aria-pressed={extra.goal!==null} onClick={()=>{setPanel(null);changeExtra({...extra,goal:extra.goal===null?"":null})}}><Target size={16}/><span>目标模式</span>{extra.goal!==null && <Check size={14}/>}</button>
           {permissions?.modes.length ? <button type="button" aria-haspopup="true" onClick={()=>setPanel("permissions")}><Shield size={16}/><span>权限模式</span>{permissions.value ? <small>{cliPermissionLabel(session.engine, permissions.value)}</small> : null}<ChevronRight size={14}/></button> : null}

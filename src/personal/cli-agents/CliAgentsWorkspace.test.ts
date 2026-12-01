@@ -1210,24 +1210,43 @@ describe("new session", () => {
     expect(second.worktreeBranch).toBe(first.worktreeBranch);
   });
 
-  it("is the same message box: images picked with + go to Core once the session runs", async () => {
+  it("accepts images, videos and files from one + menu picker and sends them to the new session", async () => {
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:new5" });
     fixture.uploadAttachment.mockReset();
-    fixture.uploadAttachment.mockResolvedValue({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" });
+    fixture.uploadAttachment
+      .mockResolvedValueOnce({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" })
+      .mockResolvedValueOnce({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000001" })
+      .mockResolvedValueOnce({ path: "/tmp/note.txt" });
     await mount({ devices: [device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "attach"] } })], sessions: [session({ cwd: ALPHA })] });
     const page = await openNew();
-    expect(page.querySelector("[data-testid=cli-composer] .na-add-trigger")).toBeTruthy();
-    const picker = page.querySelector<HTMLInputElement>("input[aria-label=选择图片]")!;
-    Object.defineProperty(picker, "files", { configurable: true, value: [new File([new Uint8Array([137, 80])], "shot.png", { type: "image/png" })] });
+    await click(page.querySelector("[data-testid=cli-composer] .na-add-trigger"));
+    const entries = [...page.querySelectorAll(".na-add-menu button")];
+    expect(entries.filter(entry => ["添加附件", "图片", "视频", "文件"].includes(entry.textContent ?? "")).map(entry => entry.textContent)).toEqual(["添加附件"]);
+    const picker = page.querySelector<HTMLInputElement>("input[aria-label=选择附件]")!;
+    const openPicker = vi.spyOn(picker, "click");
+    await click(entries.find(entry => entry.textContent === "添加附件")!);
+    expect(openPicker).toHaveBeenCalledOnce();
+    Object.defineProperty(picker, "files", { configurable: true, value: [
+      new File([new Uint8Array([137, 80])], "shot.png", { type: "image/png" }),
+      new File([new Uint8Array([0, 0, 0, 16])], "demo.mp4", { type: "video/mp4" }),
+      new File(["note"], "note.txt", { type: "text/plain" }),
+    ] });
     await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
     // an image shows only its thumbnail: the name is its label, not text in the box
     expect(page.querySelector(".na-file-chip")?.textContent).not.toContain("shot.png");
     expect(page.querySelector(".na-file-chip .na-file-view")?.getAttribute("aria-label")).toBe("查看图片 shot.png");
+    expect(page.querySelector(".na-file-chip[data-video] .na-file-view")?.getAttribute("aria-label")).toBe("预览视频 demo.mp4");
+    expect(page.querySelector(".na-file-list")?.textContent).toContain("note.txt");
     await typeInto(page.querySelector("textarea")!, "看看这张图");
     await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     await flush();
-    expect(fixture.uploadAttachment).toHaveBeenCalledWith("dev1:claude:new5", expect.any(File));
-    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:new5", "看看这张图\n\n![shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.uploadAttachment.mock.calls.map(([, file]) => file.name)).toEqual(["shot.png", "demo.mp4", "note.txt"]);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:new5", [
+      "看看这张图",
+      "![shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)",
+      "![demo.mp4](/api/cli-agents/images/12345678-0000-4000-8000-000000000001)",
+      "附件：note.txt\n/tmp/note.txt",
+    ].join("\n\n"), expect.objectContaining({ delivery: "send" }));
   });
 
   it("names why a computer cannot start a session", async () => {

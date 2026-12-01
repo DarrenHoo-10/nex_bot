@@ -35,41 +35,30 @@ struct AgentComposerAdd: View {
     var goalActive: Bool = false
     var onToggleGoal: (() -> Void)? = nil
     var permissions: AgentPermissionChoice?
-    private enum ImportKind { case images, videos, files }
     @State private var importerPresented = false
-    @State private var importKind: ImportKind?
     #if os(iOS)
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     #endif
 
-    private func openImporter(_ kind: ImportKind) {
-        importKind = kind
-        importerPresented = true
-    }
-
     private var allowedImportTypes: [UTType] {
-        switch importKind {
-        case .images: [.image]
-        case .videos: [.movie, .mpeg4Movie, .quickTimeMovie] + [UTType(filenameExtension: "webm")].compactMap { $0 }
-        case .files, nil: [.item]
-        }
+        if files != nil { return [.item] }
+        return [.image, .movie, .mpeg4Movie, .quickTimeMovie] + [UTType(filenameExtension: "webm")].compactMap { $0 }
     }
 
     var body: some View {
         Menu {
             #if os(iOS)
-            Button("相册选择", systemImage: "photo.on.rectangle.angled") { pickingPhotos = true }
-            Button("选择图片文件", systemImage: "photo") { openImporter(.images) }
-            Button("选择视频文件", systemImage: "film") { openImporter(.videos) }
+            Menu {
+                Button("照片图库", systemImage: "photo.on.rectangle") { pickingPhotos = true }
+                Button("浏览文件", systemImage: "folder") { importerPresented = true }
+            } label: {
+                Label("添加附件", systemImage: "paperclip")
+            }
             #else
-            Button("图片", systemImage: "photo.on.rectangle") { openImporter(.images) }
-            Button("视频", systemImage: "film") { openImporter(.videos) }
+            Button("添加附件", systemImage: "paperclip") { importerPresented = true }
             #endif
             Button("粘贴图片", systemImage: "clipboard", action: paste)
-            if files != nil {
-                Button("文件", systemImage: "paperclip") { openImporter(.files) }
-            }
             if let openSkills { Button("技能", systemImage: "book", action: openSkills) }
             if let onToggleGoal {
                 Button {
@@ -140,66 +129,43 @@ struct AgentComposerAdd: View {
             allowedContentTypes: allowedImportTypes,
             allowsMultipleSelection: true
         ) { result in
-            let kind = importKind
-            importKind = nil
             switch result {
             case .failure(let cause): error = cause.localizedDescription
-            case .success(let urls):
-                switch kind {
-                case .images:
-                    for url in urls {
-                        let permitted = url.startAccessingSecurityScopedResource()
-                        defer { if permitted { url.stopAccessingSecurityScopedResource() } }
-                        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 32 * 1024 * 1024 {
-                            error = "图片不能超过 32 MB"
-                            continue
-                        }
-                        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { error = "无法读取所选图片"; continue }
-                        add(url.lastPathComponent, bytes: bytes)
-                    }
-                case .videos:
-                    for url in urls {
-                        let permitted = url.startAccessingSecurityScopedResource()
-                        defer { if permitted { url.stopAccessingSecurityScopedResource() } }
-                        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > ChatAttachment.maxVideoBytes {
-                            error = ChatAttachment.videoTooLargeMessage
-                            continue
-                        }
-                        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else { error = "无法读取所选视频"; continue }
-                        addVideo(url.lastPathComponent, bytes: bytes)
-                    }
-                case .files:
-                    guard let files else { break }
-                    for url in urls {
-                        let permitted = url.startAccessingSecurityScopedResource()
-                        defer { if permitted { url.stopAccessingSecurityScopedResource() } }
-                        let isVideo = ChatAttachment.isVideoFileName(url.lastPathComponent)
-                        if let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]) {
-                            if vals.isDirectory == true { error = "不支持直接附加文件夹"; continue }
-                            let maxBytes = isVideo ? ChatAttachment.maxVideoBytes : CoreClient.cliMaxAttachBytes
-                            if let size = vals.fileSize, size > maxBytes {
-                                error = isVideo ? ChatAttachment.videoTooLargeMessage : "单个附件不能超过 8 MB"
-                                continue
-                            }
-                        }
-                        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
-                            error = "无法读取文件 \(url.lastPathComponent)"
-                            continue
-                        }
-                        if isVideo {
-                            addVideo(url.lastPathComponent, bytes: bytes)
-                        } else if Self.imageExtensions.contains(url.pathExtension.lowercased()) {
-                            add(url.lastPathComponent, bytes: bytes)
-                        } else {
-                            files.wrappedValue.append(CliFileUpload(name: url.lastPathComponent, data: bytes))
-                            error = ""
-                        }
-                    }
-                case nil:
-                    break
-                }
+            case .success(let urls): importAttachments(urls)
             }
         }
+    }
+
+    private func importAttachments(_ urls: [URL]) {
+        var firstError: String?
+        for url in urls {
+            error = ""
+            let permitted = url.startAccessingSecurityScopedResource()
+            defer {
+                if permitted { url.stopAccessingSecurityScopedResource() }
+                if firstError == nil, !error.isEmpty { firstError = error }
+            }
+            let name = url.lastPathComponent
+            let resource = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentTypeKey])
+            if resource?.isDirectory == true { error = "不支持直接附加文件夹"; continue }
+
+            let kind = resource?.contentType
+            let isVideo = ChatAttachment.isVideoFileName(name) || (files == nil && (kind?.conforms(to: .movie) == true || kind?.conforms(to: .video) == true))
+            let isImage = Self.imageExtensions.contains(url.pathExtension.lowercased()) || kind?.conforms(to: .image) == true
+            let maxBytes = isVideo ? ChatAttachment.maxVideoBytes : isImage ? 32 * 1024 * 1024 : CoreClient.cliMaxAttachBytes
+            let tooLarge = isVideo ? ChatAttachment.videoTooLargeMessage : isImage ? "图片不能超过 32 MB" : "单个附件不能超过 8 MB"
+            if let size = resource?.fileSize, size > maxBytes { error = tooLarge; continue }
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+                error = "无法读取文件 \(name)"
+                continue
+            }
+            if bytes.count > maxBytes { error = tooLarge; continue }
+            if isVideo { addVideo(name, bytes: bytes) }
+            else if isImage { add(name, bytes: bytes) }
+            else if let files { files.wrappedValue.append(CliFileUpload(name: name, data: bytes)) }
+            else { error = "请选择图片或视频" }
+        }
+        error = firstError ?? ""
     }
 
     private func paste() {
