@@ -75,4 +75,28 @@ describe("TokenDanceClient", () => {
     expect(res.supported).toBe(false);
     expect(res.items).toEqual([]);
   });
+
+  it("drops reset windows and stops presenting old samples as ready", async () => {
+    const now = Date.parse("2026-12-01T02:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const active = { usedPercent: 57, windowMinutes: 10080, resetsAt: (now + 60_000) / 1000, pace: "ok", burnRatePerHour: 2 };
+    const reset = { usedPercent: 40, windowMinutes: 300, resetsAt: now, pace: "ok" };
+    const quotas = [
+      { harnessId: "codex", status: "ready", observedAt: now, windows: [reset, active] },
+      { harnessId: "antigravity", status: "ready", observedAt: now - 30 * 60_000, windows: [active] },
+      { harnessId: "zcode", status: "ready", observedAt: now - 3 * 24 * 60 * 60_000, windows: [active] },
+      { harnessId: "claude-code", status: "ready", observedAt: now, windows: [reset] },
+    ];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ devices: [{ installationId: "ins-test", quotas }] }), { status: 200 }),
+    );
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const result = await client.getQuotas({ nexUserId: "nex-1" }, {}, []);
+    expect(result.devices[0]?.agents).toMatchObject([
+      { status: "ready", windows: [{ usedPercent: 57, pace: "ok", burnRatePerHour: 2 }] },
+      { status: "stale", windows: [{ usedPercent: 57, pace: "idle", burnRatePerHour: null }] },
+      { status: "expired", windows: [] },
+      { status: "expired", windows: [] },
+    ]);
+  });
 });

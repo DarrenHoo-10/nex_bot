@@ -1205,10 +1205,10 @@ struct AgentStatsView: View {
                                         if let plan = agent.plan, !plan.isEmpty {
                                             badgePill(p, text: plan)
                                         }
-                                        badgePill(p, text: agent.status == "ok" ? "正常" : agent.status)
+                                        badgePill(p, text: quotaStatusLabel(agent.status))
                                     }
                                     ForEach(agent.windows) { win in
-                                        quotaWindowRow(p, window: win)
+                                        quotaWindowRow(p, window: win, showProvider: agent.harnessId == "antigravity")
                                     }
                                 }
                                 .padding(12)
@@ -1224,8 +1224,21 @@ struct AgentStatsView: View {
         }
     }
 
-    private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow) -> some View {
+    private func quotaStatusLabel(_ status: String) -> String {
+        switch status {
+        case "ready", "ok": "正常"
+        case "stale": "数据较旧"
+        case "expired": "已过期"
+        case "unavailable", "no_quota": "暂无额度"
+        case "auth_required": "需要登录"
+        case "unlimited": "不限额度"
+        default: status
+        }
+    }
+
+    private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool) -> some View {
         let pct = max(0, min(100, window.usedPercent))
+        let provider = showProvider ? window.provider.flatMap { $0 == "Google" || $0.isEmpty ? nil : " · " + $0 } ?? "" : ""
         let color: Color = switch window.pace {
         case "exhaust": p.danger
         case "tight": p.warn
@@ -1251,7 +1264,7 @@ struct AgentStatsView: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(quotaWindowLabel(window.label, minutes: window.windowMinutes))
+                Text(quotaWindowLabel(window.label, minutes: window.windowMinutes) + provider)
                     .font(.system(size: 12))
                     .foregroundStyle(p.ink)
                 Spacer()

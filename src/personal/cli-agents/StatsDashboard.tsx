@@ -182,6 +182,11 @@ function formatWatermarkDate(iso?: string | null): string {
   return match ? `${match[2]}.${match[3]}` : "";
 }
 
+const QUOTA_STATUS_LABELS: Record<string, string> = {
+  ready: "正常", ok: "正常", stale: "数据较旧", expired: "已过期",
+  unavailable: "暂无额度", auth_required: "需要登录", no_quota: "暂无额度", unlimited: "不限额度",
+};
+
 function quotaWindowLabel(label: string, minutes: number): string {
   const lower = label.toLowerCase();
   if (lower === "five_hour" || lower === "5h" || minutes === 300) return "5 小时窗口";
@@ -1084,7 +1089,7 @@ function QuotasTab({ data, loading }: { data: CliStatsQuotasResponse | null; loa
                   <HarnessMark agentId={agent.harnessId} size="sm" />
                   <strong>{agent.harnessId}</strong>
                   {agent.plan ? <span className="na-stats-badge">{agent.plan}</span> : null}
-                  <span className="na-stats-badge">{agent.status === "ok" ? "正常" : agent.status}</span>
+                  <span className="na-stats-badge">{QUOTA_STATUS_LABELS[agent.status] ?? agent.status}</span>
                 </div>
                 {agent.windows.map((win) => {
                   const pct = Math.max(0, Math.min(100, win.usedPercent));
@@ -1093,7 +1098,7 @@ function QuotasTab({ data, loading }: { data: CliStatsQuotasResponse | null; loa
                   return (
                     <div key={`${win.provider ?? ""}:${win.label}:${win.windowMinutes}`} className="na-quota-window" data-pace={win.pace}>
                       <div className="na-quota-window-head">
-                        <span>{quotaWindowLabel(win.label, win.windowMinutes)}</span>
+                        <span>{quotaWindowLabel(win.label, win.windowMinutes)}{agent.harnessId === "antigravity" && win.provider && win.provider !== "Google" ? ` · ${win.provider}` : ""}</span>
                         <strong>{pct.toFixed(0)}%</strong>
                       </div>
                       <div className="na-quota-track">
