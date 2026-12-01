@@ -116,7 +116,7 @@ export function formatTtft(ms: number | null | undefined): string {
 
 export function formatTpsNumber(tps: number | null | undefined): string {
   if (tps === null || tps === undefined || !Number.isFinite(tps) || tps <= 0) return "--";
-  return tps >= 100 ? tps.toFixed(1) : tps.toFixed(1);
+  return tps.toFixed(0);
 }
 
 function normalizeProviderId(harnessId: string, windowProvider?: string): string {

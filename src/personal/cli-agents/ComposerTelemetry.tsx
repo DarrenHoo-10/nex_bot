@@ -169,7 +169,6 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
   const hasTelemetryDetails = Boolean(
     modelName ||
       telemetry?.fiveHour ||
-      telemetry?.weekly ||
       displayTps !== null ||
       (telemetry?.ttftMs !== null && telemetry?.ttftMs !== undefined) ||
       (telemetry?.cacheHitRate !== null && telemetry?.cacheHitRate !== undefined),
@@ -246,15 +245,6 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
                 <span className="na-ctx-val">
                   {telemetry.fiveHour.remainingPercent}%
                   {telemetry.fiveHour.resetsIn ? ` · ${telemetry.fiveHour.resetsIn}` : ""}
-                </span>
-              </div>
-            ) : null}
-            {telemetry?.weekly ? (
-              <div className="na-ctx-row">
-                <span>周配额</span>
-                <span className="na-ctx-val">
-                  {telemetry.weekly.remainingPercent}%
-                  {telemetry.weekly.resetsIn ? ` · ${telemetry.weekly.resetsIn}` : ""}
                 </span>
               </div>
             ) : null}

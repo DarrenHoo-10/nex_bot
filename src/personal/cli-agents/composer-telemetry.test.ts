@@ -1,6 +1,24 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import type { CliStatsQuotaAgent, CliStatsQuotaWindow } from "../../../shared/cli-stats";
-import { buildQuotaProviders } from "./composer-telemetry";
+import { buildQuotaProviders, type ComposerTelemetryData } from "./composer-telemetry";
+import { ContextTelemetryPopover } from "./ComposerTelemetry";
+
+it("shows the weekly quota once and rounds both context TPS readings to the same integer", () => {
+  const weekly = { label: "周额度", windowMinutes: 10080, usedPercent: 23, remainingPercent: 77, resetsIn: "6d21h", pace: "idle" as const };
+  const telemetry: ComposerTelemetryData = {
+    weekly, providers: [{ id: "codex", label: "Codex", harnessId: "codex", statusLabel: "充裕", statusTone: "ok", windows: [weekly] }],
+    avgTps: null, recentTps: null, ttftMs: null, cacheHitRate: null,
+  };
+  const render = (data: ComposerTelemetryData) => renderToStaticMarkup(createElement(ContextTelemetryPopover, { usage: undefined, telemetry: data }));
+  const quotaOnly = render(telemetry);
+  expect(quotaOnly).toContain("周额度");
+  expect(quotaOnly.replace(/<[^>]*>/g, "").match(/77%/g)).toHaveLength(1);
+  expect(quotaOnly).not.toContain("na-ctx-rows");
+  const text = render({ ...telemetry, avgTps: 99.5 }).replace(/<[^>]*>/g, "");
+  expect(text.match(/100 tok\/s/g)).toHaveLength(2);
+});
 
 it("keeps Antigravity groups with Antigravity and hides stale quota from the composer", () => {
   const window: CliStatsQuotaWindow = { label: "five_hour", windowMinutes: 300, usedPercent: 60, pace: "idle" };

@@ -204,7 +204,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
     static func formatTps(_ tps: Double?) -> String {
         guard let tps, tps.isFinite, tps > 0 else { return "--" }
-        return String(format: "%.1f", tps)
+        return String(format: "%.0f", tps.rounded())
     }
 }
 
@@ -500,7 +500,6 @@ struct AgentTelemetryPopover: View {
     private var hasMetricRows: Bool {
         (modelName?.isEmpty == false)
             || telemetry?.fiveHour != nil
-            || telemetry?.weekly != nil
             || telemetry?.displayTps != nil
             || telemetry?.ttftMs != nil
             || telemetry?.cacheHitRate != nil
@@ -654,9 +653,6 @@ struct AgentTelemetryPopover: View {
                     }
                     if let five = telemetry?.fiveHour {
                         metricRow("5h 配额", "\(five.remainingPercent)%\(five.resetsIn.map { " · \($0)" } ?? "")")
-                    }
-                    if let weekly = telemetry?.weekly {
-                        metricRow("周配额", "\(weekly.remainingPercent)%\(weekly.resetsIn.map { " · \($0)" } ?? "")")
                     }
                     if let tps = telemetry?.displayTps {
                         metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
