@@ -738,7 +738,7 @@ export class AgentModule {
                   summary = peerName ? `${peerName}${a.message ? ` · ${String(a.message).slice(0, 40)}` : ""}` : String(a.botId || summary);
                 } else if (c.tool_name === "agent.create") summary = String(a.name || "");
                 else if (String(c.tool_name).startsWith("routine.")) summary = String(a.name || a.routineId || "");
-                else if (c.tool_name === "skill.read") summary = String(a.skillId || "");
+                else if (String(c.tool_name).startsWith("skill.")) summary = String(a.title || a.skillId || "").slice(0, 120);
                 const refs = secretRefsIn(a);
                 if (refs.length > 0) {
                   const vault = new Vault(this.store);

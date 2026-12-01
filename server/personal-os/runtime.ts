@@ -9,7 +9,7 @@ import { groupActions } from "../../shared/personal-groups.ts";
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
-import { actions as policyActions, directory, evaluateTool, jobActions } from "./policy.ts";
+import { actions as policyActions, directory, evaluateTool, isSkillMutation, jobActions } from "./policy.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
 import { SECRET_FIELD_TYPES, StreamMasker, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry, type MaskOptions, type SecretItemSummary } from "../../shared/secrets.ts";
@@ -19,7 +19,7 @@ import { ChatFiles } from "./chat-files.ts";
 import { saveChatSticker } from "./feishu/stickers.ts";
 import { ImageModels } from './image-models.ts';
 import type { ForgetPlan } from "./memory-privacy.ts";
-import { skillList, skillRead } from "./skills.ts";
+import { changeSkill, listSkills, readBotSkill, skillList } from "./skills.ts";
 import { computerReads } from "./computer.ts";
 import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens } from './assistant-model.ts';
 import { Episodes, parseArchive } from './episodes.ts';
@@ -790,7 +790,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 你的最新身份资料：名字是身份的一部分，补充说明可为空；结合名字、补充说明和用户任务理解自己的角色。\n${JSON.stringify(profile)}
 你实际获准的能力：${JSON.stringify(capabilities)}。
 可用连接器：${JSON.stringify(this.connectorDirectory?.(String(bot.id)) ?? [])}。需要时查询 connector 工具用法。
-内置通用技能目录：${JSON.stringify(skillList())}。与任务相关时调用 skill.read(skillId) 阅读操作说明。
+内置通用技能目录：${JSON.stringify(skillList())}。用 skill.list 查找自己的自定义技能，与任务相关时用 skill.read 阅读操作说明。
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
 长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id))}`;
     // The memories recalled for this task's input: fixed when the task's first request is made, never recomputed here.
@@ -1320,7 +1320,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (old) { if (canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict"); return old; }
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
       this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
@@ -1550,11 +1550,20 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (call.tool_name === "agent.delegate") {
       await this.delegate(call, args, worker); return;
     }
-    this.store.transaction(() => {
-      this.store.run("UPDATE tool_calls SET status='executing',version=version+1 WHERE id=? AND status='ready'", call.id);
-      this.store.run("UPDATE approvals SET status='consumed',consumed_at=? WHERE tool_call_id=? AND status='approved'", now(), call.id);
-    });
     try {
+      const skillResult = this.store.transaction(() => {
+        this.store.run("UPDATE tool_calls SET status='executing',version=version+1 WHERE id=? AND status='ready'", call.id);
+        this.store.run("UPDATE approvals SET status='consumed',consumed_at=? WHERE tool_call_id=? AND status='approved'", now(), call.id);
+        if (isSkillMutation(String(call.tool_name))) {
+          this.assert(worker);
+          const result = changeSkill(this.store, String(call.bot_id), String(call.target_id), args);
+          return this.recordCallResult(call, result, false, worker);
+        }
+      });
+      if (skillResult !== undefined) {
+        this.deliverCallResult(call, skillResult);
+        return;
+      }
       let result: unknown;
       if (call.tool_name === "tool.search") result = searchTools(this.store, String(call.bot_id), args, this.taskOrigin(String(call.task_id)));
       else if (call.tool_name === "web.fetch") {
@@ -1667,8 +1676,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (String(call.tool_name).startsWith("group.") && this.groupExecutor) result = await this.groupExecutor(call, args);
       else if ((call.tool_name === "agent.create" || call.tool_name === "agent.update" || call.tool_name === "agent.feishuDelivery") && this.agentExecutor) result = this.agentExecutor(call, args);
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };
-      else if (call.tool_name === "skill.list") result = { skills: skillList() };
-      else if (call.tool_name === "skill.read") result = skillRead(text(args.skillId, 80));
+      else if (call.tool_name === "skill.list") result = listSkills(this.store, String(call.bot_id), args);
+      else if (call.tool_name === "skill.read") result = readBotSkill(this.store, String(call.bot_id), text(args.skillId, 80));
       else if (String(call.tool_name).startsWith("secret.")) {
         const vault = this.vault ?? new Vault(this.store, this.changed);
         const actor = `bot:${String(call.bot_id)}`;
@@ -1778,9 +1787,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   resolveCall(call: Row, result: unknown, failed: boolean, worker?: Running) {
     // Fencing prevents cancelled or replaced workers from committing late results.
     if (worker) this.assert(worker);
+    this.deliverCallResult(call, this.recordCallResult(call, result, failed, worker));
+  }
+  private recordCallResult(call: Row, result: unknown, failed: boolean, worker?: Running) {
     const safeResult = this.maskToolResult(result, String(call.tool_name), worker ? this.runMask(worker).entries : undefined);
     const json = JSON.stringify(safeResult);
     this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", failed ? "failed" : "succeeded", json, hash(json), call.id);
+    return safeResult;
+  }
+  private deliverCallResult(call: Row, safeResult: unknown) {
     const pending = this.pendingReplies.get(String(call.id));
     if (pending) {
       this.pendingReplies.delete(String(call.id));

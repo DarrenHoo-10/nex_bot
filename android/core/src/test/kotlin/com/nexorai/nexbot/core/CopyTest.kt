@@ -23,6 +23,9 @@ class CopyTest {
         assertEquals("brand.new.tool", Copy.approvalLabel("brand.new.tool"))
         assertEquals("执行终端命令", Copy.approvalLabel("device.exec"))
         assertEquals("执行终端命令", Copy.toolLabel("device.exec"))
+        assertEquals("创建自定义技能", Copy.toolLabel("skill.create"))
+        assertEquals("正在修改自定义技能", Copy.taskPhrase(TaskRow(status = "running", activeTool = "skill.update")))
+        assertEquals("删除自定义技能", Copy.approvalLabel("skill.delete"))
     }
 
     @Test

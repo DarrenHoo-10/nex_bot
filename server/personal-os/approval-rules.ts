@@ -38,6 +38,7 @@ export function approvalRuleScope(args: Record<string, unknown>) {
   const action = text(args.action, 40);
   // A session key stands for one session, a device id for starting new ones there.
   const target = action.startsWith("device.") ? text(args.deviceId, 100)
+    : action === "skill.delete" ? text(args.skillId, 80)
     : action === "cli.start" ? text(args.deviceId, 128)
       : action.startsWith("cli.") ? text(args.key, 400)
     : action === "connector.call" ? text(args.connectorId, 100)
@@ -50,6 +51,7 @@ export function approvalRuleScope(args: Record<string, unknown>) {
 
 export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>, options?: { secretOriginMismatch?: boolean; secretMismatchScenes?: readonly string[] }): string {
   if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
+  if (scope.action === "skill.delete") return `删除自定义技能 · ${scope.target}`;
   const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
     const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
@@ -90,7 +92,8 @@ export function approvalRules(store: CoreStore) {
         // Grants are gone; a remembered rule stays valid while the connector is enabled, unchanged and still lists the tool.
         const connector = store.get("SELECT version,tools_json FROM personal_connectors WHERE id=? AND enabled=1", row.target_id);
         active = active && connector?.version === row.resource_version && JSON.parse(String(connector.tools_json)).includes(row.operation);
-      } else if (row.action === "agent.update") active = active && !!store.get("SELECT id FROM bots WHERE id=? AND status='active'", row.target_id);
+      } else if (row.action === "skill.delete") active = active && !!store.get("SELECT 1 FROM bot_skills WHERE bot_id=? AND id=?", row.bot_id, row.target_id);
+      else if (row.action === "agent.update") active = active && !!store.get("SELECT id FROM bots WHERE id=? AND status='active'", row.target_id);
       return { ...row, id: String(row.id), bot_id: String(row.bot_id), active, label: approvalRuleLabel(store, { action: String(row.action), target: String(row.target_id), operation: String(row.operation) }) };
     });
 }

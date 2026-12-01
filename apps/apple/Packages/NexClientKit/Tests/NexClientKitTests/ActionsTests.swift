@@ -171,6 +171,8 @@ final class ActionsTests: XCTestCase {
         XCTAssertTrue(FilePathMatcher.isFilePath("src/App.TSX")); XCTAssertTrue(FilePathMatcher.isFilePath("a\\b.json")); XCTAssertFalse(FilePathMatcher.isFilePath("run it.md")); XCTAssertFalse(FilePathMatcher.isFilePath("x.exe"))
         XCTAssertEqual(Set(PolicyCatalog.uiOrder.map(\.id)), Set(PolicyCatalog.serverOrder).subtracting(["skill.list", "skill.read"]))
         XCTAssertEqual(PolicyCatalog.orderedTools(["future.action", "attachment.read", "device.exec"]), ["device.exec", "attachment.read", "future.action"])
+        XCTAssertEqual(ToolLabels.label(for: "skill.create"), "创建自定义技能")
+        XCTAssertEqual(ToolLabels.phrase(for: "skill.delete"), "正在删除自定义技能")
         XCTAssertEqual(PolicyCatalog.label(for: "device.exec"), "执行设备终端命令")
         XCTAssertEqual(AvatarCatalog.portraits.count, 20); XCTAssertEqual(Set(AvatarCatalog.portraits.map(\.id)), Set(AgentCatalogIDs.portraits))
         XCTAssertEqual(AvatarCatalog.companionName(shape: "bean", color: "clay"), "陶红豆荚")

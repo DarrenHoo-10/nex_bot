@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { startFakeModel, type FakeModel } from "../runtime/pi/p0/fake-model.ts";
 import { hash, id } from "./store.ts";
 import { nextDaily } from "./routines.ts";
-import { skillRead } from "./skills.ts";
+import { evaluateTool } from "./policy.ts";
+import { listSkills, readBotSkill, skillRead } from "./skills.ts";
 import { createClientNode } from "./client-node.ts";
 function pdfFixture(content: string) {
   const stream = `BT /F1 12 Tf 60 750 Td (${content}) Tj ET`;
@@ -206,6 +207,56 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(reopened.store.get("SELECT status FROM tool_calls WHERE id=?", old.tool_call_id)?.status).toBe("awaiting_approval");
     expect(reopened.node.journal.prepare("SELECT COUNT(*) n FROM node_calls WHERE capability='device.computer'").get()?.n).toBe(0);
   }, 60_000);
+  it("manages private skills through the broker across a Core restart", async () => {
+    const f = await fixture(), bot = String(f.bots[1].id), peer = String(f.bots[2].id);
+    let app = f.app;
+    const script = (action: string, fields: Record<string, unknown> = {}) => ({
+      kind: "openai-tool" as const, calls: [{ id: id(), name: "broker", args: JSON.stringify({ action, ...fields }) }],
+    });
+    const send = (calls: ReturnType<typeof script>[]) => {
+      f.fake.scripts.push(...calls, { kind: "openai-text", text: "已处理" });
+      return app.agents.send(bot, "管理我的周报技能", id()).taskId;
+    };
+    const result = (task: string, action: string) => JSON.parse(String(app.store.get(
+      "SELECT result_json FROM tool_calls WHERE task_id=? AND tool_name=? AND status='succeeded'", task, action)?.result_json));
+    const finish = async (task: string) => {
+      await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded");
+      await wait(() => !app.runtime.workers.size);
+    };
+    const create = send([script("tool.search", { query: "skill." }), script("skill.create", { title: "周报", content: "先汇总进展" })]);
+    await finish(create);
+    expect(result(create, "tool.search").items.map((item: { action: string }) => item.action)).toEqual(
+      expect.arrayContaining(["skill.list", "skill.read", "skill.create", "skill.update", "skill.delete"]));
+    const { id: skillId, version } = result(create, "skill.create");
+    expect(version).toBe(1);
+    await app.close(); f.owned.apps.splice(0, 1);
+    app = await createApp({ dir: path.join(f.root, "core"), key: f.key, token: f.token });
+    f.owned.apps.push(app);
+    const update = send([script("skill.list"), script("skill.update", { skillId, expectedVersion: version, content: "按项目汇总进展" }), script("skill.read", { skillId })]);
+    await finish(update);
+    expect(result(update, "skill.list").skills).toContainEqual({ id: skillId, version, title: "周报", builtin: false, actions: [] });
+    expect(result(update, "skill.read")).toMatchObject({ id: skillId, title: "周报", content: "按项目汇总进展", version: 2 });
+    expect(listSkills(app.store, bot, { limit: 6 }).nextOffset).toBe(6);
+    expect(listSkills(app.store, bot, { offset: 6, limit: 1 })).toMatchObject({ skills: [{ id: skillId }], nextOffset: null });
+    expect(listSkills(app.store, peer, {}).skills.some(s => s.id === skillId)).toBe(false);
+    expect(() => readBotSkill(app.store, peer, skillId)).toThrow("不存在");
+    for (const action of ["skill.update", "skill.delete"]) {
+      expect(() => evaluateTool(app.store, bot, { action, skillId, expectedVersion: 1 })).toThrow("版本");
+      expect(() => evaluateTool(app.store, peer, { action, skillId, expectedVersion: 2 })).toThrow("不存在");
+      expect(() => evaluateTool(app.store, bot, { action, skillId: "devices", expectedVersion: 1 })).toThrow("只读");
+    }
+    expect(evaluateTool(app.store, bot, { action: "skill.delete", skillId, expectedVersion: 2 }).approvalRequired).toBe(false);
+    app.agents.updateApprovalMode({ id: bot, mode: "standard", version: 1 });
+    const remove = send([script("skill.delete", { skillId, expectedVersion: 2 }), script("skill.list")]);
+    await wait(() => !!approval(app));
+    expect(readBotSkill(app.store, bot, skillId).content).toBe("按项目汇总进展");
+    const pending = approval(app);
+    app.runtime.decide(String(pending.id), String(pending.argument_hash), true);
+    await finish(remove);
+    expect(result(remove, "skill.delete")).toEqual({ id: skillId, deleted: true });
+    expect(result(remove, "skill.list").skills.map((s: { id: string }) => s.id)).not.toContain(skillId);
+    expect(() => readBotSkill(app.store, bot, skillId)).toThrow("不存在");
+  }, 90_000);
   it("reads generic bundled skills without agents by profession and keeps edited restrictions during migration", async () => {
     const f = await fixture(), botId = String(f.bots[1].id);
     // This assistant predates universal skills and has no device or skill grants.

@@ -55,6 +55,9 @@ object Copy {
         "device.computer" to "操作电脑窗口",
         "skill.list" to "查看技能目录",
         "skill.read" to "阅读技能说明",
+        "skill.create" to "创建自定义技能",
+        "skill.update" to "修改自定义技能",
+        "skill.delete" to "删除自定义技能",
     )
 
     val toolPhrases: Map<String, String> = mapOf(
@@ -84,6 +87,9 @@ object Copy {
         "device.computer" to "正在操作电脑窗口",
         "skill.list" to "正在查看技能目录",
         "skill.read" to "正在阅读技能说明",
+        "skill.create" to "正在创建自定义技能",
+        "skill.update" to "正在修改自定义技能",
+        "skill.delete" to "正在删除自定义技能",
     )
 
     val approvalLabels: Map<String, String> = mapOf(

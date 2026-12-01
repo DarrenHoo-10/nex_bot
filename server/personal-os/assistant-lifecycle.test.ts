@@ -52,6 +52,7 @@ it("previews, fences and clears only the confirmed assistant across reset, repla
    app.store.insert("agent_job_reports",{id:"fixture-report",job_id:"fixture-job",task_id:task,state:"ready",summary:"old report",message_id:old,created_at:1});
    app.store.insert("stock_history_aliases",{scope_id:"fixture-scope",session_id:"fixture-session",bot_id:a,conversation_id:conversation});
    app.store.insert("stock_history_messages",{scope_id:"fixture-scope",session_id:"fixture-session",external_id:"old",message_id:old,source_hash:"fixture",source_cursor:1});
+   app.store.insert("bot_skills",{id:"fixture-skill",bot_id:a,title:"操作说明",content:"fixture steps"});
    const stale=await preview("reset_memory");
    app.agents.publish(a,"user","message","late","fixture:late");
    expect((await execute(stale.previewId,"stale")).status).toBe(409);
@@ -81,6 +82,7 @@ it("previews, fences and clears only the confirmed assistant across reset, repla
    expect((await api("agents/messages?bot="+a)).status).toBe(404);
    expect((await api("agents/search?q=private-A")).value.results).toHaveLength(0);
    expect(app.store.state().conversations.map(c=>c.id)).not.toContain(conversation);
+   expect(app.store.get("SELECT bot_id,content FROM bot_skills WHERE id=?", "fixture-skill")).toMatchObject({bot_id:fresh,content:"fixture steps"});
    app.agents.publish(fresh,"user","message","fresh message","fixture:fresh");
    await vi.waitFor(()=>expect(app.store.get("SELECT retry_at FROM bot_lifecycle_operations WHERE id='reset'")?.retry_at).toBeGreaterThan(0));
    expect(app.store.get("SELECT count(*) n FROM agent_messages WHERE bot_id=?",a)?.n).toBeGreaterThan(0);
@@ -112,5 +114,6 @@ it("previews, fences and clears only the confirmed assistant across reset, repla
    expect((await execute((await preview("delete",fresh)).previewId,"delete")).value).toMatchObject({status:"cleaning",replacementId:null});
    expect(app.agents.contacts().map(bot=>bot.id)).not.toContain(fresh);
    await vi.waitFor(async()=>expect((await api("bots/lifecycle/operations/delete")).value.status).toBe("completed"));
+   expect(app.store.get("SELECT id FROM bot_skills WHERE id=?", "fixture-skill")).toBeUndefined();
  } finally {await app.close(); rmSync(dir,{recursive:true,force:true});}
 },45000);

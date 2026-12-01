@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { mkdirSync, readFileSync, realpathSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { basicActions } from "./policy.ts";
+import { basicActions, isSkillMutation } from "./policy.ts";
 import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
@@ -146,7 +146,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations.
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && !action.startsWith("group."));
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -726,6 +726,14 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec(`CREATE TRIGGER sync_${table}_${operation} AFTER ${operation} ON ${table} BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
       }
       this.insert("schema_migrations", { version: 68, checksum: hash(groupSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=69")) this.transaction(() => {
+      const schema = `CREATE TABLE bot_skills (
+        bot_id TEXT NOT NULL REFERENCES bots(id), id TEXT NOT NULL, title TEXT NOT NULL,
+        content TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(bot_id,id)
+      ) STRICT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 69, checksum: hash(schema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

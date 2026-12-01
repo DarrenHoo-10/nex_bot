@@ -109,6 +109,7 @@ export class AssistantLifecycle {
     s.run("DELETE FROM assistant_memory_settings WHERE bot_id=?",fresh);
     s.run("INSERT INTO assistant_memory_settings(bot_id,enabled,model,daily_budget,updated_at) SELECT ?,enabled,model,daily_budget,? FROM assistant_memory_settings WHERE bot_id=?",fresh,now(),bot);
     s.run("UPDATE user_topic_access SET principal=? WHERE principal=?",fresh,bot);
+    s.run("UPDATE bot_skills SET bot_id=? WHERE bot_id=?",fresh,bot);
     s.run("UPDATE assistant_topics SET maintainer=? WHERE owner='user' AND maintainer=?",fresh,bot);
     // Keep the original attribution of user topics attached to the replacement.
     s.run("UPDATE assistant_memories SET bot_id=? WHERE bot_id=? AND id IN (SELECT topic_id FROM assistant_topics WHERE owner='user')",fresh,bot);
@@ -259,6 +260,7 @@ export class AssistantLifecycle {
     s.run("DELETE FROM routine_origins WHERE routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)",bot);
     s.run("DELETE FROM routine_occurrences WHERE routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)",bot);
     s.run("DELETE FROM agent_routines WHERE bot_id=?",bot);
+    s.run("DELETE FROM bot_skills WHERE bot_id=?",bot);
     s.run("UPDATE device_grants SET status='revoked',version=version+1 WHERE bot_id=? AND status='active'",bot);
     const connectors=s.all("SELECT connector_id,app_id FROM personal_feishu_apps WHERE bot_id=?",bot);
     for(const connector of connectors){
