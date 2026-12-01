@@ -122,7 +122,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const dirtySwitch = switchingInPlace && !!branchInfo?.dirty;
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
-  const dirtySwitchError = dirtySwitch && !dirtyAction ? "当前目录有未提交改动，请选择丢弃变更切换、带着变更切换，或改用 Worktree" : null;
+  const dirtySwitchError = dirtySwitch && !dirtyAction ? "当前目录有未提交改动" : null;
   const branchError = branch !== null ? branchProblem(branch) : dirtySwitchError;
   const ready = !blocker && !!device && engines.includes(engine) && !!dir && !branchError;
   // the box below is the session's own message box: it only needs the computer, CLI and folder
@@ -384,7 +384,7 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
         {problem ? <div className="na-option-alert" role="alert">
           <span>{problem}</span>
           {dirty && !on && switching && !dirtyAction ? <>
-            <button type="button" className="na-option-alert-action" title="git reset --hard 并清理未跟踪文件后切换" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
+            <button type="button" className="na-option-alert-action na-option-alert-danger" title="git reset --hard 并清理未跟踪文件后切换" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
             <button type="button" className="na-option-alert-action" title="保留未提交改动直接切换（与目标分支冲突时仍会失败）" onClick={() => onDirtyAction("keep")}>带着变更切换</button>
             <button type="button" className="na-option-alert-action" onClick={() => onBranch(randomBranch())}>改用 Worktree</button>
           </> : null}

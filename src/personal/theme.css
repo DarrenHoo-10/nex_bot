@@ -6252,6 +6252,23 @@
   .na-options-menu button.na-option-alert-action:hover {
     background: var(--na-soft);
   }
+  .na-options-menu button.na-option-alert-action:focus-visible {
+    border-color: var(--na-accent, #0e7a5f);
+    box-shadow: 0 0 0 3px var(--na-soft, rgba(14, 122, 95, 0.11));
+    outline: none;
+  }
+  /* the destructive choice reads as danger, like .na-danger elsewhere */
+  .na-options-menu button.na-option-alert-action.na-option-alert-danger {
+    border-color: color-mix(in srgb, #d65a5a 44%, transparent);
+    color: light-dark(#9f2228, #f99b9f);
+  }
+  .na-options-menu button.na-option-alert-action.na-option-alert-danger:hover {
+    background: color-mix(in srgb, #d65a5a 12%, transparent);
+  }
+  .na-options-menu button.na-option-alert-action.na-option-alert-danger:focus-visible {
+    border-color: #d65a5a;
+    box-shadow: 0 0 0 3px color-mix(in srgb, #d65a5a 16%, transparent);
+  }
   .na-options-menu .model-menu-status {
     margin: -4px 4px 0;
   }

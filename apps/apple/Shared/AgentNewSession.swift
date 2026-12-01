@@ -240,7 +240,7 @@ struct AgentNewSessionPage: View {
     private var switchingInPlace: Bool { branch == nil && !selectedBranch.isEmpty && selectedBranch != branchInfo?.current }
     private var dirtySwitchError: String? {
         guard switchingInPlace, branchInfo?.dirty == true, dirtyAction == nil else { return nil }
-        return "当前目录有未提交改动，请选择丢弃变更切换、带着变更切换，或改用 Worktree"
+        return "当前目录有未提交改动"
     }
     private var branchError: String? { branch.flatMap { CliLaunches.branchProblem($0) } ?? dirtySwitchError }
     private var optionsHelp: String {
