@@ -93,7 +93,9 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           setGit(true);
           const initial = info.current && info.branches.includes(info.current) ? info.current : "";
           setSelectedBranch(initial);
-          setBaseBranch(initial);
+          // a worktree without an explicit base branch starts from the repository's
+          // own main (the device falls back further); only a user choice sends one
+          setBaseBranch("");
         } else {
           setGit(false);
           setBranch(null);
@@ -173,7 +175,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             <SessionOptions git={git} branch={branch}
               onBranch={(next) => {
                 setBranch(next);
-                if (next !== null) setBaseBranch(selectedBranch || (branchInfo?.current && branchInfo.branches.includes(branchInfo.current) ? branchInfo.current : ""));
+                // carrying the branch the user picked themselves is honoured; the
+                // auto-filled current branch is not, so the default stays the
+                // repository's main (the device resolves it)
+                if (next !== null && selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
               }}
               branches={branchInfo?.branches ?? []} currentBranch={branchInfo?.current} dirty={branchInfo?.dirty}
               selectedBranch={selectedBranch} onSelectedBranch={setSelectedBranch}
@@ -201,7 +206,7 @@ interface BranchOption {
 function orderedBranches(branches: readonly string[], currentBranch?: string): BranchOption[] {
   const options: BranchOption[] = [];
   const hasCurrent = !!currentBranch && branches.includes(currentBranch);
-  if (!hasCurrent) options.push({ value: "", label: "当前 HEAD", isCurrent: false });
+  if (!hasCurrent) options.push({ value: "", label: "默认（main）", isCurrent: false });
   const seen = new Set<string>();
   const add = (name: string) => {
     if (!name || seen.has(name) || !branches.includes(name)) return;
@@ -244,7 +249,7 @@ function BranchPickerField({ label, value, branches, currentBranch, onChange, ex
     if (!compact) triggerRef.current?.focus();
   };
 
-  const displayLabel = value || "当前 HEAD";
+  const displayLabel = value || "默认（main）";
   const displayIsCurrent = !!value && value === currentBranch;
 
   return <div className="na-branch-picker" data-open={expanded || undefined}>

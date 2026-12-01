@@ -39,7 +39,7 @@ private struct AgentBranchPicker: View {
     private var ordered: [Option] {
         var out: [Option] = []
         let hasCurrent = currentBranch.map { branches.contains($0) } == true
-        if !hasCurrent { out.append(Option(value: "", label: "当前 HEAD", isCurrent: false)) }
+        if !hasCurrent { out.append(Option(value: "", label: "默认（main）", isCurrent: false)) }
         var seen = Set<String>()
         func add(_ name: String) {
             guard !name.isEmpty, !seen.contains(name), branches.contains(name) else { return }
@@ -60,7 +60,7 @@ private struct AgentBranchPicker: View {
     }
 
     var body: some View {
-        let displayLabel = selection.isEmpty ? "当前 HEAD" : selection
+        let displayLabel = selection.isEmpty ? "默认（main）" : selection
         let isCurrent = !selection.isEmpty && selection == currentBranch
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
@@ -445,7 +445,9 @@ struct AgentNewSessionPage: View {
                 git = true
                 let initial = info.current.flatMap { info.branches.contains($0) ? $0 : nil } ?? ""
                 selectedBranch = initial
-                baseBranch = initial
+                // a worktree without an explicit base branch starts from the repository's
+                // own main (the device falls back further); only a user choice sends one
+                baseBranch = ""
             } else {
                 git = false
                 branch = nil
@@ -539,13 +541,14 @@ struct AgentNewSessionPage: View {
     private var sessionOptions: some View {
         let branches = branchInfo?.branches ?? []
         let current = branchInfo?.current
-        let hasCurrentOption = current.map { branches.contains($0) } == true
         return VStack(alignment: .leading, spacing: 14) {
             Toggle(isOn: Binding(get: { branch != nil }, set: { on in
                 branchListExpanded = false
                 if on {
                     branch = CliLaunches.randomBranch()
-                    baseBranch = !selectedBranch.isEmpty ? selectedBranch : (hasCurrentOption ? (current ?? "") : "")
+                    // honour a branch the user picked themselves; the auto-filled
+                    // current branch is not a choice, so the default stays main
+                    baseBranch = selectedBranch.isEmpty ? "" : selectedBranch
                 } else {
                     branch = nil
                 }
@@ -597,7 +600,7 @@ struct AgentNewSessionPage: View {
                         Button("改用 Worktree") {
                             branchListExpanded = false
                             branch = CliLaunches.randomBranch()
-                            baseBranch = !selectedBranch.isEmpty ? selectedBranch : (hasCurrentOption ? (current ?? "") : "")
+                            baseBranch = selectedBranch.isEmpty ? "" : selectedBranch
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.nexAgentAccent)

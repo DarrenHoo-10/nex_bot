@@ -228,6 +228,24 @@ describe("worktree creation", () => {
     const missing = await git.worktree(repo, "feat/missing-base", "basebranch2", { baseBranch: "no-such-branch" });
     expect(missing).toEqual({ source: "failed", error: "找不到基准分支 no-such-branch" });
   });
+
+  it("defaults a new worktree to the repository's main branch, not the checked-out HEAD", async () => {
+    const repo = tempRepo();
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };
+    const run = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env, windowsHide: true }).trim();
+    // a commit on a feature branch that main does not have; the checkout stays there
+    run(["checkout", "-b", "feature/live"]);
+    writeFileSync(path.join(repo, "live.txt"), "live\n", "utf8");
+    run(["add", "--", "live.txt"]);
+    run(["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-m", "live commit"]);
+    const git = new DeviceGit();
+    const created = await git.worktree(repo, "feat/default-main", "defmain123");
+    expect(created.source).toBe("worktree");
+    // the tree carries main's contents, not the feature branch's
+    expect(created.worktree && existsSync(path.join(created.worktree, "live.txt"))).toBe(false);
+    const head = created.head ? run(["rev-parse", "--short", created.head]) : "";
+    expect(head).toBe(run(["rev-parse", "--short", "refs/heads/main"]));
+  });
 });
 
 describe("branch listing and in-place switch", () => {

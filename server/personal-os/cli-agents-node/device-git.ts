@@ -198,8 +198,18 @@ export class DeviceGit {
     const base = pathApi.join(pathApi.dirname(repoCwd), ".nexbot-worktrees", pathApi.basename(repoCwd));
     const slug = branch.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 60);
     const target = pathApi.join(base, `${slug}-${requestId.slice(0, 8)}`);
-    const startPoint = options.baseBranch ? `refs/heads/${options.baseBranch}` : "HEAD";
     try {
+      // an explicitly chosen base branch wins; the default is the repository's
+      // own main branch (never a feature HEAD): HEAD only where main is absent
+      const startPoint = options.baseBranch
+        ? `refs/heads/${options.baseBranch}`
+        : (await this.run(repoCwd, ["show-ref", "--verify", "--quiet", "refs/heads/main"]).then(
+            () => "refs/heads/main",
+            (error) => {
+              if (isGitMissing(error)) throw error;
+              return "HEAD";
+            },
+          ));
       if (!existsSync(target)) {
         try {
           // -b: the branch must not exist yet; a taken name is retried with it
