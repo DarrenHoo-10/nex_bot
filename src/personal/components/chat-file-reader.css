@@ -20,6 +20,15 @@
 .file-reader-error { margin: 0; padding: 8px 14px; color: var(--destructive); }
 .file-reader-body { flex: 1; min-height: 0; overflow: auto; padding: 16px; }
 .file-reader-source { margin: 0; font: 13px/1.65 ui-monospace, monospace; tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.file-reader-source { --code-keyword: #7134a6; --code-string: #14663c; --code-number: #875019; --code-type: #185c91; }
+.rk-workspace[data-dark="1"] .file-reader-source { --code-keyword: #d7aaff; --code-string: #88ddae; --code-number: #efbb83; --code-type: #91cafe; }
+.file-reader-source [data-syntax="comment"] { color: var(--muted-foreground); }
+.file-reader-source [data-syntax="keyword"] { color: var(--code-keyword); }
+.file-reader-source [data-syntax="string"], .file-reader-source [data-syntax="added"] { color: var(--code-string); }
+.file-reader-source [data-syntax="number"] { color: var(--code-number); }
+.file-reader-source [data-syntax="type"], .file-reader-source [data-syntax="property"] { color: var(--code-type); }
+.file-reader-source [data-syntax="heading"] { color: var(--link); font-weight: 600; }
+.file-reader-source [data-syntax="removed"] { color: var(--destructive); }
 .file-reader-notes { border-top: 1px solid var(--border); max-height: 45%; overflow: auto; padding: 10px 14px; }
 .file-reader-notes-head, .file-reader-notes article { justify-content: space-between; }
 .file-reader-notes article { align-items: start; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }

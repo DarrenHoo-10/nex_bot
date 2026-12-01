@@ -1,7 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { FileSyntaxSpan } from "../../../shared/chat-file-formats";
 import { ChevronLeft, Copy, MessageSquarePlus, Trash2, X } from "lucide-react";
 import { api, type FileAnnotation, type PreviewItem } from "../api";
 import { userErrorText } from "../../lib/http-errors";
+
+function highlightedSource(text: string, spans?: FileSyntaxSpan[]) {
+  if (!spans?.length) return text;
+  const parts: ReactNode[] = [];
+  let offset = 0;
+  for (const { start, end, kind } of spans) {
+    if (start < offset || end <= start || end > text.length) continue;
+    if (start > offset) parts.push(text.slice(offset, start));
+    parts.push(<span data-syntax={kind} key={start}>{text.slice(start, end)}</span>);
+    offset = end;
+  }
+  parts.push(text.slice(offset));
+  return parts;
+}
 
 export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
   botId: string; path: string; mobile: boolean; close: () => void; copy: (value: string) => void; copied: boolean;
@@ -25,11 +40,15 @@ export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
     const trigger = document.activeElement;
     back.current?.focus({ preventScroll: true });
     const remember = () => {
-      const selected = window.getSelection(), text = source.current?.firstChild;
-      if (!text || !selected?.rangeCount) return;
+      const selected = window.getSelection(), pre = source.current;
+      if (!pre || !selected?.rangeCount) return;
       const range = selected.getRangeAt(0);
-      if (range.startContainer === text && range.endContainer === text) {
-        selection.current = { start: range.startOffset, end: range.endOffset };
+      if (pre.contains(range.commonAncestorContainer)) {
+        const prefix = range.cloneRange();
+        prefix.selectNodeContents(pre);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        const start = prefix.toString().length;
+        selection.current = { start, end: start + range.toString().length };
       }
     };
     document.addEventListener("selectionchange", remember);
@@ -57,17 +76,18 @@ export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
   }
 
   const displayText = file?.formatted ?? file?.content ?? "";
+  const highlighted = useMemo(() => highlightedSource(displayText, file?.highlights), [displayText, file?.highlights]);
   return <section className="chat-file-reader" aria-label="文件阅读器" onKeyDown={event => {
     if (event.key === "Escape") { event.stopPropagation(); if (draft) setDraft(undefined); else close(); }
   }}>
     <header><button ref={back} type="button" onClick={close} aria-label={mobile ? "返回聊天" : "关闭文件预览"}>{mobile ? <><ChevronLeft size={18}/>返回</> : <X size={17}/>}</button>
-      <div className="file-reader-heading"><strong>{file?.title || path.split(/[\\/]/).pop()}</strong><small title={path}>{path}</small></div>
+      <div className="file-reader-heading"><strong>{file?.title || path.split(/[\\/]/).pop()}</strong><small title={path}>{file?.format && `${file.format} · `}{path}</small></div>
       {file?.exists && <button type="button" onClick={() => copy(file.content)} aria-label="复制文件内容">{copied ? "已复制" : <Copy size={16}/>}</button>}
     </header>
     {error && <p className="file-reader-error" role="alert">{error}</p>}
     <div className="file-reader-body">
       {!file && !error && <p role="status">正在读取文件…</p>}
-      {file && (file.exists ? <pre ref={source} className="file-reader-source" tabIndex={0}>{displayText}</pre> : <p role="status">{file.content}</p>)}
+      {file && (file.exists ? <pre ref={source} className="file-reader-source" tabIndex={0}>{highlighted}</pre> : <p role="status">{file.content}</p>)}
       {file?.exists && !file.content && <p>文件为空</p>}
       {file?.truncated && <small>仅显示部分文件内容</small>}
     </div>

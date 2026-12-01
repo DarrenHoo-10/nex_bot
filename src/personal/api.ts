@@ -1,4 +1,5 @@
 import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
+import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
 import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView } from "../../shared/personal-connectors";
 export type { ConnectorTool, ConnectorView } from "../../shared/personal-connectors";
 export interface FeishuAppView { id: string; appId: string; brand: string; status: string; error: string | null; ownerBound: boolean; botId: string; botName: string; enabled: boolean; version: number; userAuthorized: boolean; userScopes: string[]; userExpiresAt: number | null; name?: string | null; avatarUrl?: string | null; profileStatus?: string | null; groupCount?: number }
@@ -67,7 +68,7 @@ export const openJob = (job: Job) => job.endedAt === null && job.stage !== "stop
 export const busyJob = (job: Job) => job.stage === "running" || job.stage === "queued" || job.stage === "approval";
 export interface PreviewImage { mimeType: string; data: string }
 export interface FileAnnotation { id: string; start: number; end: number; body: string }
-export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; truncated?: boolean; annotations?: FileAnnotation[] }
+export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; format?: string; highlights?: FileSyntaxSpan[]; truncated?: boolean; annotations?: FileAnnotation[] }
 /** A model provider ("供应商"). `models` is its 启用 list; null means every model the provider lists. */
 export interface ModelOptions { imageInput: boolean | null; reasoning: ReasoningLevel[]; version: number }
 export interface Connection {
