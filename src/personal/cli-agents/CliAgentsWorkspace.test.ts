@@ -41,7 +41,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
 
-import { CliAgentsWorkspace } from "./CliAgentsWorkspace";
+import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -87,7 +87,7 @@ async function pickEffort(label: string) {
   await click(button ?? null);
 }
 
-async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: { sidebarList: boolean; onSwitchMode: () => void }) {
+async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter">) {
   fixture.fetchSnapshot.mockResolvedValue(rows);
   fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: rows.workbench ?? [], queues: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
@@ -133,17 +133,19 @@ afterEach(async () => {
 describe("session list", () => {
   it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
     const onSwitchMode = vi.fn();
-    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode });
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
     const brand = () => container.querySelector(".na-workspace-status button");
     expect(brand()?.textContent).toBe("NexAgent");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     await click(brand());
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
 
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector(".na-workspace-status")).toBeNull();
+    expect(app.querySelector(".na-directory-footer")).toBeNull();
     const header = container.querySelector("[data-testid=cli-new-session] .cli-pane-head")!;
     const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-new-session] textarea")!;
     await act(async () => {
@@ -152,6 +154,7 @@ describe("session list", () => {
     });
     await click(header.querySelector('button[aria-label="打开会话目录"]'));
     expect(app.getAttribute("data-mobile")).toBe("list");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     expect(brand()?.textContent).toBe("NexAgent");
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cli-side .na-new-session")?.textContent).toBe("新建会话");
@@ -1112,6 +1115,26 @@ describe("new session", () => {
       requestId: expect.any(String),
     }));
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
+  });
+
+  it("starts in the selected checkout without switching branches or creating another worktree", async () => {
+    const linked = "/work/已有 工作树";
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature", dirty: true, branches: ["main", "feature"],
+      worktrees: [{ path: ALPHA, branch: "feature" }, { path: linked }] });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:reuse" });
+    await mount({ devices: [device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } })], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    const select = page.querySelector<HTMLSelectElement>(".na-options-menu select")!;
+    await act(async () => {
+      select.value = linked;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(page.querySelector("input[aria-label=新分支名称]")).toBeNull();
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", linked, {});
   });
 
   it("prefills the branch picker with main (master next, then the current branch) and switches in place", async () => {

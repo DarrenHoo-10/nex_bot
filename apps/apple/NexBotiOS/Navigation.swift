@@ -93,7 +93,11 @@ final class Navigation {
         case .approvals: ApprovalsView(workspace: workspace)
         case .todos: TodosView(workspace: workspace) { id in workspace.select(id); self.openChat(id) }.toolbar(.visible, for: .navigationBar)
         case .agentSessions:
-            AgentSessionsView(model: agents, workspace: workspace) { id in workspace.select(id); self.openChat(id) }.toolbar(.visible, for: .navigationBar)
+            VStack(spacing: 0) {
+                AgentSessionsView(model: agents, workspace: workspace) { id in workspace.select(id); self.openChat(id) }
+                AgentDirectoryAccountButton(workspace: workspace)
+            }
+            .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
         case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)

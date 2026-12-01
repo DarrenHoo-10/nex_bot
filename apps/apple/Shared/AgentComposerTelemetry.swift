@@ -210,6 +210,25 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
 // MARK: - Pixel Companions Perched on Top of the Composer
 
+struct ChatComposerCompanions: ViewModifier {
+    let state: CompanionState
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var enabled = true
+    @State private var celebrations = 0
+
+    func body(content: Content) -> some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            if enabled {
+                AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
+                    .padding(.trailing, 16)
+                    .onChange(of: state) { _, next in
+                        if next == .done { celebrations += 1 }
+                    }
+            }
+            content
+        }
+    }
+}
+
 struct AgentPixelCompanions: View {
     let running: Bool
     let celebrateNonce: Int

@@ -57,17 +57,20 @@ final class CliPathsTests: XCTestCase {
     }
 
     func testGitBranchesDecode() throws {
-        let json = #"{"git":true,"current":"main","dirty":true,"branches":["main","dev"]}"#
+        let json = #"{"git":true,"current":"main","dirty":true,"branches":["main","dev"],"worktrees":[{"path":"/work/repo","branch":"main"},{"path":"/work/已有 工作树"}]}"#
         let branches = try JSONDecoder().decode(CliGitBranches.self, from: Data(json.utf8))
         XCTAssertTrue(branches.git)
         XCTAssertEqual(branches.current, "main")
         XCTAssertTrue(branches.dirty)
         XCTAssertEqual(branches.branches, ["main", "dev"])
+        XCTAssertEqual(branches.worktrees.map(\.path), ["/work/repo", "/work/已有 工作树"])
+        XCTAssertNil(branches.worktrees.last?.branch)
         let minimal = try JSONDecoder().decode(CliGitBranches.self, from: Data(#"{"git":false}"#.utf8))
         XCTAssertFalse(minimal.git)
         XCTAssertNil(minimal.current)
         XCTAssertFalse(minimal.dirty)
         XCTAssertEqual(minimal.branches, [])
+        XCTAssertTrue(minimal.worktrees.isEmpty)
     }
 
     func testActiveSessionsAndWorktreesUnderTheirRepository() {

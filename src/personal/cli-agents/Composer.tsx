@@ -15,7 +15,7 @@ import { formatCompactTokens } from "../../lib/token-count";
 import type { CliQueue } from "./api";
 import { isVisibleQueueEntry } from "./use-queue";
 import { ImageLightbox } from "../components/ImageLightbox";
-import { PixelCompanions } from "./PixelCompanions";
+import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 

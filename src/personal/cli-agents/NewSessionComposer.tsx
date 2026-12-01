@@ -56,6 +56,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [selectedBranch, setSelectedBranch] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
   const [branch, setBranch] = useState<string | null>(null);
+  const [existingPath, setExistingPath] = useState("");
   const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
   // each CLI keeps its own choice: full access by default, Antigravity asking (its full access is answered by the executor)
   const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>({});
@@ -75,9 +76,13 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     let live = true;
     const abort = new AbortController();
     setBranchInfo(null);
+    setExistingPath("");
+    setBranch(null);
+    setGit(false);
+    setDirtyAction(undefined);
     setSelectedBranch("");
     setBaseBranch("");
-    if (!dir || dir.create) { setGit(false); setBranch(null); setDirtyAction(undefined); return () => { live = false; abort.abort(); }; }
+    if (!dir || dir.create) return;
     let listingGit: boolean | null = null;
     source(deviceId).list(dir.path).then((listing) => {
       if (!live) return;
@@ -123,21 +128,23 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
   const dirtySwitchError = dirtySwitch && !dirtyAction ? "当前目录有未提交改动" : null;
-  const branchError = branch !== null ? branchProblem(branch) : dirtySwitchError;
+  const newBranch = existingPath ? null : branch;
+  const branchError = newBranch !== null ? branchProblem(newBranch) : dirtySwitchError;
+  const launchCwd = existingPath || dir?.path || "";
   const ready = !blocker && !!device && engines.includes(engine) && !!dir && !branchError;
   // the box below is the session's own message box: it only needs the computer, CLI and folder
   const draft: CliSessionView = useMemo(() => ({
-    key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: dir?.path ?? "",
+    key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: launchCwd,
     title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!device?.online,
-  }), [draftKey, deviceId, engine, dir?.path, device?.online]);
+  }), [draftKey, deviceId, engine, launchCwd, device?.online]);
 
   const start = (message: string, files: File[]) => {
     if (!dir || !ready) return;
     onLaunch({
-      deviceId, engine, cwd: dir.path, message, files, attach: features.includes("attach"),
+      deviceId, engine, cwd: launchCwd, message, files, attach: features.includes("attach"),
       ...(dir.create ? { createDir: true } : {}),
-      ...(branch !== null
-        ? { branch: branch.trim(), ...(baseBranch ? { baseBranch } : {}) }
+      ...(newBranch !== null
+        ? { branch: newBranch.trim(), ...(baseBranch ? { baseBranch } : {}) }
         : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
       choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
@@ -182,8 +189,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               source={source} recents={recent}/>
             <HarnessPicker engines={engines} value={engine} onChange={setEngine} disabled={!device?.online || !device.cliAgents} agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}/>
             <SessionOptions git={git} branch={branch}
+              worktrees={branchInfo?.worktrees} existingPath={existingPath} onExistingPath={setExistingPath}
               onBranch={(next) => {
                 setBranch(next);
+                setExistingPath("");
                 // carrying the branch the user picked themselves is honoured; the
                 // auto-filled current branch is not, so the default stays the
                 // repository's main (the device resolves it)
@@ -317,8 +326,9 @@ function BranchPickerField({ label, value, branches, currentBranch, onChange, ex
 
 /** The third tab: how the session runs. It opens a panel with branch selection (in-place switch when clean, or
  * a new worktree off a chosen base branch) and, where the CLI supports it, permissions. */
-function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty, selectedBranch, onSelectedBranch, baseBranch, onBaseBranch, problem, dirtyAction, onDirtyAction, engine, modes, permissions, onPermissions }: {
+function SessionOptions({ git, branch, onBranch, worktrees, existingPath, onExistingPath, branches, currentBranch, dirty, selectedBranch, onSelectedBranch, baseBranch, onBaseBranch, problem, dirtyAction, onDirtyAction, engine, modes, permissions, onPermissions }: {
   git: boolean; branch: string | null; onBranch(next: string | null): void;
+  worktrees: CliGitBranches["worktrees"]; existingPath: string; onExistingPath(next: string): void;
   branches: readonly string[]; currentBranch?: string; dirty?: boolean;
   selectedBranch: string; onSelectedBranch(next: string): void;
   baseBranch: string; onBaseBranch(next: string): void;
@@ -335,8 +345,9 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
   const on = branch !== null;
   const switching = !on && !!selectedBranch && selectedBranch !== currentBranch;
   // Compact mobile keeps tab 3 a lightweight settings trigger (Plan A) so project & harness tabs never collide.
-  const chipLabel = on ? "Worktree" : compact ? "" : selectedBranch;
-  const chipTitle = on ? (baseBranch ? `Worktree（基于 ${baseBranch}）· ${branch || ""}` : branch || "Worktree") : (selectedBranch ? `分支 · ${selectedBranch}` : "分支、Worktree 与权限");
+  const tree = worktrees?.find((entry) => entry.path === existingPath);
+  const chipLabel = tree && !compact ? tree.branch || "分离 HEAD" : on ? "Worktree" : compact ? "" : selectedBranch;
+  const chipTitle = tree?.path ?? (on ? (baseBranch ? `Worktree（基于 ${baseBranch}）· ${branch || ""}` : branch || "Worktree") : (selectedBranch ? `分支 · ${selectedBranch}` : "分支、Worktree 与权限"));
   const close = () => { setOpen(false); setBranchPickerOpen(false); if (!compact) trigger.current?.focus(); };
   useEffect(() => { if (!open) setBranchPickerOpen(false); }, [open]);
   useEffect(() => { setBranchPickerOpen(false); }, [on]);
@@ -372,12 +383,19 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
             onChange={onSelectedBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}
             emptyLabel="不切换（保持当前分支）"/>
         </div> : null}
-        {on && branches.length > 0 ? <div className="na-option-field">
+        {on && !!worktrees?.length && <label className="na-option-field">
+          <span>工作树</span>
+          <select className="na-branch-trigger" value={existingPath} onChange={(event) => { onExistingPath(event.target.value); setBranchPickerOpen(false); }}>
+            <option value="">新建工作树</option>
+            {worktrees.map((entry) => <option key={entry.path} value={entry.path}>{entry.branch || "分离 HEAD"} · {entry.path}</option>)}
+          </select>
+        </label>}
+        {on && !existingPath && branches.length > 0 ? <div className="na-option-field">
           <span className="na-option-label"><span>基准分支</span></span>
           <BranchPickerField label="基准分支" value={baseBranch} branches={branches} currentBranch={currentBranch}
             onChange={onBaseBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}/>
         </div> : null}
-        {on ? <label className="na-option-field"><span>新分支</span>
+        {on && !existingPath ? <label className="na-option-field"><span>新分支</span>
           <span className="model-menu-search"><GitBranch size={14}/><input aria-label="新分支名称" value={branch} spellCheck={false} autoComplete="off"
             onChange={(event) => onBranch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); close(); } }}/></span>
         </label> : null}

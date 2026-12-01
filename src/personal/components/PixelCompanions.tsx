@@ -1,6 +1,6 @@
-// Playful pixel-art companions perched on top of the NexAgent composer border.
+// Pixel companions shared by the NexBot and NexAgent composers.
 // React gently to idle, active streaming, turn completion, and clicks.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export interface PixelCompanionsProps {
   running?: boolean;
@@ -11,29 +11,31 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
   const [burstKey, setBurstKey] = useState(0);
   const [celebrating, setCelebrating] = useState(false);
 
+  const previous = useRef(celebrateNonce);
   useEffect(() => {
-    if (!celebrateNonce) return;
-    setBurstKey((n) => n + 1);
+    if (celebrateNonce && previous.current !== celebrateNonce) setBurstKey((n) => n + 1);
+    previous.current = celebrateNonce;
+  }, [celebrateNonce]);
+
+  useEffect(() => {
+    if (!burstKey) return;
     setCelebrating(true);
     const timer = setTimeout(() => setCelebrating(false), 1500);
     return () => clearTimeout(timer);
-  }, [celebrateNonce]);
+  }, [burstKey]);
 
-  const poke = () => {
-    setBurstKey((n) => n + 1);
-    setCelebrating(true);
-    setTimeout(() => setCelebrating(false), 1300);
-  };
+  const poke = () => setBurstKey((n) => n + 1);
 
   return (
     <div
       className="na-pets"
       data-running={running ? "1" : "0"}
       data-celebrate={celebrating ? "1" : "0"}
+      onMouseDown={(event) => event.preventDefault()}
       aria-hidden="true"
     >
       {/* 1. Mini Lavender Imp */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-1" onClick={poke} title="Claude 玩宠">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-1" onClick={poke} title="逗逗桌宠">
         <svg viewBox="0 0 12 10" width="20" height="16" shapeRendering="crispEdges">
           <rect x="2" y="2" width="2" height="2" fill="#7c6cf0" />
           <rect x="7" y="2" width="2" height="2" fill="#7c6cf0" />
@@ -47,7 +49,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 2. Cloud Cat / Axolotl */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-2" onClick={poke} title="Claude 玩宠">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-2" onClick={poke} title="逗逗桌宠">
         {celebrating ? <span key={`p2-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           {/* ears */}
@@ -71,7 +73,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 3. Terracotta Claude Buddy */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-3" onClick={poke} title="Claude 玩宠">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-3" onClick={poke} title="逗逗桌宠">
         {celebrating ? <span key={`p3-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           <rect x="2" y="2" width="12" height="9" fill="#d97745" />
@@ -90,7 +92,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0 }: PixelCo
       </button>
 
       {/* 4. Violet Prism Buddy */}
-      <button type="button" tabIndex={-1} className="na-pet na-pet-4" onClick={poke} title="Claude 玩宠">
+      <button type="button" tabIndex={-1} className="na-pet na-pet-4" onClick={poke} title="逗逗桌宠">
         {celebrating ? <span key={`p4-${burstKey}`} className="na-pet-plus">+</span> : null}
         <svg viewBox="0 0 16 14" width="28" height="24" shapeRendering="crispEdges">
           {/* horns */}

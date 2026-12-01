@@ -204,6 +204,7 @@ struct AgentNewSessionPage: View {
     @State private var selectedBranch = ""
     @State private var baseBranch = ""
     @State private var branch: String?
+    @State private var existingPath = ""
     @State private var branchListExpanded = false
     /// the user's choice for uncommitted changes on a blocked dirty switch
     @State private var dirtyAction: String?
@@ -237,13 +238,15 @@ struct AgentNewSessionPage: View {
         return permissionModes.contains(.full) ? .full : permissionModes.first ?? .full
     }
     private var canPickBranch: Bool { device?.cliAgents?.features.contains("gitBranch") == true }
+    private var launchCwd: String { existingPath.isEmpty ? dir?.path ?? "" : existingPath }
     private var switchingInPlace: Bool { branch == nil && !selectedBranch.isEmpty && selectedBranch != branchInfo?.current }
     private var dirtySwitchError: String? {
         guard switchingInPlace, branchInfo?.dirty == true, dirtyAction == nil else { return nil }
         return "当前目录有未提交改动"
     }
-    private var branchError: String? { branch.flatMap { CliLaunches.branchProblem($0) } ?? dirtySwitchError }
+    private var branchError: String? { existingPath.isEmpty ? (branch.flatMap { CliLaunches.branchProblem($0) } ?? dirtySwitchError) : nil }
     private var optionsHelp: String {
+        if !existingPath.isEmpty { return existingPath }
         if let branch { return baseBranch.isEmpty ? (branch.isEmpty ? "Worktree" : branch) : "Worktree（基于 \(baseBranch)）· \(branch)" }
         return selectedBranch.isEmpty ? "分支、Worktree 与权限" : "分支 · \(selectedBranch)"
     }
@@ -402,6 +405,7 @@ struct AgentNewSessionPage: View {
             deviceId: deviceId,
             engine: engine,
             dir: dir,
+            launchCwd: launchCwd,
             canPickBranch: canPickBranch,
             model: model,
             engines: engines,
@@ -436,11 +440,14 @@ struct AgentNewSessionPage: View {
     }
 
     private func checkGit() async {
+        existingPath = ""
+        branch = nil
+        git = false
         branchInfo = nil
         selectedBranch = ""
         baseBranch = ""
         dirtyAction = nil
-        guard let dir, !dir.create else { git = false; branch = nil; return }
+        guard let dir, !dir.create else { return }
         let listing = try? await model.dirs(deviceId: deviceId, path: dir.path)
         guard !Task.isCancelled else { return }
         if listing?.git == true { git = true }
@@ -515,7 +522,9 @@ struct AgentNewSessionPage: View {
             Button { picker = picker == .options ? nil : .options } label: {
                 AgentPickChip(active: picker == .options) {
                     Image(systemName: "arrow.triangle.branch").foregroundStyle(branch != nil || switchingInPlace ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                    if branch != nil {
+                    if let tree = branchInfo?.worktrees.first(where: { $0.path == existingPath }) {
+                        Text(tree.branch ?? "分离 HEAD").truncationMode(.middle)
+                    } else if branch != nil {
                         Text("Worktree")
                     } else {
                         #if os(macOS)
@@ -557,6 +566,7 @@ struct AgentNewSessionPage: View {
         return VStack(alignment: .leading, spacing: 14) {
             Toggle(isOn: Binding(get: { branch != nil }, set: { on in
                 branchListExpanded = false
+                existingPath = ""
                 if on {
                     branch = CliLaunches.randomBranch()
                     // honour a branch the user picked themselves; the auto-filled
@@ -589,7 +599,17 @@ struct AgentNewSessionPage: View {
                         .onChange(of: selectedBranch) { _, _ in dirtyAction = nil }
                 }
             }
-            if branch != nil {
+            if branch != nil, let trees = branchInfo?.worktrees, !trees.isEmpty {
+                Picker("工作树", selection: $existingPath) {
+                    Text("新建工作树").tag("")
+                    ForEach(trees, id: \.path) { tree in
+                        Text("\(tree.branch ?? "分离 HEAD") · \(tree.path)").tag(tree.path)
+                    }
+                }
+                .pickerStyle(.menu)
+                .onChange(of: existingPath) { branchListExpanded = false }
+            }
+            if branch != nil && existingPath.isEmpty {
                 if !branches.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("基准分支").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
@@ -737,8 +757,8 @@ struct AgentNewSessionPage: View {
 
     private func start() {
         guard ready, let dir else { return }
-        let wtBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: dir.path,
+        let wtBranch = existingPath.isEmpty ? branch?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 branch: wtBranch,
                                                 message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create,
                                                 permissions: canChoosePermissions ? selectedPermissions : nil, images: images,
@@ -754,6 +774,7 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let deviceId: String
     let engine: CliEngine
     let dir: AgentDirChoice?
+    let launchCwd: String
     let canPickBranch: Bool
     let model: CliAgentsModel
     let engines: [CliEngine]
@@ -770,7 +791,7 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(isPresented: presentingSkills) {
-                ChatSkillPicker(load: { try await model.skills(deviceId: deviceId, engine: engine, cwd: dir?.path ?? "") }, select: onPickSkill)
+                ChatSkillPicker(load: { try await model.skills(deviceId: deviceId, engine: engine, cwd: launchCwd) }, select: onPickSkill)
             }
             .onChange(of: picker) { _, next in onPickerChange(next) }
             .onAppear(perform: onAppear)

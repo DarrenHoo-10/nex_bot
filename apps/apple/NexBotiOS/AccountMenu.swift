@@ -21,14 +21,7 @@ struct AccountMenu: View {
             }
             .padding(6)
             .cardStyle()
-            HStack(spacing: 10) {
-                AccountAvatar(size: 36, initial: accountInitial(model.workspace))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.workspace.map(accountName) ?? "NexorAI 账号").font(.subheadline.weight(.semibold)).lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
-            }
+            AccountIdentityRow(workspace: model.workspace, agentMode: nav.agentMode || nav.path.contains(.agentSessions))
             .padding(12)
             .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
@@ -54,5 +47,36 @@ struct AccountMenu: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct AccountIdentityRow: View {
+    let workspace: WorkspaceStore?
+    let agentMode: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            AccountAvatar(size: 36, initial: accountInitial(workspace), agentMode: agentMode, connected: workspace?.connection == .connected)
+            Text(workspace.map(accountName) ?? "NexorAI 账号")
+                .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
+            Spacer()
+            Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+struct AgentDirectoryAccountButton: View {
+    let workspace: WorkspaceStore
+    @Environment(Navigation.self) private var nav
+
+    var body: some View {
+        Button { nav.showMenu = true } label: {
+            AccountIdentityRow(workspace: workspace, agentMode: true)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(accountName(workspace))，账号菜单")
+        .accessibilityValue(workspace.connection == .connected ? "在线" : "正在连接")
     }
 }

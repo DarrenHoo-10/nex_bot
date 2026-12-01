@@ -120,6 +120,7 @@ struct ComposerView: View {
             }
             .padding(.leading, 6).padding(.trailing, 5).padding(.vertical, 5)
             .glass(RoundedRectangle(cornerRadius: 25, style: .continuous), strong: true)
+            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(.easeOut(duration: 0.12), value: menu)

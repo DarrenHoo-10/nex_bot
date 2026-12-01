@@ -804,6 +804,14 @@
     box-shadow: 0 4px 20px rgba(20, 42, 86, 0.07), inset 0 1px 0 var(--surface-highlight);
     transition: border-color 0.16s ease, box-shadow 0.16s ease;
   }
+  .rk-workspace .conversation-input:has(> .na-pets) {
+    position: relative;
+    overflow: visible;
+    margin-top: 29px;
+  }
+  .rk-workspace[data-motion="off"] .conversation-input .na-pets[data-running] :is(.na-pet, .na-pet-plus) {
+    animation: none;
+  }
   .rk-workspace .composer.conversation-input:focus-within {
     border-color: var(--brand);
     box-shadow: 0 6px 24px rgba(45, 96, 229, 0.13), 0 0 0 3px var(--brand-soft);
@@ -3038,6 +3046,14 @@
   .na-stage .cli-app .cli-main > header.na-workspace-status {
     border-bottom: 0;
   }
+  .na-directory-footer {
+    flex: none;
+    padding: 4px max(12px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    background: var(--na-nav);
+  }
+  .na-directory-footer .workspace-account-name {
+    min-height: 46px;
+  }
 
   /* NexAgent Sidebar & Session List */
   .na-stage .cli-app .na-new-session {
@@ -4586,7 +4602,7 @@
      10c. Composer Pixel Companions, Live Telemetry Pills & Liquid Test Tube
      ========================================================================== */
 
-  .na-stage .cli-app .na-pets {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
     position: absolute;
     top: -23px;
     right: 20px;
@@ -4597,7 +4613,7 @@
     pointer-events: none;
     user-select: none;
   }
-  .na-stage .cli-app .na-pet {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet {
     position: relative;
     display: inline-flex;
     align-items: flex-end;
@@ -4613,20 +4629,20 @@
     animation: na-pet-bob 3.6s ease-in-out infinite;
     transition: transform 0.16s ease;
   }
-  .na-stage .cli-app .na-pet:hover {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet:hover {
     transform: translateY(-3px) scale(1.06);
   }
-  .na-stage .cli-app .na-pet-1 { animation-delay: 0s; margin-right: 1px; }
-  .na-stage .cli-app .na-pet-2 { animation-delay: 0.45s; }
-  .na-stage .cli-app .na-pet-3 { animation-delay: 0.9s; }
-  .na-stage .cli-app .na-pet-4 { animation-delay: 1.35s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-1 { animation-delay: 0s; margin-right: 1px; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-2 { animation-delay: 0.45s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-3 { animation-delay: 0.9s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-4 { animation-delay: 1.35s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet {
     animation: na-pet-hop 1.05s cubic-bezier(0.35, 0.1, 0.35, 1) infinite;
   }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-2 { animation-delay: 0.16s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-3 { animation-delay: 0.32s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-4 { animation-delay: 0.48s; }
-  .na-stage .cli-app .na-pet-plus {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-2 { animation-delay: 0.16s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-3 { animation-delay: 0.32s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-4 { animation-delay: 0.48s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus {
     position: absolute;
     top: -15px;
     left: 50%;
@@ -5152,7 +5168,7 @@
     .na-stage .cli-app .na-tel-pills {
       display: none;
     }
-    .na-stage .cli-app .na-pets {
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
       transform: scale(0.84);
       transform-origin: right bottom;
       right: 14px;
@@ -5168,8 +5184,8 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .na-stage .cli-app .na-pet,
-    .na-stage .cli-app .na-pet-plus,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus,
     .na-stage .cli-app .na-tube-meniscus,
     .na-stage .cli-app .na-tube-bubble,
     .na-stage .cli-app .na-tel-pill.is-burst::after {
@@ -6068,7 +6084,7 @@
     gap: 6px;
     min-width: 0;
   }
-  .na-options-menu button.na-branch-trigger {
+  .na-options-menu :is(button, select).na-branch-trigger {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -6088,10 +6104,10 @@
     transform: none;
     transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
-  .na-options-menu button.na-branch-trigger:hover {
+  .na-options-menu :is(button, select).na-branch-trigger:hover {
     background: color-mix(in srgb, var(--na-hover, rgba(15, 42, 33, 0.06)) 120%, var(--na-inset, #eef4f1));
   }
-  .na-options-menu button.na-branch-trigger:focus-visible,
+  .na-options-menu :is(button, select).na-branch-trigger:focus-visible,
   .na-options-menu .na-branch-picker[data-open] button.na-branch-trigger {
     border-color: var(--na-accent, #0e7a5f);
     background: var(--na-paper, #ffffff);

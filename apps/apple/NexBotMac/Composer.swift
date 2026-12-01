@@ -66,6 +66,7 @@ struct Composer: View {
             if !mentions.isEmpty { mentionMenu }
             if let menuError { errorLine(menuError) }
             field
+                .modifier(ChatComposerCompanions(state: workspace.companionState(botID)))
         }
         .onChange(of: ui.composerFocusTick) { focused = true }
         .onChange(of: ui.composerMenu) { old, new in if old != nil, new == nil { focused = true } }
