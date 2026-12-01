@@ -91,10 +91,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
         setBranchInfo(info);
         if (info.git) {
           setGit(true);
-          const initial = info.current && info.branches.includes(info.current) ? info.current : "";
-          setSelectedBranch(initial);
-          // a worktree without an explicit base branch starts from the repository's
-          // own main (the device falls back further); only a user choice sends one
+          // a new session starts on the repository's main branch by default
+          // (master next, then wherever the checkout is); a worktree without an
+          // explicit base branch starts from the repository's own main, so only
+          // a user choice sends one
+          const fallback = info.current && info.branches.includes(info.current) ? info.current : "";
+          setSelectedBranch(info.branches.includes("main") ? "main" : info.branches.includes("master") ? "master" : fallback);
           setBaseBranch("");
         } else {
           setGit(false);
@@ -203,10 +205,10 @@ interface BranchOption {
   isCurrent: boolean;
 }
 
-function orderedBranches(branches: readonly string[], currentBranch?: string): BranchOption[] {
+function orderedBranches(branches: readonly string[], currentBranch: string | undefined, emptyLabel: string): BranchOption[] {
   const options: BranchOption[] = [];
   const hasCurrent = !!currentBranch && branches.includes(currentBranch);
-  if (!hasCurrent) options.push({ value: "", label: "默认（main）", isCurrent: false });
+  if (!hasCurrent) options.push({ value: "", label: emptyLabel, isCurrent: false });
   const seen = new Set<string>();
   const add = (name: string) => {
     if (!name || seen.has(name) || !branches.includes(name)) return;
@@ -220,16 +222,18 @@ function orderedBranches(branches: readonly string[], currentBranch?: string): B
   return options;
 }
 
-function BranchPickerField({ label, value, branches, currentBranch, onChange, expanded, onExpanded, compact }: {
+function BranchPickerField({ label, value, branches, currentBranch, onChange, expanded, onExpanded, compact, emptyLabel = "默认（main）" }: {
   label: string; value: string; branches: readonly string[]; currentBranch?: string;
   onChange(next: string): void; expanded: boolean; onExpanded(next: boolean): void; compact: boolean;
+  /** what an empty value means: the base branch follows main, the in-place branch picker keeps the checkout */
+  emptyLabel?: string;
 }) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(-1);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  const options = useMemo(() => orderedBranches(branches, currentBranch), [branches, currentBranch]);
+  const options = useMemo(() => orderedBranches(branches, currentBranch, emptyLabel), [branches, currentBranch, emptyLabel]);
   const filtered = useMemo(() => {
     const text = query.trim().toLocaleLowerCase();
     if (!text) return options;
@@ -249,7 +253,7 @@ function BranchPickerField({ label, value, branches, currentBranch, onChange, ex
     if (!compact) triggerRef.current?.focus();
   };
 
-  const displayLabel = value || "默认（main）";
+  const displayLabel = value || emptyLabel;
   const displayIsCurrent = !!value && value === currentBranch;
 
   return <div className="na-branch-picker" data-open={expanded || undefined}>
@@ -355,7 +359,8 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
             {dirty ? <em className="na-option-badge is-warn">有未提交改动</em> : null}
           </span>
           <BranchPickerField label="选择分支" value={selectedBranch} branches={branches} currentBranch={currentBranch}
-            onChange={onSelectedBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}/>
+            onChange={onSelectedBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}
+            emptyLabel="不切换（保持当前分支）"/>
         </div> : null}
         {on && branches.length > 0 ? <div className="na-option-field">
           <span className="na-option-label"><span>基准分支</span></span>

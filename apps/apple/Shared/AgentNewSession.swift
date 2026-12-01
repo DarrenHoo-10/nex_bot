@@ -34,12 +34,14 @@ private struct AgentBranchPicker: View {
     let branches: [String]
     let currentBranch: String?
     @Binding var expanded: Bool
+    /// what an empty value means: the base branch follows main, the in-place branch picker keeps the checkout
+    var emptyLabel: String = "默认（main）"
     @State private var query = ""
 
     private var ordered: [Option] {
         var out: [Option] = []
         let hasCurrent = currentBranch.map { branches.contains($0) } == true
-        if !hasCurrent { out.append(Option(value: "", label: "默认（main）", isCurrent: false)) }
+        if !hasCurrent { out.append(Option(value: "", label: emptyLabel, isCurrent: false)) }
         var seen = Set<String>()
         func add(_ name: String) {
             guard !name.isEmpty, !seen.contains(name), branches.contains(name) else { return }
@@ -60,7 +62,7 @@ private struct AgentBranchPicker: View {
     }
 
     var body: some View {
-        let displayLabel = selection.isEmpty ? "默认（main）" : selection
+        let displayLabel = selection.isEmpty ? emptyLabel : selection
         let isCurrent = !selection.isEmpty && selection == currentBranch
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
@@ -443,10 +445,12 @@ struct AgentNewSessionPage: View {
             branchInfo = info
             if info.git {
                 git = true
-                let initial = info.current.flatMap { info.branches.contains($0) ? $0 : nil } ?? ""
-                selectedBranch = initial
-                // a worktree without an explicit base branch starts from the repository's
-                // own main (the device falls back further); only a user choice sends one
+                // a new session starts on the repository's main branch by default
+                // (master next, then wherever the checkout is); a worktree without
+                // an explicit base branch starts from main, so only a user choice
+                // sends one
+                let fallback = info.current.flatMap { info.branches.contains($0) ? $0 : nil } ?? ""
+                selectedBranch = info.branches.contains("main") ? "main" : info.branches.contains("master") ? "master" : fallback
                 baseBranch = ""
             } else {
                 git = false
@@ -572,7 +576,7 @@ struct AgentNewSessionPage: View {
                                 .background(Theme.approvalSoft, in: Capsule())
                         }
                     }
-                    AgentBranchPicker(label: "选择分支", selection: $selectedBranch, branches: branches, currentBranch: current, expanded: $branchListExpanded)
+                    AgentBranchPicker(label: "选择分支", selection: $selectedBranch, branches: branches, currentBranch: current, expanded: $branchListExpanded, emptyLabel: "不切换（保持当前分支）")
                 }
             }
             if branch != nil {

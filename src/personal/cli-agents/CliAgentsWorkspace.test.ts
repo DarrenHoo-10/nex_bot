@@ -1072,6 +1072,60 @@ describe("new session", () => {
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
   });
 
+  it("prefills the branch picker with main (master next, then the current branch) and switches in place", async () => {
+    const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-main" });
+    // a checkout sitting on a feature branch: the default start moves it to main
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature/live", branches: ["main", "feature/live"] });
+    await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("main");
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, { branch: "main" });
+  });
+
+  it("falls back the branch prefill to master and then to the checked-out branch", async () => {
+    const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-master" });
+    // master serves as the default where main does not exist
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "trunk", branches: ["master", "trunk"] });
+    await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("master");
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, { branch: "master" });
+
+    // neither main nor master exists: the checkout stays where it is
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "trunk", branches: ["trunk", "dev"] });
+    const page2 = await openNew();
+    await flush();
+    expect(page2.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("trunk");
+    await act(async () => { page2.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, {});
+  });
+
+  it("blocks the default main switch when the working tree is dirty and offers Worktree", async () => {
+    const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-dm" });
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature/live", dirty: true, branches: ["main", "feature/live"] });
+    await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    // the pre-filled main switch is blocked by the dirty tree, with the usual way out
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(true);
+    expect(page.querySelector(".na-new-path")?.textContent).toBe("当前目录有未提交改动，请先提交或改用 Worktree");
+    // switching the picker back to the checked-out branch clears the block
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    await click(document.querySelector<HTMLButtonElement>("button[aria-label=选择分支]"));
+    await click(document.querySelector<HTMLButtonElement>('[role="listbox"][aria-label="选择分支"] [role="option"][data-value="feature/live"]'));
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(false);
+  });
+
   it("blocks in-place branch switch when working tree is dirty, while allowing current branch or Worktree", async () => {
     const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
     fixture.fetchBranches.mockResolvedValue({ git: true, current: "main", dirty: true, branches: ["main", "dev"] });
