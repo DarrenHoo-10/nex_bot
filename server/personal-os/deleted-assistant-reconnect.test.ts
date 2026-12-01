@@ -101,6 +101,29 @@ it("lets an account whose remembered assistant was deleted log in and reconnect,
   expect(foreign.data.bots.map(bot => bot.id)).not.toContain(f.secretary);
 });
 
+it("reconnects to an empty roster after every assistant, including the finance assistant, is deleted", async () => {
+  const f = await fixture();
+  const finance = (await f.api("agents/finance", f.owner.token)).data as unknown as { botId: string };
+  for (const bot of [f.secretary, f.other, finance.botId]) await f.remove(f.owner.token, bot);
+  expect(f.app.store.get("SELECT count(*) n FROM bots WHERE status!='deleted'")).toMatchObject({ n: 0 });
+
+  await f.restart();
+  const token = await f.login("owner@example.test");
+  for (const bot of [f.secretary, finance.botId]) {
+    const state = await f.api(`state?view=workspace&page=chat&bot=${bot}&conversationId=stale-topic`, token);
+    expect(state.status).toBe(200);
+    expect(state.data.bots).toEqual([]);
+    expect(await f.stream(`events?incremental=1&bot=${bot}`, token)).toBe(200);
+    expect((await f.api(`agents/messages?bot=${bot}`, token)).status).toBe(404);
+  }
+  // The account can start over with a new assistant; deleted ones stay deleted.
+  const created = await f.api("bots", token, { name: "New secretary" });
+  expect(created.status).toBe(200);
+  const fresh = (created.data as unknown as { id: string }).id;
+  expect((await f.api(`state?view=workspace&page=chat&bot=${fresh}`, token)).data.bots.map(bot => bot.id)).toContain(fresh);
+  expect(f.app.store.get("SELECT count(*) n FROM bots WHERE status='deleted'")).toMatchObject({ n: 3 });
+});
+
 it("drops a deleted selection inside another account's own workspace without touching the owner's assistants", async () => {
   const f = await fixture();
   const stranger = await f.login("other@example.test");
