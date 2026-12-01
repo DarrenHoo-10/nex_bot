@@ -491,10 +491,17 @@ struct AgentTelemetryPopover: View {
         let _ = nexAgentSkinRaw
         ViewThatFits(in: .vertical) {
             popoverContent.fixedSize(horizontal: false, vertical: true)
-            ScrollView(.vertical) { popoverContent }
-                .scrollIndicators(.visible)
+            GeometryReader { available in
+                let height = available.size.height
+                popoverContent
+                    .frame(width: available.size.width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .visualEffect { content, geometry in
+                        content.scaleEffect(min(1, height / max(1, geometry.size.height)), anchor: .top)
+                    }
+            }
         }
-        .frame(idealWidth: 424, maxWidth: 448, maxHeight: 420)
+        .frame(idealWidth: 448, maxWidth: 448)
         .background(Theme.nexAgentSurface)
         .onAppear {
             if selectedProviderId.isEmpty {
@@ -675,7 +682,7 @@ struct AgentTelemetryPopover: View {
                         }
                     }
 
-                    ForEach(activeProvider.windows.prefix(3)) { win in
+                    ForEach(activeProvider.windows) { win in
                         HStack(spacing: 8) {
                             Text(win.label)
                                 .font(.system(size: 11))

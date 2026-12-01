@@ -303,7 +303,7 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
               ) : null}
             </div>
             <div className="na-ctx-quota-bars">
-              {activeProvider.windows.slice(0, 3).map((win) => (
+              {activeProvider.windows.map((win) => (
                 <div key={win.label} className="na-ctx-qbar-row">
                   <span className="na-ctx-qbar-label">{win.label}</span>
                   <div className="na-ctx-qbar-track">

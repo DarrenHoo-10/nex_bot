@@ -331,7 +331,7 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
   const [open, setOpen] = useState(false);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 336, "start", false, compact);
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 336, "start", false, compact ? "sheet" : "anchored");
   const on = branch !== null;
   const switching = !on && !!selectedBranch && selectedBranch !== currentBranch;
   // Compact mobile keeps tab 3 a lightweight settings trigger (Plan A) so project & harness tabs never collide.

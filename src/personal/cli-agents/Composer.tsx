@@ -134,7 +134,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   useAnchoredPopover(
     panel === "context", contextPanel, () => formRef.current,
     () => Array.from(formRef.current?.querySelectorAll('[data-panel-trigger="context"]') ?? []),
-    () => setPanel(null), 448, "end", true,
+    () => setPanel(null), "content", "end", true, "full-content",
   );
   useEffect(()=>{
     if(!panel)return;
