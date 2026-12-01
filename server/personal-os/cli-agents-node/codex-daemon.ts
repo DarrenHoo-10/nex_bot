@@ -287,6 +287,19 @@ export async function prepareCodexThread(
   }
 }
 
+/** Inspect the durable queue without resuming the thread or becoming its writer. */
+export async function codexQueueEmpty(options: ProxyConnectorOptions, home: string, cwd: string, threadId: string): Promise<boolean> {
+  const peer = await connectCodexProcess(options, home, "stdio", cwd);
+  const rpc = new Rpc(peer, { notification() {}, request() {}, closed() {} });
+  try {
+    await rpc.request("initialize", { clientInfo: { name: "nexbot", version: "1" }, capabilities: { experimentalApi: true } }, 4000);
+    rpc.notify("initialized");
+    const page = await rpc.request("thread/queue/list", { threadId, limit: 1 }, 4000);
+    if (!Array.isArray(page.data)) throw new DaemonError("unknown", "Codex 未返回队列记录");
+    return page.data.length === 0 && page.nextCursor == null;
+  } finally { rpc.close(); }
+}
+
 /** Ask the installed CLI for its enabled project, user and plugin skills without starting a turn. */
 export async function codexSkills(options: ProxyConnectorOptions, home: string, cwd: string) {
   const peer = await connectCodexProcess(options, home, "stdio", cwd);

@@ -200,6 +200,7 @@ interface TailInfo {
   mtimeMs: number;
   /** undefined when the tail contains neither a start nor an end */
   open?: boolean;
+  aborted?: boolean;
   lastTimestamp?: number;
   model?: string;
   context?: CliContextUsage;
@@ -226,9 +227,10 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
       if (rec.type === "event_msg") {
         const kind = payload?.type;
         if (typeof kind === "string") {
-          if (TURN_START.has(kind)) info.open = true;
-          else if (TURN_END.has(kind)) info.open = false;
-          else if (kind === "token_count") info.context = codexContext(payload) ?? info.context;
+          if (TURN_START.has(kind) || TURN_END.has(kind)) {
+            info.open = TURN_START.has(kind);
+            info.aborted = kind === "turn_aborted";
+          } else if (kind === "token_count") info.context = codexContext(payload) ?? info.context;
         }
       } else if (rec.type === "turn_context") {
         const model = text(payload?.model);
@@ -241,6 +243,13 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
     await handle?.close().catch(() => {});
   }
   return info;
+}
+
+/** Read the exact rollout at send time: discovery may not have polled since Stop. */
+export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {
+  if (!file) return false;
+  const meta = await stat(file).catch(() => null);
+  return !!meta && (await parseTail(file, meta.size, meta.mtimeMs)).aborted === true;
 }
 
 // ---------------------------------------------------------------------------

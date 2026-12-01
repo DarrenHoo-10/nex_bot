@@ -170,12 +170,16 @@ struct AgentPendingSend: Identifiable, Equatable {
         let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return !items.contains { item in
             guard !known.contains(item.id) else { return false }
-            switch item.kind {
-            case .user: return item.text.trimmingCharacters(in: .whitespacesAndNewlines) == plain
-            case .turn: return false
-            case .notice: return !item.text.isEmpty
-            default: return true
-            }
+            if item.kind == .user { return item.text.trimmingCharacters(in: .whitespacesAndNewlines) == plain }
+            return Self.isAgentRecord(item)
+        }
+    }
+
+    fileprivate static func isAgentRecord(_ item: CliItem) -> Bool {
+        switch item.kind {
+        case .user, .turn: return false
+        case .notice: return !item.text.isEmpty
+        default: return true
         }
     }
 }
@@ -1378,12 +1382,25 @@ private struct AgentTranscript: View {
         let _ = nexAgentSkinRaw
         let t = model.transcript(key)
         let sent = pending.filter { $0.waiting(in: t.items) }
-        let echo = t.items.contains { $0.kind == .user } ? nil : model.echoes[key]
+        let echo = model.echoes[key].flatMap { launch in
+            let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
+            return recorded ? nil : launch
+        }
         let receipt = model.sessions.first { $0.key == key }
         let codexPending = engine == .codex && receipt?.online == true && (receipt?.state == .idle || receipt?.state == .stopped) && (echo != nil || !sent.isEmpty)
         let nativeQueued = sent.last?.nativeQueued ?? echo?.nativeQueued ?? false
-        let receiptID = codexPending && !nativeQueued ? (sent.last?.id.uuidString ?? key) : nil
-        let delivery = sent.contains(where: \.uploading) ? "正在上传附件" : codexPending ? (nativeQueued ? "Codex 已接收，等待开始" : lateReceipt == receiptID ? "Codex 尚未确认收件，请查看终端" : "等待 Codex 确认收件") : nil
+        let receiptID = codexPending ? (sent.last?.id.uuidString ?? key) : nil
+        let delivery: String? = if sent.contains(where: \.uploading) {
+            "正在上传附件"
+        } else if let receiptID {
+            if nativeQueued {
+                lateReceipt == receiptID ? "已排队但尚未开始，请查看终端，不要重发" : "已加入 Codex 队列"
+            } else {
+                lateReceipt == receiptID ? "Codex 尚未确认收件，请查看终端" : "等待 Codex 确认收件"
+            }
+        } else {
+            nil
+        }
         let working = delivery == nil ? (self.working ?? (sent.isEmpty && echo == nil ? nil : "等待回复")) : nil
         let timeline = AgentGuide.timeline(t.items, guides).filter { !hiddenIds.contains($0.id) }
         let blocks = CliTranscript.group(timeline)

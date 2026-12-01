@@ -261,7 +261,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   const codexReceiptPending = session.engine === "codex" && session.online && session.state !== "running" && session.state !== "waiting" && !!awaiting &&
     (awaiting.fresh ? !items.some(item => item.kind === "user") : visibleEchoes.length > 0);
   const nativeQueued = awaiting?.fresh ? echo?.nativeQueued : visibleEchoes.at(-1)?.nativeQueued;
-  const receiptId = codexReceiptPending && !nativeQueued ? visibleEchoes.at(-1)?.id ?? session.key : null;
+  const receiptId = codexReceiptPending ? visibleEchoes.at(-1)?.id ?? session.key : null;
   const [lateReceipt, setLateReceipt] = useState<string | null>(null);
   useEffect(() => {
     setLateReceipt(null);
@@ -269,7 +269,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     const timer = setTimeout(() => setLateReceipt(receiptId), 15_000);
     return () => clearTimeout(timer);
   }, [receiptId]);
-  const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? NATIVE_QUEUED_NOTE : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
+  const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? (lateReceipt === receiptId ? "已排队但尚未开始，请查看终端，不要重发" : NATIVE_QUEUED_NOTE) : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
   const progress = deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
   const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
 

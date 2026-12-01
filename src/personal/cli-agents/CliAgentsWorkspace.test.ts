@@ -681,13 +681,18 @@ describe("session pane", () => {
     fixture.sendMessage.mockResolvedValue({ turn: 0, started: false, status: "sent", delivery: "unconfirmed", nativeQueued: true });
     await mount({ devices: [device()], sessions: [row] }, row.key);
     await typeText(container.querySelector("textarea")!, "hello");
-    await click(container.querySelector('button[type="submit"]'));
-    expect(text()).toContain("Codex 已接收，等待开始");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await click(container.querySelector('button[type="submit"]'));
+      expect(text()).toContain("已加入 Codex 队列");
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(text()).toContain("已排队但尚未开始，请查看终端，不要重发");
+    } finally { vi.useRealTimers(); }
     expect(text()).not.toContain("等待 Codex 确认收件");
     expect(container.querySelector("[data-testid=cli-working]")).toBeNull();
     await act(async () => socket.open());
     await act(async () => socket.push({ type: "items", key: row.key, items: [{ id: "receipt", kind: "user", text: "hello", ts: Date.now() }] }));
-    expect(text()).not.toContain("Codex 已接收，等待开始");
+    expect(text()).not.toContain("已加入 Codex 队列");
     expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
   });
 

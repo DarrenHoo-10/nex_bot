@@ -7,7 +7,7 @@ const EMPTY_COMPOSER = /^›(?:\s+(?:Explain this codebase|Summarize recent comm
 const IDLE_STATUS = /^(?:\d{1,3}% (?:context )?left\b|(?:gpt-|o[1-9]\b|codex-)[\w.:-]*(?:\s+[^·]*)?\s+·\s+\S)/i;
 const SHORTCUTS = /^(?:← for agents\s*·\s*)?\? for shortcuts$/i;
 const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
-const DIALOG = /(?:^|\n)\s*(?:›\s*)?\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter continue\s*·\s*esc back|esc to (?:cancel|interrupt)|do you trust|trust this folder|folder access|agent command center|update available/i;
+const DIALOG = /(?:^|\n)\s*(?:›\s*)?\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter continue\s*·\s*esc back|esc to cancel|do you trust|trust this folder|folder access|agent command center|update available/i;
 
 function idleStatus(rows: string[], cols: number): boolean {
   if (!rows.length || rows.length > 4) return false;
@@ -17,16 +17,17 @@ function idleStatus(rows: string[], cols: number): boolean {
     // A wrapped status continues at the right margin or across a field separator.
     // A second status header can be the real footer below a status-looking draft.
     if (!rows[i].startsWith("  ") || IDLE_STATUS.test(next)) return false;
-    if (previous.length !== cols && !next.startsWith("· ") && !(previous.endsWith(" ·") && /^(?:~(?:[/\\]|$)|\/|[A-Za-z]:[/\\])/.test(next))) return false;
+    if (previous.length !== cols && !next.startsWith("· ") && !(previous.endsWith(" ·") && /^(?:[a-f\d]{8}$|~(?:[/\\]|$)|\/|[A-Za-z]:[/\\])/i.test(next))) return false;
   }
   return IDLE_STATUS.test(rows.map((line) => line.trimStart()).join(" "));
 }
 
-export function codexEmptyComposer(screen: string, cols: number): string | null {
+export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | "working" = "idle"): string | null {
   const lines = screen.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
   // A chevron inside an indented draft continuation is not a second input box.
   const box = lines.findLastIndex((line) => line.startsWith("›"));
-  if (box < 0 || !EMPTY_COMPOSER.test(lines[box]) || DIALOG.test(lines.slice(-12).join("\n"))) return null;
+  const bottom = lines.slice(-12).join("\n");
+  if (box < 0 || !EMPTY_COMPOSER.test(lines[box]) || DIALOG.test(bottom) || (mode === "idle" && /esc to interrupt/i.test(bottom))) return null;
 
   const footer = lines.slice(box + 1);
   const last = footer.pop();
@@ -54,7 +55,7 @@ export async function codexReceipt(file: string | null | undefined) {
     const rollout = handle;
     return {
       close: () => rollout.close(),
-      async confirmed(text: string, until: number): Promise<boolean> {
+      async confirmed(text: string, until: number, activeThread?: string): Promise<boolean> {
         let pos = start;
         let partial: Buffer = Buffer.alloc(0);
         const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -69,7 +70,11 @@ export async function codexReceipt(file: string | null | undefined) {
           pos += bytesRead;
           const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
           const end = data.lastIndexOf(10);
-          if (end >= 0 && data.toString("utf8", 0, end).split("\n").some((line) => matchesCodexInput(line, text))) return true;
+          if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
+            const match = matchesCodexInput(line, text, activeThread);
+            if (match === "turn_changed") return false;
+            if (match) return true;
+          }
           partial = data.subarray(end + 1);
         }
         return false;
@@ -81,10 +86,15 @@ export async function codexReceipt(file: string | null | undefined) {
   }
 }
 
-function matchesCodexInput(line: string, text: string): boolean {
+function matchesCodexInput(line: string, text: string, activeThread?: string): boolean | "turn_changed" {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== "event_msg") return false;
+    if (activeThread) {
+      if (payload?.thread_id && payload.thread_id !== activeThread) return false;
+      // A new ordinary turn carrying identical text is not a receipt for guidance into the old one.
+      if (["task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted"].includes(payload?.type)) return "turn_changed";
+    }
     const item = payload?.item;
     const content = payload?.type === "user_message" ? payload.message
       : payload?.type === "item_completed" && item?.type === "UserMessage" && Array.isArray(item.content)

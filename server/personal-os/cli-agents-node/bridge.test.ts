@@ -550,6 +550,87 @@ describe("Codex session mapping", () => {
     expect(terminal.pressed).toEqual([]);
   });
 
+  it.each(["empty", "immediate", "backlog", "unknown", "draft", "rebound", "shortcut"] as const)("after an interrupted turn chooses at most one delivery route: %s", async (scenario) => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "previous message", 0, workDir, "0.172.0");
+    if (scenario !== "immediate") appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted", reason: "interrupted" } }) + "\n");
+    const { address } = await hc.run({ argv: ["/fake/bin/codex", "resume", id, "--no-daemon"], cwd: workDir, labels: { nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id } });
+    const terminal = hc.terminals.get(address)!;
+    terminal.status = { state: "idle", app: "codex" };
+    terminal.screen = scenario === "draft" ? "› local draft" : "› Ask Codex to do anything\n  GPT-6.2 · work ·\n  1234abcd\n  ? for shortcuts";
+    const submit = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (...args) => {
+      const result = await submit(...args);
+      appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: args[0].text } }) + "\n");
+      return result;
+    };
+    let queued = 0, inspected = 0;
+    const t = setup({ codexInputReadyMs: 750, managedCodexQueue: async () => { queued++; return true; }, codexQueueEmpty: async (_options, home, cwd, threadId) => {
+      inspected++;
+      expect([home, cwd, threadId]).toEqual([codexHome, workDir, id]);
+      if (scenario === "unknown") throw new Error("unavailable");
+      if (scenario === "rebound") terminal.labels["nexbot.native"] = XID(2);
+      return scenario !== "backlog";
+    } });
+    await t.start();
+    await until(() => t.sessions().some(row => row.terminal === address));
+    if (scenario === "immediate") expect(await t.call("interrupt", { ref })).toMatchObject({ ok: true });
+    const args = { ref, text: scenario === "shortcut" ? "!example" : "follow up" };
+    const reply = await t.call("send", args, "follow-up");
+    expect(await t.call("send", args, "follow-up")).toEqual(reply);
+    expect([inspected, queued]).toEqual([1, 0]);
+    if (scenario === "empty" || scenario === "immediate") {
+      expect(reply).toMatchObject({ ok: true, result: { started: true, delivery: "confirmed" } });
+      expect(terminal.sent.map(s => s.text)).toEqual([args.text]);
+    } else {
+      expect(reply).toMatchObject({ ok: false, error: { code: scenario === "rebound" ? "stopped" : "read_only" } });
+      expect(terminal.sent).toEqual([]);
+    }
+    expect(terminal.pressed).toEqual([]);
+  });
+
+  it.each(["active", "draft", "blocked", "ended", "ends at write", "lost receipt", "new turn", "wrong thread", "not typed"] as const)("steers a working Codex turn after a native-queued first input: %s", async (scenario) => {
+    let queued = 0;
+    const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", codexInputReadyMs: 700, codexReceiptMs: 100, managedCodexQueue: async (_input, check) => { await check(); queued++; return true; } });
+    await t.start();
+    const start = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal: address } = start.result as { ref: `codex:${string}`; terminal: string };
+    const term = hc.terminals.get(address)!;
+    expect(await t.call("send", { ref, text: "start" })).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const id = XID(9), file = codexRollout(id, "start", 0, workDir, "0.172.0");
+    const event = (payload: object) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload }) + "\n");
+    event({ type: "task_started", turn_id: "original" });
+    term.status = { state: scenario === "blocked" ? "blocked" : scenario === "ended" ? "idle" : "working", app: "codex" };
+    term.screen = `• Working (2s • esc to interrupt)\n\n› ${scenario === "draft" ? "keep this draft" : "Ask Codex to do anything"}\n\n  GPT-6.2 · work\n  ← for agents · ? for shortcuts       ⚠ 3 warnings · f2 to view`;
+    const { HcError } = await import("./hc.ts");
+    const submit = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      expect(params.if).toBe("working");
+      if (scenario === "ends at write") throw new HcError("status_mismatch", "now idle");
+      if (scenario === "not typed") throw new HcError("unavailable", "its output has not settled", "nothing was typed");
+      const sent = await submit(params);
+      if (scenario === "new turn") event({ type: "task_started", turn_id: "different" });
+      if (scenario !== "lost receipt") event({ type: "item_completed", thread_id: scenario === "wrong thread" ? XID(99) : id, turn_id: scenario === "new turn" ? "different" : "original", item: { type: "UserMessage", content: [{ type: "text", text: params.text }] } });
+      return sent;
+    };
+    const args = { ref, text: "change the plan" };
+    const reply = await t.call("steer", args, "guide-once");
+    expect(await t.call("steer", args, "guide-once")).toEqual(reply);
+    expect(queued).toBe(1); // only the initial send, never the guide
+    if (scenario === "active") {
+      expect(reply).toMatchObject({ ok: true, result: { accepted: true, started: false, delivery: "confirmed" } });
+      expect(term.sent).toEqual([{ terminal: address, text: args.text, if: "working" }]);
+    } else if (["new turn", "wrong thread", "lost receipt"].includes(scenario)) {
+      expect(reply).toMatchObject({ ok: false, error: { code: "unknown" } });
+      expect(term.sent).toHaveLength(1);
+    } else {
+      expect(reply).toMatchObject({ ok: false, error: { code: scenario === "draft" || scenario === "blocked" ? "read_only" : scenario === "not typed" ? "busy" : "turn_changed" } });
+      expect(term.sent).toHaveLength(0);
+    }
+    expect(term.pressed).toEqual([]);
+  });
+
   it("refuses a terminal rebound to a different thread before the queue write", async () => {
     let writes = 0;
     const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", managedCodexQueue: async (_input, check) => {

@@ -10,6 +10,7 @@ const hints = `${shortcuts}                       ${warning}`;
 describe("Codex empty input box", () => {
   it.each([
     ["two-line footer with warnings", [status, hints]],
+    ["session suffix wrapped after the separator", [`${status} ·`, "  0123abcd", hints]],
     ["compact footer", [status, shortcuts]],
     ["separate warning row", [status, warning]],
     ["warning on the model row", [`${status}    ${warning}`]],

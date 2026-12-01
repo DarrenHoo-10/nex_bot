@@ -52,8 +52,9 @@ import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../../sha
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
-import { CodexDaemons, DaemonError, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
+import { CodexDaemons, DaemonError, codexQueueEmpty, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
+import { lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexEmptyComposer, codexReceipt } from "./codex-first-input.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
@@ -68,6 +69,7 @@ import { clipUnits } from "./items.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
   HerdrCore,
+  HcError,
   hcSocketPath,
   locateHerdrCore,
   stageHerdrCoreForRuntime,
@@ -105,7 +107,7 @@ export interface HcLike {
   /** presses keys (`enter`, `esc`, `1`...); answers approval dialogs read off the screen */
   keys?(terminal: string, keys: string[]): Promise<unknown>;
   /** `send` that fails with kind `hc_draft` instead of merging into a local draft */
-  sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void> }): Promise<HcSendResult>;
+  sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void>; giveUpMs?: number }): Promise<HcSendResult>;
   interrupt(terminal: string, params?: { timeout?: number }): Promise<{ outcome: string }>;
   attach(params: HcAttachParams, options?: { autoAck?: boolean }): Promise<TermStream>;
   subscribe(params?: { labels?: Record<string, string> }): Promise<HcSnapshot>;
@@ -162,6 +164,7 @@ export interface CliAgentBridgeOptions {
   /** Test seam: the system proxy read for each launch ("网络 · 跟随系统代理"). */
   systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
   managedCodexQueue?: typeof tryManagedCodexQueue;
+  codexQueueEmpty?: typeof codexQueueEmpty;
   codexDesktopQueue?: Pick<CodexDesktopQueue, "refresh" | "supports" | "send">;
   /** After continuing a Codex session without a lock file: how long an immediate exit counts as "open elsewhere". Default 5 s. */
   settleMs?: number;
@@ -210,6 +213,8 @@ interface TerminalInfo {
   registeredAt: number;
   /** Shared across list refreshes; a fresh bridge conservatively rechecks a labelled terminal. */
   firstCodexInput?: { confirmed: boolean };
+  /** Covers a follow-up arriving before Codex flushes its turn_aborted rollout event. */
+  codexStoppedAt?: number;
   /** herdr-core has listed it at least once, so a later absence means it ended */
   seen: boolean;
 }
@@ -237,6 +242,10 @@ const TERMINAL_CHANGES = new Set(["created", "lost", "restarted", "finished", "r
 const REGISTER_GRACE_MS = 5000;
 const REPLY_RESULT_LIMIT = 900_000;
 const ITEMS_MESSAGE_BYTES = 1024 * 1024;
+function plainCodexInput(text: string): boolean {
+  return !/^[!/]/.test(text.trimStart()) && !/\p{Cc}/u.test(text.replace(/\r\n|[\n\t]/g, ""));
+}
+
 const TEAM_TERMINAL_INBOX_LINE = "[NexAgent] You have a new team message. Run `nex inbox`.";
 
 const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
@@ -1220,6 +1229,7 @@ export class CliAgentBridge {
       }
       const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true,
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: known?.firstCodexInput ?? { confirmed: false } } : {}),
+        ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
       };
       this.terminals.set(terminal.address, info);
       if (!this.store.terminal(terminal.address)) {
@@ -2132,13 +2142,13 @@ export class CliAgentBridge {
     throw new OpFailure("not_in_terminal");
   }
 
-  /** A saved blank thread is discoverable well before its resumed TUI can consume a paste.
-   * Only the TUI submits the message. No probe keystrokes, daemon fallback or second Enter. */
-  private async firstCodexSend(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean }, deadline: number): Promise<CliOpResult["send"]> {
-    const readyBy = Math.min(deadline - 350, Date.now() + (this.options.codexInputReadyMs ?? 30_000));
+  /** Only submit to a stable empty composer. No probe keystrokes, daemon fallback or second Enter. */
+  private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void } = {}): Promise<CliOpResult["send"]> {
+    const readyBy = Math.min(deadline - 350, Date.now() + (this.options.codexInputReadyMs ?? (validateTerminal || steer ? 2500 : 30_000)));
     const confirmMs = this.options.codexReceiptMs ?? 4000;
     const link = this.link_;
-    const notReady = () => new OpFailure("read_only", "消息未发送。请打开 Codex 终端，处理启动提示或草稿，看到空输入框后重试。");
+    const notReady = () => new OpFailure("read_only", steer ? "引导未发送，请先检查 Codex 终端中的草稿或待确认提示。" : "消息未发送。请打开 Codex 终端，处理启动提示或草稿，看到空输入框后重试。");
+    if (steer && !plainCodexInput(args.text)) throw notReady();
     let receipt: Awaited<ReturnType<typeof codexReceipt>> = null;
     let attempted = false;
     let expired = false;
@@ -2148,19 +2158,28 @@ export class CliAgentBridge {
         if (expired || Date.now() >= readyBy) throw notReady();
         if (this.detached || this.link_ !== link || this.hc !== hc || this.terminals.get(address)?.firstCodexInput !== gate) throw new OpFailure("stopped");
       };
-      return hc.sendGuarded({ terminal: address, text: args.text }, { beforeSend: async () => {
+      return hc.sendGuarded({ terminal: address, text: args.text, ...(steer ? { if: "working" as const } : {}) }, { ...(steer ? { giveUpMs: Math.max(1, deadline - Date.now() - 350) } : {}), beforeSend: async () => {
         check();
         let previous: string | null = null;
         for (;;) {
           check();
           const [terminal, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
           check();
-          if (terminal.state !== "live" || terminal.labels["nexbot.native"] !== parseCliRef(args.ref)?.nativeId) throw new OpFailure("stopped");
+          const nativeId = parseCliRef(args.ref)?.nativeId;
+          const label = terminal.labels["nexbot.native"];
+          if (terminal.state !== "live" || this.terminals.get(address)?.nativeId !== nativeId ||
+            (label !== nativeId && !(steer && label === PENDING_NATIVE_ID && this.addressFor(args.ref) === address))) throw new OpFailure("stopped");
+          validateTerminal?.(terminal);
           const { status } = terminal;
           const state = status && typeof status === "object" && "state" in status ? status.state : status;
-          const busy = state === "blocked" || state === "working" || this.discovery.get(args.ref)?.state === "waiting";
-          const frame = busy ? null : codexEmptyComposer(screen.text, terminal.cols);
-          if (frame && frame === previous) break;
+          if (steer && (state === "idle" || state === "done")) throw new OpFailure("turn_changed");
+          const blocked = state === "blocked" || this.discovery.get(args.ref)?.state === "waiting";
+          const canSubmit = !blocked && (steer ? state === "working" : state !== "working");
+          const frame = canSubmit ? codexEmptyComposer(screen.text, terminal.cols, steer ? "working" : "idle") : null;
+          if (frame && frame === previous) {
+            if (steer && !receipt) throw new OpFailure("read_only", "引导未发送：当前轮次的会话记录不可读。");
+            break;
+          }
           if (frame && !receipt) receipt = await codexReceipt(this.discovery.transcriptFor(args.ref));
           previous = frame;
           await sleep(Math.min(200, Math.max(1, readyBy - Date.now())));
@@ -2176,10 +2195,16 @@ export class CliAgentBridge {
       // prevent its pending callback from submitting after the failure reply.
       const result = await withDeadline(sending, Math.max(1, Math.min(deadline - 150, readyBy + 6500) - Date.now()));
       const delivery = await receiptForSend();
-      if (delivery === "confirmed") gate.confirmed = true;
-      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started: delivery === "confirmed", delivery };
+      if (steer && delivery !== "confirmed") throw new OpFailure("unknown", "引导已提交，但未收到当前轮次的收件记录，请勿重复发送。");
+      if (gate && delivery === "confirmed") gate.confirmed = true;
+      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started: !steer && delivery === "confirmed", delivery };
     } catch (error) {
       if (error instanceof OpFailure) throw error;
+      if (steer && error instanceof HcError) {
+        if (error.kind === "status_mismatch") throw new OpFailure("turn_changed");
+        if (error.kind === "blocked") throw notReady();
+        if (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)) throw new OpFailure("busy", "Codex 终端尚未就绪，引导未发送。");
+      }
       if (!attempted) throw hcErrorCode(error) === "stopped" ? new OpFailure("stopped") : notReady();
       // Once the RPC may have pasted, even a timeout that looks like a draft must not enter
       // the workbench's automatic busy retry path.
@@ -2191,22 +2216,22 @@ export class CliAgentBridge {
     }
 
     async function receiptForSend(): Promise<"confirmed" | "unconfirmed"> {
-      return receipt && await receipt.confirmed(args.text, Math.min(deadline - 150, Date.now() + confirmMs)).catch(() => false) ? "confirmed" : "unconfirmed";
+      return receipt && await receipt.confirmed(args.text, Math.min(deadline - 150, Date.now() + confirmMs), steer ? parseCliRef(args.ref)?.nativeId : undefined).catch(() => false) ? "confirmed" : "unconfirmed";
     }
   }
 
-  private async enqueueManagedCodex(args: CliOpArgs["send"], address: string, deadline: number): Promise<boolean> {
+  private async sendManagedCodex(args: CliOpArgs["send"], address: string, deadline: number): Promise<CliOpResult["send"] | null> {
     const link = this.link_;
     const row = this.discovery.get(args.ref);
-    if (!row || row.engine !== "codex") return false;
+    if (!row || row.engine !== "codex") return null;
     const hc = await this.requireHc();
     const terminal = await hc.get(address);
     const version = terminal.labels["nexbot.codex-version"] ?? row.cliVersion;
-    if (!version || !canConsumeCodexQueue(version)) return false;
+    if (!version || !canConsumeCodexQueue(version)) return null;
     // PATH can point to a different installation after the desktop app restarts.
     const file = terminal.argv[0];
     const paths = this.platform === "win32" ? path.win32 : path.posix;
-    if (!file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) return false;
+    if (!file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) return null;
     const boundHome = terminal.labels["nexbot.codex-home"];
     if (boundHome && normalizeDir(boundHome, this.platform) !== normalizeDir(row.configDir, this.platform)) throw new OpFailure("stopped", "Codex 会话目录已变化");
     const validate = (current: HcTerminal) => {
@@ -2218,14 +2243,31 @@ export class CliAgentBridge {
       if (Date.now() >= deadline - 200) throw new OpFailure("busy");
     };
     validate(terminal);
+    // An interrupted TUI can acknowledge external queue writes indefinitely without starting a turn.
+    // Choose a single delivery route *before* writing. Never use a paste to replay an accepted entry.
+    const stoppedAt = this.terminals.get(address)?.codexStoppedAt ?? 0;
+    if (Date.now() - stoppedAt < 5000 || await lastCodexTurnAborted(this.discovery.transcriptFor(args.ref))) {
+      const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)({ codexPath: async () => file, platform: this.platform, env: this.options.env }, row.configDir, terminal.cwd, row.nativeId).catch(() => null);
+      if (empty !== true) throw new OpFailure("read_only", empty === false
+        ? "消息未发送：上次中断后仍有消息排队，请先在 Codex 终端核对，不要重发。"
+        : "消息未发送：无法确认 Codex 队列是否为空，请查看终端。");
+      const text = args.text.startsWith("<!-- nexagent-team:") ? TEAM_TERMINAL_INBOX_LINE : args.text;
+      // A native queue payload is data. Never reinterpret it as a shell shortcut or terminal control sequence.
+      if (!plainCodexInput(text)) throw new OpFailure("read_only", "消息未发送：请在 Codex 终端确认输入。");
+      const result = await this.sendToEmptyCodex({ ...args, text }, address, this.terminals.get(address)?.firstCodexInput, deadline, { validateTerminal: validate });
+      const known = this.terminals.get(address);
+      if (result.delivery === "confirmed" && known?.nativeId === row.nativeId) delete known.codexStoppedAt;
+      return result;
+    }
     const queued = await (this.options.managedCodexQueue ?? tryManagedCodexQueue)({
       file, version, home: row.configDir, threadId: row.nativeId, cwd: terminal.cwd, platform: this.platform, env: this.options.env, text: args.text,
     }, async () => {
       validate(await hc.get(address));
       return Math.max(1, Math.min(8_000, deadline - 150 - Date.now()));
     });
-    if (!queued) validate(await hc.get(address));
-    return queued;
+    if (queued) return { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
+    validate(await hc.get(address));
+    return null;
   }
 
   private async opSend(args: CliOpArgs["send"], deadline: number, steer = false): Promise<CliOpResult["send"]> {
@@ -2260,8 +2302,9 @@ export class CliAgentBridge {
       }
     }
     // Slash commands belong to the TUI; queueing one would send the literal command to the model.
-    if (!steer && args.ref.startsWith("codex:") && !/^\/[\w-]+(?:\s|$)/.test(args.text.trimStart()) && await this.enqueueManagedCodex(args, address, deadline)) {
-      return { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
+    if (!steer && args.ref.startsWith("codex:") && !/^\/[\w-]+(?:\s|$)/.test(args.text.trimStart())) {
+      const result = await this.sendManagedCodex(args, address, deadline);
+      if (result) return result;
     }
     // Never paste free-form multiline team envelopes into a PTY when native inbox/queue delivery is unavailable;
     // wake the session with the fixed 1-line `nex inbox` pointer so it reads the exact body from the team ledger.
@@ -2270,7 +2313,10 @@ export class CliAgentBridge {
       : args.text;
     const terminalArgs = terminalText === args.text ? args : { ...args, text: terminalText };
     const gate = this.terminals.get(address)?.firstCodexInput;
-    if (gate && !gate.confirmed) return this.firstCodexSend(terminalArgs, address, gate, deadline);
+    // A native queue receipt never flips the first-paste gate. Explicit guidance is an input to
+    // a working turn, not a first message: guard it against *becoming idle* at the write instead.
+    if (steer && args.ref.startsWith("codex:")) return this.sendToEmptyCodex(terminalArgs, address, gate, deadline, { steer: true });
+    if (gate && !gate.confirmed) return this.sendToEmptyCodex(terminalArgs, address, gate, deadline);
     const hc = await this.requireHc();
     try {
       const result = await hc.sendGuarded({ terminal: address, text: terminalText });
@@ -2314,6 +2360,8 @@ export class CliAgentBridge {
     }
     const hc = await this.requireHc();
     const result = await hc.interrupt(address, { timeout: 5 });
+    const known = this.terminals.get(address);
+    if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) known.codexStoppedAt = Date.now();
     return { outcome: String(result.outcome ?? "unknown").slice(0, 100) };
   }
 
