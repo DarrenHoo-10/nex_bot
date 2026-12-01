@@ -617,14 +617,12 @@ struct AgentNewSessionPage: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.danger)
                         .buttonStyle(.plain)
-                        .help("git reset --hard 并清理未跟踪文件后切换")
                         Button("带着变更切换") {
                             dirtyAction = "keep"
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .buttonStyle(.plain)
-                        .help("保留未提交改动直接切换（与目标分支冲突时仍会失败）")
                         Button("改用 Worktree") {
                             branchListExpanded = false
                             branch = CliLaunches.randomBranch()

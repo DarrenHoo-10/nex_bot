@@ -384,8 +384,8 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
         {problem ? <div className="na-option-alert" role="alert">
           <span>{problem}</span>
           {dirty && !on && switching && !dirtyAction ? <>
-            <button type="button" className="na-option-alert-action na-option-alert-danger" title="git reset --hard 并清理未跟踪文件后切换" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
-            <button type="button" className="na-option-alert-action" title="保留未提交改动直接切换（与目标分支冲突时仍会失败）" onClick={() => onDirtyAction("keep")}>带着变更切换</button>
+            <button type="button" className="na-option-alert-action na-option-alert-danger" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
+            <button type="button" className="na-option-alert-action" onClick={() => onDirtyAction("keep")}>带着变更切换</button>
             <button type="button" className="na-option-alert-action" onClick={() => onBranch(randomBranch())}>改用 Worktree</button>
           </> : null}
         </div> : null}
