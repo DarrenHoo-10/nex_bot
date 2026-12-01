@@ -1,9 +1,9 @@
 import { userErrorText } from "../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LoaderCircle, MoreHorizontal, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
-import { api, type ConnectorView, type State } from "./api";
+import { api, type ConnectorView, type FeishuState, type State } from "./api";
 import type { ConnectorMonitorView, MonitorCiMode } from "../../shared/personal-connectors";
-import { FeishuCard, FeishuLogo, FeishuStatus } from "./FeishuCard";
+import { FeishuCard, FeishuLogo, feishuStatusText } from "./FeishuCard";
 import { FeishuAppDetail, type FeishuGroupCache } from "./FeishuAppDetail";
 import { GmailConnect } from "./GmailConnect";
 import { GithubConnect } from "./GithubConnect";
@@ -33,8 +33,68 @@ const githubTools = [
 ];
 const toolLabel = (name: string) => [...gmailTools, ...githubTools].find((tool) => tool.name === name)?.label ?? name;
 const ready = (item: ConnectorView) => item.enabled && !!item.checkedAt && !item.error && (item.provider === "mcp" || item.hasToken);
-const connectionStatus = (item: ConnectorView) => !item.enabled ? "已停用" : item.provider === "gmail" && !item.hasToken ? "需要重新授权" : item.provider === "github" && !item.hasToken ? "需要重新授权" : item.error ? "连接异常" : item.checkedAt ? item.provider === "mcp" ? "连接测试通过" : "已连接" : "等待测试";
+function connectionStatus(item: ConnectorView) {
+  if (!item.enabled) return "已停用";
+  if (item.provider !== "mcp" && !item.hasToken) return "需要重新授权";
+  if (item.error) return "连接异常";
+  if (!item.checkedAt) return "等待测试";
+  return item.provider === "mcp" ? "连接测试通过" : "已连接";
+}
 const ConnectorIcon = ({ gmail = false, github = false }: { gmail?: boolean; github?: boolean }) => <span className={`connector-icon ${gmail ? "is-gmail" : github ? "is-github" : ""}`} aria-hidden="true">{gmail ? <img src={gmailIcon} alt="" width="48" height="48"/> : github ? <img src={githubMark} alt="" width="48" height="48"/> : <Plug size={24}/>}</span>;
+
+type CatalogStatus = { label: string; tone?: "ready" | "error" };
+
+function accountCatalogStatus(accounts: ConnectorView[], available = true): CatalogStatus {
+  if (!available) return { label: "暂不可用" };
+  if (!accounts.length) return { label: "未连接" };
+  const enabled = accounts.filter((account) => account.enabled);
+  if (!enabled.length) return { label: "已停用" };
+  const issues = enabled.filter((account) => !account.hasToken || account.error);
+  if (issues.length) return { label: accounts.length === 1 ? connectionStatus(issues[0]) : `${issues.length} 个账户需处理`, tone: "error" };
+  const connected = enabled.filter(ready).length;
+  if (!connected) return { label: "等待测试" };
+  return connected === enabled.length ? { label: "已连接", tone: "ready" } : { label: "部分已连接" };
+}
+
+function feishuCatalogStatus(feishu?: FeishuState): CatalogStatus {
+  if (!feishu) return { label: "暂不可用" };
+  if (!feishu.apps.length) {
+    switch (feishu.job?.stage) {
+      case "preparing": return { label: "正在生成二维码" };
+      case "qr":
+      case "polling": return { label: "等待扫码" };
+      case "error": return { label: "连接异常", tone: "error" };
+      default: return { label: "未连接" };
+    }
+  }
+  const issues = feishu.apps.filter((app) => app.status === "busy" || app.status === "error");
+  if (issues.length) return { label: feishu.apps.length === 1 ? feishuStatusText[issues[0].status] : `${issues.length} 个异常`, tone: "error" };
+  const enabled = feishu.apps.filter((app) => app.enabled);
+  if (!enabled.length) return { label: "已停用" };
+  const connected = enabled.filter((app) => app.status === "connected").length;
+  if (!connected) return { label: feishuStatusText[enabled[0].status] ?? "未连接" };
+  return connected === enabled.length ? { label: "已连接", tone: "ready" } : { label: "部分已连接" };
+}
+
+function CatalogState({ label, tone }: CatalogStatus) {
+  return <span className={`connector-catalog-state ${tone ? "is-" + tone : ""}`}>{label}</span>;
+}
+
+function CatalogApp({ id, name, icon, description, status, count, open, children }: {
+  id: string; name: string; icon: ReactNode; description: string; status: CatalogStatus;
+  count?: string; open(): void; children?: ReactNode;
+}) {
+  return <div className="connector-catalog-item">
+    <button type="button" className="connector-app-open" data-connector={id} onClick={open}>
+      {icon}
+      <strong className="connector-app-name">{name}</strong>
+      <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+      <span className="connector-app-description" title={description}>{description}</span>
+      {!children && <span className="connector-app-meta"><CatalogState {...status}/>{count && <span>{count}</span>}</span>}
+    </button>
+    {children}
+  </div>;
+}
 
 export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Promise<void> }) {
   const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId, state.sync.privacyEpoch]);
@@ -44,6 +104,8 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const [selectedId, setSelectedId] = useState("");
   const [managedAccount, setManagedAccount] = useState("");
   const [search, setSearch] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const clearSearch = () => { setSearch(""); searchInput.current?.focus(); };
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -72,7 +134,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     if (previousView.current === view) return;
     previousView.current = view;
     const target = view === "catalog"
-      ? [...(page.current?.querySelectorAll<HTMLElement>("[data-connector]") ?? [])].find((item) => item.dataset.connector === returnTo.current)
+      ? [...(page.current?.querySelectorAll<HTMLElement>("[data-connector]") ?? [])].find((item) => item.dataset.connector === returnTo.current) ?? searchInput.current
       : page.current?.querySelector<HTMLElement>(".connector-profile-title");
     target?.focus({ preventScroll: true });
     page.current?.scrollIntoView({ block: "start" });
@@ -96,15 +158,15 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const feishuApps = state.feishu?.apps ?? [];
   const connections = (state.connectors ?? []).filter((item) => item.provider === "mcp" && item.kind !== "feishu" && !feishuApps.some((app) => app.id === item.id));
   const feishuApp = feishuApps.find((app) => app.id === feishuAppId);
-  const feishuIssues = feishuApps.filter((app) => app.status === "error" || app.status === "busy").length;
-  const showFeishu = `飞书 feishu lark ${feishuApps.map((app) => `${app.name ?? ""} ${app.appId}`).join(" ")}`.toLowerCase().includes(search.trim().toLowerCase());
+  const feishuNames = [...new Set(feishuApps.map((app) => app.botName).filter(Boolean))].join("、");
   const selected = connections.find((item) => item.id === selectedId);
   const gmailAvailable = state.connectorCatalog?.find((item) => item.id === "gmail")?.available === true;
   const githubAvailable = state.connectorCatalog?.find((item) => item.id === "github")?.available === true;
   const query = search.trim().toLowerCase();
+  const showFeishu = `飞书 feishu lark 群聊 ${feishuNames} ${feishuApps.map((app) => `${app.name ?? ""} ${app.appId}`).join(" ")}`.toLowerCase().includes(query);
   const showGmail = `gmail google 邮箱 邮件 ${accounts.map((item) => item.account).join(" ")}`.toLowerCase().includes(query);
   const showGithub = `github 仓库 pr ci issue ${githubAccounts.map((item) => item.account).join(" ")}`.toLowerCase().includes(query);
-  const otherConnections = connections.filter((item) => `${item.name} ${item.url}`.toLowerCase().includes(query));
+  const otherConnections = connections.filter((item) => `自定义 mcp ${item.name} ${item.url}`.toLowerCase().includes(query));
   const tools = accounts[0]?.tools ?? gmailTools;
   const githubToolList = githubAccounts[0]?.tools ?? githubTools;
   const githubConnectorIds = new Set(githubAccounts.map((item) => item.id));
@@ -166,18 +228,48 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     {remove(item)}
   </>;
   return <div className="connectors-page" ref={page}>
-    {view === "catalog" ? <div className="connector-catalog-heading"><h1>连接器</h1><button className="primary" onClick={() => { setEditing("new"); setError(""); }}><Plus size={16}/>添加连接器</button></div> : <div className="connector-navigation">{view === "feishu" && feishuApp ? <button className="connector-back" onClick={() => setFeishuAppId("")}><ChevronLeft size={20}/>飞书</button> : <button className="connector-back" onClick={() => { setView("catalog"); setFeishuAppId(""); setError(""); setNotice(""); }}><ChevronLeft size={20}/>连接器</button>}</div>}
+    {view !== "catalog" && <div className="connector-navigation">{view === "feishu" && feishuApp ? <button className="connector-back" onClick={() => setFeishuAppId("")}><ChevronLeft size={20}/>飞书</button> : <button className="connector-back" onClick={() => { setView("catalog"); setFeishuAppId(""); setError(""); setNotice(""); }}><ChevronLeft size={20}/>连接器</button>}</div>}
     {error && <div className="connector-feedback is-error" role="alert">{error}</div>}{notice && <div className="connector-feedback" role="status"><Check size={16}/>{notice}</div>}
     {view === "feishu" && (feishuApp ? <FeishuAppDetail key={feishuApp.id} app={feishuApp} bots={state.bots} cache={groupsCache} refresh={refresh}/> : <FeishuCard state={state} refresh={refresh} onOpenApp={setFeishuAppId}/>)}
-    {view === "catalog" && <section className="connector-catalog" aria-label="连接器列表">
-      <label className="connector-search"><Search size={16}/><input aria-label="搜索连接器" placeholder="搜索连接器" value={search} onChange={(event) => setSearch(event.target.value)}/></label>
-      <div className="connector-catalog-rows">
-        {showGmail && <div className="connector-catalog-item"><button className="connector-catalog-row" data-connector="gmail" onClick={() => openDetail("gmail")}><ConnectorIcon gmail/><span className="connector-catalog-copy"><strong>Gmail</strong><span>搜索、读取邮件与会话。</span></span>{(accounts.length > 0 || !gmailAvailable) && <span className={`connector-catalog-state ${accounts.length ? "is-added" : ""}`}>{accounts.length ? <><Check size={17}/>已添加</> : "暂不可用"}</span>}</button>{!accounts.length && gmailAvailable && <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>}</div>}
-        {showGithub && <div className="connector-catalog-item"><button className="connector-catalog-row" data-connector="github" onClick={() => openDetail("github")}><ConnectorIcon github/><span className="connector-catalog-copy"><strong>GitHub</strong><span>仓库、PR、CI 与 issue。</span></span>{githubAccounts.length > 0 && <span className="connector-catalog-state is-added"><Check size={17}/>已添加</span>}</button>{!githubAccounts.length && <GithubConnect available={githubAvailable && !busy} label="连接" variant="subtle" connected={githubConnected}/>}</div>}
-        {showFeishu && <button className="connector-catalog-row" data-connector="feishu" onClick={() => openDetail("feishu")}><FeishuLogo/><span className="connector-catalog-copy"><strong>飞书</strong><span>{feishuApps.length ? `${feishuApps.length} 个应用 · ${[...new Set(feishuApps.map((app) => app.botName))].join("、")}` : "接收和回复飞书消息"}</span></span>{feishuApps.length > 0 && (feishuIssues ? <span className="connector-catalog-state is-error">{feishuIssues} 个异常</span> : feishuApps.some((app) => app.status === "connected") ? <span className="connector-catalog-state is-added"><Check size={17}/>已连接</span> : <span className="connector-catalog-state"><FeishuStatus status={feishuApps[0].status}/></span>)}</button>}
-        {otherConnections.map((item) => <button className="connector-catalog-row" data-connector={item.id} key={item.id} onClick={() => openDetail("mcp", item.id)}><ConnectorIcon/><span className="connector-catalog-copy"><strong>{item.name}</strong><span>MCP 连接器</span></span><span className={`connector-catalog-state ${ready(item) ? "is-added" : ""}`}>{ready(item) && <Check size={17}/>}<span>{connectionStatus(item)}</span></span></button>)}
-        {!showGmail && !showGithub && !showFeishu && !otherConnections.length && <p className="connector-no-results">没有匹配的连接器</p>}
+    {view === "catalog" && <section className="connector-catalog" aria-labelledby="connector-directory-title">
+      <div className="connector-catalog-heading">
+        <h1 id="connector-directory-title">连接器</h1>
+        <div className="connector-search" role="search">
+          <Search size={16} aria-hidden="true"/>
+          <input ref={searchInput} type="search" aria-label="搜索连接器" placeholder="搜索连接器" value={search} onChange={(event) => setSearch(event.target.value)}/>
+          {search && <button type="button" onClick={clearSearch} aria-label="清除搜索"><X size={15}/></button>}
+        </div>
+        <button type="button" className="primary" onClick={() => { setEditing("new"); setError(""); }}><Plus size={16} aria-hidden="true"/>添加连接器</button>
       </div>
+      {(showGmail || showGithub || showFeishu) && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
+        <h2 id="connector-apps-heading">应用</h2>
+        <div className="connector-app-grid">
+          {showGmail && <CatalogApp id="gmail" name="Gmail" icon={<ConnectorIcon gmail/>} description="搜索和读取邮件"
+            status={accountCatalogStatus(accounts, gmailAvailable)} count={accounts.length ? `${accounts.length} 个账户` : undefined} open={() => openDetail("gmail")}>
+            {!accounts.length && gmailAvailable && <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>}
+          </CatalogApp>}
+          {showGithub && <CatalogApp id="github" name="GitHub" icon={<ConnectorIcon github/>} description="仓库、PR、CI 与 Issue"
+            status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
+            {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
+          </CatalogApp>}
+          {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}
+            status={feishuCatalogStatus(state.feishu)} count={feishuApps.length ? `${feishuApps.length} 个应用` : undefined} open={() => openDetail("feishu")}/>}
+        </div>
+      </section>}
+      {otherConnections.length > 0 && <section className="connector-directory-section" aria-labelledby="connector-mcp-heading">
+        <h2 id="connector-mcp-heading">自定义 MCP</h2>
+        <div className="connector-mcp-list">
+          {otherConnections.map((item) => <button type="button" className="connector-mcp-row" data-connector={item.id} key={item.id} onClick={() => openDetail("mcp", item.id)}>
+            <ConnectorIcon/>
+            <span className="connector-mcp-copy"><strong>{item.name}</strong><span>{item.transport === "sse" ? "SSE" : "Streamable HTTP"}{item.checkedAt ? ` · ${item.tools.length} 个工具` : ""}</span></span>
+            <CatalogState label={connectionStatus(item)} tone={ready(item) ? "ready" : item.enabled && item.error ? "error" : undefined}/>
+            <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+          </button>)}
+        </div>
+      </section>}
+      {!showGmail && !showGithub && !showFeishu && !otherConnections.length && <div className="connector-no-results">
+        <Search size={24} aria-hidden="true"/><p role="status">没有匹配的连接器</p><button type="button" className="text-button" onClick={clearSearch}>清除搜索</button>
+      </div>}
     </section>}
     {view === "gmail" && <section className="connector-detail connector-profile" aria-label="Gmail 连接器详情">
       <div className="connector-profile-heading"><ConnectorIcon gmail/><div><h2 className="connector-profile-title" tabIndex={-1}>Gmail</h2><span>Google</span></div></div>

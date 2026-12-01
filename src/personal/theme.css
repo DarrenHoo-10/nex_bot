@@ -16,6 +16,7 @@
 @import "./atmosphere.css" layer(legacy);
 @import "./glass.css" layer(legacy);
 @import "./connectors.css" layer(legacy);
+@import "./connector-catalog.css" layer(components);
 @import "./provider-settings.css" layer(legacy);
 @import "./components/model-picker.css" layer(legacy);
 @import "./components/model-menu.css" layer(legacy);
@@ -1727,78 +1728,6 @@
   }
 
   /* Tab 4: Connectors Catalog, Feishu, GitHub, Gmail & MCP */
-  .rk-workspace .connector-catalog-heading {
-    padding: 0 0 18px;
-    margin-bottom: 18px;
-    border-bottom: 1px solid var(--border);
-  }
-  .rk-workspace .connector-catalog-heading h1 {
-    font-size: 20px;
-    font-weight: 660;
-    letter-spacing: -0.02em;
-  }
-  .rk-workspace .connector-catalog-heading > button {
-    border-radius: var(--radius-md);
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 550;
-  }
-  .rk-workspace .connector-catalog-heading > button.primary {
-    background: var(--brand);
-    color: #ffffff;
-  }
-  .rk-workspace .connector-catalog-heading > button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
-  }
-  .rk-workspace .connector-search {
-    height: 40px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    background: var(--background);
-    padding: 0 13px;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-  }
-  .rk-workspace .connector-search:focus-within {
-    outline: none;
-    background: var(--card);
-    border-color: var(--brand);
-    box-shadow: 0 0 0 3px var(--brand-soft);
-  }
-  .rk-workspace .connector-search input {
-    padding: 0;
-    height: 100%;
-    font-size: 13px;
-  }
-  .rk-workspace .connector-catalog-rows {
-    margin-top: 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--background);
-    overflow: hidden;
-  }
-  .rk-workspace .connector-catalog-rows > :not(:first-child) {
-    border-top: 1px solid var(--border);
-  }
-  .rk-workspace .connector-catalog-row {
-    grid-template-columns: 44px minmax(0, 1fr) auto;
-    gap: 14px;
-    padding: 14px 16px;
-    margin: 0;
-    border-radius: 0;
-    transition: background-color 0.12s ease;
-  }
-  .rk-workspace .connector-catalog-row:hover {
-    background: color-mix(in srgb, var(--card) 70%, transparent);
-  }
-  .rk-workspace .connector-catalog-item {
-    margin: 0;
-    padding-right: 16px;
-    border-radius: 0;
-    transition: background-color 0.12s ease;
-  }
-  .rk-workspace .connector-catalog-item:hover {
-    background: color-mix(in srgb, var(--card) 70%, transparent);
-  }
   .rk-workspace .connectors-page .connector-icon {
     width: 44px;
     height: 44px;
@@ -1809,27 +1738,6 @@
   .rk-workspace .connectors-page .connector-icon img {
     width: 30px;
     height: 30px;
-  }
-  .rk-workspace .connector-catalog-copy > strong {
-    font-size: 14.5px;
-    font-weight: 600;
-  }
-  .rk-workspace .connector-catalog-copy > span {
-    margin-top: 2px;
-    font-size: 12.5px;
-  }
-  .rk-workspace .connector-catalog-state {
-    padding: 3px 9px;
-    border-radius: 9999px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-  .rk-workspace .connector-catalog-state.is-added {
-    border-color: color-mix(in srgb, var(--success) 30%, transparent);
-    background: color-mix(in srgb, var(--success) 10%, var(--card));
-    color: var(--success-ink);
   }
   .rk-workspace .connector-navigation {
     margin-bottom: 20px;
@@ -5132,7 +5040,7 @@
   }
   .na-stage .cli-app .na-ctx-qbar-row {
     display: grid;
-    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-columns: fit-content(40%) minmax(20px, 1fr) auto;
     align-items: center;
     gap: 8px;
     font-size: 11.5px;

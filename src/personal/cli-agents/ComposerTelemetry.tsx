@@ -1,4 +1,4 @@
-// Inline composer telemetry pills (5h quota, TPS with hover TTFT card, cache hit rate)
+// Inline composer telemetry pills (quota, TPS with hover TTFT card, cache hit rate)
 // and the Context & Telemetry popover with the 3D liquid test tube.
 import { useEffect, useMemo, useState } from "react";
 import type { CliContextUsage } from "../../../shared/cli-agents";
@@ -19,8 +19,8 @@ export interface ComposerTelemetryPillsProps {
 
 function quotaTone(win?: QuotaWindowSummary): "ok" | "tight" | "exhaust" {
   if (!win) return "ok";
-  if (win.pace === "exhaust" || win.remainingPercent <= 5) return "exhaust";
-  if (win.pace === "tight" || win.remainingPercent <= 25) return "tight";
+  if (win.remainingPercent <= 5) return "exhaust";
+  if (win.remainingPercent <= 25) return "tight";
   return "ok";
 }
 
@@ -31,11 +31,12 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
   if (!telemetry) return null;
 
   const displayTps = telemetry.liveTps;
-  const hasFiveHour = Boolean(telemetry.fiveHour);
+  const quota = telemetry.fiveHour ?? telemetry.weekly;
+  const quotaLabel = telemetry.fiveHour ? "5h 剩余" : "周窗口剩余";
   const hasTps = displayTps !== null;
   const hasCache = telemetry.cacheHitRate !== null;
 
-  if (!hasFiveHour && !hasTps && !hasCache) return null;
+  if (!quota && !hasTps && !hasCache) return null;
 
   const triggerPill = (kind: "quota" | "tps" | "cache") => {
     setBurstPill(kind);
@@ -46,18 +47,18 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
 
   return (
     <span className="na-tel-pills">
-      {hasFiveHour && telemetry.fiveHour ? (
+      {quota ? (
         <button
           type="button"
           className={`na-tel-pill${burstPill === "quota" ? " is-burst" : ""}`}
           data-panel-trigger="context"
-          data-tone={quotaTone(telemetry.fiveHour)}
+          data-tone={quotaTone(quota)}
           aria-expanded={panelOpen}
-          title={`5h 配额剩余 ${telemetry.fiveHour.remainingPercent}%${telemetry.fiveHour.resetsIn ? ` · ${telemetry.fiveHour.resetsIn} 后重置` : ""}`}
+          title={`${quota.label} · 剩余 ${quota.remainingPercent}%${quota.resetsIn ? ` · ${quota.resetsIn} 后重置` : ""}`}
           onClick={() => triggerPill("quota")}
         >
-          <span className="na-tel-k">5h</span>
-          <strong>{telemetry.fiveHour.remainingPercent}%</strong>
+          <span className="na-tel-k">{quotaLabel}</span>
+          <strong>{quota.remainingPercent}%</strong>
         </button>
       ) : null}
 
@@ -239,7 +240,7 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
             ) : null}
             {telemetry?.fiveHour ? (
               <div className="na-ctx-row">
-                <span>5h 配额</span>
+                <span>5h 剩余{telemetry.fiveHour.scope && ` · ${telemetry.fiveHour.scope}`}</span>
                 <span className="na-ctx-val">
                   {telemetry.fiveHour.remainingPercent}%
                   {telemetry.fiveHour.resetsIn ? ` · ${telemetry.fiveHour.resetsIn}` : ""}
@@ -298,11 +299,11 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
                     <span
                       className="na-ctx-qbar-fill"
                       data-tone={quotaTone(win)}
-                      style={{ width: `${Math.max(4, win.remainingPercent)}%` }}
+                      style={{ width: `${win.remainingPercent}%` }}
                     />
                   </div>
                   <span className="na-ctx-qbar-val">
-                    {win.remainingPercent}%{win.resetsIn ? ` · ${win.resetsIn}` : ""}
+                    剩余 {win.remainingPercent}%{win.resetsIn ? ` · ${win.resetsIn}` : ""}
                   </span>
                 </div>
               ))}

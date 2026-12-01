@@ -5,7 +5,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type PointerEvent } from "react";
 import { ArrowDownRight, ArrowUpRight, CheckCircle2, ChevronRight, Flame, Monitor, RefreshCw, Sparkles } from "lucide-react";
 import type {
-  CliStatsActivityItem,
   CliStatsBreakdownItem,
   CliStatsDeviceOption,
   CliStatsRange,
@@ -1251,115 +1250,5 @@ export function InteractiveModelsTrendChart({
         </div>
       ) : null}
     </>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 8. Recent Activity Detail Stream Tab
-// ---------------------------------------------------------------------------
-
-function formatDur(ms?: number): string {
-  if (!ms || ms <= 0) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  const rem = min % 60;
-  return rem > 0 ? `${hr}h ${rem}m` : `${hr}h`;
-}
-
-export function ActivityLogPanel({
-  items,
-  loading,
-  supported,
-  hasMore,
-  loadingMore,
-  onLoadMore,
-}: {
-  items: readonly CliStatsActivityItem[];
-  loading: boolean;
-  supported: boolean;
-  hasMore: boolean;
-  loadingMore: boolean;
-  onLoadMore(): void;
-}) {
-  if (!supported) {
-    return (
-      <div className="na-stats-empty" role="status">
-        <strong>TokenDance 服务端尚未开启内部活动明细接口</strong>
-        <span>升级 TokenDance 服务端启用 /api/internal/nex/activity 后将自动展示逐条调用记录</span>
-      </div>
-    );
-  }
-  if (loading && items.length === 0) {
-    return (
-      <div className="na-stats-empty" role="status">
-        <strong>正在加载活动明细…</strong>
-      </div>
-    );
-  }
-  if (items.length === 0) {
-    return (
-      <div className="na-stats-empty" role="status">
-        <strong>本周期暂无活动明细记录</strong>
-      </div>
-    );
-  }
-
-  return (
-    <section className="na-stats-card">
-      <div className="na-stats-card-head">
-        <h3>最近活动明细</h3>
-        <span className="na-stats-badge">{items.length} 条记录</span>
-      </div>
-      <div className="na-table-wrap">
-        <table className="na-stats-table">
-          <thead>
-            <tr>
-              <th>日期</th>
-              <th>Agent</th>
-              <th>模型</th>
-              <th className="num">总 Tokens</th>
-              <th className="num">消息数</th>
-              <th className="num">活跃时长</th>
-              <th className="num">代码行</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((row, idx) => (
-              <tr key={`${row.date}|${row.agentId}|${row.modelId ?? ""}|${idx}`}>
-                <td className="na-mono-cell">{row.date || "—"}</td>
-                <td>
-                  <span className="na-activity-agent">
-                    <HarnessMark agentId={row.agentId} label={row.agentId} size="sm" />
-                    <span>{row.agentId}</span>
-                  </span>
-                </td>
-                <td>
-                  <span className="na-model-name" title={row.modelId || ""}>
-                    {row.modelId || "—"}
-                  </span>
-                </td>
-                <td className="num">
-                  <strong>{compactTokens(row.totalTokens)}</strong>
-                </td>
-                <td className="num">{row.messageCount !== undefined ? row.messageCount.toLocaleString() : "—"}</td>
-                <td className="num">{formatDur(row.activeDurationMs)}</td>
-                <td className="num">{row.generatedCodeLines > 0 ? `+${compactTokens(row.generatedCodeLines)}` : "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {hasMore ? (
-        <div className="na-activity-more">
-          <button type="button" className="na-tcal-more" disabled={loadingMore} onClick={onLoadMore}>
-            {loadingMore ? "加载中…" : "加载更多记录"}
-          </button>
-        </div>
-      ) : null}
-    </section>
   );
 }

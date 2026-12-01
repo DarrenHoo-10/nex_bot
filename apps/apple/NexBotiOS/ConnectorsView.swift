@@ -8,110 +8,61 @@ struct ConnectorEditorRequest: Identifiable {
     var name = "", url = "", transport = "http", token = ""
 }
 
-/// A connector pushed on the stack, with the notice to show on arrival (e.g. after saving).
-struct ConnectorSelection: Hashable {
-    let id: String
-    var notice: String?
-}
-
 /// The 连接器 settings category (embedded in SettingsView's scroll view): header, list with search, and a pushed detail screen.
 struct ConnectorsView: View {
     let workspace: WorkspaceStore
     @State private var query = ""
     @State private var editor: ConnectorEditorRequest?
-    @State private var selection: ConnectorSelection?
-    @State private var showingGmail = false
-    @State private var showingGithub = false
-
-    private var connectors: [ConnectorView] { (workspace.state?.connectors ?? []).filter { !$0.isGmail && !$0.isGithub && $0.kind != "feishu" } }
-    private var needle: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    private var matchesGmail: Bool { needle.isEmpty || "gmail 邮件 google".contains(needle) || "gmail".contains(needle) }
-    private var matchesGithub: Bool { needle.isEmpty || "github 仓库 pr ci issue".contains(needle) || "github".contains(needle) }
-    private var matchesFeishu: Bool { needle.isEmpty || "飞书 lark feishu 群聊".contains(needle) || "飞书".contains(needle) }
-    private var filtered: [ConnectorView] {
-        return needle.isEmpty ? connectors : connectors.filter {
-            $0.name.lowercased().contains(needle) || $0.url.lowercased().contains(needle)
-        }
-    }
+    @State private var selection: ConnectorCatalogTarget?
+    @State private var notice: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                    TextField("搜索连接器或地址", text: $query).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                ConnectorCatalogSearch(text: $query)
                 Button { editor = ConnectorEditorRequest() } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.primaryForeground)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("添加连接器")
             }
-            if matchesGmail || matchesGithub {
-                VStack(spacing: 0) {
-                    if matchesGmail { GmailCatalogButton(workspace: workspace, open: { showingGmail = true }) }
-                    if matchesGmail && matchesGithub { Divider().overlay(Theme.border) }
-                    if matchesGithub { GithubCatalogButton(workspace: workspace, open: { showingGithub = true }) }
-                }
-                .padding(.horizontal, 14).cardStyle()
-            }
-            if workspace.state?.feishu != nil && matchesFeishu { FeishuSection(workspace: workspace) }
-            if !filtered.isEmpty { list }
-            else if !needle.isEmpty && !matchesGmail && !matchesGithub && !matchesFeishu {
-                Text("没有匹配的连接器").font(.footnote).foregroundStyle(Theme.muted)
-                    .frame(maxWidth: .infinity).padding(.vertical, 24)
+            ConnectorCatalog(workspace: workspace, search: $query) { target in
+                notice = nil
+                selection = target
             }
         }
         .sheet(item: $editor) { request in
             ConnectorEditor(workspace: workspace, request: request) { id in
-                selection = ConnectorSelection(id: id, notice: "已保存。点击“测试连接”获取工具目录。")
+                notice = "已保存。点击“测试连接”获取工具目录。"
+                selection = .mcp(id)
             }
         }
-        .navigationDestination(item: $selection) { item in
-            ConnectorDetailView(workspace: workspace, connectorID: item.id, notice: item.notice)
+        .navigationDestination(item: $selection) { target in
+            switch target {
+            case .gmail: GmailConnectorView(workspace: workspace)
+            case .github: GithubConnectorView(workspace: workspace)
+            case .feishu: FeishuDetailView(workspace: workspace)
+            case .mcp(let id): ConnectorDetailView(workspace: workspace, connectorID: id, notice: notice)
+            }
         }
-        .navigationDestination(isPresented: $showingGmail) { GmailConnectorView(workspace: workspace) }
-        .navigationDestination(isPresented: $showingGithub) { GithubConnectorView(workspace: workspace) }
         .onDebugUI { cmd, arg in
             switch cmd {
             case "c-add":
                 let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
                 editor = ConnectorEditorRequest(name: f.first ?? "", url: f.count > 1 ? f[1] : "", transport: f.count > 2 && !f[2].isEmpty ? f[2] : "http", token: f.count > 3 ? f[3] : "")
-            case "c-open": if let c = connectors.first(where: { $0.name == arg }) { selection = ConnectorSelection(id: c.id) }
+            case "c-open":
+                if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.kind != "feishu" && $0.name == arg }) {
+                    notice = nil; selection = .mcp(c.id)
+                }
             case "c-back": selection = nil
             default: break
             }
         }
     }
 
-    private var list: some View {
-        VStack(spacing: 10) {
-            ForEach(filtered, id: \.id) { connector in
-                Button { selection = ConnectorSelection(id: connector.id) } label: {
-                    HStack(spacing: 14) {
-                        Image(systemName: "powerplug").foregroundStyle(Theme.muted).frame(width: 44, height: 44)
-                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(connector.name).font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
-                            Text(connector.subtitle).font(.caption).foregroundStyle(connector.error != nil && connector.enabled ? Theme.danger : Theme.muted)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Theme.muted)
-                    }
-                    .padding(12).frame(maxWidth: .infinity).cardStyle()
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
 }
 
 // MARK: - Detail

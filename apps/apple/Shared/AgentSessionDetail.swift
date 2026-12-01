@@ -193,6 +193,7 @@ private struct AgentRevision: Equatable {
 /// plus an optional Right Side Pane holding the live Remote Terminal (kept mounted once opened)
 /// or the Workspace Inspector (Git / Activity / Notes / Side Chats). Aligned to Windows/Web.
 struct AgentSessionDetail: View {
+    @Environment(\.scenePhase) private var scenePhase
     let model: CliAgentsModel
     let workspace: WorkspaceStore
     let key: CliSessionKey
@@ -245,7 +246,15 @@ struct AgentSessionDetail: View {
         .onDisappear { model.closeSession(key) }
         .task(id: key) {
             notes = (try? await model.notes(for: key)) ?? []
+        }
+        .task(id: "\(key)|\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
             await refreshTelemetry()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                let quotas = try? await workspace.client.cliStatsQuotas()
+                if !Task.isCancelled { statsQuotas = quotas }
+            }
         }
         .onChange(of: session?.state) { oldState, newState in
             let previous = oldState ?? prevSessionState

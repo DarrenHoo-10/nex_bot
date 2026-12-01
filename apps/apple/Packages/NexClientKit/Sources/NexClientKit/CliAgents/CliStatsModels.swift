@@ -279,15 +279,34 @@ public struct CliStatsQuotaWindow: Decodable, Sendable, Identifiable {
     public let burnRatePerHour: Double?
     public let projectedExhaustAt: Double?
     public let pace: String
+    public let cyclePace: String?
+}
+
+public struct CliStatsQuotaSource: Decodable, Sendable {
+    public let installationId: String
+    public let deviceId: String?
+    public let deviceName: String?
+    public var name: String { deviceName ?? String(installationId.prefix(8)) }
 }
 
 public struct CliStatsQuotaAgent: Decodable, Sendable, Identifiable {
-    public var id: String { "\(harnessId):\(observedAt)" }
+    public let accountId: String?
+    public var id: String { accountId ?? "\(harnessId):\(windows.first?.provider ?? ""):\(observedAt)" }
+    public var sampledAt: Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(observedAt))
+            ?? (try? Date.ISO8601FormatStyle().parse(observedAt))
+    }
+    public func displayStatus(at now: Date) -> String {
+        guard status == "ready" || status == "ok" else { return status }
+        guard let sampledAt, (-300..<1800).contains(now.timeIntervalSince(sampledAt)) else { return "stale" }
+        return status
+    }
     public let harnessId: String
     public let observedAt: String
     public let plan: String?
     public let status: String
     public let windows: [CliStatsQuotaWindow]
+    public let sources: [CliStatsQuotaSource]?
 }
 
 public struct CliStatsQuotaDeviceGroup: Decodable, Sendable, Identifiable {
@@ -304,6 +323,60 @@ public struct CliStatsQuotasResponse: Decodable, Sendable {
     public let configured: Bool
     public let error: String?
     public let devices: [CliStatsQuotaDeviceGroup]
+
+    public var harnesses: [CliStatsQuotaHarness] {
+        var groups: [String: [CliStatsQuotaAccount]] = [:]
+        var latestUnread: [String: CliStatsQuotaAgent] = [:]
+        for device in devices {
+            let source = CliStatsQuotaSource(installationId: device.installationId, deviceId: device.deviceId, deviceName: device.deviceName)
+            for agent in device.agents {
+                let harness: String = switch agent.harnessId.lowercased() {
+                case "agy", "antigravity-cli": "antigravity"
+                case "claude": "claude-code"
+                case "codex-cli": "codex"
+                case "z-code": "zcode"
+                default: agent.harnessId.lowercased()
+                }
+                if agent.accountId == nil && agent.windows.isEmpty && !["unlimited", "no_quota"].contains(agent.status) {
+                    if latestUnread[harness] == nil || (agent.sampledAt ?? .distantPast) > (latestUnread[harness]?.sampledAt ?? .distantPast) {
+                        latestUnread[harness] = agent
+                    }
+                    continue
+                }
+                let provider = harness == "zcode" ? agent.windows.first?.provider : nil
+                let id = agent.accountId ?? "\(device.installationId):\(harness):\(provider ?? "")"
+                let sources = agent.sources.flatMap { $0.isEmpty ? nil : $0 } ?? [source]
+                groups[harness, default: []].append(.init(id: id, agent: agent, sources: sources))
+            }
+        }
+        return Set(groups.keys).union(latestUnread.keys).sorted().map { key in
+            let accounts = (groups[key] ?? []).sorted { a, b in
+                if (a.agent.accountId == nil) != (b.agent.accountId == nil) { return a.agent.accountId != nil }
+                return a.id < b.id
+            }
+            let unread = latestUnread[key]?.status
+            return CliStatsQuotaHarness(id: key, accounts: accounts, unreadStatus: unread == "ok" || unread == "ready" ? "unavailable" : unread)
+        }
+    }
+}
+
+public struct CliStatsQuotaAccount: Identifiable, Sendable {
+    public let id: String
+    public let agent: CliStatsQuotaAgent
+    public let sources: [CliStatsQuotaSource]
+}
+
+public struct CliStatsQuotaHarness: Identifiable, Sendable {
+    public let id: String
+    public let accounts: [CliStatsQuotaAccount]
+    public let unreadStatus: String?
+    public var title: String {
+        switch id {
+        case "claude-code": "Claude Code"
+        case "antigravity": CliEngine.agy.label
+        default: CliEngine(rawValue: id)?.label ?? id
+        }
+    }
 }
 
 extension CoreClient {

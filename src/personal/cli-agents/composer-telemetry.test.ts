@@ -57,3 +57,26 @@ it("keeps Antigravity groups with Antigravity and hides stale quota from the com
   expect(providers.find(row => row.id === "claude")?.fiveHour?.usedPercent).toBe(30);
   expect(providers.some(row => row.id === "codex")).toBe(false);
 });
+
+it("keeps both Antigravity model groups visible and only borrows quota from a verified source", () => {
+  const now = Date.parse("2026-12-01T02:00:00Z");
+  const win = { label: "weekly", windowMinutes: 10080, usedPercent: 4, pace: "exhaust" as const };
+  const agent = { harnessId: "codex", status: "ready", observedAt: new Date(now).toISOString(), windows: [win] };
+  const quotas = { configured: true, devices: [
+    { installationId: "win", deviceId: "win", osType: "windows", agents: [
+      { ...agent, sources: [{ installationId: "win" }, { installationId: "mac" }] },
+      { ...agent, harnessId: "antigravity", windows: [
+        { ...win, provider: "Gemini Models" }, { ...win, provider: "Claude and GPT models" },
+        { ...win, provider: "Gemini Models", label: "daily", windowMinutes: 1440 },
+      ] },
+    ] },
+  ] };
+  const local = buildQuotaProviders(quotas, "win", now);
+  expect(local.find(p => p.id === "codex")).toMatchObject({ statusTone: "ok", weekly: { remainingPercent: 96 } });
+  const agy = local.find(p => p.id === "gemini");
+  expect(agy?.windows.map(w => w.label)).toEqual(["周额度 · Gemini Models", "周额度 · Claude and GPT models", "每日额度 · Gemini Models"]);
+  expect(agy?.weekly).toBeUndefined();
+  expect(buildQuotaProviders(quotas, "mac", now).map(p => p.id)).toEqual(["codex"]);
+  expect(buildQuotaProviders(quotas, "unrelated", now)).toEqual([]);
+  expect(buildQuotaProviders(quotas, "win", now + 30 * 60_000)).toEqual([]);
+});

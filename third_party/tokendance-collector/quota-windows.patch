@@ -1,0 +1,687 @@
+diff --git a/collector/apps/service/src/quotas.rs b/collector/apps/service/src/quotas.rs
+index 8c91d81..c1d6b7c 100644
+--- a/collector/apps/service/src/quotas.rs
++++ b/collector/apps/service/src/quotas.rs
+@@ -27,6 +27,9 @@ const EARLIEST_SAMPLE_MS: i64 = 1_577_836_800_000;
+ #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+ #[serde(rename_all = "camelCase")]
+ pub struct QuotaWindow {
++    // Namespaced digest bound to this live allowance. Never serialize the local identity.
++    #[serde(skip)]
++    account_key: Option<String>,
+     pub used_percent: f64,
+     pub window_minutes: u64,
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -104,6 +107,34 @@ fn provider_slug(provider: &str) -> String {
+         .to_string()
+ }
+ 
++fn account_key(namespace: &str, parts: &[&str]) -> Option<String> {
++    let mut digest = Sha256::new();
++    digest.update(namespace.as_bytes());
++    for part in parts {
++        let part = part.trim();
++        if part.is_empty() || part.len() > 4096 || part.as_bytes().contains(&0) {
++            return None;
++        }
++        digest.update([0]);
++        digest.update(part.as_bytes());
++    }
++    Some(format!("{namespace}:{:x}", digest.finalize()))
++}
++
++async fn quota_json(mut response: reqwest::Response) -> Option<Value> {
++    if !response.status().is_success() {
++        return None;
++    }
++    let mut bytes = Vec::new();
++    while let Some(chunk) = response.chunk().await.ok()? {
++        if bytes.len() + chunk.len() > MAX_HTTP_RESPONSE_BYTES {
++            return None;
++        }
++        bytes.extend_from_slice(&chunk);
++    }
++    serde_json::from_slice(&bytes).ok()
++}
++
+ pub fn build_quota_upload_body(snapshots: &[AgentQuotaSnapshot]) -> Result<Vec<u8>, String> {
+     let now_ms = Utc::now().timestamp_millis();
+     let quotas = snapshots
+@@ -139,7 +170,10 @@ pub fn build_quota_upload_body(snapshots: &[AgentQuotaSnapshot]) -> Result<Vec<u
+                         base
+                     };
+                     WireQuotaWindow {
+-                        window_key,
++                        window_key: match &w.account_key {
++                            Some(account) => format!("{account}:{window_key}"),
++                            None => window_key,
++                        },
+                         label: w.label.as_deref(),
+                         provider: w.provider.as_deref(),
+                         window_minutes: w.window_minutes,
+@@ -173,13 +207,21 @@ fn user_home() -> Option<PathBuf> {
+ 
+ /// Collect current quota snapshots across all supported harnesses on this machine.
+ pub async fn collect_quotas_snapshot() -> Vec<AgentQuotaSnapshot> {
+-    let (codex, antigravity) = tokio::join!(local::codex(), local::antigravity());
++    let (codex, antigravity, claude_cli) = tokio::join!(
++        local::codex(),
++        local::antigravity(),
++        read_claude_cli_quota()
++    );
+     let mut out = tokio::task::spawn_blocking(move || {
+         let mut local = Vec::new();
+         if let Some(codex) = codex.or_else(read_codex_quota) {
+             local.push(codex);
+         }
+-        if let Some(claude) = read_claude_desktop_quota() {
++        let claude = match claude_cli {
++            Some(live) if !live.windows.is_empty() => Some(live),
++            fallback => read_claude_desktop_quota().or(fallback),
++        };
++        if let Some(claude) = claude {
+             local.push(claude);
+         }
+         if let Some(ag) = antigravity.or_else(read_antigravity_quota) {
+@@ -190,13 +232,6 @@ pub async fn collect_quotas_snapshot() -> Vec<AgentQuotaSnapshot> {
+     .await
+     .unwrap_or_default();
+ 
+-    // If Claude Desktop history was absent, attempt Claude CLI OAuth quota endpoint.
+-    if !out.iter().any(|q| q.harness_id == "claude-code") {
+-        if let Some(claude_cli) = read_claude_cli_quota().await {
+-            out.push(claude_cli);
+-        }
+-    }
+-
+     if let Some(zcode) = read_zcode_quota().await {
+         out.push(zcode);
+     }
+@@ -242,6 +277,7 @@ fn parse_codex_line(line: &str) -> Option<AgentQuotaSnapshot> {
+             }
+             let (label, minutes) = classify_codex_minutes(raw_mins)?;
+             Some(QuotaWindow {
++                account_key: None,
+                 used_percent: used,
+                 window_minutes: minutes,
+                 resets_at: w["resets_at"].as_i64(),
+@@ -413,6 +449,7 @@ fn parse_claude_desktop_history(bytes: &[u8], now_ms: i64) -> Option<AgentQuotaS
+                 .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+             {
+                 windows.push(QuotaWindow {
++                    account_key: None,
+                     used_percent,
+                     window_minutes: minutes,
+                     resets_at: None,
+@@ -456,6 +493,7 @@ fn parse_claude_oauth_usage(value: &Value, observed_at: String) -> Option<AgentQ
+             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+             .map(|dt| dt.timestamp());
+         windows.push(QuotaWindow {
++            account_key: None,
+             used_percent: used,
+             window_minutes: minutes,
+             resets_at,
+@@ -484,6 +522,16 @@ struct CachedRemote {
+     snapshot: AgentQuotaSnapshot,
+ }
+ 
++fn claude_member_key(profile: &Value) -> Option<String> {
++    account_key(
++        "claude-member-v1",
++        &[
++            profile.pointer("/organization/uuid")?.as_str()?,
++            profile.pointer("/account/uuid")?.as_str()?,
++        ],
++    )
++}
++
+ async fn read_claude_cli_quota() -> Option<AgentQuotaSnapshot> {
+     static CACHE: Mutex<Option<CachedRemote>> = Mutex::const_new(None);
+     let path = user_home()?.join(".claude").join(".credentials.json");
+@@ -548,7 +596,7 @@ async fn read_claude_cli_quota() -> Option<AgentQuotaSnapshot> {
+         .ok()?;
+     let resp = client
+         .get("https://api.anthropic.com/api/oauth/usage")
+-        .header(reqwest::header::AUTHORIZATION, auth)
++        .header(reqwest::header::AUTHORIZATION, auth.clone())
+         .header("anthropic-beta", "oauth-2025-04-20")
+         .send()
+         .await;
+@@ -569,6 +617,23 @@ async fn read_claude_cli_quota() -> Option<AgentQuotaSnapshot> {
+                     if let Some(mut snap) =
+                         parse_claude_oauth_usage(&parsed, Utc::now().to_rfc3339())
+                     {
++                        // Read the profile with the same bearer that produced these windows.
++                        let profile = client
++                            .get("https://api.anthropic.com/api/oauth/profile")
++                            .header(reqwest::header::AUTHORIZATION, auth)
++                            .header("anthropic-beta", "oauth-2025-04-20")
++                            .timeout(Duration::from_secs(2))
++                            .send()
++                            .await;
++                        if let Ok(response) = profile {
++                            let identity = quota_json(response)
++                                .await
++                                .as_ref()
++                                .and_then(claude_member_key);
++                            for window in &mut snap.windows {
++                                window.account_key = identity.clone();
++                            }
++                        }
+                         if snap.plan.is_none() {
+                             snap.plan = sub_type;
+                         }
+@@ -762,6 +827,8 @@ async fn read_zcode_quota() -> Option<AgentQuotaSnapshot> {
+             continue;
+         }
+         if let Some(limits) = parsed["data"]["limits"].as_array() {
++            // The official GLM/Z.ai quota API identifies the credential's allowance, not its owner.
++            let identity = account_key("zcode-key-v1", &[host, &key]);
+             for row in limits {
+                 if row["type"] != "TOKENS_LIMIT" {
+                     continue;
+@@ -782,6 +849,7 @@ async fn read_zcode_quota() -> Option<AgentQuotaSnapshot> {
+                     .filter(|v| *v > 0)
+                     .map(|v| if v >= 1_000_000_000_000 { v / 1000 } else { v });
+                 windows.push(QuotaWindow {
++                    account_key: identity.clone(),
+                     used_percent: used,
+                     window_minutes: minutes,
+                     resets_at: reset,
+@@ -888,6 +956,7 @@ fn parse_antigravity_quota_cache(path: &Path) -> Option<AgentQuotaSnapshot> {
+             .or_else(|| item.get("resets_at"))
+             .and_then(Value::as_i64);
+         windows.push(QuotaWindow {
++            account_key: None,
+             used_percent: used,
+             window_minutes: minutes,
+             resets_at,
+@@ -925,6 +994,27 @@ fn parse_antigravity_quota_cache(path: &Path) -> Option<AgentQuotaSnapshot> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn allowances_are_scoped_to_the_authenticated_member_or_provider_key() {
++        let profile = |org: &str, member: &str| serde_json::json!({"organization":{"uuid":org},"account":{"uuid":member}});
++        let member = claude_member_key(&profile("org-a", "member-a")).unwrap();
++        assert_ne!(
++            Some(&member),
++            claude_member_key(&profile("org-b", "member-a")).as_ref()
++        );
++        assert_ne!(
++            Some(&member),
++            claude_member_key(&profile("org-a", "member-b")).as_ref()
++        );
++        assert!(claude_member_key(&profile("org-a", "")).is_none());
++        let glm = account_key("zcode-key-v1", &["open.bigmodel.cn", "synthetic-key"]).unwrap();
++        assert_ne!(
++            Some(&glm),
++            account_key("zcode-key-v1", &["api.z.ai", "synthetic-key"]).as_ref()
++        );
++        assert!(!glm.contains("synthetic-key"));
++    }
++
+     #[test]
+     fn parses_codex_and_builds_upload_payload() {
+         let line = r#"{"type":"event_msg","timestamp":"2026-11-28T12:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":42.5,"window_minutes":300,"resets_at":1795870000}}}}"#;
+diff --git a/collector/apps/service/src/quotas/local.rs b/collector/apps/service/src/quotas/local.rs
+index fce71e3..6b43e0e 100644
+--- a/collector/apps/service/src/quotas/local.rs
++++ b/collector/apps/service/src/quotas/local.rs
+@@ -1,10 +1,11 @@
+ //! Read-only quota queries through a short-lived local CLI.
+ use super::{
+-    classify_codex_minutes, codex_home, user_home, AgentQuotaSnapshot, QuotaWindow,
+-    MAX_HTTP_RESPONSE_BYTES,
++    account_key, classify_codex_minutes, codex_home, quota_json, user_home, AgentQuotaSnapshot,
++    QuotaWindow,
+ };
+ use chrono::{DateTime, Utc};
+ use serde_json::{json, Value};
++use sha2::{Digest, Sha256};
+ use std::collections::HashSet;
+ use std::path::{Path, PathBuf};
+ use std::process::Stdio;
+@@ -18,6 +19,7 @@ const CODEX_TIMEOUT: Duration = Duration::from_secs(5);
+ const AGY_TIMEOUT: Duration = Duration::from_secs(12);
+ const AGY_QUOTA_PATH: &str =
+     "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
++const AGY_STATUS_PATH: &str = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
+ 
+ fn executable(name: &str) -> Option<PathBuf> {
+     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+@@ -168,10 +170,28 @@ pub(super) async fn codex() -> Option<AgentQuotaSnapshot> {
+         .await
+         .ok()
+         .flatten();
++    let result = enrich_codex_member(&mut rpc, result).await;
+     rpc.stop().await;
+     result
+ }
+ 
++async fn enrich_codex_member(
++    rpc: &mut LocalRpc,
++    result: Option<AgentQuotaSnapshot>,
++) -> Option<AgentQuotaSnapshot> {
++    match result {
++        Some(sample) if shared_codex_plan(sample.plan.as_deref()) => {
++            // Keep the original allowance if an older server cannot identify the member.
++            timeout(Duration::from_secs(3), query_codex_member(rpc))
++                .await
++                .ok()
++                .flatten()
++                .or(Some(sample))
++        }
++        other => other,
++    }
++}
++
+ async fn query_codex(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
+     rpc.call(json!({
+         "id": 1, "method": "initialize",
+@@ -179,11 +199,46 @@ async fn query_codex(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
+     }))
+     .await?;
+     rpc.send(json!({"method": "initialized"})).await?;
++    let result = codex_limits(rpc, 2).await?;
++    parse_codex_limits(&result, Utc::now())
++}
++
++async fn codex_limits(rpc: &mut LocalRpc, id: i64) -> Option<Value> {
++    rpc.call(json!({"id":id,"method":"account/rateLimits/read",
++        "params":{"excludeResetCreditDetails":true}}))
++        .await
++}
++
++fn shared_codex_plan(plan: Option<&str>) -> bool {
++    matches!(plan, Some("team" | "business" | "enterprise" | "edu"))
++}
++
++async fn codex_member(rpc: &mut LocalRpc, id: i64) -> Option<String> {
+     let result = rpc
+-        .call(json!({"id": 2, "method": "account/rateLimits/read",
+-                                    "params": {"excludeResetCreditDetails": true}}))
++        .call(json!({"id":id,"method":"account/read","params":{"refreshToken":false}}))
+         .await?;
+-    parse_codex_limits(&result, Utc::now())
++    let account = &result["account"];
++    if account["type"] != "chatgpt" || !shared_codex_plan(account["planType"].as_str()) {
++        return None;
++    }
++    result["userId"]
++        .as_str()
++        .filter(|id| !id.trim().is_empty())
++        .map(str::to_owned)
++}
++
++async fn query_codex_member(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
++    let before = codex_member(rpc, 3).await?;
++    let limits = codex_limits(rpc, 4).await?;
++    let mut sample = parse_codex_limits(&limits, Utc::now())?;
++    if !shared_codex_plan(sample.plan.as_deref()) || codex_member(rpc, 5).await? != before {
++        return None;
++    }
++    let key = account_key("codex-member-v1", &[limits["accountId"].as_str()?, &before])?;
++    for w in &mut sample.windows {
++        w.account_key = Some(key.clone());
++    }
++    Some(sample)
+ }
+ 
+ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapshot> {
+@@ -195,6 +250,16 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+                 v.is_object() && matches!(v["limitId"].as_str().unwrap_or(""), "" | "codex")
+             })
+         })?;
++    let plan = bucket["planType"].as_str();
++    // A workspace ID can identify several members with independent limits.
++    let account_key = match plan {
++        Some("free" | "go" | "plus" | "pro" | "prolite" | "promax") => value["accountId"]
++            .as_str()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++            .map(|id| format!("codex-personal-v1:{:x}", Sha256::digest(id.as_bytes()))),
++        _ => None,
++    };
+     let mut windows: Vec<_> = ["primary", "secondary"]
+         .into_iter()
+         .filter_map(|slot| {
+@@ -204,6 +269,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+                 .filter(|n| (0.0..=100.0).contains(n))?;
+             let (label, minutes) = classify_codex_minutes(raw["windowDurationMins"].as_u64()?)?;
+             Some(QuotaWindow {
++                account_key: account_key.clone(),
+                 used_percent: used,
+                 window_minutes: minutes,
+                 resets_at: raw["resetsAt"].as_i64(),
+@@ -216,7 +282,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+     (!windows.is_empty()).then(|| AgentQuotaSnapshot {
+         harness_id: "codex".into(),
+         observed_at: now.to_rfc3339(),
+-        plan: bucket["planType"].as_str().map(str::to_owned),
++        plan: plan.map(str::to_owned),
+         status: "ready".into(),
+         windows,
+     })
+@@ -274,24 +340,49 @@ async fn query_agy_quota(port: u16) -> Option<AgentQuotaSnapshot> {
+         .redirect(reqwest::redirect::Policy::none())
+         .build()
+         .ok()?;
+-    let mut response = client
+-        .post(format!("http://127.0.0.1:{port}{AGY_QUOTA_PATH}"))
++    let before = agy_account(&client, port).await;
++    let summary = agy_read(
++        &client,
++        port,
++        AGY_QUOTA_PATH,
++        json!({"request":{"forceRefresh":false}}),
++    )
++    .await?;
++    let mut snap = parse_agy_quota(&summary, Utc::now())?;
++    if let Some(key) = before {
++        // Both status reads come from the same isolated CLI. A login change invalidates attribution.
++        if !snap.windows.is_empty() && agy_account(&client, port).await.as_ref() == Some(&key) {
++            for window in &mut snap.windows {
++                window.account_key = Some(key.clone());
++            }
++        }
++    }
++    Some(snap)
++}
++
++async fn agy_account(client: &reqwest::Client, port: u16) -> Option<String> {
++    let status = timeout(
++        Duration::from_secs(1),
++        agy_read(client, port, AGY_STATUS_PATH, json!({})),
++    )
++    .await
++    .ok()??;
++    let email = status.pointer("/userStatus/email")?.as_str()?.trim();
++    if !email.contains('@') || email.len() > 320 {
++        return None;
++    }
++    account_key("antigravity-user-v1", &[&email.to_ascii_lowercase()])
++}
++
++async fn agy_read(client: &reqwest::Client, port: u16, path: &str, body: Value) -> Option<Value> {
++    let response = client
++        .post(format!("http://127.0.0.1:{port}{path}"))
+         .header("Connect-Protocol-Version", "1")
+-        .json(&json!({"request": {"forceRefresh": false}}))
++        .json(&body)
+         .send()
+         .await
+         .ok()?;
+-    if !response.status().is_success() {
+-        return None;
+-    }
+-    let mut bytes = Vec::new();
+-    while let Some(chunk) = response.chunk().await.ok()? {
+-        if bytes.len() + chunk.len() > MAX_HTTP_RESPONSE_BYTES {
+-            return None;
+-        }
+-        bytes.extend_from_slice(&chunk);
+-    }
+-    parse_agy_quota(&serde_json::from_slice(&bytes).ok()?, Utc::now())
++    quota_json(response).await
+ }
+ 
+ async fn native_port(log: &Path) -> Option<u16> {
+@@ -304,7 +395,7 @@ async fn native_port(log: &Path) -> Option<u16> {
+         .ok()?;
+     String::from_utf8_lossy(&bytes).lines().find_map(|line| {
+         let (_, suffix) = line.split_once("random port at ")?;
+-        let (port, _) = suffix.split_once(" for HTTP")?;
++        let port = suffix.trim_end().strip_suffix(" for HTTP")?;
+         port.parse::<u16>().ok().filter(|port| *port > 0)
+     })
+ }
+@@ -405,6 +496,7 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+                 continue;
+             }
+             windows.push(QuotaWindow {
++                account_key: None,
+                 used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                 window_minutes: minutes,
+                 resets_at: reset.map(|time| time.timestamp()),
+@@ -460,14 +552,40 @@ mod tests {
+                 "initialized" => continue,
+                 "account/rateLimits/read" => {
+                     assert_eq!(message["params"]["excludeResetCreditDetails"], true);
+-                    json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":57,"windowDurationMins":10080}}})
++                    let plan = if mode == "team" || mode == "switch" {
++                        "team"
++                    } else {
++                        "pro"
++                    };
++                    json!({"accountId":"workspace", "rateLimits":{"planType":plan,"primary":{"usedPercent":57,"windowDurationMins":10080}}})
++                }
++                "account/read" if mode == "team" || mode == "switch" => {
++                    assert_eq!(message["params"]["refreshToken"], false);
++                    let user = if mode == "switch" && message["id"] == 5 {
++                        "second"
++                    } else {
++                        "first"
++                    };
++                    json!({"account":{"type":"chatgpt","planType":"team"},"userId":user})
+                 }
+                 _ => panic!("unexpected CLI request: {method}"),
+             };
+             writeln!(output, "{}", json!({"id":message["id"], "result":result})).unwrap();
+             output.flush().unwrap();
+         }
+-        if mode != "timeout" {
++        if mode == "team" || mode == "switch" {
++            assert_eq!(
++                methods,
++                [
++                    "initialize",
++                    "initialized",
++                    "account/rateLimits/read",
++                    "account/read",
++                    "account/rateLimits/read",
++                    "account/read"
++                ]
++            );
++        } else if mode != "timeout" {
+             assert_eq!(
+                 methods,
+                 ["initialize", "initialized", "account/rateLimits/read"]
+@@ -478,7 +596,7 @@ mod tests {
+     #[tokio::test]
+     async fn codex_stdio_queries_quota_without_creating_a_thread_and_times_out() {
+         let scratch = tempfile::tempdir().unwrap();
+-        for mode in ["ready", "timeout"] {
++        for mode in ["ready", "timeout", "team", "switch"] {
+             let mut command = Command::new(std::env::current_exe().unwrap());
+             command
+                 .args([
+@@ -488,67 +606,126 @@ mod tests {
+                 ])
+                 .env("TOKENDANCE_QUOTA_TEST_CHILD", mode);
+             let mut rpc = LocalRpc::start(&mut command, scratch.path()).unwrap();
+-            let budget = if mode == "ready" {
+-                CODEX_TIMEOUT
+-            } else {
++            let budget = if mode == "timeout" {
+                 Duration::from_millis(100)
++            } else {
++                CODEX_TIMEOUT
+             };
+-            let outcome = timeout(budget, query_codex(&mut rpc)).await;
++            let outcome = timeout(budget, async {
++                let result = query_codex(&mut rpc).await;
++                enrich_codex_member(&mut rpc, result).await
++            })
++            .await;
+             rpc.stop().await;
+-            if mode == "ready" {
+-                assert_eq!(outcome.unwrap().unwrap().windows[0].used_percent, 57.0);
+-            } else {
++            if mode == "timeout" {
+                 assert!(outcome.is_err());
++            } else {
++                let sample = outcome.unwrap().unwrap();
++                assert_eq!(sample.windows[0].used_percent, 57.0);
++                let key = sample.windows[0].account_key.as_deref();
++                if mode == "team" {
++                    assert!(key.unwrap().starts_with("codex-member-v1:"));
++                }
++                if mode == "switch" {
++                    assert!(key.is_none());
++                }
+             }
+         }
+     }
+ 
+     #[tokio::test]
+-    async fn antigravity_requests_the_native_cached_summary() {
++    async fn native_port_only_accepts_the_plain_http_listener() {
++        let dir = tempfile::tempdir().unwrap();
++        let log = dir.path().join("native.log");
++        tokio::fs::write(&log, "random port at 4300 for HTTPS\r\n")
++            .await
++            .unwrap();
++        assert_eq!(native_port(&log).await, None);
++        tokio::fs::write(
++            &log,
++            "random port at 4300 for HTTPS\r\nrandom port at 4200 for HTTP\r\n",
++        )
++        .await
++        .unwrap();
++        assert_eq!(native_port(&log).await, Some(4200));
++    }
++
++    async fn agy_fixture(after: &str) -> AgentQuotaSnapshot {
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let port = listener.local_addr().unwrap().port();
+         let fake = async {
+-            let (socket, _) = listener.accept().await.unwrap();
+-            let mut socket = BufReader::new(socket);
+-            let mut line = String::new();
+-            socket.read_line(&mut line).await.unwrap();
+-            assert!(line.starts_with(&format!("POST {AGY_QUOTA_PATH} ")));
+-            let mut length = 0;
+-            loop {
+-                line.clear();
+-                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+-                if line == "\r\n" {
+-                    break;
+-                }
+-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+-                    length = value.trim().parse().unwrap();
++            for (path, expected, body) in [
++                (
++                    AGY_STATUS_PATH,
++                    json!({}),
++                    json!({"userStatus":{"email":"first@example.test"}}),
++                ),
++                (
++                    AGY_QUOTA_PATH,
++                    json!({"request":{"forceRefresh":false}}),
++                    json!({"response":{"buckets":[{"window":"5h","remainingFraction":0.75}]}}),
++                ),
++                (
++                    AGY_STATUS_PATH,
++                    json!({}),
++                    json!({"userStatus":{"email":after}}),
++                ),
++            ] {
++                let (socket, _) = listener.accept().await.unwrap();
++                let mut socket = BufReader::new(socket);
++                let mut line = String::new();
++                socket.read_line(&mut line).await.unwrap();
++                assert!(line.starts_with(&format!("POST {path} ")));
++                let mut length = 0;
++                loop {
++                    line.clear();
++                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
++                    if line == "\r\n" {
++                        break;
++                    }
++                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
++                        length = value.trim().parse().unwrap();
++                    }
+                 }
+-            }
+-            let mut request = vec![0; length];
+-            socket.read_exact(&mut request).await.unwrap();
+-            assert_eq!(
+-                serde_json::from_slice::<Value>(&request).unwrap(),
+-                json!({"request":{"forceRefresh":false}})
+-            );
+-            let body = r#"{"response":{"buckets":[{"window":"5h","remainingFraction":0.75}]}}"#;
+-            socket
+-                .get_mut()
+-                .write_all(
+-                    format!(
++                let mut request = vec![0; length];
++                socket.read_exact(&mut request).await.unwrap();
++                assert_eq!(serde_json::from_slice::<Value>(&request).unwrap(), expected);
++                let body = body.to_string();
++                socket
++                    .get_mut()
++                    .write_all(
++                        format!(
+                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                         body.len()
+                     )
+-                    .as_bytes(),
+-                )
+-                .await
+-                .unwrap();
++                        .as_bytes(),
++                    )
++                    .await
++                    .unwrap();
++            }
+         };
+         let (_, quota) = timeout(AGY_TIMEOUT, async {
+             tokio::join!(fake, query_agy_quota(port))
+         })
+         .await
+         .unwrap();
+-        assert_eq!(quota.unwrap().windows[0].used_percent, 25.0);
++        quota.unwrap()
++    }
++
++    #[tokio::test]
++    async fn antigravity_requests_the_native_cached_summary() {
++        let stable = agy_fixture("FIRST@example.test").await;
++        assert_eq!(stable.windows[0].used_percent, 25.0);
++        assert!(stable.windows[0]
++            .account_key
++            .as_deref()
++            .unwrap()
++            .starts_with("antigravity-user-v1:"));
++        let upload = super::super::build_quota_upload_body(&[stable]).unwrap();
++        assert!(!String::from_utf8(upload).unwrap().contains("example.test"));
++        let switched = agy_fixture("second@example.test").await;
++        assert_eq!(switched.windows[0].used_percent, 25.0);
++        assert!(switched.windows[0].account_key.is_none());
+     }
+ 
+     #[test]
+@@ -567,6 +744,22 @@ mod tests {
+         assert_eq!(snapshot.observed_at, now.to_rfc3339());
+         assert_eq!(snapshot.plan.as_deref(), Some("pro"));
+         assert_eq!(snapshot.windows[0].used_percent, 57.0);
++        let upload = |snapshot| {
++            let body = super::super::build_quota_upload_body(&[snapshot]).unwrap();
++            serde_json::from_slice::<Value>(&body).unwrap()
++        };
++        let personal = upload(snapshot);
++        assert!(!personal.to_string().contains("not-uploaded"));
++        let expected = format!(
++            "codex-personal-v1:{:x}:weekly",
++            Sha256::digest(b"not-uploaded")
++        );
++        assert_eq!(personal["quotas"][0]["windows"][0]["windowKey"], expected);
++        let mut workspace = data.clone();
++        workspace["rateLimitsByLimitId"]["codex"]["planType"] = json!("team");
++        let anonymous = upload(parse_codex_limits(&workspace, now).unwrap());
++        assert_eq!(anonymous["quotas"][0]["windows"][0]["windowKey"], "weekly");
++
+         assert!(parse_codex_limits(&json!({"rateLimits": data["rateLimits"]}), now).is_none());
+     }
+ 

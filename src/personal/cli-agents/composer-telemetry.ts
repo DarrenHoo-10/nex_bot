@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
 import type {
   CliStatsOverviewResponse,
-  CliStatsQuotaPace,
   CliStatsQuotaWindow,
   CliStatsQuotasResponse,
 } from "../../../shared/cli-stats";
+import { isFreshQuotaSample } from "../../../shared/cli-stats";
 import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate";
 import { fetchStatsOverview, fetchStatsQuotas } from "./api";
 
@@ -35,7 +35,7 @@ export interface QuotaWindowSummary {
   usedPercent: number;
   windowMinutes: number;
   resetsIn: string | null;
-  pace: CliStatsQuotaPace;
+  scope?: string;
 }
 
 export interface QuotaProviderSummary {
@@ -147,25 +147,21 @@ function engineToProviderId(engine?: CliEngine): string {
   }
 }
 
-function isFiveHourWindow(w: CliStatsQuotaWindow): boolean {
-  if (w.windowMinutes > 0 && w.windowMinutes <= 420) return true;
-  return /5\s*h|session|short|5小时|5h/i.test(w.label);
-}
-
-function isWeeklyWindow(w: CliStatsQuotaWindow): boolean {
-  if (w.windowMinutes >= 1440) return true;
-  return /week|7\s*d|周/i.test(w.label);
-}
-
 function friendlyWindowLabel(w: CliStatsQuotaWindow): string {
-  if (isFiveHourWindow(w)) return "5h窗口";
-  if (isWeeklyWindow(w)) return "周额度";
+  if (w.windowMinutes === 300) return "5h窗口";
+  if (w.windowMinutes === 10080) return "周额度";
+  if (w.windowMinutes === 1440) return "每日额度";
   return w.label;
 }
 
+function summaryWindow(windows: QuotaWindowSummary[], minutes: number): QuotaWindowSummary | undefined {
+  const matching = windows.filter(w => w.windowMinutes === minutes);
+  return matching.find(w => !w.scope) ?? (matching.length === 1 ? matching[0] : undefined);
+}
+
 function paceSummary(windows: readonly QuotaWindowSummary[]): { label: string; tone: "ok" | "tight" | "exhaust" | "idle" } {
-  if (windows.some((w) => w.pace === "exhaust" || w.remainingPercent <= 5)) return { label: "紧张", tone: "exhaust" };
-  if (windows.some((w) => w.pace === "tight" || w.remainingPercent <= 25)) return { label: "偏紧", tone: "tight" };
+  if (windows.some((w) => w.remainingPercent <= 5)) return { label: "紧张", tone: "exhaust" };
+  if (windows.some((w) => w.remainingPercent <= 25)) return { label: "偏紧", tone: "tight" };
   if (windows.some((w) => w.remainingPercent > 0)) return { label: "充裕", tone: "ok" };
   return { label: "空闲", tone: "idle" };
 }
@@ -176,30 +172,31 @@ export function buildQuotaProviders(
   now = Date.now(),
 ): QuotaProviderSummary[] {
   if (!quotas?.configured || !quotas.devices?.length) return [];
-  const orderedDevices = deviceId
-    ? [...quotas.devices].sort((a, b) => (a.deviceId === deviceId ? -1 : b.deviceId === deviceId ? 1 : 0))
-    : quotas.devices;
+  const byProvider = new Map<string, { installationId: string; harnessId: string; windows: QuotaWindowSummary[] }>();
 
-  const byProvider = new Map<string, { harnessId: string; windows: QuotaWindowSummary[] }>();
-
-  for (const device of orderedDevices) {
+  for (const device of quotas.devices) {
     for (const agent of device.agents ?? []) {
-      if (!agent.windows?.length || agent.status === "stale" || agent.status === "expired") continue;
+      if (deviceId && device.deviceId !== deviceId && device.installationId !== deviceId
+        && !agent.sources?.some(s => s.deviceId === deviceId || s.installationId === deviceId)) continue;
+      if (!["ready", "ok"].includes(agent.status) || !isFreshQuotaSample(Date.parse(agent.observedAt), now)) continue;
       for (const win of agent.windows) {
+        if (win.resetsAt && (win.resetsAt < 1e12 ? win.resetsAt * 1000 : win.resetsAt) <= now) continue;
         const providerId = normalizeProviderId(agent.harnessId, win.provider);
         const existing = byProvider.get(providerId);
-        const used = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
-        const remaining = Math.max(0, Math.min(100, 100 - used));
+        if (existing && existing.installationId !== device.installationId) continue;
+        const scope = /^(agy|antigravity)$/i.test(agent.harnessId) && win.provider !== "Google" ? win.provider : undefined;
+        const used = Math.max(0, Math.min(100, win.usedPercent));
+        const remaining = Math.round((100 - used) * 100) / 100;
         const mapped: QuotaWindowSummary = {
-          label: friendlyWindowLabel(win),
+          label: [friendlyWindowLabel(win), scope].filter(Boolean).join(" · "),
           remainingPercent: remaining,
           usedPercent: used,
           windowMinutes: win.windowMinutes,
           resetsIn: formatResetCountdown(win.resetsAt, now),
-          pace: win.pace,
+          scope,
         };
         if (!existing) {
-          byProvider.set(providerId, { harnessId: agent.harnessId, windows: [mapped] });
+          byProvider.set(providerId, { installationId: device.installationId, harnessId: agent.harnessId, windows: [mapped] });
         } else if (!existing.windows.some((entry) => entry.label === mapped.label)) {
           existing.windows.push(mapped);
         }
@@ -209,10 +206,8 @@ export function buildQuotaProviders(
 
   const result: QuotaProviderSummary[] = [];
   for (const [id, entry] of byProvider.entries()) {
-    const fiveHour = entry.windows.find((w) => w.windowMinutes > 0 && w.windowMinutes <= 420)
-      ?? entry.windows.find((w) => /5h|5小时/i.test(w.label));
-    const weekly = entry.windows.find((w) => w.windowMinutes >= 1440)
-      ?? entry.windows.find((w) => /周|week|7d/i.test(w.label));
+    const fiveHour = summaryWindow(entry.windows, 300);
+    const weekly = summaryWindow(entry.windows, 10080);
     const status = paceSummary(entry.windows);
     result.push({
       id,
@@ -427,7 +422,7 @@ export function composeTelemetry(
   const { engine, deviceId, telemetry: sessionTelemetry } = session;
   const providers = buildQuotaProviders(workspace?.quotas ?? null, deviceId, now);
   const targetProvider = engineToProviderId(engine);
-  const preferred = providers.find((p) => p.id === targetProvider) ?? providers[0];
+  const preferred = providers.find((p) => p.id === targetProvider);
 
   const summary = workspace?.overview?.configured ? workspace.overview.summary : undefined;
   const rawCache = summary?.cacheHitRate?.value;
@@ -444,7 +439,7 @@ export function composeTelemetry(
   }
   const ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs) ?? sanitizeTtft(turn?.ttftMs) ?? null;
 
-  if (!preferred && liveTps === null && cacheHitRate === null && ttftMs === null) {
+  if (!providers.length && liveTps === null && cacheHitRate === null && ttftMs === null) {
     return undefined;
   }
 
