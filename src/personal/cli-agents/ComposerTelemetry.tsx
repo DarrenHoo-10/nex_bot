@@ -30,7 +30,7 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
 
   if (!telemetry) return null;
 
-  const displayTps = telemetry.avgTps ?? telemetry.recentTps;
+  const displayTps = telemetry.liveTps;
   const hasFiveHour = Boolean(telemetry.fiveHour);
   const hasTps = displayTps !== null;
   const hasCache = telemetry.cacheHitRate !== null;
@@ -83,7 +83,7 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
             <div className="na-tps-tip" role="tooltip">
               <div className="na-tps-tip-row">
                 <span>TPS</span>
-                <strong>{telemetry.recentTps !== null ? `${formatTpsNumber(telemetry.recentTps)} tok/s` : `${formatTpsNumber(displayTps)} tok/s`}</strong>
+                <strong>{formatTpsNumber(displayTps)} tok/s</strong>
               </div>
               <div className="na-tps-tip-row">
                 <span>TTFT</span>
@@ -165,7 +165,7 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
     ];
   }, [usage?.window]);
 
-  const displayTps = telemetry?.avgTps ?? telemetry?.recentTps ?? null;
+  const displayTps = telemetry?.liveTps ?? null;
   const hasTelemetryDetails = Boolean(
     modelName ||
       telemetry?.fiveHour ||
@@ -201,9 +201,7 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
             ))}
           </div>
         </div>
-        <span className="na-tube-foot">
-          {displayTps !== null ? `${formatTpsNumber(displayTps)} tok/s` : usage ? formatCompactTokens(usage.used) : "--"}
-        </span>
+        {displayTps !== null && <span className="na-tube-foot">{formatTpsNumber(displayTps)} tok/s</span>}
       </div>
 
       <div className="na-ctx-main">

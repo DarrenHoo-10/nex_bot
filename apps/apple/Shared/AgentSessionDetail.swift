@@ -401,7 +401,7 @@ struct AgentSessionDetail: View {
                 telemetry: AgentComposerTelemetrySnapshot.build(
                     overview: statsOverview,
                     quotas: statsQuotas,
-                    items: model.transcript(key).items,
+                    isRunning: session.online && session.state == .running,
                     engine: session.engine,
                     deviceId: session.deviceId,
                     sessionTelemetry: session.telemetry

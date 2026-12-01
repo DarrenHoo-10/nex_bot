@@ -18,6 +18,7 @@ import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import type { CliEngine, CliSessionRef, CliSessionTelemetry } from "../../../shared/cli-agents.ts";
+import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate.ts";
 import { agyProxyEnvironment } from "./agy-native.ts";
 
 const MIN_OUTPUT_TOKENS = 16;
@@ -55,11 +56,14 @@ interface SessionMetricsBucket {
   samples: number[];
   liveTps?: number;
   ttftMs?: number;
-  streaming: boolean;
+  activeStream?: symbol;
+  expiry?: NodeJS.Timeout;
   lastPushAt: number;
 }
 
 interface ExternalStreamState {
+  streamId: symbol;
+  rate: LiveOutputRate;
   ref: CliSessionRef;
   engine: "agy" | "zcode";
   nativeId: string;
@@ -247,6 +251,7 @@ interface SseTapState {
 /** Parses SSE lines in a read-only pass for both Anthropic Messages & OpenAI Responses/Chat streams. */
 function createSseTap(
   onLive: (liveTps: number, ttftMs: number | undefined) => void,
+  onStop: () => void,
   onFinalize: (result: {
     model: string | null;
     outputTokens: number;
@@ -255,7 +260,7 @@ function createSseTap(
     ttftMs: number | undefined;
     accuracy: "exact" | "derived";
   }) => void,
-): { push(chunk: Buffer): void; finish(): void } {
+): { push(chunk: Buffer): void; finish(): void; abort(): void } {
   const state: SseTapState = {
     startedAt: Date.now(),
     firstTokenAt: null,
@@ -266,10 +271,18 @@ function createSseTap(
     deltaCount: 0,
     lastLivePushAt: 0,
   };
+  const rate = new LiveOutputRate();
   let buffer = "";
   let finalized = false;
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    onStop();
+  };
 
   const noteDelta = (deltaText: string) => {
+    if (stopped) return;
     const now = Date.now();
     if (state.firstTokenAt === null) {
       state.firstTokenAt = now;
@@ -278,25 +291,21 @@ function createSseTap(
     state.deltaCount += 1;
     if (deltaText) state.estimatedOutputTokens += estimateChunkTokens(deltaText);
 
-    const elapsedMs = now - state.firstTokenAt;
-    if (
-      state.deltaCount >= 3 &&
-      elapsedMs >= 400 &&
-      state.estimatedOutputTokens >= 6 &&
-      now - state.lastLivePushAt >= LIVE_THROTTLE_MS
-    ) {
-      const liveTps = state.estimatedOutputTokens / (elapsedMs / 1000);
-      if (liveTps >= MIN_TPS && liveTps <= MAX_TPS) {
-        state.lastLivePushAt = now;
-        const ttft = state.firstTokenAt - state.startedAt;
-        onLive(round1(liveTps), ttft >= 10 && ttft <= 300_000 ? ttft : undefined);
-      }
+    const liveTps = rate.observe(now, state.estimatedOutputTokens);
+    if (liveTps !== null && now - state.lastLivePushAt >= LIVE_THROTTLE_MS) {
+      state.lastLivePushAt = now;
+      const ttft = state.firstTokenAt - state.startedAt;
+      onLive(round1(liveTps), ttft >= 10 && ttft <= 300_000 ? ttft : undefined);
     }
   };
 
   const handleDataLine = (raw: string) => {
     const payload = raw.trim();
-    if (!payload || payload === "[DONE]") return;
+    if (!payload) return;
+    if (payload === "[DONE]") {
+      stop();
+      return;
+    }
     let obj: Record<string, unknown>;
     try {
       const parsed = JSON.parse(payload);
@@ -307,6 +316,12 @@ function createSseTap(
     }
 
     const type = typeof obj.type === "string" ? obj.type : "";
+
+    if (type === "message_stop" || obj.error || type === "error" || type === "response.failed" ||
+        type === "response.incomplete" || type === "response.cancelled") {
+      stop();
+      return;
+    }
 
     // Anthropic Messages API SSE
     if (type === "message_start") {
@@ -353,6 +368,7 @@ function createSseTap(
       return;
     }
     if (type === "response.completed" || type === "response.done") {
+      stop();
       const resp = obj.response as Record<string, unknown> | undefined;
       if (resp && typeof resp.model === "string" && resp.model) state.model = resp.model;
       const usage = (resp?.usage ?? obj.usage) as Record<string, unknown> | undefined;
@@ -381,6 +397,7 @@ function createSseTap(
         }
         if (text) noteDelta(text);
       }
+      if (first?.finish_reason) stop();
     }
     const usage = obj.usage as Record<string, unknown> | undefined;
     if (usage) {
@@ -406,11 +423,17 @@ function createSseTap(
       }
       if (buffer.length > 256 * 1024) buffer = buffer.slice(-64 * 1024);
     },
+    abort() {
+      finalized = true;
+      buffer = "";
+      stop();
+    },
     finish() {
       if (finalized) return;
       finalized = true;
       if (buffer.startsWith("data:")) handleDataLine(buffer.slice(5));
       buffer = "";
+      stop();
       if (state.firstTokenAt === null || state.lastTokenAt === null || state.deltaCount < 2) return;
       const decodeDurationMs = state.lastTokenAt - state.firstTokenAt;
       const durationMs = Math.max(decodeDurationMs, Date.now() - state.startedAt);
@@ -549,16 +572,15 @@ export class StreamObserver {
     const bucket = this.buckets.get(ref);
     if (!bucket) return undefined;
     const stats = computeStats(bucket.samples);
-    const out: CliSessionTelemetry = {
+    return {
       ...(bucket.liveTps !== undefined ? { liveTps: bucket.liveTps } : {}),
       ...(stats.median !== undefined ? { medianTps: stats.median } : {}),
       ...(stats.mean !== undefined ? { meanTps: stats.mean } : {}),
       ...(stats.p99 !== undefined ? { p99Tps: stats.p99 } : {}),
       ...(bucket.ttftMs !== undefined ? { ttftMs: bucket.ttftMs } : {}),
-      ...(bucket.streaming ? { streaming: true } : {}),
+      streaming: bucket.activeStream !== undefined,
       ...(bucket.samples.length > 0 ? { sampleCount: bucket.samples.length } : {}),
     };
-    return Object.keys(out).length > 0 ? out : undefined;
   }
 
   /** Tracks incremental streaming chunks from ACP (Antigravity) or App-Server (ZCode). */
@@ -579,6 +601,8 @@ export class StreamObserver {
     if (!state) {
       const ttftRaw = info.turnStartedAt && now >= info.turnStartedAt ? now - info.turnStartedAt : undefined;
       state = {
+        streamId: Symbol(),
+        rate: new LiveOutputRate(),
         ref,
         engine: info.engine,
         nativeId: info.nativeId,
@@ -591,9 +615,10 @@ export class StreamObserver {
         chunks: 1,
         ttftMs: ttftRaw !== undefined && ttftRaw >= 10 && ttftRaw <= 300_000 ? ttftRaw : undefined,
       };
+      state.rate.observe(now, tokens);
       this.externalStreams.set(ref, state);
       if (state.ttftMs !== undefined) {
-        this.updateLive(ref, undefined, state.ttftMs, true);
+        this.updateLive(ref, state.streamId, undefined, state.ttftMs);
       }
       return;
     }
@@ -603,14 +628,8 @@ export class StreamObserver {
     state.totalTokens += tokens;
     state.chunks += 1;
 
-    const deltaTokens = state.totalTokens - state.baselineTokens;
-    const elapsedMs = now - state.firstChunkAt;
-    if (state.chunks >= 3 && elapsedMs >= 400 && deltaTokens >= 6) {
-      const tps = deltaTokens / (elapsedMs / 1000);
-      if (tps >= MIN_TPS && tps <= MAX_TPS) {
-        this.updateLive(ref, round1(tps), state.ttftMs, true);
-      }
-    }
+    const tps = state.rate.observe(now, state.totalTokens);
+    if (tps !== null) this.updateLive(ref, state.streamId, round1(tps), state.ttftMs);
   }
 
   /** Finalizes an in-flight ACP / ZCode streaming segment (called on tool switch or turn end). */
@@ -621,6 +640,7 @@ export class StreamObserver {
     const state = this.externalStreams.get(ref);
     if (!state) return;
     this.externalStreams.delete(ref);
+    this.clearStreaming(ref, state.streamId);
     const model = options.model ?? state.model;
     const deltaTokens = Math.round(state.totalTokens - state.baselineTokens);
     const decodeMs = state.lastChunkAt - state.firstChunkAt;
@@ -644,7 +664,6 @@ export class StreamObserver {
         return;
       }
     }
-    this.clearStreaming(ref);
   }
 
   async close(): Promise<void> {
@@ -656,6 +675,7 @@ export class StreamObserver {
     this.routesByToken.clear();
     this.tokenByRef.clear();
     this.externalStreams.clear();
+    for (const bucket of this.buckets.values()) clearTimeout(bucket.expiry);
     if (srv) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
@@ -664,17 +684,23 @@ export class StreamObserver {
   private getOrCreateBucket(ref: CliSessionRef): SessionMetricsBucket {
     let bucket = this.buckets.get(ref);
     if (!bucket) {
-      bucket = { samples: [], streaming: false, lastPushAt: 0 };
+      bucket = { samples: [], lastPushAt: 0 };
       this.buckets.set(ref, bucket);
     }
     return bucket;
   }
 
-  private updateLive(ref: CliSessionRef, liveTps: number | undefined, ttftMs: number | undefined, streaming: boolean): void {
+  private updateLive(ref: CliSessionRef, streamId: symbol, liveTps: number | undefined, ttftMs: number | undefined): void {
     const bucket = this.getOrCreateBucket(ref);
-    if (liveTps !== undefined) bucket.liveTps = liveTps;
+    if (bucket.activeStream === streamId && bucket.expiry) {
+      bucket.expiry.refresh();
+    } else {
+      clearTimeout(bucket.expiry);
+      bucket.expiry = setTimeout(() => this.clearStreaming(ref, streamId), LIVE_TPS_WINDOW_MS).unref();
+    }
+    bucket.activeStream = streamId;
+    bucket.liveTps = liveTps;
     if (ttftMs !== undefined) bucket.ttftMs = ttftMs;
-    bucket.streaming = streaming;
     const now = Date.now();
     if (now - bucket.lastPushAt >= LIVE_THROTTLE_MS) {
       bucket.lastPushAt = now;
@@ -683,10 +709,13 @@ export class StreamObserver {
     }
   }
 
-  private clearStreaming(ref: CliSessionRef): void {
+  private clearStreaming(ref: CliSessionRef, streamId: symbol): void {
     const bucket = this.buckets.get(ref);
-    if (!bucket || !bucket.streaming) return;
-    bucket.streaming = false;
+    if (!bucket || bucket.activeStream !== streamId) return;
+    clearTimeout(bucket.expiry);
+    delete bucket.expiry;
+    delete bucket.activeStream;
+    delete bucket.liveTps;
     bucket.lastPushAt = Date.now();
     const snap = this.snapshot(ref);
     if (snap) this.onTelemetry?.(ref, snap);
@@ -699,9 +728,7 @@ export class StreamObserver {
     if (bucket.samples.length > MAX_SESSION_SAMPLES) {
       bucket.samples.splice(0, bucket.samples.length - MAX_SESSION_SAMPLES);
     }
-    bucket.liveTps = rounded;
-    if (ttftMs !== undefined) bucket.ttftMs = ttftMs;
-    bucket.streaming = false;
+    if (ttftMs !== undefined && !bucket.activeStream) bucket.ttftMs = ttftMs;
     bucket.lastPushAt = Date.now();
     const snap = this.snapshot(ref);
     if (snap) this.onTelemetry?.(ref, snap);
@@ -810,6 +837,10 @@ export class StreamObserver {
     }
 
     const onResponse = (upstreamRes: IncomingMessage) => {
+      if (clientRes.destroyed) {
+        upstreamRes.destroy();
+        return;
+      }
       const resHeaders: http.OutgoingHttpHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue;
@@ -827,10 +858,10 @@ export class StreamObserver {
         return;
       }
 
+      const streamId = Symbol();
       const tap = createSseTap(
-        (liveTps, ttftMs) => {
-          this.updateLive(route.ref, liveTps, ttftMs, true);
-        },
+        (liveTps, ttftMs) => this.updateLive(route.ref, streamId, liveTps, ttftMs),
+        () => this.clearStreaming(route.ref, streamId),
         (sample) => {
           const tps = sample.outputTokens / (sample.decodeDurationMs / 1000);
           if (tps >= MIN_TPS && tps <= MAX_TPS) {
@@ -845,8 +876,6 @@ export class StreamObserver {
               ttftMs: sample.ttftMs,
               accuracy: sample.accuracy,
             });
-          } else {
-            this.clearStreaming(route.ref);
           }
         },
       );
@@ -860,11 +889,15 @@ export class StreamObserver {
       if (decoder) {
         decoder.on("data", (decoded: Buffer) => tap.push(decoded));
         decoder.on("end", () => tap.finish());
-        decoder.on("error", () => {
-          this.clearStreaming(route.ref);
-        });
+        decoder.on("error", () => tap.abort());
       }
 
+      clientRes.once("close", () => {
+        if (!clientRes.writableEnded) {
+          tap.abort();
+          upstreamRes.destroy();
+        }
+      });
       upstreamRes.on("data", (chunk: Buffer) => {
         clientRes.write(chunk);
         if (decoder) decoder.write(chunk);
@@ -875,14 +908,12 @@ export class StreamObserver {
         if (decoder) decoder.end();
         else tap.finish();
       });
-      upstreamRes.on("error", () => {
+      const abort = () => {
+        tap.abort();
         if (!clientRes.writableEnded) clientRes.end();
-        tap.finish();
-      });
-      upstreamRes.on("aborted", () => {
-        if (!clientRes.writableEnded) clientRes.end();
-        tap.finish();
-      });
+      };
+      upstreamRes.on("error", abort);
+      upstreamRes.on("aborted", abort);
     };
 
     upstreamReq.on("response", onResponse);

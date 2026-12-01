@@ -1,13 +1,14 @@
 // Live composer telemetry: combines TokenDance quota/overview snapshots with
-// real-time per-session streaming TTFT and recent output TPS.
+// per-session TTFT and live output TPS.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionTelemetry } from "../../../shared/cli-agents";
+import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
 import type {
   CliStatsOverviewResponse,
   CliStatsQuotaPace,
   CliStatsQuotaWindow,
   CliStatsQuotasResponse,
 } from "../../../shared/cli-stats";
+import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate";
 import { fetchStatsOverview, fetchStatsQuotas } from "./api";
 
 export const NEXAGENT_COMPANIONS_KEY = "nexagent.companions";
@@ -50,9 +51,7 @@ export interface QuotaProviderSummary {
 
 export interface SessionTurnMetrics {
   ttftMs: number | null;
-  recentTps: number | null;
-  avgTps: number | null;
-  streaming?: boolean;
+  liveTps: number | null;
 }
 
 export interface ComposerTelemetryData {
@@ -60,8 +59,7 @@ export interface ComposerTelemetryData {
   weekly?: QuotaWindowSummary;
   providers: QuotaProviderSummary[];
   preferredProviderId?: string;
-  avgTps: number | null;
-  recentTps: number | null;
+  liveTps: number | null;
   ttftMs: number | null;
   cacheHitRate: number | null;
 }
@@ -245,24 +243,16 @@ function sanitizeTtft(value: number | null | undefined): number | null {
   return Math.round(value);
 }
 
-function medianOf(values: readonly number[]): number | null {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  const med = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-  return sanitizeTps(med);
-}
-
 /**
  * Historical transcript timestamps only record completed block write times, not decode spans;
  * dividing token counts by cross-block spans causes artificial spikes and tool-call dilution.
  * Kept as a no-op export for compatibility — verified streaming TPS comes from StreamObserver or live in-place deltas.
  */
-export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]): SessionTurnMetrics {
+export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]) {
   return { ttftMs: null, recentTps: null, avgTps: null, streaming: false };
 }
 
-/** Shared workspace-level polling for TokenDance overview (cache hit rate / TPS) and quotas. */
+/** Shared workspace-level polling for cache hit rate and quotas. */
 export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState {
   const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
   const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
@@ -319,103 +309,71 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
   return { overview, quotas, refresh };
 }
 
-interface LiveItemStream {
-  firstAt: number;
-  lastAt: number;
-  baselineTokens: number;
-  lastTokens: number;
-  updates: number;
-}
-
 interface LiveTracker {
   sessionKey: CliSessionKey;
   prevState: CliSessionState;
   turnStartedAt: number | null;
   firstTokenAt: number | null;
   knownIds: Set<string>;
-  itemStreams: Map<string, LiveItemStream>;
-  activeStreamTps: number | null;
-  samples: number[];
+  itemStreams: Map<string, LiveOutputRate>;
   ttftMs: number | null;
-  recentTps: number | null;
-  streaming: boolean;
+  liveTps: number | null;
+  expiresAt: number;
 }
 
-/**
- * Fallback real-time TTFT and in-place streaming TPS tracker for sessions without executor SSE telemetry.
- * Strictly requires >=3 incremental text updates on the SAME item id (excluding single-shot completed JSONL writes)
- * and subtracts baselineTokens so decode velocity is never inflated.
- */
+function newTracker(sessionKey: CliSessionKey, state: CliSessionState, items: readonly CliItem[]): LiveTracker {
+  return {
+    sessionKey, prevState: state, turnStartedAt: null, firstTokenAt: null,
+    knownIds: new Set(items.map(item => item.id)), itemStreams: new Map(),
+    ttftMs: null, liveTps: null, expiresAt: 0,
+  };
+}
+
+/** Fallback for executors without stream telemetry: measure only observed growth of the same item. */
 export function useSessionTurnMetrics(
   sessionKey: CliSessionKey,
   state: CliSessionState,
   items: readonly CliItem[],
 ): { metrics: SessionTurnMetrics; noteSend(): void } {
-  const trackerRef = useRef<LiveTracker>({
-    sessionKey,
-    prevState: state,
-    turnStartedAt: null,
-    firstTokenAt: null,
-    knownIds: new Set(items.map((item) => item.id)),
-    itemStreams: new Map(),
-    activeStreamTps: null,
-    samples: [],
-    ttftMs: null,
-    recentTps: null,
-    streaming: false,
-  });
-  const [live, setLive] = useState<SessionTurnMetrics>({ ttftMs: null, recentTps: null, avgTps: null, streaming: false });
-
-  // Reset live tracker on session change
-  useEffect(() => {
-    if (trackerRef.current.sessionKey !== sessionKey) {
-      trackerRef.current = {
-        sessionKey,
-        prevState: state,
-        turnStartedAt: null,
-        firstTokenAt: null,
-        knownIds: new Set(items.map((item) => item.id)),
-        itemStreams: new Map(),
-        activeStreamTps: null,
-        samples: [],
-        ttftMs: null,
-        recentTps: null,
-        streaming: false,
-      };
-      setLive({ ttftMs: null, recentTps: null, avgTps: null, streaming: false });
-    }
-  }, [sessionKey, state, items]);
+  const trackerRef = useRef<LiveTracker | null>(null);
+  const [live, setLive] = useState<SessionTurnMetrics>({ ttftMs: null, liveTps: null });
 
   const noteSend = useCallback(() => {
     const tracker = trackerRef.current;
+    if (!tracker) return;
     tracker.turnStartedAt = Date.now();
     tracker.firstTokenAt = null;
-    tracker.knownIds = new Set(items.map((item) => item.id));
+    tracker.knownIds = new Set(items.map(item => item.id));
     tracker.itemStreams.clear();
-    tracker.activeStreamTps = null;
-    tracker.streaming = false;
+    tracker.liveTps = null;
+    tracker.expiresAt = 0;
+    setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
   }, [items]);
 
   useEffect(() => {
+    if (trackerRef.current?.sessionKey !== sessionKey) {
+      trackerRef.current = newTracker(sessionKey, state, items);
+    }
     const tracker = trackerRef.current;
-    if (tracker.sessionKey !== sessionKey) return;
     const now = Date.now();
-
     if (state === "running" && tracker.prevState !== "running" && tracker.turnStartedAt === null) {
-      // Live transition from idle/waiting to running observed in real time.
       tracker.turnStartedAt = now;
       tracker.firstTokenAt = null;
-      tracker.knownIds = new Set(items.map((item) => item.id));
+      tracker.knownIds = new Set(items.map(item => item.id));
       tracker.itemStreams.clear();
-      tracker.activeStreamTps = null;
-      tracker.streaming = false;
     }
     tracker.prevState = state;
-
     if (state === "running") {
-      let activeGrowth = false;
       for (const item of items) {
         if (tracker.knownIds.has(item.id)) continue;
+        if (item.kind === "turn") {
+          tracker.knownIds.add(item.id);
+          for (const id of tracker.itemStreams.keys()) tracker.knownIds.add(id);
+          tracker.itemStreams.clear();
+          tracker.liveTps = null;
+          tracker.expiresAt = 0;
+          continue;
+        }
         if (
           tracker.turnStartedAt !== null &&
           tracker.firstTokenAt === null &&
@@ -426,83 +384,35 @@ export function useSessionTurnMetrics(
           if (ttft !== null) tracker.ttftMs = ttft;
         }
         if (item.kind !== "assistant" && item.kind !== "thinking") continue;
-        const tokens = estimateTokens(item.text);
-        const existing = tracker.itemStreams.get(item.id);
-        if (!existing) {
-          tracker.itemStreams.set(item.id, {
-            firstAt: now,
-            lastAt: now,
-            baselineTokens: tokens,
-            lastTokens: tokens,
-            updates: 1,
-          });
-          continue;
+        let rate = tracker.itemStreams.get(item.id);
+        if (!rate) {
+          rate = new LiveOutputRate();
+          tracker.itemStreams.set(item.id, rate);
         }
-        if (tokens <= existing.lastTokens) continue;
-        if (now - existing.lastAt > 3000) {
-          // Break segment across >3s pauses (tool calls or network stalls).
-          tracker.itemStreams.set(item.id, {
-            firstAt: now,
-            lastAt: now,
-            baselineTokens: existing.lastTokens,
-            lastTokens: tokens,
-            updates: 1,
-          });
-          continue;
+        const speed = rate.observe(now, estimateTokens(item.text));
+        if (speed !== null) {
+          tracker.liveTps = speed;
+          tracker.expiresAt = now + LIVE_TPS_WINDOW_MS;
         }
-        existing.updates += 1;
-        existing.lastAt = now;
-        existing.lastTokens = tokens;
-        const deltaTokens = existing.lastTokens - existing.baselineTokens;
-        const elapsedSec = (now - existing.firstAt) / 1000;
-        if (existing.updates >= 3 && elapsedSec >= 0.4 && deltaTokens >= 8) {
-          const speed = sanitizeTps(deltaTokens / elapsedSec);
-          if (speed !== null) {
-            tracker.recentTps = speed;
-            tracker.activeStreamTps = speed;
-            activeGrowth = true;
-          }
-        }
-      }
-      if (activeGrowth) {
-        tracker.streaming = true;
-      } else if (tracker.streaming) {
-        let recentTouch = false;
-        for (const stream of tracker.itemStreams.values()) {
-          if (now - stream.lastAt <= 2500) {
-            recentTouch = true;
-            break;
-          }
-        }
-        if (!recentTouch) tracker.streaming = false;
       }
     } else {
-      if (tracker.activeStreamTps !== null) {
-        tracker.samples = [...tracker.samples.slice(-24), tracker.activeStreamTps];
-        tracker.activeStreamTps = null;
-      }
       tracker.turnStartedAt = null;
       tracker.firstTokenAt = null;
-      tracker.streaming = false;
+      tracker.expiresAt = 0;
       tracker.itemStreams.clear();
-      tracker.knownIds = new Set(items.map((item) => item.id));
+      tracker.knownIds = new Set(items.map(item => item.id));
     }
 
-    const median = medianOf(tracker.samples);
-    const next: SessionTurnMetrics = {
-      ttftMs: tracker.ttftMs,
-      recentTps: tracker.recentTps,
-      avgTps: median ?? tracker.recentTps,
-      streaming: tracker.streaming,
-    };
-    setLive((prev) =>
-      prev.ttftMs === next.ttftMs &&
-        prev.recentTps === next.recentTps &&
-        prev.avgTps === next.avgTps &&
-        prev.streaming === next.streaming
-        ? prev
-        : next,
-    );
+    if (tracker.expiresAt <= now) tracker.liveTps = null;
+    const next = { liveTps: tracker.liveTps, ttftMs: tracker.ttftMs };
+    setLive(prev => prev.liveTps === next.liveTps && prev.ttftMs === next.ttftMs ? prev : next);
+    if (tracker.liveTps === null) return;
+    // A paused stream may never send another transcript update to clear its last reading.
+    const timer = setTimeout(() => {
+      tracker.liveTps = null;
+      setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
+    }, tracker.expiresAt - now);
+    return () => clearTimeout(timer);
   }, [sessionKey, items, state]);
 
   return { metrics: live, noteSend };
@@ -511,11 +421,10 @@ export function useSessionTurnMetrics(
 export function composeTelemetry(
   workspace: WorkspaceTelemetryState | undefined,
   turn: SessionTurnMetrics | undefined,
-  engine?: CliEngine,
-  deviceId?: string,
+  session: Pick<CliSessionView, "engine" | "deviceId" | "telemetry" | "online" | "state">,
   now = Date.now(),
-  sessionTelemetry?: CliSessionTelemetry,
 ): ComposerTelemetryData | undefined {
+  const { engine, deviceId, telemetry: sessionTelemetry } = session;
   const providers = buildQuotaProviders(workspace?.quotas ?? null, deviceId, now);
   const targetProvider = engineToProviderId(engine);
   const preferred = providers.find((p) => p.id === targetProvider) ?? providers[0];
@@ -526,24 +435,16 @@ export function composeTelemetry(
     ? Math.max(0, Math.min(100, rawCache <= 1 ? rawCache * 100 : rawCache))
     : null;
 
-  const overviewTps = sanitizeTps(summary?.outputTps?.p50 ?? summary?.outputTps?.value);
-  const liveStreamTps =
-    (sessionTelemetry?.streaming ? sanitizeTps(sessionTelemetry.liveTps) : null) ??
-    (turn?.streaming ? sanitizeTps(turn.recentTps) : null);
-  const idleMedianTps =
-    sanitizeTps(sessionTelemetry?.medianTps) ??
-    overviewTps ??
-    sanitizeTps(turn?.avgTps) ??
-    sanitizeTps(sessionTelemetry?.liveTps) ??
-    null;
-
-  // Live decode TPS while streaming; verified median (P50) when idle. Keep pill/hover/popover consistent.
-  const unifiedTps = liveStreamTps ?? idleMedianTps;
-  const avgTps = unifiedTps;
-  const recentTps = unifiedTps;
+  // Once the executor reports a stream end, a delayed transcript update must not revive it.
+  let liveTps: number | null = null;
+  if (session.online && session.state === "running") {
+    liveTps = sessionTelemetry
+      ? (sessionTelemetry.streaming ? sanitizeTps(sessionTelemetry.liveTps) : null)
+      : sanitizeTps(turn?.liveTps);
+  }
   const ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs) ?? sanitizeTtft(turn?.ttftMs) ?? null;
 
-  if (!preferred && avgTps === null && recentTps === null && cacheHitRate === null && ttftMs === null) {
+  if (!preferred && liveTps === null && cacheHitRate === null && ttftMs === null) {
     return undefined;
   }
 
@@ -552,8 +453,7 @@ export function composeTelemetry(
     weekly: preferred?.weekly,
     providers,
     preferredProviderId: preferred?.id,
-    avgTps,
-    recentTps,
+    liveTps,
     ttftMs,
     cacheHitRate,
   };
