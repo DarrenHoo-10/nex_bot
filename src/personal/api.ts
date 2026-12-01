@@ -5,6 +5,8 @@ export type { ConnectorTool, ConnectorView } from "../../shared/personal-connect
 export interface FeishuAppView { id: string; appId: string; brand: string; status: string; error: string | null; ownerBound: boolean; botId: string; botName: string; enabled: boolean; version: number; userAuthorized: boolean; userScopes: string[]; userExpiresAt: number | null; name?: string | null; avatarUrl?: string | null; profileStatus?: string | null; groupCount?: number }
 export interface FeishuState { job?: { stage: string; url?: string; scanPath?: string; expiresAt?: number; error?: string }; userAuth?: { id?: string; stage: string; url?: string; expiresAt?: number; error?: string }; apps: FeishuAppView[] }
 export interface FeishuJevConfigView {
+  interactionStyle?: "quiet" | "natural" | "lively";
+  observeSocial?: boolean;
   aliases: string[];
   directThreshold: number;
   banterThreshold: number;

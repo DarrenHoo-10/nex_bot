@@ -11,6 +11,8 @@ import { FeishuModule } from "./module.ts";
 import { feishuTools } from "./tools.ts";
 import {
   buildJevGatePayload,
+  chooseGroupInteraction,
+  type JevAssessment,
   DEFAULT_JEV_CONFIG,
   evaluateJevScores,
   evaluatePreGate,
@@ -20,6 +22,11 @@ import {
 import { FeishuStickerStore } from "./stickers.ts";
 
 const PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=";
+const social: JevAssessment = {
+  named: 0.1, followup: 0.1, banter: 0.85, needsAnswer: 0.03, wantsSilence: 0.01,
+  recipient: { value: "group", probability: 0.97 },
+  reaction: { value: "none", probability: 0.99 },
+};
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
@@ -34,6 +41,7 @@ describe("Feishu Jev gate logic", () => {
     expect(evaluatePreGate({ ...base, mentionedOthers: true, isReplyToBot: true })).toEqual({ decision: "allow", reason: "reply_to_bot" });
     expect(evaluatePreGate({ ...base, text: "暴躁老哥，你怎么看" })).toEqual({ decision: "allow", reason: "name_prefix" });
     expect(evaluatePreGate({ ...base, text: "哈哈哈" })).toEqual({ decision: "ignore", reason: "short_ack" });
+    expect(evaluatePreGate({ ...base, text: "嗯", recentAssistant: true })).toEqual({ decision: "jev" });
     expect(evaluatePreGate({ ...base, text: "嗯" })).toEqual({ decision: "ignore", reason: "short_ack" });
     expect(evaluatePreGate({ ...base, text: "", hasImage: true })).toEqual({ decision: "jev" });
     expect(evaluatePreGate(base)).toEqual({ decision: "jev" });
@@ -43,6 +51,20 @@ describe("Feishu Jev gate logic", () => {
     expect(evaluateJevScores({ named: 0.1, followup: 0.1, banter: 0.85 }, config)).toMatchObject({ allow: true, reason: "banter" });
     expect(evaluateJevScores({ named: 0.1, followup: 0.1, banter: 0.8 }, config)).toMatchObject({ allow: false, reason: "below_threshold" });
     expect(evaluateJevScores({ named: 0.1, followup: 0.1, banter: 0.99 }, { ...config, banterEnabled: false })).toMatchObject({ allow: false, reason: "below_threshold" });
+  });
+
+  it("gives help priority, acknowledges thanks, and leaves other people's exchanges alone", () => {
+    const decide = (scores: Partial<JevAssessment>, style = DEFAULT_JEV_CONFIG.interactionStyle) =>
+      chooseGroupInteraction({ ...social, ...scores }, { ...DEFAULT_JEV_CONFIG, interactionStyle: style }, false);
+    const joke: Partial<JevAssessment> = { sticker: { value: "sticker_1", probability: 0.93 }, reaction: { value: "LAUGH", probability: 0.94 } };
+    expect(decide({ ...joke, needsAnswer: 0.95 })).toMatchObject({ action: "text" });
+    expect(chooseGroupInteraction({ ...social, wantsSilence: 0.97 }, DEFAULT_JEV_CONFIG, true)).toMatchObject({ action: "silence", reason: "no_reply_requested" });
+    expect(decide(joke)).toMatchObject({ action: "sticker", stickerId: "sticker_1" });
+    expect(decide(joke, "quiet")).toMatchObject({ action: "silence" });
+    expect(decide({ followup: 0.98, reaction: { value: "HEART", probability: 0.97 } })).toMatchObject({ action: "react", emoji: "HEART" });
+    expect(decide({ ...joke, needsAnswer: 0.92, recipient: { value: "others", probability: 0.98 } })).toMatchObject({ action: "silence", reason: "other_participants" });
+    expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } }, "lively")).toMatchObject({ action: "react" });
+    expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } })).toMatchObject({ action: "silence" });
   });
 
   it("packs raw PNG/JPEG base64 images into TypeSafe top-level assets map", () => {
@@ -97,7 +119,7 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     let seq = 0;
     const sent: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
     const jevCalls: JevJudgeInput[] = [];
-    let nextScores = { named: 0.1, followup: 0.1, banter: 0.85 };
+    let nextScores: JevAssessment = { ...social, needsAnswer: 0.95 };
     const send = vi.fn((_bot: string, _text: string, _client: string, _session: string, options: { conversationId?: string }) => ({
       taskId: `task-${++seq}`,
       conversationId: options.conversationId ?? `conv-${seq}`,
@@ -107,14 +129,16 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     const runtime = { taskRoot: (id: string) => id } as unknown as TaskRuntime;
     const channel = new FeishuModule(store, () => {}, agents, runtime, {
       registerApp: async () => { throw new Error("unused"); },
+      uploadImage: async (_appId, bytes) => {
+        expect(Buffer.from(bytes).toString("base64")).toBe(PNG_1X1_B64);
+        return "img_uploaded_1";
+      },
       sendRequest: async (_appId, method, endpoint, body) => {
         if (method === "GET" && endpoint.includes("/members")) {
           return { data: { items: [{ member_id: "ou_hu", name: "胡久升" }, { member_id: "ou_zhang", name: "张佳预" }] } };
         }
-        if (method === "POST" && endpoint === "/open-apis/im/v1/images") {
-          return { data: { image_key: "img_uploaded_1" } };
-        }
         sent.push({ method, path: endpoint, body: (body ?? {}) as Record<string, unknown> });
+        if (endpoint.endsWith("/reactions")) return { data: { reaction_id: "test_reaction" } };
         return { data: { message_id: `out-${sent.length}` } };
       },
       jevDecider: async (input) => {
@@ -139,13 +163,13 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     expect(send).not.toHaveBeenCalled();
 
     // Message 7 triggers Jev with 5 recent context messages and real member names.
-    channel.receiveMessage("cli_jev", messageEvent({ appId: "cli_jev", messageId: "om_joke", chatId: "oc_only", chatType: "group", senderOpenId: "ou_zhang", content: JSON.stringify({ text: "还是老哥有力气，直接把额度干回来了" }) }));
+    channel.receiveMessage("cli_jev", messageEvent({ appId: "cli_jev", messageId: "om_joke", chatId: "oc_only", chatType: "group", senderOpenId: "ou_zhang", content: JSON.stringify({ text: "哈哈额度又掉了，大家帮我看看日志怎么回事" }) }));
     await settle();
     expect(jevCalls).toHaveLength(1);
     expect(jevCalls[0].recentMessages).toHaveLength(5);
     expect(jevCalls[0].currentMessage.sender).toBe("张佳预");
     expect(send).toHaveBeenCalledTimes(1);
-    expect(store.get("SELECT trigger_reason FROM personal_feishu_messages WHERE message_id='om_joke'")?.trigger_reason).toBe("banter");
+    expect(store.get("SELECT trigger_reason FROM personal_feishu_messages WHERE message_id='om_joke'")?.trigger_reason).toBe("jev_text");
 
     // Atomic tools: send standalone text with @mention, add reaction, and send sticker.
     const { sticker } = channel.stickers.create({ name: "张维为一手好牌", tags: ["稳了"], usageHint: "稳了", dataBase64: PNG_1X1_B64 });
@@ -172,12 +196,46 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     expect(sent).toHaveLength(beforeCount);
 
     // Dynamically raise banterThreshold to 0.95 via saveGroup and verify the same 0.85 score is now ignored.
-    nextScores = { named: 0.1, followup: 0.1, banter: 0.85 };
+    nextScores = social;
     channel.saveGroup({ id: connectorId, chatId: "oc_only", trigger: "jev", replyInThread: false, context: "", version: 2, jevConfig: { banterThreshold: 0.95 } });
     channel.receiveMessage("cli_jev", messageEvent({ appId: "cli_jev", messageId: "om_joke_2", chatId: "oc_only", chatType: "group", senderOpenId: "ou_zhang", content: JSON.stringify({ text: "又开始吹牛了大家快看" }) }));
     await settle();
     expect(send).toHaveBeenCalledTimes(1);
     const decisions = channel.jevDecisions({ id: connectorId, chatId: "oc_only", limit: 10 });
     expect(decisions[0]).toMatchObject({ messageId: "om_joke_2", outcome: "ignored", reason: "below_threshold", banter: 0.85 });
+
+    const receive = (messageId: string, text: string, parentId?: string) =>
+      channel.receiveMessage("cli_jev", messageEvent({ appId: "cli_jev", messageId, chatId: "oc_only", chatType: "group", senderOpenId: "ou_zhang", parentId, content: JSON.stringify({ text }) }));
+    const latest = () => channel.jevDecisions({ id: connectorId, chatId: "oc_only", limit: 1 })[0];
+    nextScores = { ...social, followup: 0.96, reaction: { value: "HEART", probability: 0.98 } };
+    receive("om_thanks", "谢谢");
+    await settle();
+    receive("om_thanks", "谢谢");
+    await settle();
+    expect(sent.filter(x => x.path.endsWith("/om_thanks/reactions"))).toHaveLength(1);
+    expect(latest()).toMatchObject({ outcome: "sent", interaction: { decision: { action: "react", emoji: "HEART" } } });
+
+    channel.saveGroup({ id: connectorId, chatId: "oc_only", version: 3, trigger: "jev", replyInThread: false, context: "", jevConfig: { observeSocial: true } });
+    receive("om_shadow", "Man，谢谢啦");
+    await settle();
+    expect(latest()).toMatchObject({ messageId: "om_shadow", outcome: "observed" });
+    expect(sent.some(x => x.path.includes("om_shadow"))).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    channel.saveGroup({ id: connectorId, chatId: "oc_only", version: 4, trigger: "jev", replyInThread: false, context: "", jevConfig: { observeSocial: false } });
+    // Move the earlier manual send outside the group cooldown, keeping it within the repetition window.
+    store.run("UPDATE feishu_task_actions SET created_at=? WHERE action='sticker'", Date.now() - 600_000);
+    const fresh = channel.stickers.create({ name: "笑出声", tags: ["太好笑了"], stickerFileKey: "file_laugh", appId: "cli_jev" }).sticker;
+    nextScores = { ...social, banter: 0.99, sticker: { value: fresh.id, probability: 0.97 } };
+    receive("om_new_joke", "给大家看个笑话，太好笑了");
+    await settle();
+    expect(jevCalls.at(-1)?.stickers?.map(s => s.id)).toEqual([fresh.id]);
+    expect(sent.filter(x => x.path.includes("om_new_joke"))).toEqual([expect.objectContaining({ body: expect.objectContaining({ msg_type: "sticker" }) })]);
+    expect(latest()).toMatchObject({ outcome: "sent", interaction: { decision: { action: "sticker", stickerId: fresh.id } } });
+    receive("om_more", "这梗还可以再来一遍");
+    await settle();
+    expect(jevCalls.at(-1)?.stickers).toEqual([]);
+    expect(latest()).toMatchObject({ outcome: "ignored", interaction: { decision: { action: "silence" } } });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

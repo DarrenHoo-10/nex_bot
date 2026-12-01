@@ -341,6 +341,31 @@ export class FeishuStickerStore {
     return best?.sticker;
   }
 
+  /** Only offer stickers this app can deliver. Avoid repeating a recent sticker in the same group. */
+  groupCandidates(appId: string, chatId: string, cooldownMs: number, message: string, observe: boolean) {
+    const since = now() - 24 * 60 * 60_000;
+    const recent = this.store.all(
+      `SELECT json_extract(detail_json,'$.stickerId') AS sticker_id,created_at FROM feishu_task_actions
+       WHERE app_id=? AND chat_id=? AND action='sticker' AND created_at>?
+       UNION ALL
+       SELECT json_extract(interaction_json,'$.decision.stickerId') AS sticker_id,created_at FROM feishu_jev_decisions
+       WHERE app_id=? AND chat_id=? AND reason='matching_sticker' AND created_at>? AND
+         (outcome IN ('sent','unconfirmed') OR (?=1 AND outcome='observed'))
+       ORDER BY created_at DESC`, appId, chatId, since, appId, chatId, since, Number(observe),
+    );
+    if (recent.length && Number(recent[0].created_at) > now() - cooldownMs) return [];
+    const used = JSON.stringify([...new Set(recent.map(r => r.sticker_id).filter(Boolean))]);
+    return this.store.all(
+      `SELECT s.id,s.name,s.tags_json,s.usage_hint FROM feishu_stickers s
+       LEFT JOIN feishu_sticker_keys k ON k.sticker_id=s.id AND k.app_id=?
+       WHERE (s.local_path IS NOT NULL OR k.sticker_file_key IS NOT NULL OR k.image_key IS NOT NULL)
+         AND s.id NOT IN (SELECT value FROM json_each(?))
+       ORDER BY (instr(lower(?),lower(s.name))>0 OR EXISTS (
+         SELECT 1 FROM json_each(s.tags_json) t WHERE instr(lower(?),lower(t.value))>0
+       )) DESC,s.use_count DESC,s.created_at DESC,s.id LIMIT 12`, appId, used, message, message,
+    ).map(s => ({ id: String(s.id), name: String(s.name), tags: parseTags(s.tags_json), usage: String(s.usage_hint) }));
+  }
+
   /** Compact sticker index injected into Feishu task context. */
   catalogSummary(limit = 40): Array<{ id: string; name: string; tags: string[]; usage: string }> {
     return this.list().slice(0, limit).map((item) => ({

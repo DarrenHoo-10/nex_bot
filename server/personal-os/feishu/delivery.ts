@@ -1,5 +1,17 @@
 import { type CoreStore, now } from "../store.ts";
 
+/** Read the same chronological context for the Jev judge and the assistant it hands a question to. */
+export function recentFeishuChatRows(store: CoreStore, appId: string, chatId: string, messageId: string, limit: number, scope?: { threadId?: string; rootId?: string }) {
+  const thread = scope?.threadId ?? null;
+  const root = scope?.rootId ?? null;
+  return store.all(
+    `SELECT * FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id!=?
+     AND (?=0 OR (? IS NULL AND thread_id IS NULL) OR thread_id=? OR message_id=? OR (? IS NOT NULL AND root_id=?))
+     ORDER BY created_at DESC,rowid DESC LIMIT ?`,
+    appId, chatId, messageId, Number(!!scope), thread, thread, root, thread, root, limit,
+  ).reverse();
+}
+
 /** Additive, restart-safe channel ledger. No provider call takes place inside a DB transaction. */
 export function ensureFeishuDeliverySchema(store: CoreStore) {
   store.transaction(() => {
@@ -165,6 +177,7 @@ export function ensureFeishuDeliverySchema(store: CoreStore) {
       created_at INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS feishu_jev_decisions_chat ON feishu_jev_decisions(app_id, chat_id, created_at DESC);`);
+    add("feishu_jev_decisions", "interaction_json", "TEXT");
     // Legacy attempted POSTs have no trustworthy start time. Never infer it from queue creation.
     store.run("UPDATE feishu_delivery_parts SET state='needs_reconciliation',error='legacy_unknown_post_time' WHERE post_tracking_version=0 AND attempts>0 AND operation='send' AND state IN ('pending','sending')");
     store.run("UPDATE feishu_delivery_parts SET post_tracking_version=1 WHERE post_tracking_version=0 AND (attempts=0 OR operation='patch')");

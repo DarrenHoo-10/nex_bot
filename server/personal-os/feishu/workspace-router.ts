@@ -47,6 +47,11 @@ export class FeishuWorkspaceRouter {
         // Direct credential operation avoids recursively resolving the shared-app facade.
         return source.feishu.requestWithCredentials(appId,method,path,body,beforeSend);
       },
+      uploadImage: async (appId, bytes, mime, filename, beforeSend) => {
+        const source = this.source(appId);
+        if (!source) throw new Error("application_unavailable");
+        return source.feishu.uploadImageWithCredentials(appId, bytes, mime, filename, beforeSend);
+      },
       destinationAllowed:(appId,actor,chatId,audience)=>{
         if(appId!==this.sharedAppId)return this.source(appId)===target;
         if(audience==='private')return this.binding(target,appId)?.open_id===actor;
