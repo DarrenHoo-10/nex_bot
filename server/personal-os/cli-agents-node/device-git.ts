@@ -153,10 +153,13 @@ export class DeviceGit {
     }
   }
 
-  /** Switches `cwd` to an existing local branch when the working tree is clean.
-   * Already being on `branch` is a no-op even when there are uncommitted changes. */
-  async switchBranch(cwd: string, branch: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  /** Switches `cwd` to an existing local branch. `dirty` decides what happens to
+   * uncommitted changes: the default refuses to switch, "discard" wipes them
+   * (`reset --hard` + `clean -fd`), "keep" lets git carry them over (it fails on
+   * a conflicting change). Already being on `branch` is a no-op either way. */
+  async switchBranch(cwd: string, branch: string, dirty?: "discard" | "keep"): Promise<{ ok: true } | { ok: false; error: string }> {
     if (!isCliBranchName(branch) || !isSafeCliArg(branch)) return { ok: false, error: "分支名不合法" };
+    if (dirty !== undefined && dirty !== "discard" && dirty !== "keep") return { ok: false, error: "未提交改动处理方式不合法" };
     try {
       const current = (await this.run(cwd, ["branch", "--show-current"]).catch((error) => {
         if (isGitMissing(error)) throw error;
@@ -164,7 +167,14 @@ export class DeviceGit {
       })).trim();
       if (current === branch) return { ok: true };
       const status = await this.run(cwd, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=all"]);
-      if (status.trim()) return { ok: false, error: "当前目录有未提交改动，请先提交或改用 Worktree" };
+      if (status.trim()) {
+        if (dirty === "discard") {
+          await this.run(cwd, ["reset", "--hard"]);
+          await this.run(cwd, ["clean", "-fd"]);
+        } else if (dirty !== "keep") {
+          return { ok: false, error: "当前目录有未提交改动，请先提交或改用 Worktree" };
+        }
+      }
       const exists = await this.run(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).then(
         () => true,
         (error) => {
@@ -180,6 +190,9 @@ export class DeviceGit {
       const detail = `${error instanceof Error ? error.message : String(error)}\n${stderr}`;
       if (/already (?:used by worktree|checked out at)/i.test(detail)) {
         return { ok: false, error: `分支 ${branch} 已在其他工作树中检出，请改用其他分支或新建 Worktree` };
+      }
+      if (dirty === "keep" && /would be overwritten|local changes|conflict/i.test(detail)) {
+        return { ok: false, error: "未提交改动与目标分支冲突，请提交、丢弃或改用 Worktree" };
       }
       return { ok: false, error: shortReason(error) };
     }

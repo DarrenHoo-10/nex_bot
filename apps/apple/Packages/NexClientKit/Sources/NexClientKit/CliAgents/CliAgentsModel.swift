@@ -657,7 +657,7 @@ public final class CliAgentsModel {
             if target == nil {
                 let key = try await clientProvider().cliStart(deviceId: request.deviceId, engine: request.engine, cwd: request.cwd, worktreeBranch: request.branch,
                                                               requestId: entry.requestId, model: request.model, effort: request.effort, createDir: request.createDir,
-                                                              permissions: request.permissions, branch: request.switchBranch, worktreeBaseBranch: request.baseBranch)
+                                                              permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty, worktreeBaseBranch: request.baseBranch)
                 target = key
                 updateLaunch(id) { $0.target = key }
                 await refresh()

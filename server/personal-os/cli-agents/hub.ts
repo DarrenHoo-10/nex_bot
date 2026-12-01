@@ -1287,7 +1287,7 @@ export class CliAgentHub {
 
   /** `forkFrom` starts the session from that session's context. An executor that does not list the
    * engine in `forkEngines` would ignore the field and open a blank session, so it is refused here. */
-  async start(actor: string, deviceId: string, engine: CliEngine, cwd: string, forkFrom?: CliSessionRef, launch: CliLaunchOptions = {}, createDir = false, branch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
+  async start(actor: string, deviceId: string, engine: CliEngine, cwd: string, forkFrom?: CliSessionRef, launch: CliLaunchOptions = {}, createDir = false, branch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void, branchDirty?: "discard" | "keep"): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
     if (forkFrom) {
       const caps = this.caps.get(deviceId);
       if (caps && !caps.forkEngines?.includes(engine)) throw new CliOpError("invalid", FORK_UNSUPPORTED);
@@ -1296,7 +1296,7 @@ export class CliAgentHub {
     if (branch) this.requireFeature(deviceId, "gitBranch");
     if (team) this.requireFeature(deviceId, "team");
     const options = this.launchOptions(deviceId, launch);
-    const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(team ? { team } : {}), ...options }, onOpId).promise;
+    const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(team ? { team } : {}), ...options }, onOpId).promise;
     return { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
 

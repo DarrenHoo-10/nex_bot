@@ -205,6 +205,8 @@ struct AgentNewSessionPage: View {
     @State private var baseBranch = ""
     @State private var branch: String?
     @State private var branchListExpanded = false
+    /// the user's choice for uncommitted changes on a blocked dirty switch
+    @State private var dirtyAction: String?
     @State private var message = ""
     @State private var chosenModel = ""
     @State private var effort = ""
@@ -236,7 +238,10 @@ struct AgentNewSessionPage: View {
     }
     private var canPickBranch: Bool { device?.cliAgents?.features.contains("gitBranch") == true }
     private var switchingInPlace: Bool { branch == nil && !selectedBranch.isEmpty && selectedBranch != branchInfo?.current }
-    private var dirtySwitchError: String? { switchingInPlace && branchInfo?.dirty == true ? "当前目录有未提交改动，请先提交或改用 Worktree" : nil }
+    private var dirtySwitchError: String? {
+        guard switchingInPlace, branchInfo?.dirty == true, dirtyAction == nil else { return nil }
+        return "当前目录有未提交改动，请选择丢弃变更切换、带着变更切换，或改用 Worktree"
+    }
     private var branchError: String? { branch.flatMap { CliLaunches.branchProblem($0) } ?? dirtySwitchError }
     private var optionsHelp: String {
         if let branch { return baseBranch.isEmpty ? (branch.isEmpty ? "Worktree" : branch) : "Worktree（基于 \(baseBranch)）· \(branch)" }
@@ -434,6 +439,7 @@ struct AgentNewSessionPage: View {
         branchInfo = nil
         selectedBranch = ""
         baseBranch = ""
+        dirtyAction = nil
         guard let dir, !dir.create else { git = false; branch = nil; return }
         let listing = try? await model.dirs(deviceId: deviceId, path: dir.path)
         guard !Task.isCancelled else { return }
@@ -580,6 +586,7 @@ struct AgentNewSessionPage: View {
                         }
                     }
                     AgentBranchPicker(label: "选择分支", selection: $selectedBranch, branches: branches, currentBranch: current, expanded: $branchListExpanded, emptyLabel: "不切换（保持当前分支）")
+                        .onChange(of: selectedBranch) { _, _ in dirtyAction = nil }
                 }
             }
             if branch != nil {
@@ -604,6 +611,20 @@ struct AgentNewSessionPage: View {
                     Text(branchError).font(.caption).foregroundStyle(Theme.danger)
                     Spacer(minLength: 0)
                     if dirtySwitchError != nil {
+                        Button("丢弃变更切换") {
+                            dirtyAction = "discard"
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.danger)
+                        .buttonStyle(.plain)
+                        .help("git reset --hard 并清理未跟踪文件后切换")
+                        Button("带着变更切换") {
+                            dirtyAction = "keep"
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .buttonStyle(.plain)
+                        .help("保留未提交改动直接切换（与目标分支冲突时仍会失败）")
                         Button("改用 Worktree") {
                             branchListExpanded = false
                             branch = CliLaunches.randomBranch()
@@ -724,7 +745,8 @@ struct AgentNewSessionPage: View {
                                                 message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create,
                                                 permissions: canChoosePermissions ? selectedPermissions : nil, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
-                                                switchBranch: wtBranch == nil && switchingInPlace ? selectedBranch : nil))
+                                                switchBranch: wtBranch == nil && switchingInPlace ? selectedBranch : nil,
+                                                switchDirty: wtBranch == nil && switchingInPlace ? dirtyAction : nil))
         started(key)
     }
 }

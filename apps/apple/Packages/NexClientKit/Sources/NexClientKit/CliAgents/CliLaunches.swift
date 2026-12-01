@@ -114,6 +114,8 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var baseBranch: String?
     /// existing local branch to switch to in `cwd` when not using a worktree
     public var switchBranch: String?
+    /// what happens to uncommitted changes when that switch hits a dirty tree: "discard" or "keep"
+    public var switchDirty: String?
     /// the first message; may be empty
     public var message: String
     public var model: String
@@ -124,8 +126,8 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var permissions: CliPermissionMode?
     public var images: [CliImageUpload]
     public init(deviceId: String, engine: CliEngine, cwd: String, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
-                permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, switchBranch: String? = nil) {
-        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.branch = branch; self.baseBranch = baseBranch; self.switchBranch = switchBranch
+                permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil) {
+        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.branch = branch; self.baseBranch = baseBranch; self.switchBranch = switchBranch; self.switchDirty = switchDirty
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
         self.permissions = permissions
         self.images = images

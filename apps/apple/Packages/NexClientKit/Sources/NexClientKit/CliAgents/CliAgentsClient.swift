@@ -10,6 +10,8 @@ private struct CliContinueBody: Encodable { let key: String; let effort: String?
 private struct CliStartBody: Encodable {
     let deviceId: String; let engine: String; let cwd: String
     var branch: String? = nil
+    /// what happens to uncommitted changes when that switch hits a dirty tree: discard, or carry them over
+    var branchDirty: String? = nil
     var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil
     var requestId: String? = nil; var model: String? = nil; var effort: String? = nil; var createDir: Bool? = nil
     var permissions: String? = nil
@@ -105,7 +107,7 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,6 +115,7 @@ extension CoreClient {
         let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inPlaceBranch = wtBranch == nil && !createDir && trimmedBranch?.isEmpty == false ? trimmedBranch : nil
         let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, branch: inPlaceBranch,
+                                branchDirty: inPlaceBranch != nil ? branchDirty : nil,
                                 worktreeBranch: wtBranch, worktreeBaseBranch: wtBase,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,

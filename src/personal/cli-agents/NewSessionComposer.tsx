@@ -77,7 +77,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setBranchInfo(null);
     setSelectedBranch("");
     setBaseBranch("");
-    if (!dir || dir.create) { setGit(false); setBranch(null); return () => { live = false; abort.abort(); }; }
+    if (!dir || dir.create) { setGit(false); setBranch(null); setDirtyAction(undefined); return () => { live = false; abort.abort(); }; }
     let listingGit: boolean | null = null;
     source(deviceId).list(dir.path).then((listing) => {
       if (!live) return;
@@ -119,7 +119,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const selectedPermissions = permissionModes.includes(preferred) ? preferred : permissionModes.includes("full") ? "full" : permissionModes[0];
   const canChoosePermissions = permissionModes.length > 0;
   const switchingInPlace = branch === null && !!selectedBranch && selectedBranch !== branchInfo?.current;
-  const dirtySwitchError = switchingInPlace && branchInfo?.dirty ? "当前目录有未提交改动，请先提交或改用 Worktree" : null;
+  const dirtySwitch = switchingInPlace && !!branchInfo?.dirty;
+  // a dirty tree refuses the switch until the user says what happens to the changes
+  const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
+  const dirtySwitchError = dirtySwitch && !dirtyAction ? "当前目录有未提交改动，请选择丢弃变更切换、带着变更切换，或改用 Worktree" : null;
   const branchError = branch !== null ? branchProblem(branch) : dirtySwitchError;
   const ready = !blocker && !!device && engines.includes(engine) && !!dir && !branchError;
   // the box below is the session's own message box: it only needs the computer, CLI and folder
@@ -135,7 +138,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       ...(dir.create ? { createDir: true } : {}),
       ...(branch !== null
         ? { branch: branch.trim(), ...(baseBranch ? { baseBranch } : {}) }
-        : switchingInPlace ? { switchBranch: selectedBranch } : {}),
+        : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
       choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
@@ -187,9 +190,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
                 if (next !== null && selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
               }}
               branches={branchInfo?.branches ?? []} currentBranch={branchInfo?.current} dirty={branchInfo?.dirty}
-              selectedBranch={selectedBranch} onSelectedBranch={setSelectedBranch}
+              selectedBranch={selectedBranch} onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
               baseBranch={baseBranch} onBaseBranch={setBaseBranch}
               problem={branchError}
+              dirtyAction={dirtyAction} onDirtyAction={setDirtyAction}
               engine={engine} modes={permissionModes} permissions={canChoosePermissions ? selectedPermissions : undefined}
               onPermissions={(mode) => setModeOf((current) => ({ ...current, [engine]: mode }))}/>
           </div>
@@ -313,12 +317,14 @@ function BranchPickerField({ label, value, branches, currentBranch, onChange, ex
 
 /** The third tab: how the session runs. It opens a panel with branch selection (in-place switch when clean, or
  * a new worktree off a chosen base branch) and, where the CLI supports it, permissions. */
-function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty, selectedBranch, onSelectedBranch, baseBranch, onBaseBranch, problem, engine, modes, permissions, onPermissions }: {
+function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty, selectedBranch, onSelectedBranch, baseBranch, onBaseBranch, problem, dirtyAction, onDirtyAction, engine, modes, permissions, onPermissions }: {
   git: boolean; branch: string | null; onBranch(next: string | null): void;
   branches: readonly string[]; currentBranch?: string; dirty?: boolean;
   selectedBranch: string; onSelectedBranch(next: string): void;
   baseBranch: string; onBaseBranch(next: string): void;
   problem: string | null;
+  /** the user's choice for uncommitted changes on a blocked dirty switch */
+  dirtyAction?: "discard" | "keep"; onDirtyAction(next: "discard" | "keep" | undefined): void;
   engine: CliEngine; modes: readonly CliPermissionMode[]; permissions?: CliPermissionMode; onPermissions(next: CliPermissionMode): void;
 }) {
   const compact = useCompactComposer();
@@ -377,7 +383,11 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
         </label> : null}
         {problem ? <div className="na-option-alert" role="alert">
           <span>{problem}</span>
-          {dirty && !on && switching ? <button type="button" className="na-option-alert-action" onClick={() => onBranch(randomBranch())}>改用 Worktree</button> : null}
+          {dirty && !on && switching && !dirtyAction ? <>
+            <button type="button" className="na-option-alert-action" title="git reset --hard 并清理未跟踪文件后切换" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
+            <button type="button" className="na-option-alert-action" title="保留未提交改动直接切换（与目标分支冲突时仍会失败）" onClick={() => onDirtyAction("keep")}>带着变更切换</button>
+            <button type="button" className="na-option-alert-action" onClick={() => onBranch(randomBranch())}>改用 Worktree</button>
+          </> : null}
         </div> : null}
         {permissions ? <div className="na-option-field"><span>权限</span>
           <div className="na-option-modes" role="radiogroup" aria-label="权限">

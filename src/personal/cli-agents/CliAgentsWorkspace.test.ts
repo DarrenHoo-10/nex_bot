@@ -1131,9 +1131,10 @@ describe("new session", () => {
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("worktreeBaseBranch");
   });
 
-  it("blocks in-place branch switch when working tree is dirty, while allowing current branch or Worktree", async () => {
+  it("blocks in-place branch switch when working tree is dirty, offering discard, keep or Worktree", async () => {
     const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
     fixture.fetchBranches.mockResolvedValue({ git: true, current: "main", dirty: true, branches: ["main", "dev"] });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-dirty" });
     await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
     const page = await openNew();
     await flush();
@@ -1143,11 +1144,16 @@ describe("new session", () => {
     await click(document.querySelector<HTMLButtonElement>("button[aria-label=选择分支]"));
     await click(document.querySelector<HTMLButtonElement>('[role="listbox"][aria-label="选择分支"] [role="option"][data-value="dev"]'));
     expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(true);
-    expect(page.querySelector(".na-new-path")?.textContent).toBe("当前目录有未提交改动，请先提交或改用 Worktree");
-    // one-click switch to Worktree clears the dirty block and keeps dev as the base branch
-    await click(document.querySelector<HTMLButtonElement>(".na-option-alert-action"));
+    expect(page.querySelector(".na-new-path")?.textContent).toContain("未提交改动");
+    // the alert offers the three ways out: discard, keep, or a worktree
+    const actions = () => [...document.querySelectorAll<HTMLButtonElement>(".na-option-alert-action")].map((button) => button.textContent);
+    expect(actions()).toEqual(["丢弃变更切换", "带着变更切换", "改用 Worktree"]);
+    // choosing "keep" unblocks the send and the launch carries the dirty choice
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-option-alert-action")].find((button) => button.textContent === "带着变更切换")!);
     expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(false);
-    expect(document.querySelector<HTMLButtonElement>("button[aria-label=基准分支]")!.getAttribute("data-value")).toBe("dev");
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, { branch: "dev", branchDirty: "keep" });
   });
 
   it("keeps a failed start on the pane with a retry that reuses the worktree request", async () => {

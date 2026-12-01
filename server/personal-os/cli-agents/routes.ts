@@ -627,6 +627,7 @@ export class CliAgentRoutes {
     const worktreeBaseBranch = data.worktreeBaseBranch;
     const requestId = data.requestId;
     const switchBranch = data.branch;
+    const branchDirtyRaw = data.branchDirty;
     if (data.createDir !== undefined && typeof data.createDir !== "boolean") return cliErrorResult("invalid");
     const createDir = data.createDir === true;
     const withWorktree = worktreeBranch !== undefined || requestId !== undefined || worktreeBaseBranch !== undefined;
@@ -635,9 +636,12 @@ export class CliAgentRoutes {
       if (worktreeBaseBranch !== undefined && !isCliBranchName(worktreeBaseBranch)) return cliErrorResult("invalid");
       if (typeof requestId !== "string" || requestId.length < 1 || requestId.length > 128) return cliErrorResult("invalid");
     }
+    const branchDirty = branchDirtyRaw === "discard" || branchDirtyRaw === "keep" ? branchDirtyRaw : undefined;
+    if (branchDirtyRaw !== undefined && !branchDirty) return cliErrorResult("invalid");
     if (switchBranch !== undefined) {
       if (!isCliBranchName(switchBranch) || withWorktree || createDir) return cliErrorResult("invalid");
     }
+    if (branchDirty && switchBranch === undefined) return cliErrorResult("invalid");
     // A fork is a session of the same device and engine, one this Core knows; the device
     // gets its ref and decides how to resume it (a worktree start and a fork do not mix)
     let forkRef: CliSessionRef | undefined;
@@ -654,13 +658,14 @@ export class CliAgentRoutes {
       engine, cwd,
       ...(createDir ? { createDir: true } : {}),
       ...(switchBranch ? { branch: switchBranch } : {}),
+      ...(switchBranch && branchDirty ? { branchDirty } : {}),
       ...(withWorktree ? { worktree: worktreeBranch, ...(worktreeBaseBranch ? { worktreeBaseBranch } : {}) } : {}),
       ...(forkRef ? { forkFrom: forkRef } : {}),
       ...launch, sessionId: request.sessionId,
     });
     const started = withWorktree && this.extras.workbench
       ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined)
-      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined);
+      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty);
     // A start that belongs to a pending branch row binds it, so the tree shows
     // the child as soon as the device has the session.
     const parentId = this.workbenchRef(data);

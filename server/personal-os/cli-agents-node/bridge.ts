@@ -1902,14 +1902,14 @@ export class CliAgentBridge {
       }
       cwd = await validateCwd(cwd, { platform: this.platform, env: this.options.env });
       if (args.branch) {
-        const switched = await this.git.switchBranch(cwd, args.branch);
+        const switched = await this.git.switchBranch(cwd, args.branch, args.branchDirty);
         if (!switched.ok) throw new OpFailure("invalid", switched.error);
       }
       return customStart(args, cwd, budget);
     }
     if (args.branch) {
       const checkedCwd = await validateCwd(args.cwd, { platform: this.platform, env: this.options.env });
-      const switched = await this.git.switchBranch(checkedCwd, args.branch);
+      const switched = await this.git.switchBranch(checkedCwd, args.branch, args.branchDirty);
       if (!switched.ok) throw new OpFailure("invalid", switched.error);
     }
     const size = clampTermSize(args.cols, args.rows);

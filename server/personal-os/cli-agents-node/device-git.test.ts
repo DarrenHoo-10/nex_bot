@@ -205,6 +205,28 @@ describe("worktree creation", () => {
     expect(await git.worktree(repo, "ok-branch", "short")).toMatchObject({ source: "failed" });
   });
 
+  it("handles a dirty tree on switch per the dirty choice: refuse, discard, or carry", async () => {
+    const repo = tempRepo();
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };
+    const run = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env, windowsHide: true }).trim();
+    run(["branch", "dev"]);
+    const git = new DeviceGit();
+    // the default refuses
+    expect(await git.switchBranch(repo, "dev")).toEqual({ ok: false, error: "当前目录有未提交改动，请先提交或改用 Worktree" });
+    // keep carries the dirty files across
+    expect(await git.switchBranch(repo, "dev", "keep")).toEqual({ ok: true });
+    expect(run(["status", "--porcelain"])).toContain("dirty.txt");
+    expect(await git.switchBranch(repo, "main", "keep")).toEqual({ ok: true });
+    // discard wipes them and switches; dirty.txt was staged but never committed,
+    // so reset --hard unstages it and clean -fd removes the now-untracked file
+    expect(await git.switchBranch(repo, "dev", "discard")).toEqual({ ok: true });
+    expect(run(["status", "--porcelain"])).toBe("");
+    expect(existsSync(path.join(repo, "dirty.txt"))).toBe(false);
+    expect(run(["branch", "--show-current"])).toBe("dev");
+    // an invalid choice is refused outright
+    expect(await git.switchBranch(repo, "main", "other" as "discard")).toEqual({ ok: false, error: "未提交改动处理方式不合法" });
+  });
+
   it("creates a worktree from an explicit baseBranch and fails if baseBranch does not exist", async () => {
     const repo = tempRepo();
     const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };

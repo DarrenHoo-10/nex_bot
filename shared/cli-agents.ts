@@ -978,8 +978,12 @@ export interface CliOpArgs {
     /** create an independent worktree of the repository at `cwd` first, then
      * run the CLI inside it; the device dedups by requestId */
     worktree?: { branch: string; requestId: string; baseBranch?: string };
-    /** switch `cwd` to this existing local branch first (only when clean); only sent to executors that list `gitBranch` */
+    /** switch `cwd` to this existing local branch first; only sent to executors that list `gitBranch` */
     branch?: string;
+    /** what happens to uncommitted changes when `branch` needs a switch that a
+     * dirty tree would refuse: discard them, or let git carry them over; absent
+     * refuses the switch (the composer asks the user first) */
+    branchDirty?: "discard" | "keep";
     /** a real context fork of this session (same device and engine as `engine`):
      * the CLI resumes it into a new session id instead of starting blank. A device
      * that does not list the engine in `capability.forkEngines` must not be sent it. */
