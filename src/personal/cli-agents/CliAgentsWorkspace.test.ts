@@ -1109,21 +1109,26 @@ describe("new session", () => {
     expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, {});
   });
 
-  it("blocks the default main switch when the working tree is dirty and offers Worktree", async () => {
+  it("degrades the dirty default-main start into a worktree instead of blocking", async () => {
     const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-dm" });
     fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature/live", dirty: true, branches: ["main", "feature/live"] });
     await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
     const page = await openNew();
     await flush();
-    // the pre-filled main switch is blocked by the dirty tree, with the usual way out
-    expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(true);
-    expect(page.querySelector(".na-new-path")?.textContent).toBe("当前目录有未提交改动，请先提交或改用 Worktree");
-    // switching the picker back to the checked-out branch clears the block
-    await click(page.querySelector("button[aria-label=会话选项]"));
-    await click(document.querySelector<HTMLButtonElement>("button[aria-label=选择分支]"));
-    await click(document.querySelector<HTMLButtonElement>('[role="listbox"][aria-label="选择分支"] [role="option"][data-value="feature/live"]'));
+    // the dirty checkout cannot switch in place, so the composer pre-arms a
+    // worktree (base branch empty = the device starts it from main); sending works
     expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(false);
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    expect((page.querySelector<HTMLInputElement>("input[aria-label=新分支名称]")!).value).toMatch(/^nexagent\//);
+    expect(document.querySelector<HTMLButtonElement>("button[aria-label=基准分支]")!.getAttribute("data-value")).toBe("");
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, expect.objectContaining({
+      worktreeBranch: expect.stringMatching(/^nexagent\//),
+      requestId: expect.any(String),
+    }));
+    expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("worktreeBaseBranch");
   });
 
   it("blocks in-place branch switch when working tree is dirty, while allowing current branch or Worktree", async () => {

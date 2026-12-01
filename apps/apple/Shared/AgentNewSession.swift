@@ -452,6 +452,9 @@ struct AgentNewSessionPage: View {
                 let fallback = info.current.flatMap { info.branches.contains($0) ? $0 : nil } ?? ""
                 selectedBranch = info.branches.contains("main") ? "main" : info.branches.contains("master") ? "master" : fallback
                 baseBranch = ""
+                // a dirty checkout cannot switch in place, so the default main start
+                // degrades into a worktree from main instead of blocking the send
+                if info.dirty, selectedBranch != info.current { branch = CliLaunches.randomBranch() }
             } else {
                 git = false
                 branch = nil

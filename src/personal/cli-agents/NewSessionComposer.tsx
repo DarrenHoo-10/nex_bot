@@ -96,8 +96,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           // explicit base branch starts from the repository's own main, so only
           // a user choice sends one
           const fallback = info.current && info.branches.includes(info.current) ? info.current : "";
-          setSelectedBranch(info.branches.includes("main") ? "main" : info.branches.includes("master") ? "master" : fallback);
+          const preferred = info.branches.includes("main") ? "main" : info.branches.includes("master") ? "master" : fallback;
+          setSelectedBranch(preferred);
           setBaseBranch("");
+          // a dirty checkout cannot switch in place, so the default main start
+          // degrades into a worktree from main instead of blocking the send
+          if (info.dirty && preferred !== info.current) setBranch(randomBranch());
         } else {
           setGit(false);
           setBranch(null);
