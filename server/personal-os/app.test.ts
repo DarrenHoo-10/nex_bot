@@ -137,8 +137,17 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
   }, 60_000);
   it("upgrades an untouched previous default policy, preserves identical user-edited restrictions and freezes the shipped migration", async () => {
     const f = await fixture(), untouched = String(f.bots[1].id), edited = String(f.bots[2].id);
-    // a default from before migration 8: no device.exec, and none of the tools added since (routine.delete)
-    const tools = JSON.parse(String(f.app.store.get("SELECT policy_json FROM bot_policies WHERE bot_id=?", untouched)?.policy_json)).tools.filter((tool: string) => tool !== "device.exec" && tool !== "routine.delete");
+    // Pin the no-exec policy accepted by migration 8 before group tools were introduced.
+    const tools = [
+      "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget",
+      "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete",
+      "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery",
+      "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run",
+      "device.inventory", "device.info", "device.list", "device.read", "device.computer", "skill.list", "skill.read",
+      "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save",
+      "image.models", "image.generate", "html.render", "web.fetch", "tool.search",
+      "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt",
+    ];
     f.app.agents.updatePolicy({ id: edited, version: 1, tools });
     f.app.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools }), untouched);
     const previousHash = f.app.store.get("SELECT checksum FROM schema_migrations WHERE version=7")?.checksum;

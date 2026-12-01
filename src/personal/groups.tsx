@@ -13,8 +13,18 @@ import {
 import "./groups.css";
 
 type Input = Record<string, unknown>;
-function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal) {
-  return api<T>("groups/" + op, input, signal);
+async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal): Promise<T> {
+  const result = await api<unknown>("groups/" + op, input, signal);
+  const fields = result as Record<string, unknown> | null;
+  if (
+    (op === "list" && !Array.isArray(fields?.groups)) ||
+    (op === "search" && !Array.isArray(result)) ||
+    (op === "defaults" && (!fields?.rules || typeof fields.version !== "number")) ||
+    (op === "history" && (!fields?.group || !Array.isArray(fields.messages) || !Array.isArray(fields.deliveries)))
+  ) {
+    throw new Error("当前 Core 未返回有效的群组数据");
+  }
+  return result as T;
 }
 function refreshGroups() {
   window.dispatchEvent(new Event("nex-group-change"));

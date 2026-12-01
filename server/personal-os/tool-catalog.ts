@@ -9,7 +9,7 @@ type Entry = { action: string; title: string; fields: string; required: string; 
 // This is the single help catalog. Only brief entries are resident; details are queried.
 export const toolCatalog: Entry[] = [
   { action: "group.create", title: "创建群聊", fields: "name memberIds rules", required: "name", help: "在本人工作区建群。memberIds 填 agent.directory 返回的助手 ID，rules.instructions 可指定 Jev 分工。", keywords: "群组 原生群 建群 群聊 group" },
-  { action: "group.list", title: "我的群聊", fields: "", required: "", help: "列出当前助手加入的群。使用 group.get 和 group.history 获取详情。", brief: "group.list()：查看原生群聊。建群、改群、解散和点名可用 tool.search(group)。" },
+  { action: "group.list", title: "我的群聊", fields: "", required: "", help: "列出当前助手加入的群。使用 group.get 和 group.history 获取详情。", keywords: "群组 群列表 列出群聊" },
   { action: "group.get", title: "群资料", fields: "groupId", required: "groupId", help: "取得成员 ID、管理员、版本与有效 Jev 规则。", keywords: "群组 成员 分工 规则" },
   { action: "group.history", title: "群消息记录", fields: "groupId before through limit", required: "groupId", help: "before 填群消息序号向前翻页，through 填消息 ID 定位引用，含附件与投递状态。", keywords: "原生 群组 上下文 历史" },
   { action: "group.update", title: "修改群聊", fields: "groupId version name memberIds rules archived", required: "groupId version", help: "先读群版本。可改名、按完整成员列表增减成员、归档或恢复。rules 可热改 instructions 分工、minimum 阈值、margin 分差、history 上下文条数。", keywords: "原生群 群管理 拉人 Jev 路由规则" },
@@ -115,7 +115,7 @@ export function searchTools(store: CoreStore, botId: string, args: Record<string
   const capabilities = githubMonitorKeywords.some((keyword) => q.includes(keyword)) ? [githubMonitorCapability] : [];
   const exact = toolCatalog.some((entry) => entry.action === q);
   const ranked = toolCatalog.filter((entry) => allowed.has(entry.action)).map((entry) => {
-    const words = `${entry.title} ${entry.keywords ?? ""}`.toLowerCase().split(/\s+/);
+    const words = `${entry.title} ${entry.keywords ?? ""}`.toLowerCase().split(/\s+/).filter(Boolean);
     const score = !q ? 1 : entry.action === q ? 100 : exact ? 0 : entry.action.startsWith(q) ? 60 :
       q.includes(entry.title.toLowerCase()) || words.includes(q) ? 50 :
       words.some((word) => word.includes(q) || q.includes(word)) ? 20 : 0;
