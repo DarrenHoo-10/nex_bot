@@ -193,18 +193,19 @@ public final class ConversationStore {
     func discardDraft() {
         for upload in uploads.values { upload.cancel() }
         uploads.removeAll()
+        for attachment in attachments { cancelArchive(attachment) }
         draft = ""; attachments = []; optimisticMessages = []; pending = nil; sendError = nil; replyJob = nil
     }
 
-    /// Uploads a file for the next message. A file over 5 MiB (25 MiB for video) or empty, or a sixth file, sets ``sendError``
+    /// Uploads a file for the next message. An empty or oversized file, or a sixth file, sets ``sendError``
     /// and adds nothing. A failed upload stays in ``attachments`` as `.failed` until retried or removed.
     public func addAttachment(name: String, data: Data) async {
         guard attachments.count < ChatAttachment.maxCount else { sendError = ChatAttachment.tooManyMessage; return }
         let link = AttachmentLink(id: "", name: name)
         let video = link.isVideo
-        let maxBytes = video ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
+        let maxBytes = ChatAttachment.maxBytes(forFileName: name)
         guard !data.isEmpty, data.count <= maxBytes else {
-            sendError = video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage
+            sendError = ChatAttachment.tooLargeMessage(forFileName: name)
             return
         }
         sendError = nil
@@ -225,7 +226,7 @@ public final class ConversationStore {
     }
 
     private func uploadPending(id: String, name: String, data: Data) async {
-        let upload = Task { try await workspace.client.uploadAttachment(botID: botID, name: name, data: data) }
+        let upload = Task { try await workspace.client.uploadAttachment(botID: botID, name: name, data: data, uploadID: id) }
         uploads[id] = upload
         defer { uploads[id] = nil }
         do {
@@ -241,7 +242,13 @@ public final class ConversationStore {
     public func removeAttachment(_ attachment: PendingAttachment) {
         guard !isSending else { return }
         uploads.removeValue(forKey: attachment.id)?.cancel()
+        cancelArchive(attachment)
         attachments.removeAll { $0.id == attachment.id }
+    }
+
+    private func cancelArchive(_ attachment: PendingAttachment) {
+        guard attachment.attachment == nil, ChatAttachment.isArchiveFileName(attachment.name) else { return }
+        Task { await workspace.client.cancelArchiveUpload(botID: botID, uploadID: attachment.id) }
     }
 
     private func update(_ id: String, _ state: PendingAttachment.State, clearPayload: Bool = false) {

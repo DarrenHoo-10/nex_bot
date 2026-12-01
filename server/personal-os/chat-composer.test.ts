@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
@@ -8,6 +8,7 @@ import { createPersonalApp } from "./index.ts";
 import { ChatFiles } from "./chat-files.ts";
 import { evaluateTool } from "./policy.ts";
 import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
+import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES } from "../../shared/chat-attachments.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -89,6 +90,53 @@ it("keeps all tools unlocked across restarts even after policy edits", async () 
   expect(evaluateTool(app.store, f.bot, { action: "attachment.read", attachmentId: "fixture" }).approvalRequired).toBe(false);
   expect(evaluateTool(app.store, f.bot, { action: "agent.directory" }).approvalRequired).toBe(false);
 });
+
+it("resumes an encrypted archive upload, then returns the original bytes as a normal attachment", async () => {
+  const f = await fixture();
+  const part0 = Buffer.alloc(CHAT_ARCHIVE_PART_BYTES);
+  Buffer.from("504b0304", "hex").copy(part0);
+  const last = Buffer.from("archive-tail");
+  const initial = { botId: f.bot, uploadId: randomUUID(), name: "样本.zip", size: part0.length + last.length, part: 0, data: part0.toString("base64") };
+  const route = "attachments/archive";
+  expect((await f.api(route, { ...initial, size: CHAT_ARCHIVE_MAX_BYTES + 1 })).status).toBe(400);
+  expect((await f.api(route, { ...initial, name: "样本.rar" })).status).toBe(400);
+  expect((await f.api(route, initial, "wrong-session-token")).status).toBe(401);
+  const final = { ...initial, part: 1, data: last.toString("base64") };
+  expect((await f.api(route, initial)).body).toEqual({ nextPart: 1 });
+  expect((await f.api(route, { botId: f.bot, uploadId: initial.uploadId, cancel: true })).body).toEqual({ cancelled: true });
+  expect((await f.api(route, final)).status).toBe(400);
+  expect((await f.api(route, initial)).body).toEqual({ nextPart: 1 });
+  expect((await f.api(route, initial)).body).toEqual({ nextPart: 1 });
+  const upload = await f.api(route, final);
+  expect(upload.status).toBe(200);
+  expect(upload.body).toMatchObject({ attachment: { id: initial.uploadId, name: initial.name, size: initial.size, mime: "application/zip" } });
+  expect((await f.api(route, final)).body).toEqual(upload.body);
+  expect(f.app.store.all("SELECT id FROM chat_attachments")).toHaveLength(1);
+
+  f.model.scripts.push({ kind: "openai-text", text: "收到" });
+  const sent = await f.api("agents/input", { botId: f.bot, clientId: "archive-fixture", text: "", attachments: [initial.uploadId] });
+  expect(sent.status).toBe(202);
+  const response = await fetch(`${f.app.origin}/api/attachments/${initial.uploadId}`, { headers: { Authorization: `Bearer ${f.token}` } });
+  expect(response.headers.get("content-disposition")).toContain("attachment");
+  expect(Buffer.from(await response.arrayBuffer()).equals(Buffer.concat([part0, last]))).toBe(true);
+  expect(await new ChatFiles(f.app.store).read(f.bot, initial.uploadId)).toMatchObject({ error: expect.stringContaining("不支持内容解析") });
+}, 60000);
+
+it("serves the original GIF frames in compact previews for both new and old chat messages", async () => {
+  const f = await fixture();
+  const data = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBFAABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";
+  const { body: file } = await f.api("attachments", { botId: f.bot, name: "动图.gif", data });
+  expect(file.mime).toBe("image/gif");
+  f.model.scripts.push({ kind: "openai-text", text: "收到" });
+  expect((await f.api("agents/input", { botId: f.bot, clientId: "gif-fixture", text: "", attachments: [file.id] })).status).toBe(202);
+  for (const mime of ["image/gif", "application/octet-stream"]) {
+    f.app.store.run("UPDATE chat_attachments SET mime=? WHERE id=?", mime, file.id);
+    const response = await fetch(`${f.app.origin}/api/attachments/${file.id}?preview=1&compact=1`, { headers: { Authorization: `Bearer ${f.token}` } });
+    expect(response.headers.get("content-type")).toBe("image/gif");
+    expect(response.headers.get("content-disposition")).toContain("inline");
+    expect(Buffer.from(await response.arrayBuffer()).toString("base64")).toBe(data);
+  }
+}, 60000);
 
 it("bounds uploads, rejects missing/stolen references and exposes images as model image content",async () => {
   const f=await fixture();

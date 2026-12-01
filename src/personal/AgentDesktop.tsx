@@ -12,6 +12,7 @@ import { ChatChart } from "./components/ChatChart";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageId } from "../../shared/cli-images";
+import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime } from "../../shared/chat-attachments";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
@@ -236,18 +237,35 @@ export function AgentDesktop() {
     pendingDrafts.current.set(target, files);
     if (destination.current === target) setPending(files);
   };
-  const readFile = (file: File) => new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("文件读取失败")); reader.readAsDataURL(file); });
+  const readFile = (file: Blob) => new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("文件读取失败")); reader.readAsDataURL(file); });
+  const uploadArchive = async (item: PendingUpload): Promise<Attachment> => {
+    const count = Math.ceil(item.file.size / CHAT_ARCHIVE_PART_BYTES);
+    const signal = item.controller.signal;
+    for (let part = 0; part < count;) {
+      signal.throwIfAborted();
+      const offset = part * CHAT_ARCHIVE_PART_BYTES;
+      const data = await readFile(item.file.slice(offset, offset + CHAT_ARCHIVE_PART_BYTES));
+      const result = await api<{ attachment?: Attachment; nextPart?: number }>("attachments/archive", {
+        botId, uploadId: item.key, name: item.file.name, size: item.file.size, part, data,
+      }, signal);
+      if (result.attachment) return result.attachment;
+      const next = result.nextPart;
+      if (typeof next !== "number" || !Number.isSafeInteger(next) || next <= part || next >= count) break;
+      part = next;
+    }
+    throw new Error("压缩包上传未完成，请重试");
+  };
   const uploadOne = async (target: string, item: PendingUpload) => {
     try {
-      const data = await readFile(item.file);
+      const data = chatArchiveMime(item.file.name) ? undefined : await readFile(item.file);
       if (item.controller.signal.aborted) return;
-      const uploaded = await api<Attachment>("attachments", { botId, name: item.file.name.trim() || "截图.png", data });
+      const uploaded = data === undefined ? await uploadArchive(item) : await api<Attachment>("attachments", { botId, name: item.file.name.trim() || "截图.png", data }, item.controller.signal);
       if (item.controller.signal.aborted) return;
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).filter((entry) => entry.key !== item.key));
       const mime = uploaded.mime || item.file.type || "";
       const isVideo = mime.startsWith("video/") || isVideoFileName(item.file.name);
       const isImage = !isVideo && (mime.startsWith("image/") || isImageFileName(item.file.name));
-      const previewUrl = isVideo ? URL.createObjectURL(item.file) : isImage ? `data:${item.file.type || mime};base64,${data}` : undefined;
+      const previewUrl = isVideo ? URL.createObjectURL(item.file) : isImage && data ? `data:${mime};base64,${data}` : undefined;
       const mediaKind: "image" | "video" | undefined = isVideo ? "video" : isImage ? "image" : undefined;
       setFiles(target, [...(attachmentDrafts.current.get(target) ?? []), { ...uploaded, mime, previewUrl, mediaKind }]);
     } catch (error) {
@@ -261,8 +279,12 @@ export function AgentDesktop() {
     const target = draftKey, current = attachmentDrafts.current.get(target) ?? [], waiting = pendingDrafts.current.get(target) ?? [];
     if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); if (fileInput.current) fileInput.current.value = ""; return; }
     if (list.some((file) => !file.size)) { setError("请选择非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
-    if (list.some((file) => isLocalVideoFile(file) && file.size > CLI_VIDEO_MAX_BYTES)) { setError("视频不能超过 25 MB"); if (fileInput.current) fileInput.current.value = ""; return; }
-    if (list.some((file) => !isLocalVideoFile(file) && file.size > CLI_IMAGE_MAX_BYTES)) { setError("请选择 5 MB 以内的非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
+    const oversized = list.find((file) => file.size > (chatArchiveMime(file.name) ? CHAT_ARCHIVE_MAX_BYTES : isLocalVideoFile(file) ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES));
+    if (oversized) {
+      setError(chatArchiveMime(oversized.name) ? "压缩包不能超过 100 MB" : isLocalVideoFile(oversized) ? "视频不能超过 25 MB" : "请选择 5 MB 以内的非空文件");
+      if (fileInput.current) fileInput.current.value = "";
+      return;
+    }
     setError("");
     const items: PendingUpload[] = list.map((file) => ({ key: crypto.randomUUID(), file, controller: new AbortController() }));
     setPendingFiles(target, [...waiting, ...items]);
@@ -283,6 +305,9 @@ export function AgentDesktop() {
   };
   const removePending = (item: PendingUpload) => {
     item.controller.abort();
+    if (chatArchiveMime(item.file.name)) {
+      void api("attachments/archive", { botId, uploadId: item.key, cancel: true }).catch(() => {});
+    }
     setPendingFiles(draftKey, (pendingDrafts.current.get(draftKey) ?? []).filter((entry) => entry.key !== item.key));
   };
   const removeAttachment = (file: Attachment) => setFiles(draftKey, (attachmentDrafts.current.get(draftKey) ?? []).filter((entry) => entry.id !== file.id));

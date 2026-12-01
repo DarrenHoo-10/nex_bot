@@ -489,7 +489,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     await act(async () => { composer().dispatchEvent(paste); });
     expect(paste.defaultPrevented).toBe(true);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
-    expect(fixture.api).toHaveBeenCalledWith("attachments", expect.objectContaining({ botId: "agent", name: "截图.png" }));
+    expect(fixture.api).toHaveBeenCalledWith("attachments", expect.objectContaining({ botId: "agent", name: "截图.png" }), expect.any(AbortSignal));
     // Images show as compact thumbnails inside the composer, not as file chips.
     const preview = container.querySelector<HTMLImageElement>(".composer.conversation-input .attachment-image-draft img.attachment-thumb-tile");
     expect(preview?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);

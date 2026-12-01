@@ -11,7 +11,7 @@ enum FilePanels {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.message = "最多添加 5 个附件，图片/文件不超过 5 MB，视频不超过 25 MB"
+        panel.message = "最多添加 5 个附件，图片和普通文件 5 MB，视频 25 MB，压缩包 100 MB"
         let finish: (NSApplication.ModalResponse) -> Void = { done($0 == .OK ? panel.urls : []) }
         if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: finish) } else { panel.begin(completionHandler: finish) }
     }
@@ -105,10 +105,10 @@ struct AttachmentChips: View {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
-                        onOpenImage(ChatImagePreview(image: image) { conversation.removeAttachment(file) })
+                        onOpenImage(ChatImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) })
                     }
                 } label: {
-                    Image(nsImage: image).resizable().scaledToFit()
+                    ChatAnimatedImage(still: Image(nsImage: image), data: preview, contentMode: .fit, maxPixels: 192)
                         .frame(width: 96, height: 96).background(Theme.secondary)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
@@ -327,7 +327,7 @@ struct AttachmentThumbnail: View {
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image).resizable().scaledToFill()
+                ChatAnimatedImage(still: Image(nsImage: image), data: data, contentMode: .fill, maxPixels: 480)
                     .frame(width: 240, height: 160)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(Rectangle())
@@ -364,7 +364,7 @@ struct AttachmentThumbnail: View {
     }
     private func open() {
         guard let image else { return }
-        onOpen(ChatImagePreview(image: image, save: {
+        onOpen(ChatImagePreview(image: image, animationData: data, save: {
             let original = try await conversation.download(link)
             let suggested = original.filename == "attachment" ? fileName : original.filename
             _ = try FilePanels.save(original.data, suggested: suggested)
@@ -446,6 +446,7 @@ struct VideoAttachmentThumbnail: View {
 struct ChatImagePreview: Identifiable {
     let id = UUID()
     let image: NSImage
+    var animationData: Data? = nil
     var save: (@MainActor () async throws -> Void)? = nil
     let delete: @MainActor () async throws -> Void
 }
@@ -461,7 +462,7 @@ struct ChatImageViewer: View {
         ZStack {
             Color.black.opacity(0.16).background(.ultraThinMaterial).ignoresSafeArea()
                 .onTapGesture(perform: onClose)
-            Image(nsImage: preview.image).resizable().scaledToFit()
+            ChatAnimatedImage(still: Image(nsImage: preview.image), data: preview.animationData, contentMode: .fit, maxPixels: 1280)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(32)
                 .overlay(alignment: .topTrailing) {

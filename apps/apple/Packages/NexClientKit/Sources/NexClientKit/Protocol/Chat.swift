@@ -11,23 +11,37 @@ public struct ChatAttachment: Codable, Sendable, Hashable, Identifiable {
     public static let maxBytes = 5 * 1024 * 1024
     /// Videos may be up to 25 MiB ("视频不能超过 25 MB").
     public static let maxVideoBytes = 25 * 1024 * 1024
+    public static let maxArchiveBytes = 100 * 1024 * 1024
+    static let archivePartBytes = 6 * 1024 * 1024
     public static let tooLargeMessage = "文件不能超过 5 MB"
     public static let videoTooLargeMessage = "视频不能超过 25 MB"
+    public static let archiveTooLargeMessage = "压缩包不能超过 100 MB"
     public static let tooManyMessage = "最多添加 5 个附件"
     public static let videoExtensions: Set<String> = ["mp4", "m4v", "webm", "mov"]
+    private static let archiveExtensions: Set<String> = ["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz"]
 
     public static func isVideoFileName(_ name: String) -> Bool {
         videoExtensions.contains((name as NSString).pathExtension.lowercased())
     }
 
     public static func maxBytes(forFileName name: String) -> Int {
-        isVideoFileName(name) ? maxVideoBytes : maxBytes
+        if isArchiveFileName(name) { return maxArchiveBytes }
+        return isVideoFileName(name) ? maxVideoBytes : maxBytes
+    }
+
+    static func isArchiveFileName(_ name: String) -> Bool {
+        archiveExtensions.contains((name.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).pathExtension.lowercased())
+    }
+
+    public static func tooLargeMessage(forFileName name: String) -> String {
+        if isArchiveFileName(name) { return archiveTooLargeMessage }
+        return isVideoFileName(name) ? videoTooLargeMessage : tooLargeMessage
     }
 
     public var id: String
     public var botID: String
     public var name: String
-    /// `image/png`, `image/jpeg`, `image/webp`, `application/pdf` or `application/octet-stream`, sniffed by Core.
+    /// Media type verified by Core.
     public var mime: String
     public var size: Int
 

@@ -1,11 +1,14 @@
 import { createHash, createHmac } from 'node:crypto';
+import { CHAT_ARCHIVE_MAX_BYTES } from '../../shared/chat-attachments.ts';
 
 export interface AttachmentObjects {
   put(key: string, ciphertext: string): Promise<void>;
   get(key: string): Promise<string>;
+  digest?(key: string): Promise<string>;
   delete?(key: string): Promise<void>;
 }
-const limit = 50 * 1024 * 1024;
+// The store encrypts a base64 payload and base64-encodes the authenticated ciphertext.
+const limit = Math.ceil((Math.ceil(CHAT_ARCHIVE_MAX_BYTES / 3) * 4 + 28) / 3) * 4;
 
 /** Private, encrypted objects; never expose OSS credentials or object URLs to clients. */
 export class OssAttachmentObjects implements AttachmentObjects {
@@ -37,18 +40,27 @@ export class OssAttachmentObjects implements AttachmentObjects {
     return response;
   }
   async put(key: string, ciphertext: string) { const response = await this.request('PUT', key, ciphertext); await response.body?.cancel(); }
-  async get(key: string) {
+  private async *read(key: string): AsyncGenerator<Uint8Array> {
     const response = await this.request('GET', key), reader = response.body?.getReader();
     if (!reader) throw new Error('附件存储响应为空');
-    const chunks: Uint8Array[] = []; let size = 0;
+    let size = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read(); if (done) break;
         size += value.byteLength; if (size > limit) { await reader.cancel(); throw new Error('附件对象过大'); }
-        chunks.push(value);
+        yield value;
       }
     } finally { reader.releaseLock(); }
+  }
+  async get(key: string) {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of this.read(key)) chunks.push(chunk);
     return Buffer.concat(chunks).toString('utf8');
+  }
+  async digest(key: string) {
+    const digest = createHash('sha256');
+    for await (const chunk of this.read(key)) digest.update(chunk);
+    return digest.digest('hex');
   }
   async delete(key: string) {
     const response = await this.request('DELETE', key);

@@ -1,11 +1,19 @@
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliMediaMime } from "../../shared/cli-images.ts";
+import { chatArchiveMime, gifMime } from "../../shared/chat-attachments.ts";
 import { hash, id, now, text, type CoreStore } from "./store.ts";
 
 export const attachmentLimit = CLI_IMAGE_MAX_BYTES;
 export const videoAttachmentLimit = CLI_VIDEO_MAX_BYTES;
 export const attachmentQuota = 200 * 1024 * 1024;
+export function chatAttachmentName(value: unknown) {
+  return text(value, 200).replace(/[\\/\r\n\0]/g, "_");
+}
 export function attachmentMime(bytes: Buffer): string {
   return cliMediaMime(bytes) ?? (bytes.subarray(0, 4).toString() === "%PDF" ? "application/pdf" : "application/octet-stream");
+}
+
+export function chatImageMime(bytes: Buffer, mime: string) {
+  return mime === "application/octet-stream" ? gifMime(bytes) ?? mime : mime;
 }
 const TERMINAL_TASK_STATUSES = new Set(["succeeded", "failed", "cancelled", "rejected"]);
 
@@ -27,22 +35,27 @@ export function withoutAttachmentReference(content: string, fileId: string): str
 export class ChatFiles {
   constructor(readonly store: CoreStore) {}
   upload(data: Record<string, unknown>, sessionId: string) {
-    const botId = text(data.botId, 100), name = text(data.name, 200).replace(/[\\/\r\n\0]/g, "_");
-    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手不存在");
     const raw = typeof data.data === "string" ? data.data.trim() : "";
     if (!raw) throw new Error("文件编码无效");
     if (raw.length > Math.ceil(videoAttachmentLimit / 3) * 4) throw new Error("视频不能超过 25 MB");
     if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) throw new Error("文件编码无效");
     const encoded = raw;
     const bytes = Buffer.from(encoded, "base64");
-    const mime = attachmentMime(bytes);
+    const mime = chatImageMime(bytes, attachmentMime(bytes));
     const maxBytes = mime.startsWith("video/") ? videoAttachmentLimit : attachmentLimit;
     if (!bytes.length || bytes.length > maxBytes) throw new Error(mime.startsWith("video/") ? "视频不能超过 25 MB" : "文件不能超过 5 MB");
-    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0)", now() - 86400_000);
-    this.checkQuota(bytes.length);
-    const file = { id: id(), botId, name, mime, size: bytes.length };
-    this.store.insert("chat_attachments", { id: file.id, bot_id: botId, session_id: sessionId, name, mime, size: bytes.length, ciphertext: this.store.encrypt(encoded), created_at: now(), message_id: null });
+    return this.save({ botId: text(data.botId, 100), name: chatAttachmentName(data.name), mime, size: bytes.length, id: id() }, encoded, sessionId);
+  }
+
+  save(file: { id: string; botId: string; name: string; mime: string; size: number }, encoded: string, sessionId: string) {
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", file.botId)) throw new Error("助手不存在");
+    this.pruneUnbound();
+    this.checkQuota(file.size);
+    this.store.insert("chat_attachments", { id: file.id, bot_id: file.botId, session_id: sessionId, name: file.name, mime: file.mime, size: file.size, ciphertext: this.store.encrypt(encoded), created_at: now(), message_id: null });
     return file;
+  }
+  pruneUnbound() {
+    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0)", now() - 86400_000);
   }
   references(botId: string, ids: unknown, sessionId: string) {
     if (!Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length) throw new Error("最多添加 5 个附件");
@@ -61,7 +74,7 @@ export class ChatFiles {
     // Routine output has no inbox message until settlement. A Core-generated
     // image transcript is its durable ownership proof in the meantime; arbitrary
     // user/tool text containing an attachment URL is never sufficient.
-    const row = this.store.get(`SELECT a.* FROM chat_attachments a WHERE a.id=? AND a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
+    const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
       EXISTS(SELECT 1 FROM agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
       OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
     )`, fileId);
@@ -82,7 +95,8 @@ export class ChatFiles {
     if (!objects) throw new Error("附件存储不可用");
     const key = this.objectKey(fileId), digest = hash(ciphertext);
     await objects.put(key, ciphertext);
-    if (hash(await objects.get(key)) !== digest) throw new Error("附件上传校验失败");
+    const savedDigest = objects.digest ? await objects.digest(key) : hash(await objects.get(key));
+    if (savedDigest !== digest) throw new Error("附件上传校验失败");
     return { key, digest };
   }
 
@@ -116,7 +130,8 @@ export class ChatFiles {
     return rows.length;
   }
   async file(fileId: string, botId?: string) {
-    let row = this.authorize(fileId, botId), ciphertext = String(row.ciphertext);
+    let row = this.authorize(fileId, botId);
+    let ciphertext = String(this.store.get("SELECT ciphertext FROM chat_attachments WHERE id=?", fileId)?.ciphertext ?? "");
     if (!ciphertext) {
       const object = this.store.get('SELECT * FROM attachment_objects WHERE attachment_id=?', fileId);
       ciphertext = await this.readObject(fileId, object?.object_key, object?.ciphertext_hash);
@@ -125,8 +140,12 @@ export class ChatFiles {
     return { row, bytes: Buffer.from(this.store.decrypt(ciphertext), 'base64') };
   }
   async read(botId: string, fileId: string) {
+    const attachment = this.authorize(fileId, botId);
+    if (chatArchiveMime(String(attachment.name))) return { name: attachment.name, error: "此格式暂不支持内容解析，可下载原文件" };
     const { row, bytes } = await this.file(fileId, botId);
-    if (String(row.mime).startsWith("image/")) return { name: row.name, images: [{ type: "image", mimeType: row.mime, data: bytes.toString("base64") }] };
+    const mime = chatImageMime(bytes, String(row.mime));
+    if (mime === "image/gif") return { name: row.name, mime, size: row.size, note: "这是 GIF 动图，可在对话中播放和下载。" };
+    if (mime.startsWith("image/")) return { name: row.name, images: [{ type: "image", mimeType: mime, data: bytes.toString("base64") }] };
     if (String(row.mime).startsWith("video/")) return { name: row.name, mime: row.mime, size: row.size, note: "这是视频附件，已在对话中渲染展示并支持播放和下载。" };
     let content: string;
     if (row.mime === "application/pdf") {
@@ -147,9 +166,10 @@ export class ChatFiles {
   async deleteMessageImage(botId: string, messageId: string, fileId: string) {
     const message = this.store.get("SELECT id,content,task_id FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
     if (!message || !String(message.content).includes(`/api/attachments/${fileId}`)) throw new Error("图片不存在或已删除");
-    const attachment = this.store.get("SELECT id,mime FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
+    const attachment = this.store.get("SELECT id,mime,name FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
     const mime = String(attachment?.mime ?? "");
-    if (!attachment || (!mime.startsWith("image/") && !mime.startsWith("video/"))) throw new Error("图片不存在或已删除");
+    const legacyGif = mime === "application/octet-stream" && /\.gif$/i.test(String(attachment?.name ?? ""));
+    if (!attachment || (!mime.startsWith("image/") && !mime.startsWith("video/") && !legacyGif)) throw new Error("图片不存在或已删除");
     const task = message.task_id ? this.store.get("SELECT status FROM tasks WHERE id=?", String(message.task_id)) : undefined;
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);

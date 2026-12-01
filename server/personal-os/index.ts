@@ -53,7 +53,8 @@ import { GITHUB_CALLBACK, type GithubConfiguration } from "./github-provider.ts"
 import { GithubMonitorModule } from "./github-monitor.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 export { OssAttachmentObjects } from './attachment-objects.ts';
-import { ChatFiles, videoAttachmentLimit } from "./chat-files.ts";
+import { ChatFiles, chatImageMime, videoAttachmentLimit } from "./chat-files.ts";
+import { ArchiveUploads } from "./archive-uploads.ts";
 import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
@@ -177,6 +178,7 @@ export async function createPersonalApp(options: AppOptions) {
     return entry && typeof entry.content === "string" ? { id: entryId, content: entry.content } : undefined;
   };
   const files = new ChatFiles(store);
+  const archiveUploads = new ArchiveUploads(files);
   const routines = new RoutineModule(store, agents);
   const leases = new DeviceLeases(store);
   const jobs = new JobModule(store, agents, leases);
@@ -735,24 +737,33 @@ export async function createPersonalApp(options: AppOptions) {
         const attachmentId = text(url.pathname.slice("/api/attachments/".length), 100);
         const attachment = files.authorize(attachmentId);
         const previewRequested = url.searchParams.get("preview") === "1";
-        const isImage = previewRequested && ["image/png", "image/jpeg", "image/webp"].includes(String(attachment.mime));
+        const isImage = previewRequested && ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(String(attachment.mime));
         const isVideo = previewRequested && isVideoMime(String(attachment.mime));
         const isPreviewable = isImage || isVideo;
         // Revalidate against workspace and message authorization before reusing browser-stored bytes.
-        const compact = isImage && url.searchParams.get("compact") === "1";
+        const compact = isImage && attachment.mime !== "image/gif" && url.searchParams.get("compact") === "1";
         const etag = compact ? `"compact-v1-${attachment.id}"` : `"${attachment.id}"`;
         const cache = { "Cache-Control": "private, no-cache", "ETag": etag, "Vary": "Cookie, Authorization" };
         if (isPreviewable && !request.headers.range && request.headers["if-none-match"] === etag) { response.writeHead(304, cache); response.end(); return; }
+        const disposition = (inline: boolean, name: unknown) => `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(String(name))}`;
+        if (request.method === "HEAD" && !previewRequested) {
+          response.writeHead(200, {
+            "Content-Type": "application/octet-stream", "Content-Length": Number(attachment.size),
+            "Content-Disposition": disposition(false, attachment.name), "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+          });
+          response.end(); return;
+        }
         const { row, bytes } = await files.file(attachmentId);
         const payload = compact ? await compressImagePreview(bytes) : bytes;
         if (!await authenticate(token)) { json(response, 401, { error: 'Unauthorized' }); return; }
         files.authorize(String(row.id));
-        const previewImage = previewRequested && ['image/png', 'image/jpeg', 'image/webp'].includes(String(row.mime));
+        const mime = previewRequested ? chatImageMime(bytes, String(row.mime)) : String(row.mime);
+        const previewImage = previewRequested && ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime);
         const previewVideo = previewRequested && isVideoMime(String(row.mime));
         const preview = previewImage || previewVideo;
         writeMediaBytes(payload, {
-          "Content-Type": compact ? "image/webp" : preview ? String(row.mime) : "application/octet-stream",
-          "Content-Disposition": `${preview ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(String(row.name))}`,
+          "Content-Type": compact ? "image/webp" : preview ? mime : "application/octet-stream",
+          "Content-Disposition": disposition(preview, row.name),
           "X-Content-Type-Options": "nosniff",
           ...(preview ? cache : { "Cache-Control": "no-store" }),
         }, previewVideo);
@@ -1163,6 +1174,11 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 410, { error: '请刷新页面，从现有模型列表选择生图模型' }); return;
       }
       if (url.pathname === "/api/attachments") { const file = files.upload(data, String(session.id)); await files.persist(file.id); if (!await authenticate(token)) { json(response, 401, { error: "Unauthorized" }); return; } json(response, 200, file); return; }
+      if (url.pathname === "/api/attachments/archive") {
+        const result = await archiveUploads.upload(data, String(session.id));
+        if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+        json(response, 200, result); return;
+      }
       if(url.pathname==='/api/finance/alias'){json(response,202,await stockHistory.send(String(session.id),data));return;}
       if(url.pathname==='/api/finance/alias/compact'){json(response,200,await stockHistory.compact(String(session.id),text(data.sessionId,200)));return;}
       if(url.pathname==='/api/finance/alias/delete'){json(response,200,await stockHistory.remove(String(session.id),text(data.sessionId,200)));return;}
@@ -1345,11 +1361,13 @@ export async function createPersonalApp(options: AppOptions) {
   monitors.start();
   let archiveJob: Promise<unknown> | undefined;
   const archive = () => {
-    if (closing || !options.attachmentObjects || archiveJob) return;
+    if (closing) return;
+    try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
+    if (!options.attachmentObjects || archiveJob) return;
     archiveJob = files.migrate(() => closing).catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
   };
-  const archiveTimer = options.attachmentObjects ? setInterval(archive, 60000) : undefined;
-  archiveTimer?.unref(); archive();
+  const archiveTimer = setInterval(archive, 60000);
+  archiveTimer.unref(); archive();
   if(!options.accountWorkspaces) feishu.start();
   return { server, store, vault, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
@@ -1363,6 +1381,7 @@ export async function createPersonalApp(options: AppOptions) {
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
     cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
-    await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values()); store.close();
+    await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
+    try { archiveUploads.close(); } finally { store.close(); }
   } };
 }

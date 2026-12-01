@@ -226,7 +226,8 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         )
         fun usesLongTimeout(route: String, query: String?, method: String) =
             (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route))) ||
-                route == "/api/attachments" || route == "/api/bots/avatars" || route == "/api/cli-agents/images" || route in longCliRoutes
+                route == "/api/attachments" || route == "/api/attachments/archive" || route == "/api/bots/avatars" ||
+                route == "/api/cli-agents/images" || route in longCliRoutes
         private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp", "image/gif" to "gif")
         private val cliImagePath = Regex("^/api/cli-agents/images/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
         fun isCliImage(path: String) = cliImagePath.matches(path)

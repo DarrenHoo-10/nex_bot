@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import { CHAT_ARCHIVE_PART_BYTES } from "../../shared/chat-attachments.ts";
 
 const bodies = new WeakMap<IncomingMessage, Promise<Record<string, unknown>>>();
 /** The hosted dispatcher and selected Core consume exactly the same bounded body. */
@@ -10,7 +11,9 @@ export function requestBody(request: IncomingMessage) {
       for await (const raw of request) {
         const buffer = Buffer.from(raw as Uint8Array); size += buffer.length;
         const route = request.url?.split("?")[0];
-        const limit = route === "/api/attachments" || route === "/api/feishu/stickers/import"
+        const limit = route === "/api/attachments/archive"
+          ? Math.ceil(CHAT_ARCHIVE_PART_BYTES / 3) * 4 + 2048
+          : route === "/api/attachments" || route === "/api/feishu/stickers/import"
           ? 36_000_000
           : route === "/api/bots/avatars" || route === "/api/feishu/stickers/create"
             ? 15_000_000

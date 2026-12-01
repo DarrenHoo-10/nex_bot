@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 
@@ -134,7 +135,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var pendingBot: String? = null
     private var loaded = false
     private var bridgePort: WebMessagePort? = null
-    private data class Save(val id: String, val bytes: ByteArray)
+    private data class Save(val id: String, val write: (OutputStream) -> Unit, val discard: () -> Unit = {})
+    private var preparingDownload = false
     private var save: Save? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -384,19 +386,21 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "checkUpdate" -> { updater.check(); reply(id, JSONObject().put("value", updater.state)); return@launch }
                     "installUpdate" -> updater.install()
                     "save" -> {
-                        check(save == null) { "请先完成当前保存" }
+                        check(save == null && !preparingDownload) { "请先完成当前保存" }
                         val data = JSONObject(value)
-                        beginSave(id, data.getString("name"), data.getString("content").toByteArray()); return@launch
+                        val bytes = data.getString("content").toByteArray()
+                        beginSave(Save(id, { it.write(bytes) }), data.getString("name")); return@launch
                     }
                     "download" -> {
-                        check(save == null) { "请先完成当前保存" }
+                        check(save == null && !preparingDownload) { "请先完成当前保存" }
                         val data = JSONObject(value)
                         val url = data.getString("url")
                         val route = url.substringBefore('?')
                         require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route)) { "附件地址无效" }
-                        val result = withContext(Dispatchers.IO) { transport.request(url, "GET", "") }
-                        check(result.status == 200) { "附件下载失败" }
-                        beginSave(id, data.optString("name").ifBlank { "附件" }, result.body); return@launch
+                        preparingDownload = true
+                        try { prepareAttachmentSave(id, url, data.optString("name").ifBlank { "附件" }) }
+                        finally { preparingDownload = false }
+                        return@launch
                     }
                     else -> error("不支持的操作")
                 }
@@ -404,8 +408,34 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             } catch (failure: Exception) { reply(id, JSONObject().put("error", failure.message ?: "操作失败")) }
         }
     }
-    private fun beginSave(id: String, name: String, bytes: ByteArray) {
-        save = Save(id, bytes)
+    private suspend fun prepareAttachmentSave(id: String, url: String, name: String) {
+        val staged = File.createTempFile("nexbot-attachment-", ".part", context.cacheDir)
+        try {
+            withContext(Dispatchers.IO) {
+                val response = transport.streamMedia(url)
+                response.stream.use { input ->
+                    check(response.status == 200) { "附件下载失败" }
+                    staged.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var written = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            written += count
+                            check(written <= 100L * 1024 * 1024) { "附件超过 100 MB" }
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+            }
+            beginSave(Save(id, { output -> staged.inputStream().use { it.copyTo(output) } }, { staged.delete() }), name)
+        } catch (failure: Exception) {
+            staged.delete()
+            throw failure
+        }
+    }
+    private fun beginSave(pending: Save, name: String) {
+        save = pending
         try { chooseSave(name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(180)) }
         catch (failure: Exception) { save = null; throw IllegalStateException("无法打开文件保存窗口", failure) }
     }
@@ -415,11 +445,11 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         scope.launch {
             try {
                 if (uri != null) withContext(Dispatchers.IO) {
-                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(current.bytes) }
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(current.write)
                 }
                 reply(current.id, JSONObject().put("value", uri != null))
             } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
-        }
+        }.invokeOnCompletion { current.discard() }
     }
     private fun copySensitive(value: String) {
         SensitiveClipboardCleaner.copyAndScheduleClear(context.applicationContext, value)
@@ -472,7 +502,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
 }
 
 internal enum class ClipboardCleanup { WAIT, CLEAR, FORGET }

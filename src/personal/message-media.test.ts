@@ -156,7 +156,11 @@ describe("message previews and names", () => {
   it("recognizes only the bitmap and video types the attachment route previews", () => {
     expect(isImageFileName("截图.png")).toBe(true);
     expect(isImageFileName("截图.JPEG")).toBe(true);
-    expect(isImageFileName("动图.gif")).toBe(false);
+    expect(isImageFileName("动图.gif")).toBe(true);
+    expect(parseMessageMedia("[动图.gif](/api/attachments/gif-1)").images[0]).toMatchObject({
+      name: "动图.gif",
+      previewUrl: "/api/attachments/gif-1?preview=1&compact=1",
+    });
     expect(isImageFileName("报告.pdf")).toBe(false);
     expect(isVideoFileName("演示.mp4")).toBe(true);
     expect(isVideoFileName("录屏.MOV")).toBe(true);

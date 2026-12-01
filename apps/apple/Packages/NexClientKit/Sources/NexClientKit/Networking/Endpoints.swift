@@ -338,6 +338,23 @@ struct BotRef: Encodable { let botId: String; let ref: String }
 struct ForgetBody: Encodable { let botId: String; let query: String; let revision: String }
 struct MemoryDeleteBody: Encodable { let id: String; let version: Int }
 struct UploadBody: Encodable { let botId: String; let name: String; let data: String }
+private struct ArchiveUploadBody: Encodable {
+    let botId: String
+    let name: String
+    let uploadId: String
+    let size: Int
+    let part: Int
+    let data: String
+}
+private struct ArchiveUploadResult: Decodable {
+    let attachment: ChatAttachment?
+    let nextPart: Int?
+}
+private struct ArchiveUploadCancelBody: Encodable {
+    let botId: String
+    let uploadId: String
+    let cancel = true
+}
 struct BotAvatarUploadBody: Encodable { let data: String }
 struct ApprovalModeBody: Encodable { let id: String; let mode: String; let version: Int }
 struct IDResult: Decodable, Sendable {
@@ -499,15 +516,42 @@ extension CoreClient {
     }
 
     // Chat attachments and permission mode
-    /// `POST /api/attachments`: uploads one file (base64 in JSON) for `botID`. Up to 5 MiB for regular files/images and 25 MiB
-    /// for videos; the 5-per-message limit is enforced when sending.
-    public func uploadAttachment(botID: String, name: String, data: Data) async throws -> ChatAttachment {
+    /// Uploads chat attachments, using bounded requests for archives up to 100 MiB.
+    public func uploadAttachment(botID: String, name: String, data: Data, uploadID: String = UUID().uuidString) async throws -> ChatAttachment {
+        if ChatAttachment.isArchiveFileName(name) {
+            guard !data.isEmpty, data.count <= ChatAttachment.maxArchiveBytes else {
+                throw CoreError(kind: .http, message: ChatAttachment.archiveTooLargeMessage, status: 400)
+            }
+            return try await uploadArchive(botID: botID, name: name, data: data, uploadID: uploadID)
+        }
         let video = ChatAttachment.isVideoFileName(name) || Self.isVideoData(data)
         let maxBytes = video ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
         guard !data.isEmpty, data.count <= maxBytes else {
             throw CoreError(kind: .http, message: video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage, status: 400)
         }
         return try await post("/api/attachments", UploadBody(botId: botID, name: name, data: data.base64EncodedString()), timeout: 120)
+    }
+
+    private func uploadArchive(botID: String, name: String, data: Data, uploadID: String) async throws -> ChatAttachment {
+        let partSize = ChatAttachment.archivePartBytes
+        let count = (data.count + partSize - 1) / partSize
+        var part = 0
+        while part < count {
+            try Task.checkCancellation()
+            let start = data.startIndex + part * partSize
+            let end = min(start + partSize, data.endIndex)
+            let payload = ArchiveUploadBody(botId: botID, name: name, uploadId: uploadID, size: data.count, part: part,
+                                            data: data[start..<end].base64EncodedString())
+            let result: ArchiveUploadResult = try await post("/api/attachments/archive", payload, timeout: 120)
+            if let attachment = result.attachment { return attachment }
+            guard let next = result.nextPart, next > part, next < count else { break }
+            part = next
+        }
+        throw CoreError(kind: .http, message: "压缩包上传未完成，请重试")
+    }
+
+    func cancelArchiveUpload(botID: String, uploadID: String) async {
+        try? await post("/api/attachments/archive", body: ArchiveUploadCancelBody(botId: botID, uploadId: uploadID))
     }
 
     static func isVideoData(_ data: Data) -> Bool {

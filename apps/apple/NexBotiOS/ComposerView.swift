@@ -371,10 +371,10 @@ struct ComposerView: View {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
-                        draftImage = ImagePreview(image: image) { conversation.removeAttachment(file) }
+                        draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
                     }
                 } label: {
-                    Image(uiImage: image).resizable().scaledToFit()
+                    ChatAnimatedImage(still: Image(uiImage: image), data: preview, contentMode: .fit, maxPixels: 192)
                         .frame(width: 96, height: 96).background(Theme.secondary)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
@@ -449,10 +449,9 @@ struct ComposerView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let name = url.lastPathComponent
-            let video = ChatAttachment.isVideoFileName(name)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size > ChatAttachment.maxBytes(forFileName: name) {
-                actionError = video ? ChatAttachment.videoTooLargeMessage : ChatAttachment.tooLargeMessage
+                actionError = ChatAttachment.tooLargeMessage(forFileName: name)
                 continue
             }
             guard let data = try? Data(contentsOf: url) else { actionError = "无法读取 \(name)"; continue }

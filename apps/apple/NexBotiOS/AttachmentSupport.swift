@@ -84,8 +84,8 @@ struct AttachmentCards: View {
                         Task { await saveVideo(url: url, name: link.name, contentType: contentType) }
                     })
                 } else if link.isImage {
-                    ImageThumbnail(link: link, workspace: workspace, onOpen: { image in
-                        imagePreview = ImagePreview(image: image, prepareSave: {
+                    ImageThumbnail(link: link, workspace: workspace, onOpen: { image, data in
+                        imagePreview = ImagePreview(image: image, animationData: data, prepareSave: {
                             try await prepareShareURL(link)
                         }, onDelete: {
                             try await conversation.deleteImage(link, messageID: messageID)
@@ -222,16 +222,17 @@ struct VideoThumbnail: View {
 struct ImageThumbnail: View {
     let link: AttachmentLink
     let workspace: WorkspaceStore
-    let onOpen: (UIImage) -> Void
+    let onOpen: (UIImage, Data?) -> Void
     let onSave: () -> Void
     @State private var image: UIImage?
+    @State private var animationData: Data?
     @State private var failed = false
 
     var body: some View {
-        Button { if let image { onOpen(image) } } label: {
+        Button { if let image { onOpen(image, animationData) } } label: {
             Group {
                 if let image {
-                    Image(uiImage: image).resizable().scaledToFill()
+                    ChatAnimatedImage(still: Image(uiImage: image), data: animationData, contentMode: .fill, maxPixels: 480)
                         .frame(width: 240, height: 160)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
@@ -248,7 +249,12 @@ struct ImageThumbnail: View {
         .contextMenu { Button { onSave() } label: { Label("存储图片", systemImage: "square.and.arrow.down") } }
         .accessibilityLabel("图片 \(link.name)")
         .task(id: link.id) {
-            do { image = UIImage(data: try await workspace.attachmentImage(id: link.id)); failed = image == nil }
+            do {
+                let bytes = try await workspace.attachmentImage(id: link.id)
+                animationData = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                image = UIImage(data: bytes)
+                failed = image == nil
+            }
             catch { failed = true }
         }
     }
@@ -258,6 +264,7 @@ struct ImageThumbnail: View {
 struct ImagePreview: Identifiable {
     let id = UUID()
     let image: UIImage
+    var animationData: Data? = nil
     var prepareSave: (@MainActor () async throws -> URL)? = nil
     let onDelete: @MainActor () async throws -> Void
 }
@@ -274,7 +281,7 @@ struct NativeImageViewer: View {
         ZStack {
             Theme.background.opacity(0.82).background(.ultraThinMaterial).ignoresSafeArea()
                 .onTapGesture { dismiss() }
-            Image(uiImage: preview.image).resizable().scaledToFit()
+            ChatAnimatedImage(still: Image(uiImage: preview.image), data: preview.animationData, contentMode: .fit, maxPixels: 1280)
                 .padding(16)
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 8) {
