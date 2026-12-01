@@ -1,0 +1,71 @@
+export const groupActions = [
+  "group.create",
+  "group.list",
+  "group.get",
+  "group.history",
+  "group.update",
+  "group.delete",
+  "group.send",
+  "group.file",
+] as const;
+export const groupHandoffLimit = 8;
+export interface GroupRules {
+  instructions: string;
+  minimum: number;
+  margin: number;
+  history: number;
+}
+
+export const defaultGroupRules: GroupRules = { instructions: "", minimum: 0.7, margin: 0.1, history: 8 };
+
+export interface PersonalGroup {
+  id: string;
+  name: string;
+  memberIds: string[];
+  managerIds: string[];
+  rules: GroupRules;
+  inheritsRules: boolean;
+  version: number;
+  archived: boolean;
+  readSeq: number;
+  unread: number;
+  preview: string;
+}
+
+export interface GroupFile {
+  id: string;
+  name: string;
+  size: number;
+}
+
+export interface GroupMessage {
+  id: string;
+  seq: number;
+  rootId: string;
+  senderId: string | null;
+  author: string;
+  content: string;
+  mentions: string[];
+  quoteId: string | null;
+  route: string;
+  note: string;
+  files: GroupFile[];
+}
+
+export interface GroupDelivery {
+  id: string;
+  rootId: string;
+  messageId: string;
+  botId: string;
+  stage: string;
+  status: string;
+  detail: string;
+}
+
+export interface GroupHistory {
+  group: PersonalGroup;
+  messages: GroupMessage[];
+  deliveries: GroupDelivery[];
+  manualOnly: boolean;
+  hasMore: boolean;
+}

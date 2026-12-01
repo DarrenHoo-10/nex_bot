@@ -173,7 +173,7 @@ export async function api<T>(url: string, data?: unknown, signal?: AbortSignal):
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
     if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
-    throw new Error(responseErrorText(response.status, result));
+    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status });
   }
   if (result === null) throw new Error(httpErrorText(502));
   return result;

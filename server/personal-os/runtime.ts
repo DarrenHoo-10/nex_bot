@@ -5,6 +5,7 @@ import { mkdirSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
+import { groupActions } from "../../shared/personal-groups.ts";
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
@@ -64,7 +65,7 @@ const BOT_WORKER_SLOTS = 4;
 const BACKGROUND_SLOTS = BOT_WORKER_SLOTS - 1;
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 const RECOVERABLE_TOOLS = new Set<string>([
-  ...jobActions,
+  ...groupActions, ...jobActions,
   "agent.feishuDelivery", "html.render", "web.fetch", "tool.search",
   "memory.search", "memory.read", "memory.write", "memory.core.update", "memory.topic",
   "agent.directory", "agent.delegate", "agent.create", "agent.update",
@@ -253,6 +254,9 @@ export class TaskRuntime {
   cliExecutor?: (call: Row, args: Record<string, unknown>) => Promise<unknown>;
   routineExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   jobExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
+  groupExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
+  groupPrompt?: (taskId: string) => string | undefined;
+  groupScope?: (taskId: string, action: string, args: Record<string, unknown>) => void;
   agentExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   onResult?: (task: Row, role: string, content: string, source: string) => void;
   onSettled?: (taskId: string) => void;
@@ -651,6 +655,7 @@ export class TaskRuntime {
    */
   scheduleMaintenance(conversationId: string, delay?: number, atLeast = 0) {
     this.clearMaintenanceTimer(conversationId);
+    if (this.store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1", conversationId)) return;
     if(this.store.get('SELECT conversation_id FROM agent_topics WHERE conversation_id=? UNION SELECT conversation_id FROM agent_topic_children WHERE conversation_id=?',conversationId,conversationId)) return;
     let plan: ReturnType<TaskRuntime["maintenancePlan"]>;
     try { plan = this.maintenancePlan(conversationId); } catch { return; }
@@ -761,6 +766,8 @@ export class TaskRuntime {
     const peers = others.map(({ availability: _availability, directory_version: _revision, ...peer }) => ({ ...peer, instructions: String(peer.instructions).slice(0, 2000), description: String(peer.description).slice(0, 2000) }));
     const peerStatus = { directory_version: others[0]?.directory_version ?? allDirectory[0]?.directory_version ?? null, peers: others.map((peer) => ({ id: peer.id, availability: peer.availability })) };
     // The origin of a conversation's tasks never changes, so the role block keeps the cached prefix stable.
+    const group = this.groupPrompt?.(taskId);
+    if (group) return { systemPrompt: [group, SECRET_SYSTEM_RULE, JSON.stringify(profile), commonToolPrompt(allDirectory.find(peer => peer.id === bot.id)?.capabilities ?? [])].join("\n"), volatilePrompt: "" };
     const origin = this.taskOrigin(taskId);
     const granted = allDirectory.find((peer) => peer.id === bot.id)?.capabilities ?? [];
     const capabilities = [...new Set([...granted, "job.start", "job.list", "job.message", "job.stop", ...(origin === "job" ? ["job.report", "job.progress"] : [])])];
@@ -1307,12 +1314,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const args = event.args, action = text(args.action, 40);
     const task = this.assert(worker);
     this.assertTopicTool(worker.taskId,action,args);
+    this.groupScope?.(worker.taskId, action, args);
     const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
     if (old) { if (canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict"); return old; }
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
       this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
@@ -1531,6 +1539,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const args = JSON.parse(String(call.arguments_json)) as Record<string, unknown>;
     try {
       this.assertTopicTool(worker.taskId,String(call.tool_name),args);
+      this.groupScope?.(worker.taskId, String(call.tool_name), args);
       const { policy, local, approvalRequired } = evaluateTool(this.store, String(call.bot_id), args);
       const snapshot = JSON.parse(String(call.authorization_snapshot_json));
       if (policy.version !== snapshot.policyVersion || (local && local.policy_version !== snapshot.localPolicyVersion)) throw new Error("工具或设备权限已变化，请重新发起操作");
@@ -1655,6 +1664,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (call.tool_name === "memory.delete") { this.memory.remove(text(args.documentId, 100), Number(args.expectedVersion)); result = { deleted: true }; }
       else if (call.tool_name === "memory.forget") result = this.memory.forget(String(call.bot_id), args, String(JSON.parse(String(call.authorization_snapshot_json)).forgetRevision));
       else if (call.tool_name === "agent.directory") result = { agents: directory(this.store).filter((peer) => peer.id !== call.bot_id) };
+      else if (String(call.tool_name).startsWith("group.") && this.groupExecutor) result = await this.groupExecutor(call, args);
       else if ((call.tool_name === "agent.create" || call.tool_name === "agent.update" || call.tool_name === "agent.feishuDelivery") && this.agentExecutor) result = this.agentExecutor(call, args);
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };
       else if (call.tool_name === "skill.list") result = { skills: skillList() };

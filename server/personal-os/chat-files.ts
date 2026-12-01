@@ -143,23 +143,7 @@ export class ChatFiles {
     const attachment = this.authorize(fileId, botId);
     if (chatArchiveMime(String(attachment.name))) return { name: attachment.name, error: "此格式暂不支持内容解析，可下载原文件" };
     const { row, bytes } = await this.file(fileId, botId);
-    const mime = chatImageMime(bytes, String(row.mime));
-    if (mime === "image/gif") return { name: row.name, mime, size: row.size, note: "这是 GIF 动图，可在对话中播放和下载。" };
-    if (mime.startsWith("image/")) return { name: row.name, images: [{ type: "image", mimeType: mime, data: bytes.toString("base64") }] };
-    if (String(row.mime).startsWith("video/")) return { name: row.name, mime: row.mime, size: row.size, note: "这是视频附件，已在对话中渲染展示并支持播放和下载。" };
-    let content: string;
-    if (row.mime === "application/pdf") {
-      const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-      const loading = pdfjs.getDocument({ data: new Uint8Array(bytes), useSystemFonts: false });
-      try {
-        const pdf = await loading.promise; content = "";
-        for (let page = 1; page <= Math.min(pdf.numPages, 50) && content.length < 80000; page++) content += `\n[${page}]\n` + (await (await pdf.getPage(page)).getTextContent()).items.map((item) => "str" in item ? item.str : "").join(" ");
-      } finally { await loading.destroy(); }
-    } else {
-      try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return { name: row.name, error: "此格式暂不支持内容解析，可下载原文件" }; }
-      if (content.includes("\0")) return { name: row.name, error: "此格式暂不支持内容解析，可下载原文件" };
-    }
-    return { name: row.name, text: content.slice(0,80000), truncated: content.length > 80000 };
+    return readChatFile(row, bytes);
   }
   /** Delete one sent image. Text and other attachments stay in the message;
    * a message that held only this image is removed with its attachment rows. */
@@ -190,4 +174,24 @@ export class ChatFiles {
     if (objects?.delete) await Promise.all(objectKeys.map((key) => objects.delete!(key).catch(() => undefined)));
     return { deleted: true, messageDeleted: !remaining };
   }
+}
+
+export async function readChatFile(row: { name?: string | number | null; mime?: string | number | null; size?: string | number | null }, bytes: Buffer) {
+  const mime = chatImageMime(bytes, String(row.mime));
+  if (mime === "image/gif") return { name: row.name, mime, size: row.size, note: "这是 GIF 动图，可在对话中播放和下载。" };
+  if (mime.startsWith("image/")) return { name: row.name, images: [{ type: "image", mimeType: mime, data: bytes.toString("base64") }] };
+  if (String(row.mime).startsWith("video/")) return { name: row.name, mime: row.mime, size: row.size, note: "这是视频附件，已在对话中渲染展示并支持播放和下载。" };
+  let content: string;
+  if (row.mime === "application/pdf") {
+    const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const loading = pdfjs.getDocument({ data: new Uint8Array(bytes), useSystemFonts: false });
+    try {
+      const pdf = await loading.promise; content = "";
+      for (let page = 1; page <= Math.min(pdf.numPages, 50) && content.length < 80000; page++) content += `\n[${page}]\n` + (await (await pdf.getPage(page)).getTextContent()).items.map((item) => "str" in item ? item.str : "").join(" ");
+    } finally { await loading.destroy(); }
+  } else {
+    try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return { name: row.name, error: "此格式暂不支持内容解析，可下载原文件" }; }
+    if (content.includes("\0")) return { name: row.name, error: "此格式暂不支持内容解析，可下载原文件" };
+  }
+  return { name: row.name, text: content.slice(0,80000), truncated: content.length > 80000 };
 }

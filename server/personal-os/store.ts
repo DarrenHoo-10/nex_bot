@@ -27,6 +27,7 @@ import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
+import { groupSchema } from "./group-schema.ts";
 
 export type Row = Record<string, string | number | null>;
 export const id = () => randomUUID();
@@ -145,7 +146,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations.
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete");
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && !action.startsWith("group."));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -719,6 +720,13 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(vaultSchemaV2);
       this.insert("schema_migrations", { version: 67, checksum: hash(vaultSchemaV2), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=68")) this.transaction(() => {
+      this.db.exec(groupSchema);
+      for (const table of ["native_groups", "group_messages", "group_deliveries"]) for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+        this.db.exec(`CREATE TRIGGER sync_${table}_${operation} AFTER ${operation} ON ${table} BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
+      }
+      this.insert("schema_migrations", { version: 68, checksum: hash(groupSchema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
@@ -1168,12 +1176,12 @@ CREATE TABLE personal_connector_deliveries (
       modelVisibility: this.modelVisibility(),
       imageModelSelection: this.imageModelSelection(),
       bots: this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'"),
-      conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY c.created_at DESC"),
+      conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM tasks g JOIN group_task_origins o ON o.task_id=g.id WHERE g.conversation_id=c.id AND o.execution=1) ORDER BY c.created_at DESC"),
       approvals: this.all("SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,t.task_id,t.id call_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at"),
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),
       memories: this.all(`SELECT d.id,d.scope,d.bot_id,d.title,d.version,d.updated_at${includeMemoryBodies ? ",c.content" : ""} FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.status='active' AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')) ORDER BY d.updated_at DESC`),
       devices: this.all("SELECT id,name,status,capabilities_json FROM devices"),
-      tasks: this.all("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,(SELECT origin FROM agent_task_links WHERE task_id=tasks.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=tasks.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200"),
+      tasks: this.all("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,(SELECT origin FROM agent_task_links WHERE task_id=tasks.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=tasks.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200"),
       usage: this.all("SELECT r.bot_id,COUNT(m.id) calls,COALESCE(SUM(m.input_tokens),0) input_tokens,COALESCE(SUM(m.output_tokens),0) output_tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE m.status='succeeded' GROUP BY r.bot_id"),
     };
   }

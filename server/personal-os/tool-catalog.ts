@@ -8,6 +8,14 @@ import type { CoreStore } from "./store.ts";
 type Entry = { action: string; title: string; fields: string; required: string; help: string; brief?: string; keywords?: string };
 // This is the single help catalog. Only brief entries are resident; details are queried.
 export const toolCatalog: Entry[] = [
+  { action: "group.create", title: "创建群聊", fields: "name memberIds rules", required: "name", help: "在本人工作区建群。memberIds 填 agent.directory 返回的助手 ID，rules.instructions 可指定 Jev 分工。", keywords: "群组 原生群 建群 群聊 group" },
+  { action: "group.list", title: "我的群聊", fields: "", required: "", help: "列出当前助手加入的群。使用 group.get 和 group.history 获取详情。", brief: "group.list()：查看原生群聊。建群、改群、解散和点名可用 tool.search(group)。" },
+  { action: "group.get", title: "群资料", fields: "groupId", required: "groupId", help: "取得成员 ID、管理员、版本与有效 Jev 规则。", keywords: "群组 成员 分工 规则" },
+  { action: "group.history", title: "群消息记录", fields: "groupId before through limit", required: "groupId", help: "before 填群消息序号向前翻页，through 填消息 ID 定位引用，含附件与投递状态。", keywords: "原生 群组 上下文 历史" },
+  { action: "group.update", title: "修改群聊", fields: "groupId version name memberIds rules archived", required: "groupId version", help: "先读群版本。可改名、按完整成员列表增减成员、归档或恢复。rules 可热改 instructions 分工、minimum 阈值、margin 分差、history 上下文条数。", keywords: "原生群 群管理 拉人 Jev 路由规则" },
+  { action: "group.delete", title: "解散群聊", fields: "groupId version", required: "groupId version", help: "删除自己管理的群及其群消息与附件。可恢复的收纳请用 group.update(archived=true)。", keywords: "删除 群组 解散" },
+  { action: "group.send", title: "在群里发言并点名", fields: "groupId content mentions quoteId", required: "groupId content", help: "使用 group.get 的真实成员 ID 填入 mentions，quoteId 引用同群原文。正文里的 @ 名字本身不会投递。成功后无需重复发言。", keywords: "群聊 发言 回复 转交 艾特 接力" },
+  { action: "group.file", title: "读取群文件", fields: "groupId attachmentId", required: "groupId attachmentId", help: "读取当前群消息中分享的文件，attachmentId 来自 group.history。", keywords: "原生群 文件 附件" },
   {action:'agent.feishuDelivery',title:'管理飞书投递偏好',fields:'operation appId chatId instanceId kinds scenarios audience enabled version',required:'operation',help:'仅在本人的私人对话中管理有权投递的目的地。operation=list 读取现有目的地和当前版本；upsert 修改指定 appId/chatId/instanceId 的 kinds、scenarios、audience、enabled，必须使用读取到的 version。未配置的群没有默认订阅。成功后回读真实结果；版本冲突重新读取。',keywords:'飞书 群 订阅 投递 偏好 复盘 推送 feishu delivery subscription'},
   { action: "tool.search", title: "查询工具用法", fields: "query offset limit", required: "", help: "query 可为用途关键词、完整 action 或前缀。留空返回目录摘要；非空返回详细参数与规则。offset 默认 0，limit 默认 5、最多 10；按 nextOffset 继续。items 仅列已授权工具，productCapabilities 说明匹配的产品功能及使用条件。", keywords: "工具 能力 查询 发现 帮助 tool search" },
   { action: "todo.list", title: "查看待办", fields: "", required: "", help: "读取用户待办面板的持久化事项，返回 id、version、状态、负责人等；不是私有记忆。", brief: "todo.list()：读待办与版本。", keywords: "待办 任务 清单 todo" },

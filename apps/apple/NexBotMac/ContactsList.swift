@@ -11,6 +11,7 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
+    @State private var groupTarget: NativeGroupTarget?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
@@ -55,12 +56,14 @@ struct ContactsList: View {
                         if !collapsed { Text(workspace.notice ?? "正在连接…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if searching {
+                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
                     ConversationSearchResults(workspace: workspace, query: trimmedQuery)
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
                     let g = groups
                     ScrollView {
                         LazyVStack(spacing: 0) {
+                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
                             section("置顶", g.pinned, showHeader: true)
                             section("我的 Agent", g.rest, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
@@ -86,6 +89,7 @@ struct ContactsList: View {
         .padding(.horizontal, collapsed ? 11 : 10).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
+        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .task(id: ui.railOpen) {
             guard ui.railOpen, focusSearchOnOpen else { return }
             focusSearchOnOpen = false
@@ -105,7 +109,7 @@ struct ContactsList: View {
                 modeSwitcher
                 Spacer(minLength: 0)
                 if !ui.agentsVisible {
-                    roundButton("plus", "添加 Agent") { AgentUI.shared.createAgent() }.disabled(workspace.state == nil)
+                    addMenu.disabled(workspace.state == nil)
                 }
             }
             roundButton(collapsed ? "sidebar.left" : "sidebar.leading", collapsed ? "展开左栏" : "收起左栏") { ui.railOpen.toggle() }
@@ -241,15 +245,22 @@ struct ContactsList: View {
         }
     }
 
-    private var dockAdd: some View {
-        Button { AgentUI.shared.createAgent() } label: {
+    private var addMenu: some View {
+        Menu {
+            Button("创建助手") { AgentUI.shared.createAgent() }
+            Button("新建群组") { groupTarget = .create }
+        } label: {
             Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
                 .frame(width: 40, height: 40)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help("添加 Agent").accessibilityLabel("添加 Agent")
-        .disabled(workspace.state == nil)
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("添加联系人").accessibilityLabel("添加联系人")
+    }
+
+    private var dockAdd: some View {
+        addMenu.disabled(workspace.state == nil)
         .padding(.top, 4).padding(.bottom, 6)
     }
 

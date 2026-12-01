@@ -63,10 +63,12 @@ import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsFo
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
+import { GroupChats } from "./groups.ts";
+import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
+export interface AppOptions { groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -127,6 +129,7 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
     if (closing) return;
+    if (store.get("SELECT 1 FROM group_task_origins WHERE task_id=? AND execution=1", delta.taskId)) return;
     const isTopic = !!store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", conversationId);
     const payload = `event: delta\ndata: ${JSON.stringify(delta)}\n\n`;
     for (const [response, scope] of incrementalStreams) {
@@ -166,6 +169,20 @@ export async function createPersonalApp(options: AppOptions) {
   const memoryPlugin = new ExternalMemoryPlugin(store, runtime.memory.ledger, changed);
 
   const agents = new AgentModule(store, runtime);
+  const groups = new GroupChats(store, runtime, changed, options.groupJudge, runtimeId => runtime.projection.clear(runtimeId));
+  runtime.groupPrompt = taskId => groups.prompt(taskId);
+  runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
+  const privateResult = runtime.onResult;
+  runtime.onResult = (task, role, content, source) => {
+    if (!groups.isExecution(String(task.id))) privateResult?.(task, role, content, source);
+  };
+  const previousSettlement = runtime.onSettled;
+  runtime.onSettled = taskId => { if (!groups.settle(taskId)) previousSettlement?.(taskId); };
+  runtime.groupExecutor = (call, args) => {
+    const auth = store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id);
+    if (finance.hasSession(String(auth?.authorized_session_id)) || runtime.isExternalTask?.(String(call.task_id))) throw new IdentityError(403, "原生群操作需要 NexBot 工作区身份");
+    return groups.tool(call, args);
+  };
   const monitors = new GithubMonitorModule(store, changed, connectors.oauth, agents);
   connectors.monitors = monitors;
   const lifecycle = new AssistantLifecycle(store,runtime,ids=>feishu?.detachDeleted(ids));
@@ -1017,14 +1034,14 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
-        if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv)) throw new IdentityError(404,"会话不存在");
+        if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
         json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
       }
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
           const callId = text(url.searchParams.get("callId"), 100);
           const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
-          if (!call || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
+          if (!call || groups.isExecution(String(call.task_id)) || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
           let previewImages: Array<{ mimeType: string; data: string }> | undefined;
           if (call.result_json) {
@@ -1090,6 +1107,11 @@ export async function createPersonalApp(options: AppOptions) {
         })); return;
       }
 
+      if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
+        json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
+        return;
+      }
       if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
@@ -1355,9 +1377,10 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.ledger.start();
   runtime.memory.personal.start();
   jobs.recover();
+  groups.recover();
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
-  const jobRecovery = setInterval(() => { if (!closing) jobs.recover(); }, 60_000); jobRecovery.unref();
+  const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
   const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
   const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
   vault.purge();
@@ -1376,9 +1399,9 @@ export async function createPersonalApp(options: AppOptions) {
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
   if(!options.accountWorkspaces) feishu.start();
-  return { server, store, vault, runtime, agents, routines, jobs, todos, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await heartbeatJob;
     routines.close();

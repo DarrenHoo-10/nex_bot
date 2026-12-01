@@ -13,7 +13,7 @@ export function requestBody(request: IncomingMessage) {
         const route = request.url?.split("?")[0];
         const limit = route === "/api/attachments/archive"
           ? Math.ceil(CHAT_ARCHIVE_PART_BYTES / 3) * 4 + 2048
-          : route === "/api/attachments" || route === "/api/feishu/stickers/import"
+          : route === "/api/groups/upload" || route === "/api/attachments" || route === "/api/feishu/stickers/import"
           ? 36_000_000
           : route === "/api/bots/avatars" || route === "/api/feishu/stickers/create"
             ? 15_000_000

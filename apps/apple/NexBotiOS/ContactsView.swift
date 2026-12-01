@@ -10,6 +10,7 @@ struct ContactsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
     @State private var showCreate = false
+    @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
 
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
@@ -52,6 +53,7 @@ struct ContactsView: View {
         .onChange(of: isSplit, initial: true) { _, split in
             nav.isSplit = split
         }
+        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreate) {
             AgentEditorSheet(workspace: workspace) { id in
                 workspace.select(id)
@@ -119,8 +121,6 @@ struct ContactsView: View {
                 Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if workspace.bots.isEmpty {
-            welcome
         } else {
             list
         }
@@ -139,6 +139,7 @@ struct ContactsView: View {
                 Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
+            NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
@@ -148,8 +149,7 @@ struct ContactsView: View {
                 .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
             } else {
                 if groups.pinned.isEmpty && groups.rest.isEmpty {
-                    Text("你的 Agent 会出现在这里").font(.footnote).foregroundStyle(Theme.muted)
-                        .frame(maxWidth: .infinity).padding(.vertical, 28).plainRow()
+                    welcome.plainRow()
                 }
                 if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
                 if !groups.rest.isEmpty { section("我的 Agent", groups.rest, showHeader: false) }
@@ -218,12 +218,15 @@ struct ContactsView: View {
             modeSwitcher
             Spacer(minLength: 4)
             if !nav.agentMode {
-                Button { showCreate = true } label: {
+                Menu {
+                    Button("创建助手") { showCreate = true }
+                    Button("新建群组") { groupTarget = .create }
+                } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                         .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("添加 Agent")
+                .accessibilityLabel("添加联系人")
             }
             Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace), agentMode: nav.agentMode) }
                 .buttonStyle(.plain)

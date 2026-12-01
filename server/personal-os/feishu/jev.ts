@@ -316,6 +316,21 @@ export function buildJevGatePayload(input: JevJudgeInput) {
 /** Calls TypeSafe Jev once with 3 parallel noul questions. Never fakes an answer on transport/API error. */
 export async function judgeGroupMessageWithJev(input: JevJudgeInput, apiKey: string, signal?: AbortSignal): Promise<JevGateScores> {
   const { body, hasImageAsset } = buildJevGatePayload(input);
+  const data = await requestJev(body, apiKey, signal, hasImageAsset) as {
+    answers?: Record<string, { type?: unknown; noul?: unknown } | undefined>;
+  } | null;
+  const readNoul = (key: keyof JevGateScores): number => {
+    const answer = data?.answers?.[key];
+    const value = answer?.noul;
+    if (answer?.type !== "noul" || typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(`Jev 返回格式异常 (${key})`);
+    }
+    return value;
+  };
+  return { named: readNoul("named"), followup: readNoul("followup"), banter: readNoul("banter") };
+}
+
+export async function requestJev(payload: object, apiKey: string, signal?: AbortSignal, hasImageAsset = false): Promise<unknown> {
   const timeout = AbortSignal.timeout(JEV_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const headers: Record<string, string> = {
@@ -328,7 +343,7 @@ export async function judgeGroupMessageWithJev(input: JevJudgeInput, apiKey: str
     signal: combined,
     redirect: "error" as const,
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({ model: JEV_MODEL, ...payload }),
   };
   let response: Response;
   try {
@@ -347,20 +362,5 @@ export async function judgeGroupMessageWithJev(input: JevJudgeInput, apiKey: str
     await response.body?.cancel();
     throw new Error(`Jev 请求失败 (HTTP ${response.status})`);
   }
-  const data = await response.json().catch(() => null) as {
-    answers?: Record<string, { type?: unknown; noul?: unknown } | undefined>;
-  } | null;
-  const readNoul = (key: keyof JevGateScores): number => {
-    const answer = data?.answers?.[key];
-    const value = answer?.noul;
-    if (answer?.type !== "noul" || typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
-      throw new Error(`Jev 返回格式异常 (${key})`);
-    }
-    return value;
-  };
-  return {
-    named: readNoul("named"),
-    followup: readNoul("followup"),
-    banter: readNoul("banter"),
-  };
+  return response.json();
 }

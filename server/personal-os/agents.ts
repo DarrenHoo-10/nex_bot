@@ -617,7 +617,7 @@ export class AgentModule {
     if(query.startsWith('episode:')) { const episode=this.runtime.episodes.get(botId,query.slice(8)); return episode ? [this.runtime.episodes.view(episode) as unknown as Row] : []; }
     if(query.startsWith('entry:')) {
       const entryId=query.slice(6);
-      for(const session of this.store.all('SELECT id FROM runtime_sessions WHERE bot_id=?',botId)) {
+      for(const session of this.store.all('SELECT r.id FROM runtime_sessions r WHERE r.bot_id=? AND NOT EXISTS(SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=r.conversation_id AND o.execution=1)',botId)) {
         const entry=this.runtime.projection.entry(String(session.id),entryId);
         if(entry){
           const content=entryText(entry);
