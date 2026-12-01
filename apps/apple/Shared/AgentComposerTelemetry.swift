@@ -31,18 +31,16 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     let weekly: AgentQuotaWindowInfo?
     let providers: [AgentQuotaProviderInfo]
     let preferredProviderId: String?
-    let avgTps: Double?
-    let recentTps: Double?
+    let displayTps: Double?
     let ttftMs: Double?
     let cacheHitRate: Double?
 
-    var displayTps: Double? { avgTps ?? recentTps }
     var hasInlinePills: Bool { fiveHour != nil || displayTps != nil || cacheHitRate != nil }
 
     static func build(
         overview: CliStatsOverviewResponse?,
         quotas: CliStatsQuotasResponse?,
-        items _: [CliItem],
+        isRunning: Bool,
         engine: CliEngine,
         deviceId: String,
         sessionTelemetry: CliSessionTelemetry? = nil
@@ -57,12 +55,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
             let pct = raw <= 1 ? raw * 100 : raw
             return min(100, max(0, pct))
         }
-        let overviewTps = sanitizeTps(summary?.outputTps.p50 ?? summary?.outputTps.value)
-        let liveTps = (sessionTelemetry?.streaming == true) ? sanitizeTps(sessionTelemetry?.liveTps) : nil
-        let idleTps = sanitizeTps(sessionTelemetry?.medianTps)
-            ?? overviewTps
-            ?? sanitizeTps(sessionTelemetry?.liveTps)
-        let unifiedTps = liveTps ?? idleTps
+        let liveTps = isRunning && sessionTelemetry?.streaming == true ? sanitizeTps(sessionTelemetry?.liveTps) : nil
         let ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs)
 
         return AgentComposerTelemetrySnapshot(
@@ -70,8 +63,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
             weekly: preferred?.weekly,
             providers: providers,
             preferredProviderId: preferred?.id,
-            avgTps: unifiedTps,
-            recentTps: unifiedTps,
+            displayTps: liveTps,
             ttftMs: ttftMs,
             cacheHitRate: cacheRate
         )
@@ -204,7 +196,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
     static func formatTps(_ tps: Double?) -> String {
         guard let tps, tps.isFinite, tps > 0 else { return "--" }
-        return String(format: "%.1f", tps)
+        return String(format: "%.0f", tps.rounded())
     }
 }
 
@@ -371,7 +363,7 @@ struct AgentTelemetryControl: View {
                     Text(AgentComposerTelemetrySnapshot.formatTps(tps)).fontWeight(.semibold).foregroundStyle(Theme.nexAgentInk)
                     Text("tok/s").foregroundStyle(Theme.nexAgentMuted)
                 }
-                .help("TPS \(AgentComposerTelemetrySnapshot.formatTps(telemetry?.recentTps ?? tps)) tok/s · TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs))")
+                .help("TPS \(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s · TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs))")
             }
             if let cache = telemetry?.cacheHitRate {
                 telemetryPill {
@@ -500,7 +492,6 @@ struct AgentTelemetryPopover: View {
     private var hasMetricRows: Bool {
         (modelName?.isEmpty == false)
             || telemetry?.fiveHour != nil
-            || telemetry?.weekly != nil
             || telemetry?.displayTps != nil
             || telemetry?.ttftMs != nil
             || telemetry?.cacheHitRate != nil
@@ -602,9 +593,11 @@ struct AgentTelemetryPopover: View {
                     .frame(height: 142)
                 }
             }
-            Text(speed.map { "\(AgentComposerTelemetrySnapshot.formatTps($0)) tok/s" } ?? (usage.map { CliContext.tokens($0.used) } ?? "--"))
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.nexAgentMuted)
+            if let speed {
+                Text("\(AgentComposerTelemetrySnapshot.formatTps(speed)) tok/s")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
         }
         .padding(.vertical, 10).padding(.horizontal, 8)
         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -654,9 +647,6 @@ struct AgentTelemetryPopover: View {
                     }
                     if let five = telemetry?.fiveHour {
                         metricRow("5h 配额", "\(five.remainingPercent)%\(five.resetsIn.map { " · \($0)" } ?? "")")
-                    }
-                    if let weekly = telemetry?.weekly {
-                        metricRow("周配额", "\(weekly.remainingPercent)%\(weekly.resetsIn.map { " · \($0)" } ?? "")")
                     }
                     if let tps = telemetry?.displayTps {
                         metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
