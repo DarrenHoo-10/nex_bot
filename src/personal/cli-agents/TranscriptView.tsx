@@ -5,7 +5,8 @@ import { transcriptRows } from "./transcript";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
-import { parseMessageMedia } from "../message-media";
+import { parseMessageMedia, type MessageImage } from "../message-media";
+import { localImageURL } from "./composer-additions";
 import { AGENT_LABEL } from "./session-model";
 import { BOTTOM_FOLLOW_THRESHOLD, followBottomGrowth, useBottomFollowResize } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -35,7 +36,9 @@ function saveTail(scope: string | undefined, key: string, tail: StoredTail) {
   queueLocalCache(scope, key, { ...tail, items, marks });
 }
 
-const NO_PENDING: readonly { id: string; text: string }[] = [];
+type MessageEcho = { text: string; images?: readonly File[] };
+const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
+const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
 const NO_HIDDEN: ReadonlySet<string> = new Set();
 type CachedTranscript = { items: CliItem[]; more: boolean; translationEnabled: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; refreshedAt: number };
 // The stream belongs to one mounted, authenticated workspace generation.
@@ -523,19 +526,20 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
   );
 }
 
-function UserMessageContent({ text: raw }: { text: string }) {
+function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text: string; localImages?: readonly MessageImage[] }) {
   const text = unwrapPastedContent(raw);
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
   const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
   const bodyText = parsedAnn.annotations.length ? parsedAnn.text : caption;
   const parts = useMemo(() => (bodyText ? parseUserMessageParts(bodyText) : []), [bodyText]);
-  const hasMedia = media.images.length > 0;
+  const images = localImages.length ? [...localImages, ...media.images] : media.images;
+  const hasMedia = images.length > 0;
   // the pictures sit in the message's top-left corner, outside the bubble so they never inflate it;
   // without words they stand on their own
   const plain = parts.length === 0 || isPlainUserMessageParts(parts);
   return <>
-    {hasMedia ? <MessageImages images={media.images} fitImage/> : null}
+    {hasMedia ? <MessageImages images={images} fitImage/> : null}
     {bodyText ? (
       <div className="cli-bubble" data-media={hasMedia ? true : undefined}>
         {plain ? bodyText : (
@@ -563,15 +567,26 @@ function UserMessageContent({ text: raw }: { text: string }) {
 }
 
 /** A message the user sent that the session's records do not hold yet. */
-export function EchoMessage({ text }: { text: string }) {
+export function EchoMessage({ text, images }: MessageEcho) {
+  const [local, setLocal] = useState<{ files: readonly File[]; images: MessageImage[] }>();
+  useEffect(() => {
+    if (!images?.length) return;
+    let live = true;
+    void Promise.all(images.map(async (file, index) => ({
+      id: `local-${index}`, previewUrl: await localImageURL(file), url: "", name: "图片", alt: "图片",
+    }))).then(previews => {
+      if (live) setLocal({ files: images, images: previews.filter(item => item.previewUrl) });
+    });
+    return () => { live = false; };
+  }, [images]);
   return (
     <div className="cli-msg is-user" data-testid="cli-user-echo">
-      <UserMessageContent text={text}/>
+      <UserMessageContent text={text} localImages={local?.files === images ? local?.images : undefined}/>
     </div>
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:{text:string;at:number}; pending?:readonly {id:string;text:string}[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const [items, setItems] = useState<CliItem[]>([]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
@@ -960,8 +975,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           </button> : null}
           {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
           {renderedRows}
-          {echoShown && echo ? <EchoMessage text={echo.text}/> : null}
-          {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text}/>)}
+          {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
+          {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
           {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || pending.length > 0 || !replying}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}

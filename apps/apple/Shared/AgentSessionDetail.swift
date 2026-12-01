@@ -158,6 +158,7 @@ private enum AgentSidePaneMode: Hashable {
 struct AgentPendingSend: Identifiable, Equatable {
     let id = UUID()
     var text: String
+    var localImages: [CliImageUpload] = []
     var uploading = false
     var nativeQueued = false
     /// the items the transcript held when it was sent
@@ -1397,8 +1398,8 @@ private struct AgentTranscript: View {
             if blocks.isEmpty && (echo != nil || !sent.isEmpty) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Self.turnSpacing) {
-                        if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                        ForEach(sent) { AgentEchoBubble(text: $0.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                        if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                        ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                         if let delivery { Text(delivery).font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                         if let working { AgentWorkingRow(engine: engine, label: working, byline: true) }
                     }
@@ -1474,8 +1475,8 @@ private struct AgentTranscript: View {
                                         }
                                     }
                                 }
-                                if let echo { AgentEchoBubble(text: echo.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                ForEach(sent) { AgentEchoBubble(text: $0.text, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                                if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                                ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 if let delivery { Text(delivery).font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                                 if let working { AgentWorkingRow(engine: engine, label: working, byline: echo != nil || !sent.isEmpty || { if case .user = blocks.last { return true } else { return false } }()) }
                                 Color.clear.frame(height: 1).id("bottom")
@@ -2464,6 +2465,17 @@ private struct AgentComposer: View {
     }
     private var steerLabel: String { steerQuestionId != nil ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导" }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
+    private var showsQueue: Bool {
+        switch composerMode {
+        case .blocked: false
+        case .stopped(let hint): hint == nil
+        case .send: true
+        }
+    }
+    private var canStop: Bool {
+        if case .send(let running) = composerMode { return running }
+        return false
+    }
     private var canSetOnSend: Bool { session.engine == .claude && session.liveIn == .nexbot && session.terminal != nil }
     private var offered: [String] {
         let effectiveModel = chosenModel.isEmpty ? session.model ?? catalog.current ?? "" : chosenModel
@@ -2511,25 +2523,7 @@ private struct AgentComposer: View {
     var body: some View {
         let _ = nexAgentSkinRaw
         VStack(alignment: .leading, spacing: 6) {
-            switch composerMode {
-            case .blocked(let hint):
-                Text(hint).font(.footnote).foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-            case .stopped(let hint) where hint != nil:
-                Text(hint ?? "会话已停止").font(.footnote).foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-            case .send(let running):
-                composerCard(running: running, stopped: false)
-            case .stopped:
-                // Stopped without blocker: allow typing directly — sending auto-continues!
-                composerCard(running: false, stopped: true)
-            }
+            composerCard(running: canStop, stopped: session.state == .stopped)
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 4) }
             if let deliveryNotice { Text(deliveryNotice).font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 4) }
         }
@@ -2617,7 +2611,7 @@ private struct AgentComposer: View {
         let queue = model.queues[session.key]
         return VStack(alignment: .leading, spacing: 6) {
             // 1. Inset queue cards (aligned with Web Composer.tsx)
-            if let queue {
+            if showsQueue, let queue {
                 insetQueueSection(queue)
             }
 
@@ -3205,14 +3199,15 @@ private struct AgentComposer: View {
         let submittedNotes = notes
         let currentRevision = revision
         let wasStopped = session.state == .stopped
+        let canDispatchQueued = showsQueue
 
-        let preview = ([submittedBody]
-            + submittedRestored.map { ($0.isVideo ? "视频：" : ($0.imagePath != nil ? "图片：" : "附件：")) + $0.name }
-            + submittedImages.map { ($0.isVideo ? "视频：" : "图片：") + $0.name }
+        let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]
+            + submittedRestored.map(\.reference)
             + submittedFiles.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
         let entry = AgentPendingSend(
             text: preview,
+            localImages: submittedImages.filter { !$0.isVideo },
             uploading: !submittedImages.isEmpty || !submittedFiles.isEmpty,
             known: Set(model.transcript(session.key).items.map(\.id))
         )
@@ -3245,7 +3240,7 @@ private struct AgentComposer: View {
             }
             AgentDrafts.rememberSent(key: targetKey, body: submittedBody, images: submittedImages, files: submittedFiles, restored: submittedRestored)
 
-            if !wasStopped && canConfigureProtocol {
+            if canDispatchQueued && !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
                 let requestedModel = chosenModel.isEmpty ? (previousModel == nil ? nil : catalog.current) : chosenModel
                 let level = effort == nil ? nil : resolvedEffort
@@ -3257,7 +3252,7 @@ private struct AgentComposer: View {
                     if let mode { tookPermission(targetKey, mode) }
                 }
             }
-            if !wasStopped && canSetOnSend {
+            if canDispatchQueued && !wasStopped && canSetOnSend {
                 let applied = AgentDrafts.appliedModels[targetKey]
                 let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
                 if let wanted, wanted != applied {
@@ -3272,21 +3267,22 @@ private struct AgentComposer: View {
             }
             if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].text = message
+                pending[index].localImages = []
                 pending[index].uploading = false
             }
 
             // Edit-and-resend interrupts a running turn without pausing the existing queue (requestId: nil).
-            if currentRevision != nil && session.state == .running {
+            if canDispatchQueued && currentRevision != nil && session.state == .running {
                 try? await model.interrupt(targetKey, requestId: nil)
             }
-            let queued = currentRevision == nil && !wasStopped
+            let queued = canDispatchQueued && currentRevision == nil && !wasStopped
                 && (session.state == .running || session.state == .waiting)
                 && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || managedProtocol)
 
             if queued {
                 try await model.enqueue(targetKey, text: message)
                 pending.removeAll { $0.id == entry.id }
-            } else if try await model.send(targetKey, text: message, revisesMessageId: currentRevision?.messageId)?.nativeQueued == true,
+            } else if try await model.send(targetKey, text: message, revisesMessageId: canDispatchQueued || wasStopped ? currentRevision?.messageId : nil)?.nativeQueued == true,
                       let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].nativeQueued = true
             }

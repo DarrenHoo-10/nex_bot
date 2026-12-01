@@ -15,11 +15,32 @@ export interface RestoredAttachment {
 export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
 const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
+const localImageURLs = new WeakMap<File, Promise<string>>();
 export const isPickedVideo = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
 export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
-export function attachmentPreview(text: string, files: readonly File[]): string {
-  return [text.trim(), ...files.map(file => (isPickedVideo(file) ? "视频：" : isPickedImage(file) ? "图片：" : "附件：") + file.name)].filter(Boolean).join("\n");
+export interface AttachmentPreview {
+  text: string;
+  images: readonly File[];
+}
+
+export function attachmentPreview(text: string, files: readonly File[]): AttachmentPreview {
+  const labels = files.filter(file => !isPickedImage(file)).map(file => (isPickedVideo(file) ? "视频：" : "附件：") + file.name);
+  return { text: [text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
+}
+
+/** The composer and its outgoing bubble can reuse the same local image. */
+export function localImageURL(file: File): Promise<string> {
+  const cached = localImageURLs.get(file);
+  if (cached) return cached;
+  const url = new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+  localImageURLs.set(file, url);
+  return url;
 }
 const goalKey=(key:string)=>"nexagent.goal."+key;
 export function getExtras(key:string):ComposerExtras {

@@ -665,7 +665,8 @@ public final class CliAgentsModel {
             let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
             if let target, !text.isEmpty || !request.images.isEmpty {
                 updateLaunch(id) { $0.phase = .sending }
-                echoes[target] = CliLaunchEcho(text: CliLaunches.messagePreview(text, images: request.images))
+                echoes[target] = CliLaunchEcho(text: CliLaunches.messagePreview(text, images: request.images),
+                                               localImages: request.images.filter { !$0.isVideo })
                 var outgoing = entry.preparedMessage
                 var tries = 0
                 while true {

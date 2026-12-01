@@ -1,6 +1,4 @@
-// Message box under a session. What it offers follows composerMode(): send
-// (and interrupt while running), continue a stopped session, or a plain hint
-// when the session cannot be driven from here.
+// The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
@@ -8,7 +6,7 @@ import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
 import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
@@ -71,7 +69,7 @@ export interface ComposerProps {
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
   onSend(text: string, delivery?: "send"|"queue"|"steer"): Promise<unknown>;
-  onUploadPreview?(text: string | null): void;
+  onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
   /** the session's live outbox; queued entries show, edit, withdraw and steer here */
   queue?: CliQueue | null;
@@ -97,11 +95,13 @@ export interface ComposerProps {
 
 export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
+  const showsQueue = mode.kind === "send" || (mode.kind === "stopped" && !mode.hint);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
   // the context popover names the model like the chip does: display label, not the raw catalog id
-  const { catalog } = useModelCatalog(session.deviceId, session.engine, !!features?.includes("models"));
+  const liveModels = session.online && !!features?.includes("models");
+  const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels);
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
@@ -121,12 +121,12 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const [editingNote,setEditingNote]=useState<{id:string;body:string}|null>(null);
   const editingNoteRef=useRef(editingNote);
   editingNoteRef.current=editingNote;
-  const running=session.state==="running"&&!draft;
+  const running=session.online&&session.state==="running"&&!draft;
   const context=draft||starter?undefined:session.context;
   const [sentAt,setSentAt]=useState(0);
   const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
-  const realQueue = !draft ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
+  const realQueue = !draft && showsQueue ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
   const draftRef=useRef<HTMLTextAreaElement>(null);
   const formRef=useRef<HTMLFormElement>(null);
   useEffect(()=>{
@@ -291,11 +291,11 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
   const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
   // a new session may start without a message: it only opens the CLI in that folder
-  const canSubmit=(starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
+  const canSubmit = (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting");
+  const queuesWhileBusy = mode.kind === "send" && !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting");
   const canSteer = session.online && queue?.pauseReason !== "stopped" && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) || (running && (managedTerminal || (managedProtocol && session.state === "running") || (claudeInbox && features?.includes("inboxSteer"))))
   );
@@ -320,7 +320,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     const uploads=kept.files.length>0;
     submitting.current = true;
     setSending(true);
-    if (uploads) onUploadPreview?.(attachmentPreview(body, kept.files.map(entry => entry.file)));
+    if (uploads) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.
@@ -357,12 +357,6 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     setNote(deliveryNote(result));
   };
 
-  if (mode.kind === "blocked") {
-    return <div className="cli-composer is-blocked" data-testid="cli-composer" role="status"><span>{mode.hint}</span></div>;
-  }
-  if (mode.kind === "stopped" && mode.hint) {
-    return <div className="cli-composer is-blocked" role="status">{mode.hint}</div>;
-  }
   return (
     <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && companionsEnabled !== false ? (
@@ -587,7 +581,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {/* the model sits beside +; a phone shows only its name */}
           {review ? <button type="button" className={modelTrigger} data-panel-trigger="model" aria-label="模型设置" aria-expanded={panel==="model"} title={model} onClick={()=>setPanel(panel==="model"?null:"model")}>
             <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
-          </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={!!features?.includes("models")}
+          </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={liveModels}
             triggerClassName={modelTrigger} open={panel === "model"} onOpenChange={open => setPanel(current => open ? "model" : current === "model" ? null : current)}
             choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}/>}
           <span className="na-grow"/>
@@ -654,12 +648,11 @@ function RestoredImageDraft({name,src,busy,onRemove}:{name:string;src:string;bus
 function ImageDraft({file,busy,onRemove}:{file:File;busy:boolean;onRemove():void}) {
   const [url,setUrl]=useState("");
   const [open,setOpen]=useState(false);
-  useEffect(()=>{
-    let live=true;const reader=new FileReader();
-    reader.onload=()=>{if(live&&typeof reader.result==="string")setUrl(reader.result)};
-    reader.readAsDataURL(file);
-    return ()=>{live=false;reader.abort()};
-  },[file]);
+  useEffect(() => {
+    let live = true;
+    void localImageURL(file).then(value => { if (live) setUrl(value); });
+    return () => { live = false; };
+  }, [file]);
   return <span className="na-file-chip" data-image>
     <button type="button" className="na-file-view" disabled={!url} aria-label={"查看图片 "+file.name} title={file.name} onClick={()=>setOpen(true)}>{url?<img className="na-file-thumb" src={url} alt=""/>:<ImagePlus size={16}/>}</button>
     <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+file.name} onClick={onRemove}><X size={11}/></button>

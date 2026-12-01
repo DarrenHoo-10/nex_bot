@@ -442,6 +442,7 @@ private struct AgentImageDraft: View {
 struct AgentImageMessage: View {
     let text: String
     var markdown = false
+    var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
@@ -477,8 +478,11 @@ struct AgentImageMessage: View {
             let parsedAnn = CliTranscript.parseSentAnnotations(caption)
             let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
             VStack(alignment: .trailing, spacing: 6) {
-                if !images.isEmpty {
+                if !images.isEmpty || !localImages.isEmpty {
                     OutlineFlow(spacing: 6, trailing: true) {
+                        ForEach(localImages) { image in
+                            AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data })
+                        }
                         ForEach(images, id: \.path) { item in
                             mediaTile(name: item.name, path: item.path)
                         }

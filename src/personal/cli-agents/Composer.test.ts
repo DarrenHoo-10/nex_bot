@@ -93,7 +93,6 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(area()).not.toBeNull();
     expect(note()).toBeUndefined();
     expect(container.querySelector("button[aria-label=中断]")).toBeNull();
-    expect(container.querySelector("[data-testid=cli-composer]")?.classList.contains("is-blocked")).toBe(false);
   });
 
   it("sends, then reports a delivery it could not confirm", async () => {
@@ -144,19 +143,32 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(note()).toBeUndefined();
   });
 
-  it("shows no such line in a nex_bot terminal, and blocks a session with no route", async () => {
-    await show(session());
-    expect(area()).not.toBeNull();
-    expect(note()).toBeUndefined();
-    await show(session({ nativeId: "o2", liveIn: "terminal", terminal: undefined }));
-    expect(container.querySelector("textarea")).toBeNull();
-    expect(container.textContent).toContain("在电脑上运行");
-  });
+  it.each([
+    session({ nativeId: "agy-desktop", engine: "agy", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "offline", online: false, state: "running" }),
+    session({ nativeId: "unknown", state: "stopped", writerUnknown: true }),
+  ])("attempts to send an editable draft and displays a rejection only afterward ($nativeId)", async row => {
+    const error = "设备返回的发送失败原因";
+    const onSend = vi.fn(async () => ({})).mockRejectedValueOnce(new CliApiError(error, "not_in_terminal", 409, error));
+    await show(row, onSend);
+    const input = area();
+    await type("保留这条草稿");
+    expect(input.readOnly).toBe(false);
+    expect(container.querySelector("[role=alert], .cli-composer-note")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
+    expect(onSend).not.toHaveBeenCalled();
+    await submit();
+    expect(onSend).toHaveBeenCalledWith("保留这条草稿");
+    expect(container.querySelector("[role=alert]")?.textContent).toBe(error);
+    expect(input.value).toBe("保留这条草稿");
 
-  it("does not offer sending when the computer is offline", async () => {
-    await show(session({ nativeId: "o3", liveIn: "terminal", terminal: undefined, sendVia: "daemon", online: false }));
-    expect(container.querySelector("textarea")).toBeNull();
-    expect(container.textContent).toContain("电脑离线");
+    await show({ ...row, online: true, state: "idle", liveIn: "nexbot", terminal: session().terminal }, onSend);
+    expect(area()).toBe(input);
+    expect(input.value).toBe("保留这条草稿");
+    expect(sendButton().disabled).toBe(false);
+    await submit();
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[role=alert]")).toBeNull();
   });
 });
 
@@ -189,7 +201,7 @@ describe("images", () => {
     const preview = vi.fn(), onSend = vi.fn(async () => ({}));
     await act(async () => { root.render(createElement(Composer, { session: session({ nativeId: "upload-delay" }), onSend, onUploadPreview: preview, onInterrupt: async () => ({}) })); });
     await paste(png()); await type("查一下"); await submit();
-    expect(preview).toHaveBeenCalledWith("查一下\n图片：shot.png");
+    expect(preview).toHaveBeenCalledWith({ text: "查一下", images: [expect.objectContaining({ name: "shot.png" })] });
     expect(onSend).not.toHaveBeenCalled();
     await type("下一条");
     expect(sendButton().disabled).toBe(true);
@@ -218,7 +230,7 @@ describe("images", () => {
     expect(container.querySelector(".na-file-chip[data-video]")).toBeTruthy();
     await type("看看录屏");
     await submit();
-    expect(preview).toHaveBeenCalledWith("看看录屏\n视频：demo.mp4");
+    expect(preview).toHaveBeenCalledWith({ text: "看看录屏\n视频：demo.mp4", images: [] });
     expect(uploadAttachment).toHaveBeenCalledWith(row.key, expect.objectContaining({ name: "demo.mp4" }));
     expect(onSend.mock.calls[0][0]).toBe("看看录屏\n\n![demo.mp4](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)");
   });
