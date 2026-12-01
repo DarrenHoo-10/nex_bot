@@ -1,5 +1,5 @@
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliMediaMime } from "../../shared/cli-images.ts";
-import { chatArchiveMime, gifMime } from "../../shared/chat-attachments.ts";
+import { chatArchiveMime, chatAttachmentReference, gifMime } from "../../shared/chat-attachments.ts";
 import { hash, id, now, text, type CoreStore } from "./store.ts";
 
 export const attachmentLimit = CLI_IMAGE_MAX_BYTES;
@@ -62,7 +62,7 @@ export class ChatFiles {
     return ids.map((value) => {
       const row = this.store.get("SELECT id,name,session_id FROM chat_attachments WHERE id=? AND bot_id=?", text(value,100), botId);
       if (!row || row.session_id !== sessionId) throw new Error("附件不可用，请重新上传");
-      return `[${String(row.name).replace(/[[\]\\]/g, "_")}](/api/attachments/${row.id})`;
+      return chatAttachmentReference(String(row.name), String(row.id));
     }).join("\n");
   }
   bind(ids: string[], botId: string, clientId: string) {

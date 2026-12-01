@@ -15,7 +15,7 @@ import { isChatFilePath } from "../../shared/chat-file-formats";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageId } from "../../shared/cli-images";
-import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime } from "../../shared/chat-attachments";
+import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime, chatAttachmentReference } from "../../shared/chat-attachments";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
@@ -48,7 +48,7 @@ import { replyLayout } from "./long-reply";
 import { MessageImages } from "./components/MessageImages";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { closeTopLayer } from "./android-back";
-import { isImageFileName, isVideoFileName, parseMessageMedia, type MessageImage } from "./message-media";
+import { isImageFileName, isVideoFileName, parseMessageMedia, type MessageFile, type MessageImage } from "./message-media";
 import { useModelChoice } from "./components/use-model-choice";
 import { BotIdentity, BotName } from "./components/BotIdentity";
 import { RoutineDetail, routineSchedule, routineEnded } from "./components/RoutineDetail";
@@ -110,6 +110,28 @@ function MarkdownImage({ src, alt }: ComponentProps<'img'> & ExtraProps) {
   if (id && isVideoFileName(alt ?? "")) return <video className="generated-chat-video" src={`/api/attachments/${id}?preview=1`} controls playsInline preload="metadata" aria-label={alt ?? "视频"}/>;
   return id ? <AttachmentImage path={`/api/attachments/${id}?preview=1&compact=1`} alt={alt ?? "生成图片"}/> : <span>{alt ?? "图片"}</span>;
 }
+const downloadChatFile: NonNullable<ComponentProps<"a">["onClick"]> = (event) => {
+  if (!desktop?.downloadAttachment) return;
+  event.preventDefault();
+  const link = event.currentTarget;
+  void desktop.downloadAttachment(link.getAttribute("href")!, link.textContent || "附件")
+    .catch(() => window.dispatchEvent(new CustomEvent("nex-download-error")));
+};
+
+function MessageFileCard({ file, pending }: { file: MessageFile; pending: boolean }) {
+  // Keep the end of the name (including its extension) visible when the leading span shrinks.
+  const tail = file.name.match(/.{1,4}(?:\.[a-z0-9]{1,12})?$/iu)?.[0] ?? "";
+  const label = <>
+    <FileText size={16} aria-hidden="true"/>
+    <span className="message-file-name">
+      <span>{file.name.slice(0, file.name.length - tail.length)}</span><span>{tail}</span>
+    </span>
+  </>;
+  return pending
+    ? <span className="message-file-card" title={file.name}>{label}</span>
+    : <a className="message-file-card" href={file.url} title={file.name} aria-label={`下载 ${file.name}`} download onClick={downloadChatFile}>{label}</a>;
+}
+
 function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
   const attachment = href ? /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(href)?.[1] : undefined, label = String(children ?? "");
   const media = attachment && imageName.test(label)
@@ -119,7 +141,7 @@ function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
       : undefined;
   return <>{media}<a href={href} target={href?.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={href?.startsWith("/api/attachments/") ? "file-chip" : undefined} download={href?.startsWith("/api/attachments/") || undefined} onClick={(e) => {
     if (href?.startsWith("/api/attachments/")) {
-      if (desktop?.downloadAttachment) { e.preventDefault(); void desktop.downloadAttachment(href, e.currentTarget.textContent || "附件").catch(() => window.dispatchEvent(new CustomEvent("nex-download-error"))); }
+      downloadChatFile(e);
       return;
     }
     if (href && /^https?:\/\//.test(href) && desktop?.openExternal) { e.preventDefault(); void desktop.openExternal(href); }
@@ -895,7 +917,9 @@ export function AgentDesktop() {
     drafts.current.delete(draftKey);
     if (destination.current === draftKey) { setDraft(""); setQuote(undefined); }
     setSendingBotId(target);
-    setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, optimisticOutgoing(clientId, content)]);
+    const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
+    const outgoing = [content, fileLinks.join("\n")].filter(Boolean).join("\n\n");
+    setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, optimisticOutgoing(clientId, outgoing)]);
     void run(async () => {
       try {
         const result = await api<{conversationId?:string}>(editInput ? "agents/edit" : "agents/input", {
@@ -913,6 +937,7 @@ export function AgentDesktop() {
       } catch (error) {
         pendingSend.current = undefined;
         setSendingBotId((id) => id === target ? undefined : id);
+        setMessages((shown) => shown.filter((row) => row.id !== `optimistic:${clientId}`));
         if (!drafts.current.has(draftKey)) drafts.current.set(draftKey, savedDraft);
         if (destination.current === draftKey) {
           setDraft((current) => current || savedDraft);
@@ -1512,7 +1537,7 @@ function AgentMessage({ message: m, hasJobReply, bot, bots, jobs, jobActions, bu
   const earliestStep = steps.reduce((min, step) => step.created_at > 0 && (min === 0 || step.created_at < min) ? step.created_at : min, 0);
   const messageAt = Number(m.created_at) || 0;
   const progressDurationMs = earliestStep > 0 && messageAt > earliestStep ? messageAt - earliestStep : undefined;
-  const { text, images } = parseMessageMedia(str(m.content));
+  const { text, images, files } = parseMessageMedia(str(m.content), false, m.role === "user");
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
   return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={str(m.id)}>
     {assistant ? groupEnd ? <Avatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/> : null}
@@ -1524,7 +1549,12 @@ function AgentMessage({ message: m, hasJobReply, bot, bots, jobs, jobActions, bu
         {steps.length > 0 ? <div className="step-list">{steps.map((step) => <div className="step-item" key={step.id}><button type="button" className="step-row" aria-expanded={stepDetail?.id === step.id ? "true" : undefined} onClick={() => toggleStep(step)} title={stepDetail?.id === step.id ? "点击收起" : "点击展开详情"}><span className={`step-dot ${step.status}`}/><strong>{toolLabel(step.tool_name)}</strong>{step.summary ? <code>{step.summary}</code> : null}<small>{statuses[step.status] ?? step.status}</small></button>{stepDetail?.id === step.id ? <div className="step-detail"><ToolStepDetail tool={step.tool_name} item={stepDetail.item} loading={stepDetail.loading}/></div> : null}</div>)}</div> : null}
       </>}</MoreContent> : null}
       <MessageImages images={images} onDelete={(image) => onDeleteImage(str(m.id), image)}/>
-      {text ? document ? <DocumentCard onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : <div className="bubble"><RichText value={text} onPreviewFile={onPreviewFile}/></div> : null}
+      {document ? <DocumentCard onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
+        {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
+        {!!files?.length && <div className="message-files">
+          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} pending={str(m.id).startsWith("optimistic:")}/>)}
+        </div>}
+      </div> : null}
       <div className="message-meta">{m.role !== "user" && (groupEnd || !assistant) ? <time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time> : null}{canAct ? <span className="message-tools"><button type="button" className="tool-link" onClick={() => onQuote(m)} title="引用回复"><CornerUpLeft size={11}/>引用</button><button type="button" className="tool-link" onClick={() => onCopy(str(m.id), str(m.content))} title="复制内容">{copiedId === str(m.id) ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button></span> : null}</div>
     </div>
   </article>;
