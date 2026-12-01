@@ -26,6 +26,11 @@ import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem,
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
 
 const IDLE_MS = 5 * 60_000;
+/** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
+export const AGY_WORKER_IDLE_MS = 60 * 60_000;
+/** Opening a conversation boots the backend, signs in and fetches models (≈3 s) before a resume loads the whole
+ * trajectory; the 8 s default for ordinary requests timed out on a long worker session (2026-12-01). */
+export const AGY_SESSION_OPEN_MS = 120_000;
 const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
 const MAX_TAIL = 160;
@@ -253,6 +258,7 @@ export class AgyRuntime {
   enable(): void { this.enabled = true; }
 
   proxyEnvironment(): Promise<Record<string, string>> {
+    if (this.options.teamConfig?.().networkProxy === "off") return Promise.resolve({});
     return agyProxyEnvironment(this.options.platform, this.options.env);
   }
 
@@ -500,8 +506,8 @@ export class AgyRuntime {
         if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
       }
       const response = resume
-        ? await acp.request(method, { ...base, sessionId: session.id })
-        : await acp.request("session/new", base);
+        ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
+        : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
       if (!resume) {
         if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
         session.id = response.sessionId;
@@ -583,7 +589,7 @@ export class AgyRuntime {
           this.options.changed();
         }
       }).catch(() => {});
-    }, IDLE_MS);
+    }, session.isWorker ? AGY_WORKER_IDLE_MS : IDLE_MS);
     session.idle.unref();
   }
 

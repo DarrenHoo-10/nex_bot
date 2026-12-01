@@ -17,6 +17,7 @@ public final class CliAgentsModel {
         public var loadingOlder = false
         public var olderError: String?
         public var translationEnabled = false
+        public var translationVerdicts: [String: CliTranslationVerdict] = [:]
         public var error: String?
         public init() {}
     }
@@ -100,6 +101,8 @@ public final class CliAgentsModel {
         selectedKey = defaults.string(forKey: Self.selectedKeyDefault)
         notificationsOn = defaults.string(forKey: Self.notifyDefault) == "1"
     }
+
+    public var currentClient: CoreClient { clientProvider() }
 
     nonisolated static func currentMs() -> Int { Int(Date().timeIntervalSince1970 * 1000) }
 
@@ -391,6 +394,9 @@ public final class CliAgentsModel {
             // a push that arrived first is newer than this answer
             if !t.loaded { t.items = CliTranscript.merge(t.items, page.items); t.more = page.more; t.loaded = true }
             t.translationEnabled = page.translationEnabled
+            if !page.translationVerdicts.isEmpty {
+                t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
+            }
             if var tail = cachedTails[key], let scope = cacheScope() {
                 tail.translationEnabled = page.translationEnabled
                 cachedTails[key] = tail
@@ -453,6 +459,9 @@ public final class CliAgentsModel {
             }
             next.items = merged
             next.more = page.more
+            if !page.translationVerdicts.isEmpty {
+                next.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
+            }
             transcripts[key] = next
         } catch {
             guard openGeneration[key] == generation, subscribed[key] != nil, transcript(key).items.first?.id == first.id else { return }
@@ -561,16 +570,33 @@ public final class CliAgentsModel {
         }
     }
 
-    public func translateReply(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> String? {
+    public func translateReplyOutcome(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> CliTranslationResponse {
         let scope = cacheScope()
-        let cacheKey = "translation:zh:v1:" + key + ":" + item.id + ":" + LocalContentCache.digest(item.text)
-        if let scope, let cached = await LocalContentCache.shared.load(String.self, scope: scope, key: cacheKey), scope == cacheScope() { return cached }
-        try Task.checkCancellation()
-        let text = try await clientProvider().cliTranslateReply(key: key, itemId: item.id, source: item.text, manual: manual, settled: settled)
-        if let scope, let text, scope == cacheScope() {
-            Task { await LocalContentCache.shared.enqueue(text, scope: scope, key: cacheKey) }
+        let cacheKey = "translation:zh:v2:" + key + ":" + item.id + ":" + LocalContentCache.digest(item.text)
+        if let scope, let cached = await LocalContentCache.shared.load(CliTranslationResponse.self, scope: scope, key: cacheKey), scope == cacheScope() {
+            if let text = cached.translation, !text.isEmpty, text != item.text { return cached }
+            if !manual, let verdict = cached.verdict, verdict == "chinese" || verdict == "non_chinese" { return cached }
         }
-        return text
+        try Task.checkCancellation()
+        let outcome = try await clientProvider().cliTranslateReplyOutcome(key: key, itemId: item.id, source: item.text, manual: manual, settled: settled)
+        if let scope, scope == cacheScope() {
+            let hasTranslation = outcome.translation.map { !$0.isEmpty && $0 != item.text } == true
+            if hasTranslation || (!manual && outcome.verdict != nil) {
+                Task { await LocalContentCache.shared.enqueue(outcome, scope: scope, key: cacheKey) }
+            }
+        }
+        if let verdict = outcome.verdict, let offerManual = outcome.offerManual {
+            transcripts[key]?.translationVerdicts[item.id] = CliTranslationVerdict(
+                verdict: verdict,
+                offerManual: offerManual,
+                decidedBy: outcome.decidedBy
+            )
+        }
+        return outcome
+    }
+
+    public func translateReply(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> String? {
+        try await translateReplyOutcome(key, item: item, manual: manual, settled: settled).translation
     }
 
     public func interrupt(_ key: CliSessionKey, requestId: String? = UUID().uuidString) async throws {
@@ -831,11 +857,61 @@ public final class CliAgentsModel {
 
     /// Hides or shows a session (legacy fallback). The list changes at once and goes back if Core refuses.
     public func setHidden(_ key: CliSessionKey, _ hidden: Bool) async throws {
-        guard let index = sessions.firstIndex(where: { $0.key == key }) else { return }
-        let before = sessions[index].hidden
-        sessions[index].hidden = hidden
-        do { try await clientProvider().cliHide(key: key, hidden: hidden) } catch {
-            if let again = sessions.firstIndex(where: { $0.key == key }) { sessions[again].hidden = before }
+        try await setHidden([key], hidden)
+    }
+
+    /// Hides or shows multiple sessions together in one optimistic update and one batch Core request.
+    public func setHidden(_ keys: [CliSessionKey], _ hidden: Bool) async throws {
+        var seen: Set<CliSessionKey> = []
+        let unique = keys.filter { seen.insert($0).inserted }
+        guard !unique.isEmpty else { return }
+        var before: [CliSessionKey: Bool] = [:]
+        var updated = sessions
+        for index in updated.indices where seen.contains(updated[index].key) {
+            before[updated[index].key] = updated[index].hidden
+            updated[index].hidden = hidden
+        }
+        let targetKeys = unique.filter { before[$0] != nil }
+        guard !targetKeys.isEmpty else { return }
+        sessions = updated
+        let client = clientProvider()
+        do {
+            try await client.cliHide(keys: targetKeys, hidden: hidden)
+        } catch {
+            if targetKeys.count > 1, let coreError = error as? CoreError, coreError.code == "invalid" || coreError.status == 400 {
+                let failures = await withTaskGroup(of: (CliSessionKey, (any Error)?).self) { group in
+                    for key in targetKeys {
+                        group.addTask {
+                            do {
+                                try await client.cliHide(key: key, hidden: hidden)
+                                return (key, nil)
+                            } catch {
+                                return (key, error)
+                            }
+                        }
+                    }
+                    var failed: [(CliSessionKey, any Error)] = []
+                    for await (key, err) in group {
+                        if let err { failed.append((key, err)) }
+                    }
+                    return failed
+                }
+                if !failures.isEmpty {
+                    let failedKeys = Set(failures.map(\.0))
+                    var reverted = sessions
+                    for index in reverted.indices where failedKeys.contains(reverted[index].key) {
+                        if let prior = before[reverted[index].key] { reverted[index].hidden = prior }
+                    }
+                    sessions = reverted
+                    throw failures[0].1
+                }
+                return
+            }
+            var reverted = sessions
+            for index in reverted.indices where before[reverted[index].key] != nil {
+                if let prior = before[reverted[index].key] { reverted[index].hidden = prior }
+            }
+            sessions = reverted
             throw error
         }
     }

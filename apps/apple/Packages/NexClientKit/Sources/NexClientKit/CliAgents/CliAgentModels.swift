@@ -399,7 +399,12 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
 
 // MARK: Requests
 
-public enum CliRequestKind: String, Sendable, Hashable, Decodable { case permission, question }
+public enum CliRequestKind: String, Sendable, Hashable, Decodable {
+    case permission
+    case question
+    case secretFill = "secret-fill"
+    case secretReveal = "secret-reveal"
+}
 /// Who closed a request: the CLI in the terminal, the CLI's own timeout, nex_bot's answer, or the session went away.
 public enum CliResolvedBy: String, Sendable, Hashable, Decodable { case terminal, timeout, nexbot, gone }
 public enum CliDecision: String, Sendable, Hashable, Codable { case allow, deny }
@@ -440,13 +445,15 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var questions: [CliQuestion]?
     /// The computer can allow this kind of call for the rest of the session (answer with `always`).
     public var always: Bool?
+    /// Secret fill or reveal card payload for `secret-fill` / `secret-reveal` requests.
+    public var secret: SecretCardView?
     /// Epoch milliseconds.
     public var createdAt: Int
     public var expiresAt: Int
     public init(id: String, key: CliSessionKey, kind: CliRequestKind = .permission, tool: String = "", summary: String = "", detail: String? = nil, options: [String]? = nil,
-                questions: [CliQuestion]? = nil, always: Bool? = nil, createdAt: Int = 0, expiresAt: Int) {
+                questions: [CliQuestion]? = nil, always: Bool? = nil, secret: SecretCardView? = nil, createdAt: Int = 0, expiresAt: Int) {
         self.id = id; self.key = key; self.kind = kind; self.tool = tool; self.summary = summary; self.detail = detail; self.options = options
-        self.questions = questions; self.always = always; self.createdAt = createdAt; self.expiresAt = expiresAt
+        self.questions = questions; self.always = always; self.secret = secret; self.createdAt = createdAt; self.expiresAt = expiresAt
     }
     /// Offers "本会话总是允许".
     public var offersAlways: Bool { kind == .permission && always == true }
@@ -612,19 +619,40 @@ public struct CliNote: Sendable, Hashable, Identifiable, Decodable {
     }
 }
 
+public struct CliTranslationVerdict: Sendable, Hashable, Codable {
+    public var verdict: String
+    public var offerManual: Bool
+    public var decidedBy: String?
+    public init(verdict: String, offerManual: Bool, decidedBy: String? = nil) {
+        self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+    }
+}
+
+public struct CliTranslationResponse: Sendable, Hashable, Codable {
+    public var translation: String?
+    public var verdict: String?
+    public var offerManual: Bool?
+    public var decidedBy: String?
+    public init(translation: String? = nil, verdict: String? = nil, offerManual: Bool? = nil, decidedBy: String? = nil) {
+        self.translation = translation; self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+    }
+}
+
 public struct CliItemsPage: Sendable, Decodable {
     public var items: [CliItem]
     public var more: Bool
     public var translationEnabled: Bool
-    public init(items: [CliItem], more: Bool, translationEnabled: Bool = false) {
-        self.items = items; self.more = more; self.translationEnabled = translationEnabled
+    public var translationVerdicts: [String: CliTranslationVerdict]
+    public init(items: [CliItem], more: Bool, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, translationEnabled }
+    enum CodingKeys: String, CodingKey { case items, more, translationEnabled, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         items = (try? c.decodeIfPresent(LossyList<CliItem>.self, forKey: .items))?.values ?? []
         more = (try? c.decodeIfPresent(Bool.self, forKey: .more)) == true
         translationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .translationEnabled)) == true
+        translationVerdicts = (try? c.decodeIfPresent([String: CliTranslationVerdict].self, forKey: .translationVerdicts)) ?? [:]
     }
 }
 

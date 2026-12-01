@@ -7,11 +7,15 @@ import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
+import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
 export const DEVICE_LEASE_MS = 30_000;
 /** Overall device call execution deadline (allows long-running commands up to 110 s without violating the 30 s take-lease CHECK constraint). */
 export const DEVICE_DEADLINE_MS = 120_000;
+/** Hard upper bound for transient per-call mask entries retained in memory. */
+const CALL_MASK_TTL_MS = DEVICE_DEADLINE_MS + 60_000;
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
@@ -21,8 +25,16 @@ export class DeviceGateway {
   leases?: DeviceLeases;
   /** Agent mode: gets the `cli.*` traffic of devices that declared `cliAgents` in their hello. */
   cli?: CliAgentHub;
+  /** Personal secret vault for transient secretMaterial delivery and double-masking. */
+  vault?: Vault;
+  /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
+  isExternalTask?: (taskId: string) => boolean;
+  /** Transient in-memory mask entries keyed by in-flight callId (never persisted, bounded by TTL). */
+  private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
+  /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
+  private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -31,7 +43,13 @@ export class DeviceGateway {
   /** Calls to one device run one at a time; parallel tool calls wait their turn instead of failing. */
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly heartbeatTimer: NodeJS.Timeout;
+  pruneExpiredCallMasks(currentTime = now()) {
+    for (const [callId, record] of this.callMasks) {
+      if (record.expiresAt <= currentTime) this.callMasks.delete(callId);
+    }
+  }
   heartbeat() {
+    this.pruneExpiredCallMasks();
     for (const ws of this.sockets.values()) {
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
@@ -68,8 +86,17 @@ export class DeviceGateway {
   }
   connect(deviceId: string, ws: WebSocket) {
     const old = this.sockets.get(deviceId);
-    if (old) old.close();
-    // The old connection's close handler skips cleanup once it is replaced, so the Agent mode state is reset here.
+    if (old) {
+      this.connectionSupported.delete(old);
+      old.close();
+      for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
+        clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
+        this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+        this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+        pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+      }
+    }
+    // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
     this.cli?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
@@ -120,12 +147,13 @@ export class DeviceGateway {
           const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
           const rawOwner = supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
-          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
+          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
           const cliAgents = event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           const scope = { root: "shared", info: identity.supported.includes("device.info"), read: true, exec: event.exec !== false, computer: event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity };
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
+          this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
           ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner }));
           const unresolved = this.store.all("SELECT d.id,t.argument_hash,k.status task_status FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'", deviceId);
           for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
@@ -135,13 +163,34 @@ export class DeviceGateway {
           this.changed();
         }
         if (event.type === "result") {
-          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
+          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
           if (!call || event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
-          const json = JSON.stringify(event.result), resultHash = hash(json);
-          if (event.resultHash !== resultHash) throw new Error("Result digest mismatch");
-          if (call.result_hash && call.result_hash !== resultHash) throw new Error("Immutable result conflict");
+          const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
+          if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
+          let maskEntries = this.callMasks.get(callId)?.entries;
+          this.callMasks.delete(callId);
+          if (!maskEntries && typeof call.arguments_json === "string") {
+            try {
+              const refs = secretRefsIn(JSON.parse(call.arguments_json));
+              if (refs.length > 0) {
+                maskEntries = (this.vault ?? new Vault(this.store, this.changed)).maskEntriesForRefs(refs);
+              }
+            } catch { /* ignore */ }
+          }
+          let storedResult = event.result;
+          if (maskEntries && maskEntries.length > 0) {
+            const coreMasked = maskDeep(storedResult, maskEntries);
+            storedResult = coreMasked.value;
+            if (coreMasked.count > 0 && storedResult && typeof storedResult === "object" && !Array.isArray(storedResult)) {
+              const recordResult = storedResult as Record<string, unknown>;
+              const prior = typeof recordResult.masked === "number" ? recordResult.masked : 0;
+              recordResult.masked = prior + coreMasked.count;
+            }
+          }
+          const json = JSON.stringify(storedResult), resultHash = hash(json);
+          if (call.result_hash && call.result_hash !== resultHash && call.result_hash !== wireResultHash) throw new Error("Immutable result conflict");
           this.store.transaction(() => {
-            if (call.status === "unknown" && event.result && typeof event.result === "object" && (event.result as { reconciled?: boolean }).reconciled) this.store.insert("call_reconciliations", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: call.argument_hash, decision_key: resultHash, expected_call_version: call.version, source: "device_result", outcome: (event.result as { outcome?: string }).outcome === "confirmed_not_executed" ? "confirmed_not_executed" : "confirmed_stopped", evidence_json: json, created_at: now() });
+            if (call.status === "unknown" && storedResult && typeof storedResult === "object" && (storedResult as { reconciled?: boolean }).reconciled) this.store.insert("call_reconciliations", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: call.argument_hash, decision_key: resultHash, expected_call_version: call.version, source: "device_result", outcome: (storedResult as { outcome?: string }).outcome === "confirmed_not_executed" ? "confirmed_not_executed" : "confirmed_stopped", evidence_json: json, created_at: now() });
             this.store.run("UPDATE device_calls SET status=?,result_json=?,result_hash=?,received_at=?,version=version+1 WHERE id=?", event.failed === true ? "failed" : "succeeded", json, resultHash, now(), callId);
             this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('executing','unknown','ready')", event.failed === true ? "failed" : "succeeded", json, resultHash, callId);
             this.store.run(
@@ -149,15 +198,16 @@ export class DeviceGateway {
               callId,
             );
           });
-          ws.send(JSON.stringify({ type: "ack", callId, resultHash }));
+          ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
           const pending = this.pending.get(callId);
-          if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.resolve(event.result); }
+          if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.resolve(storedResult); }
           // A lease kept for a stopped round's in-flight call can go now that the device has reported.
           this.onCallSettled?.(callId);
           this.changed();
         }
         if (event.type === "unknown") {
           const callId = text(event.callId, 100);
+          this.callMasks.delete(callId);
           this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=?", callId, deviceId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=?", callId, deviceId);
           const pending = this.pending.get(callId);
@@ -168,12 +218,13 @@ export class DeviceGateway {
     });
     ws.on("close", () => {
       this.alive.delete(ws);
+      this.connectionSupported.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
         this.cliCaps.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
         for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
-          clearTimeout(pending.timer); this.pending.delete(callId);
+          clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
           this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
@@ -202,27 +253,77 @@ export class DeviceGateway {
     const deviceId = String(call.target_id), ws = this.sockets.get(deviceId), local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN || !local) throw new Error(!ws || ws.readyState !== WebSocket.OPEN ? "设备离线，请确认设备上的 NexBot 已登录并在线" : "设备没有本地授权，请在设备上开启本机控制");
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
-    if (call.tool_name === "device.computer" && !JSON.parse(String(local.scope_json)).computer) throw new Error("设备未启用屏幕控制");
+    const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; identity?: { supported?: unknown } };
+    if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
     const old = this.store.get("SELECT * FROM device_calls WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status='unknown' AND id!=?", deviceId, call.id)) throw new Error("设备上有一次结果未知的调用，需在设备上核实后才能继续执行");
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status IN ('delivered','running') AND id!=?", deviceId, call.id)) throw new Error("设备仍在执行上一项调用，请稍后重试");
+    const refs = secretRefsIn(args);
+    let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
+    let maskEntries: MaskEntry[] | undefined;
+    if (refs.length > 0) {
+      const liveSupported = this.connectionSupported.get(ws);
+      const dbSupported = Array.isArray(scope.identity?.supported) ? scope.identity.supported.map(String) : [];
+      if (!liveSupported || !liveSupported.has("secret-material") || !dbSupported.includes("secret-material")) {
+        throw new Error("请更新客户端后再使用密钥");
+      }
+      const vault = this.vault ?? new Vault(this.store, this.changed);
+      const sink = call.tool_name === "device.computer" ? "type" : "exec";
+      const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+      const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, sink, channel, String(call.id));
+      maskEntries = resolved.mask;
+      if (call.tool_name === "device.exec" && args.secretEnv && typeof args.secretEnv === "object" && !Array.isArray(args.secretEnv)) {
+        const env: Record<string, string> = {};
+        const labels: Record<string, string> = {};
+        for (const [envName, rawRef] of Object.entries(args.secretEnv as Record<string, unknown>)) {
+          const parsed = parseSecretRef(String(rawRef));
+          const key = `${parsed.itemId}.${parsed.field}`;
+          const value = resolved.material.get(key);
+          if (value === undefined) throw new Error("密钥字段不存在");
+          env[envName] = value;
+          const desc = vault.describeRef(parsed.itemId, parsed.field);
+          if (desc) labels[envName] = `${desc.scene}·${desc.fieldLabel}`;
+        }
+        secretMaterial = { env, labels };
+      } else if (call.tool_name === "device.computer") {
+        const params = args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters)
+          ? (args.parameters as Record<string, unknown>)
+          : {};
+        const rawTpl = typeof params.text === "string" && secretRefsIn(params.text).length > 0
+          ? params.text
+          : typeof params.value === "string" && secretRefsIn(params.value).length > 0
+            ? params.value
+            : "";
+        const parsed = parseExactSecretTemplate(rawTpl);
+        if (!parsed) throw new Error("device.computer 密钥模板无效");
+        const value = resolved.material.get(`${parsed.itemId}.${parsed.field}`);
+        if (value === undefined) throw new Error("密钥字段不存在");
+        const desc = vault.describeRef(parsed.itemId, parsed.field);
+        secretMaterial = { text: value, labels: { text: desc ? `${desc.scene}·${desc.fieldLabel}` : "密钥" } };
+      }
+    }
     const issued = now(), leaseExpires = issued + DEVICE_LEASE_MS, deadline = issued + DEVICE_DEADLINE_MS, grantId = id();
     if (!old) this.store.transaction(() => {
       this.store.insert("device_grants", { id: grantId, ...this.store.scope(), bot_id: call.bot_id, device_id: deviceId, local_grant_id: "shared", local_policy_version: local.policy_version, scope_json: local.scope_json, status: "active", created_at: issued, expires_at: deadline });
       this.store.insert("device_calls", { id: call.id, ...this.store.scope(), bot_id: call.bot_id, device_id: deviceId, grant_id: grantId, local_grant_id: "shared", grant_version: 1, local_policy_version: local.policy_version, status: "delivered", delivery_count: 1, lease_seq: 1, lease_issued_at: issued, lease_expires_at: leaseExpires, deadline_at: deadline, created_at: issued - 1 });
     });
+    if (maskEntries && maskEntries.length > 0) {
+      this.pruneExpiredCallMasks(issued);
+      this.callMasks.set(String(call.id), { entries: maskEntries, expiresAt: issued + CALL_MASK_TTL_MS });
+    }
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(String(call.id));
+        this.callMasks.delete(String(call.id));
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         reject(new Error("设备未返回确认，结果未知；不会自动再次执行"));
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash }] }));
       }, DEVICE_DEADLINE_MS + 5_000);
       this.pending.set(String(call.id), { resolve, reject, timer, deviceId });
-      ws.send(JSON.stringify({ type: "call", callId: call.id, canonicalEnvelope: call.canonical_envelope, argumentHash: call.argument_hash, localPolicyVersion: local.policy_version, leaseSeq: 1, leaseMs: DEVICE_LEASE_MS, leaseExpiresAt: leaseExpires, deadlineAt: deadline, args }));
+      ws.send(JSON.stringify({ type: "call", callId: call.id, canonicalEnvelope: call.canonical_envelope, argumentHash: call.argument_hash, localPolicyVersion: local.policy_version, leaseSeq: 1, leaseMs: DEVICE_LEASE_MS, leaseExpiresAt: leaseExpires, deadlineAt: deadline, args, ...(secretMaterial ? { secretMaterial } : {}) }));
     });
   }
   cancelTask(taskId: string) {
@@ -231,6 +332,7 @@ export class DeviceGateway {
       const ws = this.sockets.get(String(call.device_id));
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
       const pending = this.pending.get(String(call.id));
+      this.callMasks.delete(String(call.id));
       if (pending) { clearTimeout(pending.timer); this.pending.delete(String(call.id)); pending.reject(new Error("用户停止了设备执行，等待设备确认结果")); }
     }
   }
@@ -260,5 +362,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

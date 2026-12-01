@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld("nex", {
   updateState: () => ipcRenderer.invoke("client:update-state"),
   checkUpdate: () => ipcRenderer.invoke("client:update-check"),
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
+  copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
+  setContentProtection: (on) => ipcRenderer.invoke("client:content-protection", on),
   onUpdateState: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = (_event, state) => { if (state && typeof state.status === "string") callback(state); };

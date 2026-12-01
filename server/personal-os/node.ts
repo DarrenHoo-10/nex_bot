@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, openSync, fstatSync, closeSync } from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { isIP } from "node:net";
 import { WebSocket } from "ws";
@@ -13,6 +14,7 @@ import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { StreamMasker, maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
@@ -37,6 +39,138 @@ export function decodeCommandOutput(bytes: Buffer, windows = process.platform ==
     start = index + 1;
   }
   return lines.join("");
+}
+
+function incompleteUtf8TailLength(buf: Buffer): number {
+  const len = buf.length;
+  if (len === 0 || buf[len - 1]! < 0x80) return 0;
+  for (let back = 1; back <= Math.min(4, len); back++) {
+    const b = buf[len - back]!;
+    if ((b & 0xc0) === 0x80) continue;
+    const expected = (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+    return back < expected ? back : 0;
+  }
+  return 0;
+}
+
+/**
+ * Streams command output through `StreamMasker` BEFORE enforcing char/byte limits.
+ * When a hard limit is hit mid-stream, any unverified buffered tail is discarded so
+ * no plaintext prefix can survive truncation or reach `node_calls`.
+ */
+export class BoundedOutputCollector {
+  private readonly masker: StreamMasker | null;
+  private readonly utf8Decoder: StringDecoder | null;
+  private winPending: Buffer = Buffer.alloc(0);
+  /** Set while a long Windows line without a newline is GB18030; it keeps split characters across chunks. */
+  private winLegacy: TextDecoder | null = null;
+  private out = "";
+  private bytes = 0;
+  private capped = false;
+
+  constructor(
+    private readonly maxBytes: number,
+    private readonly maxChars: number,
+    maskEntries: readonly MaskEntry[],
+    private readonly windows = process.platform === "win32",
+  ) {
+    this.masker = maskEntries.length > 0 ? new StreamMasker(maskEntries) : null;
+    this.utf8Decoder = windows ? null : new StringDecoder("utf8");
+  }
+
+  private emitText(decoded: string): void {
+    if (!decoded || this.capped) return;
+    if (this.masker) {
+      const safe = this.masker.push(decoded);
+      if (safe) this.out += safe;
+    } else {
+      this.out += decoded;
+    }
+    if (this.out.length >= this.maxChars) {
+      this.capped = true;
+      this.masker?.discard();
+      this.winPending = Buffer.alloc(0);
+    }
+  }
+
+  push(chunk: Buffer): void {
+    if (this.capped || chunk.length === 0) return;
+    let slice = chunk;
+    let hitByteCap = false;
+    if (this.bytes + chunk.length > this.maxBytes) {
+      const remaining = this.maxBytes - this.bytes;
+      slice = remaining > 0 ? chunk.subarray(0, remaining) : Buffer.alloc(0);
+      hitByteCap = true;
+    }
+    this.bytes += slice.length;
+    if (this.windows) {
+      // Reaching the byte cap ends the output, so flush whatever is buffered.
+      if (slice.length > 0 || hitByteCap) this.pushWindows(slice, hitByteCap);
+    } else if (slice.length > 0) {
+      this.emitText(this.utf8Decoder!.write(slice));
+    }
+    if (hitByteCap && !this.capped) {
+      this.capped = true;
+      this.masker?.discard();
+    }
+  }
+
+  /** Decodes complete Windows lines; a long unterminated line is committed in complete characters only. */
+  private pushWindows(slice: Buffer, final: boolean): void {
+    let rest = this.winPending.length > 0 ? Buffer.concat([this.winPending, slice]) : slice;
+    this.winPending = Buffer.alloc(0);
+    if (this.winLegacy) {
+      const nl = rest.indexOf(0x0a);
+      const end = nl >= 0 ? nl + 1 : rest.length;
+      const lineDone = nl >= 0 || final;
+      this.emitText(this.winLegacy.decode(rest.subarray(0, end), { stream: !lineDone }));
+      if (lineDone) this.winLegacy = null;
+      rest = rest.subarray(end);
+    }
+    const lastNl = rest.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      this.emitText(decodeCommandOutput(rest.subarray(0, lastNl + 1), true));
+      rest = rest.subarray(lastNl + 1);
+    }
+    if (final) {
+      if (rest.length > 0) this.emitText(decodeCommandOutput(rest, true));
+      return;
+    }
+    if (rest.length >= 4096) {
+      const cut = rest.length - incompleteUtf8TailLength(rest);
+      let utf8: string | null = null;
+      try { utf8 = new TextDecoder("utf-8", { fatal: true }).decode(rest.subarray(0, cut)); } catch { /* not UTF-8 */ }
+      if (utf8 !== null) {
+        this.emitText(utf8);
+        rest = rest.subarray(cut);
+      } else {
+        // GB18030 characters are not UTF-8 shaped, so the rest of this line
+        // goes through one streaming decoder instead of per-chunk decodes.
+        this.winLegacy = new TextDecoder("gb18030");
+        this.emitText(this.winLegacy.decode(rest, { stream: true }));
+        rest = Buffer.alloc(0);
+      }
+    }
+    if (!this.capped) this.winPending = Buffer.from(rest);
+  }
+
+  finish(): { text: string; masked: number } {
+    if (!this.capped) {
+      if (this.windows) {
+        this.pushWindows(Buffer.alloc(0), true);
+      } else {
+        const tail = this.utf8Decoder!.end();
+        if (tail) this.emitText(tail);
+      }
+      if (!this.capped && this.masker) {
+        this.out += this.masker.flush();
+      }
+    }
+    return {
+      text: this.out.slice(0, this.maxChars),
+      masked: this.masker?.count ?? 0,
+    };
+  }
 }
 
 export function windowsCommandEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -106,7 +240,7 @@ export class DeviceNode {
       os: os.type(),
       release: os.release(),
       architecture: os.arch(),
-      supported: ["device.info", "device.list", "device.read", "device.exec", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
+      supported: ["device.info", "device.list", "device.read", "device.exec", "secret-material", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
       ...(instId ? { tokendanceInstallationId: instId } : {}),
       collectorOwner: this.collector.owner(),
     };
@@ -262,22 +396,60 @@ export class DeviceNode {
     const execEnd = received + Math.min(DEVICE_DEADLINE_MS, leaseMs + Math.max(0, deadline - expires));
     const capability = text(source.capability, 50), args = source.arguments as Record<string, unknown>;
     if (!["device.info", "device.list", "device.read", "device.exec", "device.computer"].includes(capability)) return this.refuse(ws, callId, digest, "设备不支持该能力，未执行");
+    // Transient secret material is kept strictly in memory for this call and never written to node_calls.
+    let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
+    const rawMaterial = event.secretMaterial;
+    if (rawMaterial && typeof rawMaterial === "object" && !Array.isArray(rawMaterial)) {
+      const m = rawMaterial as Record<string, unknown>;
+      const env = m.env && typeof m.env === "object" && !Array.isArray(m.env)
+        ? Object.fromEntries(Object.entries(m.env as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+        : undefined;
+      const labels = m.labels && typeof m.labels === "object" && !Array.isArray(m.labels)
+        ? Object.fromEntries(Object.entries(m.labels as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+        : undefined;
+      const secretText = typeof m.text === "string" ? m.text : undefined;
+      if (env || secretText !== undefined) secretMaterial = { ...(env ? { env } : {}), ...(secretText !== undefined ? { text: secretText } : {}), ...(labels ? { labels } : {}) };
+    }
+    if (secretRefsIn(args).length > 0 && !secretMaterial) {
+      return this.refuse(ws, callId, digest, "缺少密钥执行材料，未启动操作");
+    }
+    const maskEntries: MaskEntry[] = [];
+    if (secretMaterial?.env) {
+      for (const [envKey, val] of Object.entries(secretMaterial.env)) {
+        if (val.length >= 4) maskEntries.push({ value: val, label: secretMaterial.labels?.[envKey] ?? envKey });
+      }
+    }
+    if (typeof secretMaterial?.text === "string" && secretMaterial.text.length >= 4) {
+      maskEntries.push({ value: secretMaterial.text, label: secretMaterial.labels?.text ?? "密钥" });
+    }
     this.journal.prepare("INSERT INTO node_calls(binding_id,call_id,local_grant_id,local_policy_version,capability,arguments_json,canonical_envelope,argument_hash,status,lease_seq,lease_expires_at,deadline_at,received_at) VALUES(?,?,'shared',?,?,?,?,?,'received',?,?,?,?)").run(bindingId, callId, this.config.policyVersion, capability, JSON.stringify(args), envelope, digest, leaseSeq, expires, deadline, received);
     this.executing = true;
     const controller = new AbortController();
     this.activeCall = { bindingId, callId, digest, controller };
     this.journal.prepare("UPDATE node_calls SET status='running' WHERE binding_id=? AND call_id=?").run(bindingId, callId);
     let result: unknown, failed = false;
+    let streamMasked = 0;
     try {
       const root = this.config.root || os.homedir();
       if (now() >= leaseEnd) throw new Error("执行租约已过期，未启动操作");
       if (capability === "device.info") result = { ...this.identity(), granted: { info: true, read: true, exec: this.config.exec, computer: this.config.computer === true } };
       else if (capability === "device.computer") {
         if (!this.config.computer) throw new Error("目标设备未提供屏幕控制执行器");
-        result = await this.computer.execute(text(args.operation, 80), args.parameters as Record<string, unknown> ?? {}, Math.min(110_000, execEnd - now()), controller.signal);
+        const op = text(args.operation, 80);
+        const rawParams = args.parameters && typeof args.parameters === "object" ? (args.parameters as Record<string, unknown>) : undefined;
+        const params: Record<string, unknown> = { ...rawParams };
+        if (typeof secretMaterial?.text === "string" && (op === "type_text" || op === "set_value")) {
+          if (typeof params.text === "string" && parseExactSecretTemplate(params.text)) {
+            params.text = secretMaterial.text;
+          } else if (op === "set_value" && typeof params.value === "string" && parseExactSecretTemplate(params.value)) {
+            params.value = secretMaterial.text;
+          }
+        }
+        result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal);
         failed = (result as { isError?: boolean }).isError === true;
       } else if (capability === "device.exec") {
-        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal);
+        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
+        streamMasked = result && typeof result === "object" && typeof (result as { masked?: unknown }).masked === "number" ? (result as { masked: number }).masked : 0;
         failed = !!(result as { error?: string }).error;
       } else {
         const file = confined(root, typeof args.path === "string" ? args.path : ".");
@@ -311,7 +483,20 @@ export class DeviceNode {
         }
       }
     } catch (error) { failed = true; result = { error: error instanceof Error ? error.message : "执行失败" }; }
-    finally { this.executing = false; this.activeCall = undefined; }
+    finally {
+      this.executing = false;
+      this.activeCall = undefined;
+      secretMaterial = undefined;
+    }
+    if (maskEntries.length > 0) {
+      const masked = maskDeep(result, maskEntries);
+      result = masked.value;
+      const totalMasked = streamMasked + masked.count;
+      if (totalMasked > 0 && result && typeof result === "object" && !Array.isArray(result)) {
+        (result as Record<string, unknown>).masked = totalMasked;
+      }
+      maskEntries.length = 0;
+    }
     if (capability === "device.computer" && (result as { unknown?: boolean })?.unknown) {
       this.journal.prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=?").run(bindingId, callId);
       this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!); this.changed(); return;
@@ -335,7 +520,14 @@ export class DeviceNode {
     if (row.status === "unknown") ws.send(JSON.stringify({ type: "unknown", callId: row.call_id }));
     else if (row.result_json) ws.send(JSON.stringify({ type: "result", callId: row.call_id, argumentHash: row.argument_hash, resultHash: row.result_hash, result: JSON.parse(String(row.result_json)), failed: row.status === "failed" }));
   }
-  command(command: string, root: string, timeout: number, signal?: AbortSignal): Promise<unknown> {
+  command(
+    command: string,
+    root: string,
+    timeout: number,
+    signal?: AbortSignal,
+    extraEnv?: Record<string, string>,
+    maskEntries: readonly MaskEntry[] = [],
+  ) {
     // Terminal authority is explicit and covers all OS rights of this user;
     // cwd is convenience, never described as a shell security sandbox.
     return new Promise((resolve) => {
@@ -343,23 +535,39 @@ export class DeviceNode {
       // Device calls have no interactive input channel. An open, unwritten
       // stdin pipe can leave PowerShell (or a command reading stdin) waiting
       // until the lease expires, even with -NonInteractive.
+      const env = process.platform === "win32"
+        ? { ...windowsCommandEnvironment(), ...extraEnv }
+        : { ...posixCommandEnvironment(), ...extraEnv };
       const child = process.platform === "win32"
-        ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: windowsCommandEnvironment() })
-        : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env: posixCommandEnvironment() });
+        ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env })
+        : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
       this.commands.add(child);
-      // Bytes are kept until exit so a multibyte character split across chunks decodes intact.
-      const out: Buffer[] = [], err: Buffer[] = [];
-      let outBytes = 0, errBytes = 0, timedOut = false, cancelled = false;
+      const outCollector = new BoundedOutputCollector(200_000, 50_000, maskEntries);
+      const errCollector = new BoundedOutputCollector(40_000, 10_000, maskEntries);
+      let timedOut = false, cancelled = false;
       const kill = () => stopOwnedCommand(child);
       const abort = () => { cancelled = true; kill(); };
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
-      child.stdout.on("data", (data: Buffer) => { if (outBytes < 200_000) { out.push(data); outBytes += data.length; } });
-      child.stderr.on("data", (data: Buffer) => { if (errBytes < 40_000) { err.push(data); errBytes += data.length; } });
+      child.stdout.on("data", (data: Buffer) => { outCollector.push(data); });
+      child.stderr.on("data", (data: Buffer) => { errCollector.push(data); });
       const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(1, timeout));
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); this.commands.delete(child); };
       child.once("error", (e) => { cleanup(); resolve({ error: e.message }); });
-      child.once("close", (code) => { cleanup(); const stdout = decodeCommandOutput(Buffer.concat(out)).slice(0, 50_000), stderr = decodeCommandOutput(Buffer.concat(err)).slice(0, 10_000); resolve({ stdout, stderr, code, timedOut, ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}) }); });
+      child.once("close", (code) => {
+        cleanup();
+        const outDone = outCollector.finish();
+        const errDone = errCollector.finish();
+        const streamMasked = outDone.masked + errDone.masked;
+        resolve({
+          stdout: outDone.text,
+          stderr: errDone.text,
+          code,
+          timedOut,
+          ...(streamMasked > 0 ? { masked: streamMasked } : {}),
+          ...(cancelled ? { cancelled: true, error: "用户停止了终端执行" } : {}),
+        });
+      });
     });
   }
   reconcile(callId: string, version: number) {

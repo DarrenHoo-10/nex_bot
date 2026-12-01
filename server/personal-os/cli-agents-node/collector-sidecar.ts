@@ -4,11 +4,12 @@
 // Coexistence contract with standalone TokenDance Desktop:
 // - Shares TokenDance's exact data directory (`AppPaths::production()`), reading
 //   `installation-id` (`ins_xxx`) and `collector-owner.json`.
-// - When standalone TokenDance Desktop is installed and running (`owner === "tokendance"`),
-//   this manager never spawns a competing collector and yields cleanly.
-// - When running standalone (`--owner=nexbot`) and TokenDance Desktop starts later,
-//   the sidecar flushes and exits with code 75; this manager detects exit 75 and
-//   parks calmly instead of crash-looping.
+// - NexBot has higher priority than standalone TokenDance Desktop: when NexBot is
+//   installed and running, this manager always launches `tokendance-collector --owner=nexbot`,
+//   which requests any running standalone TokenDance Desktop to yield cleanly via
+//   `/control/yield` before acquiring `collector.lock`.
+// - If an older standalone TokenDance Desktop without `/control/yield` still holds
+//   `collector.lock`, the sidecar exits and retries with backoff until it can take over.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -79,21 +80,6 @@ function readOwnerRecord(collectorDir: string): OwnerRecordFile | null {
     return JSON.parse(readFileSync(file, "utf8")) as OwnerRecordFile;
   } catch {
     return null;
-  }
-}
-
-async function isPrimaryTokenDanceAlive(collectorDir: string): Promise<boolean> {
-  const record = readOwnerRecord(collectorDir);
-  if (!record || record.owner !== "tokendance" || !record.controlPort) return false;
-  try {
-    const response = await fetch(`http://127.0.0.1:${record.controlPort}/status`, {
-      signal: AbortSignal.timeout(800),
-    });
-    if (!response.ok) return false;
-    const body = (await response.json()) as { owner?: string };
-    return body.owner === "tokendance";
-  } catch {
-    return false;
   }
 }
 
@@ -218,19 +204,39 @@ export class CollectorSidecarManager {
     return existsSync(this.sessionFilePath());
   }
 
+  private readSavedSessionApiBase(): string | undefined {
+    const file = this.sessionFilePath();
+    if (!existsSync(file)) return undefined;
+    try {
+      const saved = JSON.parse(readFileSync(file, "utf8")) as { apiBaseUrl?: unknown };
+      return typeof saved.apiBaseUrl === "string" && saved.apiBaseUrl.trim()
+        ? saved.apiBaseUrl.trim()
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
-   * Whether an embedded `tokendance-collector` binary is available, not yielded to Desktop,
-   * and needs fresh credentials (no saved session, owner changed, or session older than 6h).
+   * Whether an embedded `tokendance-collector` binary is available and needs fresh
+   * credentials (no saved session, unregistered installation, owner changed, or session older than 6h).
+   * NexBot takes priority over standalone TokenDance Desktop, so an existing `tokendance`
+   * owner never blocks bootstrap.
    */
   needsBootstrap(ownerId?: string): boolean {
     if (!this.binaryPath) return false;
-    if (this.owner() === "tokendance") return false;
     const sessionFile = this.sessionFilePath();
     if (!existsSync(sessionFile)) return true;
     if (ownerId && this.lastBootstrappedOwner && this.lastBootstrappedOwner !== ownerId) return true;
     try {
       const mtimeMs = statSync(sessionFile).mtimeMs;
       if (Date.now() - mtimeMs >= SESSION_REFRESH_AGE_MS) return true;
+      const saved = JSON.parse(readFileSync(sessionFile, "utf8")) as {
+        registeredInstallationId?: unknown;
+      };
+      if (typeof saved.registeredInstallationId !== "string" || !saved.registeredInstallationId.trim()) {
+        return true;
+      }
     } catch {
       return true;
     }
@@ -255,9 +261,10 @@ export class CollectorSidecarManager {
   private scheduleIdentityRefresh() {
     for (const t of this.identityTimers) clearTimeout(t);
     this.identityTimers = [];
-    // On a fresh machine the sidecar writes `installation-id` within ~1s of start.
+    // On a fresh machine or first registration, the sidecar writes `installation-id`
+    // within ~1s (initial) and updates it to the server-assigned ID on the first 5s tick.
     // Re-notify DeviceNode so Core immediately links deviceId <-> installationId.
-    for (const delayMs of [1500, 5000]) {
+    for (const delayMs of [1500, 6500, 15_000]) {
       const t = setTimeout(() => {
         if (this.stopping) return;
         this.refreshOwnerSnapshot();
@@ -271,11 +278,6 @@ export class CollectorSidecarManager {
   /** Persist a one-time bootstrap payload to a 0600 file and launch/notify the sidecar. */
   async applyBootstrap(payload: CollectorBootstrapPayload, ownerId?: string): Promise<void> {
     if (this.stopping || !this.binaryPath) return;
-    if (await isPrimaryTokenDanceAlive(this.collectorDir)) {
-      this.ownerState = "tokendance";
-      this.options.onChange?.();
-      return;
-    }
     mkdirSync(this.collectorDir, { recursive: true, mode: 0o700 });
     const bootstrapPath = this.bootstrapFilePath();
     writeFileSync(
@@ -300,13 +302,6 @@ export class CollectorSidecarManager {
       return;
     }
 
-    if (await isPrimaryTokenDanceAlive(this.collectorDir)) {
-      this.ownerState = "tokendance";
-      this.options.onChange?.();
-      this.scheduleCheck(RECHECK_YIELD_MS);
-      return;
-    }
-
     // Do not spawn without either a saved session or a pending bootstrap file.
     const bootstrapPath = this.bootstrapFilePath();
     if (!this.hasSavedSession() && !existsSync(bootstrapPath)) return;
@@ -314,12 +309,18 @@ export class CollectorSidecarManager {
     clearTimeout(this.timer);
     // Always pass `--bootstrap-file` so credential refreshes written later are picked up on the next 5s tick.
     const args = ["--owner=nexbot", `--bootstrap-file=${bootstrapPath}`];
-    if (this.apiBaseUrl) args.push(`--api-base=${this.apiBaseUrl}`);
+    const effectiveApiBase = this.apiBaseUrl ?? this.readSavedSessionApiBase();
+    if (effectiveApiBase) args.push(`--api-base=${effectiveApiBase}`);
     if (this.options.collectorDir) args.push(`--data-root=${this.options.collectorDir}`);
+
+    const childEnv = { ...process.env };
+    delete childEnv.TOKENDANCE_API_BASE_URL;
+    delete childEnv.TOKENSHOW_API_BASE_URL;
 
     const child = spawn(this.binaryPath, args, {
       windowsHide: true,
       stdio: "ignore",
+      env: childEnv,
     });
     this.child = child;
     this.ownerState = "nexbot";

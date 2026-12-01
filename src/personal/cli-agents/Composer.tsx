@@ -3,15 +3,15 @@
 // when the session cannot be driven from here.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
-import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
+import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
 import type { CliQueue } from "./api";
@@ -100,6 +100,10 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
+  // the context popover names the model like the chip does: display label, not the raw catalog id
+  const { catalog } = useModelCatalog(session.deviceId, session.engine, !!features?.includes("models"));
+  const modelName = launch?.model || model || "";
+  const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
@@ -235,10 +239,13 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
 
   useEffect(() => {
     if (!revisionId || !revision) return;
-    const restored = recallSent(key, revision.text);
-    const words = restored ? restored.body : revision.text;
+    const recalled = recallSent(key, revision.text);
+    const extracted = recalled ? null : extractRestoredAttachments(revision.text);
+    const words = recalled ? recalled.body : extracted!.body;
+    const files = recalled ? recalled.files : [];
+    const restored = recalled ? recalled.restored : extracted!.attachments;
     if (words) drafts.set(key, words); else drafts.delete(key);
-    saveExtras(key, { ...getExtras(key), files: restored ? restored.files : [] });
+    saveExtras(key, { ...getExtras(key), files, restored });
     setText(words); setExtra(getExtras(key)); setError(""); setNote("");
     draftRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -259,8 +266,9 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     else drafts.delete(key);
     if (error) setError("");
     if (note) setNote("");
-    // an edit whose words were all deleted is dropped: the message goes back in place
-    if (!value && revisionId && !getExtras(key).files.length) onCancelRevision?.();
+    // an edit whose words and attachments were all deleted is dropped: the message goes back in place
+    const currentExtras = getExtras(key);
+    if (!value && revisionId && !currentExtras.files.length && !currentExtras.restored.length) onCancelRevision?.();
   };
 
   const run = async (action: () => Promise<unknown>) => {
@@ -281,9 +289,10 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const invocation = skill && mode.kind === "send" && mode.outside && session.sendVia === "inbox" ? `请调用 Skill 工具使用「${skill.slice(1)}」技能。` : skill;
   const body=[invocation,goal?"当前目标："+goal:"",text.trim(),...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
   const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
+  const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
   // a new session may start without a message: it only opens the CLI in that folder
-  const canSubmit=(starter ? starter.ready : !!(body || extra.files.length)) && (extra.goal===null || !!goal);
-  const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || extra.files.length);
+  const canSubmit=(starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
+  const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
   const queuesWhileBusy = !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting");
@@ -303,8 +312,8 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     }
     // The box empties at once and the message shows in the conversation (SessionPane);
     // only a failure puts it back.
-    const kept={text,files:extra.files,goal:extra.goal,skill,notes};
-    drafts.delete(key);saveExtras(key,{files:[],goal:extra.goal});
+    const kept={text,files:extra.files,restored:extra.restored,goal:extra.goal,skill,notes};
+    drafts.delete(key);saveExtras(key,{files:[],restored:[],goal:extra.goal});
     setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
     setError("");setNote("");
     // uploads take a while: the button shows it, typing stays open
@@ -316,19 +325,21 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     try {
       // Images use Core storage even when the executor cannot upload device files.
       const upload=review?.fileUpload ? true : features?.includes("attach") ? (file:File)=>uploadAttachment(session.key,file) : false;
-      const references = uploads ? await attachmentReferences(kept.files, session.key, upload) : [];
+      const uploadedRefs = uploads ? await attachmentReferences(kept.files, session.key, upload) : [];
+      const references = [...kept.restored.map(entry => entry.reference), ...uploadedRefs];
       const value=[body,...references].filter(Boolean).join("\n\n");
       if(utf8ByteLength(value)>MAX_SEND_TEXT)throw Error("消息和附件内容超过可发送长度");
-      rememberSent(session.key, body, kept.files);
+      rememberSent(session.key, body, kept.files, kept.restored);
       if (uploads) onUploadPreview?.(null);
       // a resend replaces the message the agent is on: it goes now, never into the queue
       result = active&&review&&!revision ? await review.run("queue",session.key,{text:value})
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
       // the message goes back in the box, unless something new was typed meanwhile
-      if (!drafts.get(key) && !getExtras(key).files.length) {
+      const currentExtras = getExtras(key);
+      if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length) {
         if (kept.text) drafts.set(key, kept.text);
-        saveExtras(key,{files:kept.files,goal:kept.goal});
+        saveExtras(key,{files:kept.files,restored:kept.restored,goal:kept.goal});
         if (kept.notes.length) onNotes?.(kept.notes);
         if (mounted.current) { setText(kept.text); setExtra(getExtras(key)); setSkill(kept.skill); }
       }
@@ -366,7 +377,13 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
       <input type="file" hidden multiple accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov" ref={videoPicker} aria-label="选择视频" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
-      {!!extra.files.length && <div className="na-file-list">{extra.files.map(entry=>{
+      {(extra.files.length > 0 || extra.restored.length > 0) && <div className="na-file-list">{extra.restored.map(entry=>{
+        const remove=()=>changeExtra({...extra,restored:extra.restored.filter(item=>item.id!==entry.id)});
+        if (entry.kind === "image" && entry.previewUrl) {
+          return <RestoredImageDraft key={entry.id} name={entry.name} src={entry.previewUrl} busy={busy} onRemove={remove}/>;
+        }
+        return <span key={entry.id} className="na-file-chip">{entry.kind === "video" ? <Film size={14}/> : <Paperclip size={14}/>}<span title={entry.name}>{entry.name}</span><button type="button" disabled={busy} aria-label={"移除 "+entry.name} onClick={remove}><X size={12}/></button></span>;
+      })}{extra.files.map(entry=>{
         const remove=()=>changeExtra({...extra,files:extra.files.filter(f=>f.id!==entry.id)});
         // images and videos show only their thumbnail, which opens the lightbox; other files keep their name
         return isPickedVideo(entry.file)?<VideoDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
@@ -467,7 +484,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={launch?.model || model || undefined} telemetry={telemetry}/>:null}
+        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");
@@ -620,6 +637,15 @@ function ContextRing({ usage }: { usage: CliContextUsage | undefined }) {
     <circle cx="8" cy="8" r={r} fill="none" strokeWidth="2" strokeLinecap="round" className="na-context-fill"
       strokeDasharray={`${Math.max(0.6, share * length)} ${length}`} transform="rotate(-90 8 8)"/>
   </svg>;
+}
+
+function RestoredImageDraft({name,src,busy,onRemove}:{name:string;src:string;busy:boolean;onRemove():void}) {
+  const [open,setOpen]=useState(false);
+  return <span className="na-file-chip" data-image>
+    <button type="button" className="na-file-view" aria-label={"查看图片 "+name} title={name} onClick={()=>setOpen(true)}><img className="na-file-thumb" src={src} alt=""/></button>
+    <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+name} onClick={onRemove}><X size={11}/></button>
+    {open?<ImageLightbox src={src} alt={name} onClose={()=>setOpen(false)}/>:null}
+  </span>;
 }
 
 /** An image about to be sent: its thumbnail, which opens the full picture (closed from its top-right corner),

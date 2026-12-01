@@ -30,6 +30,9 @@ import {
   type CliRequestView,
   type CliSessionKey,
   type CliSessionView,
+  type CliTranslationDecider,
+  type CliTranslationVerdict,
+  type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
@@ -105,17 +108,61 @@ export async function fetchSnapshot(): Promise<CliSnapshot> {
   return { devices, sessions, requests };
 }
 
-export async function fetchItems(key: CliSessionKey, before?: string): Promise<{ items: CliItem[]; more: boolean; translationEnabled?: boolean }> {
+function parseTranslationVerdictRecord(value: unknown): CliTranslationVerdictRecord | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const verdict: CliTranslationVerdict | undefined = row.verdict === "chinese" || row.verdict === "non_chinese" ? row.verdict : undefined;
+  const decidedBy: CliTranslationDecider | undefined = row.decidedBy === "jev" || row.decidedBy === "rule" ? row.decidedBy : undefined;
+  if (!verdict || typeof row.offerManual !== "boolean") return undefined;
+  return { verdict, offerManual: row.offerManual, decidedBy: decidedBy ?? "rule" };
+}
+
+function parseTranslationVerdicts(value: unknown): Record<string, CliTranslationVerdictRecord> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, CliTranslationVerdictRecord> = {};
+  for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
+    const parsed = parseTranslationVerdictRecord(entry);
+    if (parsed) out[id] = parsed;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
+  items: CliItem[];
+  more: boolean;
+  translationEnabled?: boolean;
+  translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
+}> {
   const query = `?key=${encodeURIComponent(key)}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<{ items?: unknown; more?: unknown; translationEnabled?: unknown }>(`/items${query}`);
+  const data = await call<{ items?: unknown; more?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
   const items = parseCliItems(data.items);
   if (!items) throw new CliApiError("记录格式不对");
-  return { items, more: data.more === true, ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}) };
+  const translationVerdicts = parseTranslationVerdicts(data.translationVerdicts);
+  return {
+    items,
+    more: data.more === true,
+    ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
+    ...(translationVerdicts ? { translationVerdicts } : {}),
+  };
 }
 
 export async function fetchTranslationEnabled(signal?: AbortSignal): Promise<boolean | null> {
   const data = await call<{ version?: unknown; available?: unknown }>("/translation-settings", undefined, "GET", signal);
   return typeof data.version === "number" && data.version > 0 ? data.available === true : null;
+}
+
+export interface CliTranslationReplyOutcome {
+  translation?: string;
+  verdict?: CliTranslationVerdict;
+  offerManual?: boolean;
+  decidedBy?: CliTranslationDecider;
+}
+
+interface CachedTranslationOutcome {
+  translation?: string;
+  verdict?: CliTranslationVerdict;
+  offerManual?: boolean;
+  decidedBy?: CliTranslationDecider;
 }
 
 export async function translateReply(
@@ -124,14 +171,21 @@ export async function translateReply(
   source: string,
   signal: AbortSignal,
   options?: { manual?: boolean; settled?: boolean },
-): Promise<string | undefined> {
+): Promise<CliTranslationReplyOutcome> {
   const scope = localCacheScope();
   const digest = scope && globalThis.crypto?.subtle ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined) : undefined;
-  const cacheKey = digest ? `cli-translation:zh:v1:${key}:${itemId}:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")}` : undefined;
-  const stored = cacheKey ? await readLocalCache<string>(scope, cacheKey, true) : undefined;
+  const cacheKey = digest ? `cli-translation:zh:v2:${key}:${itemId}:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")}` : undefined;
+  const stored = cacheKey ? await readLocalCache<CachedTranslationOutcome>(scope, cacheKey, true) : undefined;
   signal.throwIfAborted();
-  if (stored) return stored;
-  const result = await call<{ translation?: unknown }>(
+  if (stored) {
+    if (typeof stored.translation === "string" && stored.translation && stored.translation !== source) {
+      return stored;
+    }
+    if (!options?.manual && (stored.verdict === "chinese" || stored.verdict === "non_chinese")) {
+      return stored;
+    }
+  }
+  const result = await call<{ translation?: unknown; verdict?: unknown; offerManual?: unknown; decidedBy?: unknown }>(
     "/translate",
     {
       key,
@@ -144,8 +198,15 @@ export async function translateReply(
     signal,
   );
   const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
-  if (cacheKey && translation && !signal.aborted) queueLocalCache(scope, cacheKey, translation);
-  return translation;
+  const parsedVerdict = parseTranslationVerdictRecord(result);
+  const outcome: CliTranslationReplyOutcome = {
+    ...(translation ? { translation } : {}),
+    ...parsedVerdict,
+  };
+  if (cacheKey && !signal.aborted && (translation || (!options?.manual && parsedVerdict))) {
+    queueLocalCache(scope, cacheKey, outcome);
+  }
+  return outcome;
 }
 
 /** `parentId` binds the started session to a pending branch row; `forkFrom` makes it a real context fork of that session (same computer and tool).
@@ -310,6 +371,15 @@ export const steerQueued = (entryId: string, expectedVersion: number, options: P
   call<{ entry: { status: string } }>(options.questionId || options.interruptWaiting ? "/steer-waiting" : "/queue/steer", { entryId, expectedVersion, ...options });
 export const interruptSession = (key: CliSessionKey) => call<{ outcome: string }>("/interrupt", { key });
 export const hideSession = (key: CliSessionKey, hidden: boolean) => call<{ ok: boolean }>("/hide", { key, hidden });
+export const hideSessions = async (keys: readonly CliSessionKey[], hidden: boolean): Promise<{ ok: boolean; count: number }> => {
+  const unique = [...new Set(keys)];
+  if (!unique.length) return { ok: true, count: 0 };
+  if (unique.length === 1) {
+    await hideSession(unique[0], hidden);
+    return { ok: true, count: 1 };
+  }
+  return call<{ ok: boolean; count: number }>("/hide", { keys: unique, hidden });
+};
 
 /** An answer: allow or deny, with the chosen labels for a question; `always` allows such calls for the rest of the session. */
 export const answerRequest = (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) =>

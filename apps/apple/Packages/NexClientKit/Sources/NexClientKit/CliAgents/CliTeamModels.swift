@@ -310,26 +310,28 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var permissions: CliPermissionMode
     public var model: String?
     public var status: CliTeamWorkerStatus
+    /// Ended without ever receiving its task or reporting: no place under the worker limit, never listed (as on Web).
+    public var unused: Bool
     public var summary: String?
     public var findingsCount: Int?
     public var unreadCount: Int?
     public var context: CliContextUsage?
     public var createdAt: Int
     public var updatedAt: Int
-    public var isVisible: Bool { status.isVisible }
+    public var isVisible: Bool { status.isVisible && !unused }
 
     public init(id: String, runId: String, name: String, engine: CliEngine, sessionKey: CliSessionKey? = nil, cwd: String = "",
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
-                status: CliTeamWorkerStatus = .stopped, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
+                status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
                 context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0) {
         self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.cwd = cwd
         self.role = role; self.title = title.isEmpty ? name : title; self.permissions = permissions; self.model = model
-        self.status = status; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
+        self.status = status; self.unused = unused; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
         self.context = context; self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, summary, findingsCount, unreadCount, context, createdAt, updatedAt
+        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, unused, summary, findingsCount, unreadCount, context, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -349,6 +351,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         let rawModel = (try? c.decodeIfPresent(String.self, forKey: .model))?.trimmingCharacters(in: .whitespacesAndNewlines)
         model = rawModel?.isEmpty == false ? String(rawModel!.prefix(200)) : nil
         status = (try? c.decodeIfPresent(CliTeamWorkerStatus.self, forKey: .status)) ?? .stopped
+        unused = (try? c.decodeIfPresent(Bool.self, forKey: .unused)) ?? false
         let rawSummary = (try? c.decodeIfPresent(String.self, forKey: .summary))?.trimmingCharacters(in: .whitespacesAndNewlines)
         summary = rawSummary?.isEmpty == false ? String(rawSummary!.prefix(2000)) : nil
         if let n = try? c.decodeIfPresent(Int.self, forKey: .findingsCount), n >= 0 { findingsCount = n } else { findingsCount = nil }
@@ -431,10 +434,22 @@ public struct CliTeamLimits: Sendable, Hashable, Codable {
     }
 }
 
+/// How NexAgent sessions reach the network (Web: `CliNetworkProxyMode`).
+public enum CliNetworkProxyMode: String, Sendable, Hashable, Codable, CaseIterable {
+    case system, off
+    public var label: String {
+        switch self {
+        case .system: "跟随系统代理"
+        case .off: "不干预"
+        }
+    }
+}
+
 public struct CliTeamSettings: Sendable, Hashable, Decodable {
     public var dispatchMode: CliTeamDispatchMode
     public var maxWorkers: Int
     public var allowNexInAsk: Bool
+    public var networkProxy: CliNetworkProxyMode
     public var enabledEngines: [CliEngine]
     public var installedEngines: [CliEngine]
     public var defaultPermissions: [String: String]
@@ -444,6 +459,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         dispatchMode: .prompt,
         maxWorkers: 5,
         allowNexInAsk: true,
+        networkProxy: .system,
         enabledEngines: [.claude, .codex, .agy],
         installedEngines: [.claude, .codex, .agy],
         defaultPermissions: ["claude": "default", "codex": "default", "agy": "default"],
@@ -451,11 +467,13 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     )
 
     public init(dispatchMode: CliTeamDispatchMode = .prompt, maxWorkers: Int = 5, allowNexInAsk: Bool = true,
+                networkProxy: CliNetworkProxyMode = .system,
                 enabledEngines: [CliEngine] = [.claude, .codex, .agy], installedEngines: [CliEngine] = [.claude, .codex, .agy],
                 defaultPermissions: [String: String] = [:], limits: CliTeamLimits = .defaults) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = max(1, min(10, maxWorkers))
         self.allowNexInAsk = allowNexInAsk
+        self.networkProxy = networkProxy
         self.enabledEngines = enabledEngines
         self.installedEngines = installedEngines
         self.defaultPermissions = defaultPermissions
@@ -463,7 +481,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, enabledEngines, installedEngines, defaultPermissions, limits
+        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, networkProxy, enabledEngines, installedEngines, defaultPermissions, limits
     }
 
     public init(from decoder: Decoder) throws {
@@ -478,6 +496,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         } else {
             allowNexInAsk = d.allowNexInAsk
         }
+        networkProxy = (try? c.decodeIfPresent(CliNetworkProxyMode.self, forKey: .networkProxy)) ?? d.networkProxy
         let installed = (try? c.decodeIfPresent(LossyList<CliEngine>.self, forKey: .installedEngines))?.values ?? d.installedEngines
         installedEngines = installed
         enabledEngines = (try? c.decodeIfPresent(LossyList<CliEngine>.self, forKey: .enabledEngines))?.values ?? installed
@@ -490,12 +509,15 @@ public struct CliTeamSettingsPatch: Encodable, Sendable {
     public var dispatchMode: CliTeamDispatchMode?
     public var maxWorkers: Int?
     public var allowNexInAsk: Bool?
+    public var networkProxy: CliNetworkProxyMode?
     public var enabledEngines: [CliEngine]?
 
-    public init(dispatchMode: CliTeamDispatchMode? = nil, maxWorkers: Int? = nil, allowNexInAsk: Bool? = nil, enabledEngines: [CliEngine]? = nil) {
+    public init(dispatchMode: CliTeamDispatchMode? = nil, maxWorkers: Int? = nil, allowNexInAsk: Bool? = nil,
+                networkProxy: CliNetworkProxyMode? = nil, enabledEngines: [CliEngine]? = nil) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = maxWorkers
         self.allowNexInAsk = allowNexInAsk
+        self.networkProxy = networkProxy
         self.enabledEngines = enabledEngines
     }
 }

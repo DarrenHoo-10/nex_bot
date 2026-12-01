@@ -6,6 +6,8 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
+import { EDIT_WINDOW_MS, editableMessages } from "./TranscriptView";
+import { extractRestoredAttachments } from "./composer-additions";
 import { session } from "./fixtures";
 import type { CliQueue } from "./api";
 
@@ -109,7 +111,7 @@ describe("the real queue under the composer", () => {
 
 describe("edit-and-resend", () => {
   it("puts the words back like a plain draft and sends them at once, not into the queue", async () => {
-    const onSend = vi.fn(async () => ({}));
+    const onSend = vi.fn(async (_text: string) => ({}));
     await show({ onSend, revision: { messageId: "u9", text: "原来的问题" } });
     expect(area().value).toBe("原来的问题");
     // no banner, no cancel button, no queue/steer choice for a resend
@@ -128,5 +130,46 @@ describe("edit-and-resend", () => {
       area().dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(onCancelRevision).toHaveBeenCalled();
+  });
+
+  it("restores clean text plus image/file attachments when editing a recorded message and resends them", async () => {
+    const onSend = vi.fn(async (_text: string) => ({}));
+    const raw = [
+      "请看这个报错截图",
+      "![screenshot.png](/api/cli-agents/images/11111111-1111-4111-8111-111111111111)",
+      "附件：notes.txt\n/tmp/notes.txt",
+    ].join("\n\n");
+    const extracted = extractRestoredAttachments(raw);
+    expect(extracted.body).toBe("请看这个报错截图");
+    expect(extracted.attachments).toHaveLength(2);
+
+    await show({ onSend, revision: { messageId: "u10", text: raw } });
+    expect(area().value).toBe("请看这个报错截图");
+    expect(buttons("查看图片 screenshot.png")).toHaveLength(1);
+    expect(container.textContent).toContain("notes.txt");
+
+    await act(async () => { sendButton().click(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    const sentText = String(onSend.mock.calls[0]?.[0] ?? "");
+    expect(sentText).toContain("请看这个报错截图");
+    expect(sentText).toContain("/api/cli-agents/images/11111111-1111-4111-8111-111111111111");
+    expect(sentText).toContain("附件：notes.txt\n/tmp/notes.txt");
+  });
+
+  it("allows editing the latest user message while active or within 20s even after assistant output begins", () => {
+    expect(EDIT_WINDOW_MS).toBe(20_000);
+    const blocks = [
+      { kind: "user" as const, id: "u1", item: { kind: "user" as const, id: "u1", ts: 1000, text: "older" } },
+      { kind: "user" as const, id: "u2", item: { kind: "user" as const, id: "u2", ts: 50_000, text: "latest" } },
+      { kind: "assistant" as const, id: "a1", item: { kind: "assistant" as const, id: "a1", ts: 52_000, text: "working..." } },
+    ];
+    // Active turn stays editable even past 20s and after assistant output started.
+    expect([...editableMessages(blocks, 90_000, true).ids]).toEqual(["u2"]);
+    // Idle within 20s is still editable with expiry timer.
+    const within = editableMessages(blocks, 65_000, false);
+    expect([...within.ids]).toEqual(["u2"]);
+    expect(within.next).toBe(70_000);
+    // Idle past 20s is no longer editable.
+    expect([...editableMessages(blocks, 70_001, false).ids]).toEqual([]);
   });
 });

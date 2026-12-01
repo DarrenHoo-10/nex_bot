@@ -1,10 +1,18 @@
 import {CLI_PERMISSION_MODES, MAX_SEND_TEXT, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
+import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
 import {localCacheScope, queueLocalCache} from "../local-content-cache";
 
 export interface PickedFile {id:string; file:File}
-export interface ComposerExtras {files:PickedFile[];goal:string|null;skill?:string}
+export interface RestoredAttachment {
+  id: string;
+  kind: "image" | "video" | "file";
+  name: string;
+  reference: string;
+  previewUrl?: string;
+}
+export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
 const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
 export const isPickedVideo = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
@@ -19,11 +27,12 @@ export function getExtras(key:string):ComposerExtras {
   if(saved)return saved;
   let goal=null;
   try{goal=sessionStorage.getItem(goalKey(key))}catch{/* optional storage */}
-  return {files:[],goal};
+  return {files:[],restored:[],goal};
 }
-export function saveExtras(key:string,value:ComposerExtras){
-  if(!value.files.length && !value.skill && value.goal===null)extras.delete(key);else extras.set(key,value);
-  try{if(value.goal===null)sessionStorage.removeItem(goalKey(key));else sessionStorage.setItem(goalKey(key),value.goal)}catch{/* memory still works */}
+export function saveExtras(key:string,value:{files:PickedFile[];restored?:RestoredAttachment[];goal:string|null;skill?:string}){
+  const normalized: ComposerExtras = { ...value, restored: value.restored ?? [] };
+  if(!normalized.files.length && !normalized.restored.length && !normalized.skill && normalized.goal===null)extras.delete(key);else extras.set(key,normalized);
+  try{if(normalized.goal===null)sessionStorage.removeItem(goalKey(key));else sessionStorage.setItem(goalKey(key),normalized.goal)}catch{/* memory still works */}
 }
 /** The model and effort chosen for a session, kept in this browser. */
 const launchKey=(key:string)=>"nexagent.launch."+key;
@@ -110,21 +119,60 @@ export async function attachmentReferences(files: readonly PickedFile[], key: Cl
   return references;
 }
 
+const FILE_ATTACHMENT_BLOCK = /(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)/g;
+
+/** Extract media links and file attachment references from a recorded user message
+ * so edit-and-resend restores clean text plus attachment chips even after a page reload
+ * or when editing a message sent from another device. */
+export function extractRestoredAttachments(rawText: string): { body: string; attachments: RestoredAttachment[] } {
+  const media = parseMessageMedia(rawText, true);
+  const attachments: RestoredAttachment[] = media.images.map((item, index) => ({
+    id: `restored-media-${index}-${item.id}`,
+    kind: item.kind === "video" ? "video" : "image",
+    name: item.name,
+    reference: cliImageId(item.id) ? cliImageReference(item.name, item.id) : `![${item.name}](${item.url || item.previewUrl})`,
+    previewUrl: item.previewUrl,
+  }));
+  let fileIndex = 0;
+  const remaining = media.text.replace(FILE_ATTACHMENT_BLOCK, (_match, rawName: string, rawPath: string) => {
+    const name = rawName.trim();
+    const filePath = rawPath.trim();
+    if (!name || !filePath) return _match;
+    attachments.push({
+      id: `restored-file-${fileIndex++}-${name}`,
+      kind: "file",
+      name,
+      reference: `附件：${name}\n${filePath}`,
+    });
+    return "";
+  });
+  const body = remaining.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "").replace(/\n{3,}/g, "\n\n");
+  return { body: body.trim() ? body : "", attachments };
+}
+
 /** Files of messages sent from this page, so edit-and-resend puts them back in the box. */
-const sentFiles: { key: string; body: string; files: PickedFile[] }[] = [];
+const sentFiles: { key: string; body: string; files: PickedFile[]; restored: RestoredAttachment[] }[] = [];
 const plain = (text: string) => text.replace(/\s+/g, " ").trim();
-export function rememberSent(key: string, body: string, files: PickedFile[]) {
-  if (!files.length) return;
-  sentFiles.push({ key, body, files });
+export function rememberSent(key: string, body: string, files: PickedFile[], restored: RestoredAttachment[] = []) {
+  if (!files.length && !restored.length) return;
+  sentFiles.push({ key, body, files, restored });
   if (sentFiles.length > 40) sentFiles.shift();
 }
 /** The typed words and files of a message this page sent, found by its recorded text. */
-export function recallSent(key: string, text: string): { body: string; files: PickedFile[] } | null {
+export function recallSent(key: string, text: string): { body: string; files: PickedFile[]; restored: RestoredAttachment[] } | null {
   const recorded = plain(text);
   for (let i = sentFiles.length - 1; i >= 0; i--) {
     const entry = sentFiles[i];
-    if (entry.key !== key || !entry.files.every((picked) => recorded.includes(picked.file.name))) continue;
-    if (!entry.body || recorded.startsWith(plain(entry.body))) return { body: entry.body, files: entry.files };
+    if (entry.key !== key) continue;
+    const filesMatch = entry.files.every((picked) => {
+      const ref = deliveredFiles.get(picked.file)?.reference;
+      return recorded.includes(picked.file.name) || (ref ? recorded.includes(plain(ref)) : false);
+    });
+    const restoredMatch = entry.restored.every((att) => recorded.includes(att.name) || recorded.includes(plain(att.reference)));
+    if (!filesMatch || !restoredMatch) continue;
+    if (!entry.body || recorded.startsWith(plain(entry.body))) {
+      return { body: entry.body, files: entry.files, restored: entry.restored };
+    }
   }
   return null;
 }

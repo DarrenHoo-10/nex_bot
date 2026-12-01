@@ -79,7 +79,7 @@ struct MessageRow: View {
     private var accentHex: UInt32 { bot.map { workspace.appearance(of: $0).accentHex } ?? Theme.defaultAccent }
     /// The Markdown text without the trailing attachment link lines, and those links.
     private var parsed: (links: [AttachmentLink], body: String) { AttachmentLink.parse(message.content) }
-    private var quotable: Bool { ["user", "assistant", "peer"].contains(message.role) && !parsed.body.isEmpty }
+    private var quotable: Bool { ["user", "assistant", "peer"].contains(message.role) && message.secretCard == nil && !parsed.body.isEmpty }
     private var replied: Bool { message.a2aDirection == "replied" && message.role == "assistant" }
     private var isMarker: Bool { message.a2aDirection.map { ["sent", "returned", "received"].contains($0) } ?? false }
 
@@ -103,6 +103,17 @@ struct MessageRow: View {
                 .padding(.trailing, 28).frame(maxWidth: .infinity, alignment: .leading)
             } else if isMarker {
                 marker.frame(maxWidth: .infinity)
+            } else if let secretCard = message.secretCard {
+                HStack(alignment: .bottom, spacing: 8) {
+                    if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        SecretCardPanel(card: secretCard, client: workspace.client) {
+                            Task { await workspace.refresh() }
+                        }
+                        time.padding(.horizontal, 4)
+                    }
+                }
+                .padding(.trailing, 28).frame(maxWidth: .infinity, alignment: .leading)
             } else if message.role == "system" {
                 VStack(alignment: .leading) {
                     if !message.streamProgress.isEmpty { MoreContent { ChatMarkdown(source: message.streamProgress) } }

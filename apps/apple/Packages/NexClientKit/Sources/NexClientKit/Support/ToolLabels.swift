@@ -38,6 +38,11 @@ public enum ToolLabels {
         "memory.core.update": "更新核心记忆",
         "memory.delete": "撤回记忆",
         "memory.forget": "清理记忆",
+        "secret.list": "查看密钥列表",
+        "secret.request": "发起密钥填写卡",
+        "secret.reveal": "发起密钥查看卡",
+        "secret.rename": "修改密钥场景名",
+        "secret.delete": "删除密钥",
         "tool.search": "查询工具",
         "todo.list": "查看待办",
         "todo.save": "保存待办",
@@ -87,6 +92,11 @@ public enum ToolLabels {
         "memory.core.update": "正在更新核心记忆",
         "memory.delete": "正在整理记忆",
         "memory.forget": "正在清理记忆",
+        "secret.list": "正在查看密钥列表",
+        "secret.request": "正在发起密钥填写卡",
+        "secret.reveal": "正在发起密钥查看卡",
+        "secret.rename": "正在修改密钥场景名",
+        "secret.delete": "正在删除密钥",
         "tool.search": "查询工具",
         "todo.list": "查看待办",
         "todo.save": "保存待办",
@@ -118,7 +128,7 @@ public enum ToolLabels {
     ]
     static let approvalTitles: [String: String] = [
         "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",
-        "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "device.read": "读取设备文件",
+        "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件",
         "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "connector.call": "调用连接器工具",
     ]
 

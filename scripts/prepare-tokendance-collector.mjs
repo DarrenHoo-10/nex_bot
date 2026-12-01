@@ -27,7 +27,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const TOKENDANCE_COLLECTOR_COMMIT = "733e2c76a47b2241a934035a3b412e622dbb620b";
+export const TOKENDANCE_COLLECTOR_COMMIT = "ca90d75aabb733db38533b5920c4336255385e00";
 export const TOKENDANCE_DEFAULT_GIT_URL = "https://github.com/DarrenHoo-10/token_dance.git";
 
 const SUPPORTED_TARGETS = new Set(["win32-x64", "darwin-arm64", "darwin-x64"]);

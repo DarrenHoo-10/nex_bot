@@ -59,10 +59,17 @@ lines.on("line", (line) => {
     case "session/new":
       reply(id, { sessionId: "c75d00aa-0000-4000-8000-000000000002", configOptions });
       break;
-    case "session/resume":
-      if (!existsSync(logPath(params.sessionId))) send({ id, error: { code: -32002, message: "unknown session" } });
-      else reply(id, { configOptions });
+    case "session/resume": {
+      // A test can make reopening a long conversation slow, as the real backend is.
+      const delayFile = path.join(dir, "resume-delay-ms");
+      const delay = existsSync(delayFile) ? Number(readFileSync(delayFile, "utf8")) || 0 : 0;
+      const answer = () => {
+        if (!existsSync(logPath(params.sessionId))) send({ id, error: { code: -32002, message: "unknown session" } });
+        else reply(id, { configOptions });
+      };
+      if (delay > 0) setTimeout(answer, delay); else answer();
       break;
+    }
     case "session/set_mode":
       reply(id, { configOptions });
       break;

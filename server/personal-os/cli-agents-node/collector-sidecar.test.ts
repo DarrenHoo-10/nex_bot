@@ -55,7 +55,7 @@ describe("resolveCollectorBinary", () => {
 });
 
 describe("CollectorSidecarManager", () => {
-  it("tracks collector-session.json freshness, owner changes, and TokenDance yield state", () => {
+  it("tracks collector-session.json freshness, registration state, and prioritizes NexBot over TokenDance", () => {
     const dir = makeTempDir("nexbot-collector-mgr-");
     const fakeBin = path.join(dir, "tokendance-collector");
     writeFileSync(fakeBin, "");
@@ -64,10 +64,21 @@ describe("CollectorSidecarManager", () => {
     expect(manager.available()).toBe(true);
     expect(manager.needsBootstrap("usr-1")).toBe(true);
 
-    // Fresh collector-session.json (matching TokenDance Rust AppPaths::sidecar_session_path)
+    // Unregistered session still requests a fresh bootstrap so the sidecar gets a deviceGrantToken
     const sessionPath = path.join(dir, "collector-session.json");
     writeFileSync(sessionPath, JSON.stringify({ apiBaseUrl: "https://example.com", sessionBearer: "tok" }));
     expect(manager.hasSavedSession()).toBe(true);
+    expect(manager.needsBootstrap("usr-1")).toBe(true);
+
+    // Fresh registered collector-session.json (matching TokenDance Rust AppPaths::sidecar_session_path)
+    writeFileSync(
+      sessionPath,
+      JSON.stringify({
+        apiBaseUrl: "https://example.com",
+        sessionBearer: "tok",
+        registeredInstallationId: "ins_registered123",
+      }),
+    );
     expect(manager.needsBootstrap("usr-1")).toBe(false);
 
     // Stale session (> 6h) triggers a clean bootstrap refresh
@@ -75,9 +86,10 @@ describe("CollectorSidecarManager", () => {
     utimesSync(sessionPath, staleDate, staleDate);
     expect(manager.needsBootstrap("usr-1")).toBe(true);
 
-    // When standalone TokenDance owns collection, NexBot never bootstraps
+    // Even when standalone TokenDance currently owns collection, NexBot has higher priority
+    // and still bootstraps so `--owner=nexbot` can request TokenDance to yield.
     writeFileSync(path.join(dir, "collector-owner.json"), JSON.stringify({ owner: "tokendance", pid: 1234 }));
     expect(manager.owner()).toBe("tokendance");
-    expect(manager.needsBootstrap("usr-1")).toBe(false);
+    expect(manager.needsBootstrap("usr-1")).toBe(true);
   });
 });

@@ -580,9 +580,23 @@ describe("assistant translation", () => {
     expect(waitingRes.data.translation).toBe(`中文译文：${waitingReply.text}`);
     expect(upstreamCalls).toBe(4);
 
-    // Clearing translation settings wipes persisted translations.
+    // Clearing translation settings wipes persisted translations, while persisted verdicts remain for /items.
     expect((await f.call("cli-agents/translation-settings", { version: 1, selection: null })).status).toBe(200);
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0)).toBe(0);
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translation_verdicts")?.n ?? 0)).toBeGreaterThan(0);
+
+    // Persisted chinese verdict (from fallback rule) is returned in /items and skips re-running translation after model changes.
+    expect((await f.call("cli-agents/translation-settings", { version: 2, selection: { connectionId, model: "fixture-model" } })).status).toBe(200);
+    const chineseReply = item(6, "已完成排查并修复了 TokenDance 采集器的配额上报，修改在 collector-sidecar.test.ts 中。");
+    device.send({ type: "cli.items", ref: "claude:a", items: [chineseReply] });
+    await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, chineseReply.id), "cached chinese reply");
+    const zhRes = await f.call("cli-agents/translate", { key, itemId: chineseReply.id, source: chineseReply.text });
+    expect(zhRes.data).toMatchObject({ translation: null, verdict: "chinese", offerManual: false, decidedBy: "rule" });
+    device.onOp = message => message.op === "read"
+      ? { ok: true, result: { items: [chineseReply], more: false } }
+      : defaultOp(message);
+    const itemsPage = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
+    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toEqual({ verdict: "chinese", offerManual: false, decidedBy: "rule" });
   });
 });
 
@@ -1474,5 +1488,37 @@ describe("search, launch options and attachments", () => {
     expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", branch: "dev" })).status).toBe(400);
     expect((await f.call("cli-agents/start", { deviceId: old.id, engine: "claude", cwd: "C:/proj", worktreeBranch: "nexagent/x", worktreeBaseBranch: "dev", requestId: "req-old-1" })).status).toBe(400);
     expect(old.ops("start")).toHaveLength(0);
+  });
+
+  it("hides and restores multiple sessions in one batch and broadcasts a single list delta", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "batch-hide");
+    const a = keyOf(device, "a"), b = keyOf(device, "b"), c = keyOf(device, "c");
+    device.sessions([wire("a"), wire("b"), wire("c")], { full: true });
+    await until(() => f.app.cliHub.session(c) !== null, "sessions loaded");
+
+    const deltas: Array<{ upserts: string[]; removes: string[] }> = [];
+    const unsubscribe = f.app.cliHub.onList((delta) => {
+      deltas.push({ upserts: delta.upserts.map((s) => s.key), removes: [...delta.removes] });
+    });
+    cleanups.push(unsubscribe);
+
+    const hidden = await f.call("cli-agents/hide", { keys: [a, b, a], hidden: true });
+    expect(hidden).toEqual({ status: 200, data: { ok: true, count: 2 } });
+    expect(f.app.cliHub.session(a)?.hidden).toBe(true);
+    expect(f.app.cliHub.session(b)?.hidden).toBe(true);
+    expect(f.app.cliHub.session(c)?.hidden).toBe(false);
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0].upserts.sort()).toEqual([a, b].sort());
+
+    const shown = await f.call("cli-agents/hide", { keys: [a, b], hidden: false });
+    expect(shown).toEqual({ status: 200, data: { ok: true, count: 2 } });
+    expect(f.app.cliHub.session(a)?.hidden).toBe(false);
+    expect(f.app.cliHub.session(b)?.hidden).toBe(false);
+    expect(deltas).toHaveLength(2);
+
+    expect((await f.call("cli-agents/hide", { keys: [], hidden: true })).status).toBe(400);
+    expect((await f.call("cli-agents/hide", { keys: ["bad"], hidden: true })).status).toBe(400);
+    expect((await f.call("cli-agents/hide", { keys: [keyOf(device, "missing")], hidden: true })).status).toBe(404);
   });
 });

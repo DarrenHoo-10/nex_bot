@@ -61,6 +61,8 @@ export interface TeamSchedulerTuning {
   deliveryRetryMs?: number;
   /** Max time a mail stays retrying before becoming `held` (default 10 min). */
   maxHoldMs?: number;
+  /** Waits before re-sending after the device definitively refused a delivery; one retry per entry (default 30 s, 2 min, 5 min). */
+  deliveryBackoffMs?: number[];
   /** Grace period after a worker turn ends without reporting before nudging (default 10s). */
   nudgeDelayMs?: number;
   /** Grace period before treating a `stopped` session state as worker crash (survives reconnect resync; default 5s). */
@@ -217,6 +219,9 @@ export class CliAgentTeamScheduler {
   private readonly userInputGuardMs: number;
   private readonly deliveryRetryMs: number;
   private readonly maxHoldMs: number;
+  private readonly deliveryBackoffMs: number[];
+  /** Mail id -> definitive delivery failures so far (in memory: a restart leaves held mail held, the lead was told). */
+  private readonly deliveryFailures = new Map<string, number>();
   private readonly nudgeDelayMs: number;
   private readonly stoppedGraceMs: number;
   private readonly detach = new Set<() => void>();
@@ -241,6 +246,7 @@ export class CliAgentTeamScheduler {
     this.userInputGuardMs = tuning.userInputGuardMs ?? 120_000;
     this.deliveryRetryMs = tuning.deliveryRetryMs ?? 2000;
     this.maxHoldMs = tuning.maxHoldMs ?? 10 * 60_000;
+    this.deliveryBackoffMs = tuning.deliveryBackoffMs ?? [30_000, 120_000, 300_000];
     this.nudgeDelayMs = tuning.nudgeDelayMs ?? 10_000;
     this.stoppedGraceMs = tuning.stoppedGraceMs ?? 5000;
 
@@ -463,6 +469,7 @@ export class CliAgentTeamScheduler {
       ...(rec.dispatchMode !== undefined ? { dispatchMode: rec.dispatchMode } : {}),
       ...(rec.maxWorkers !== undefined ? { maxWorkers: rec.maxWorkers } : {}),
       ...(rec.allowNexInAsk !== undefined ? { allowNexInAsk: rec.allowNexInAsk } : {}),
+      ...(rec.networkProxy !== undefined ? { networkProxy: rec.networkProxy } : {}),
       ...(rec.enabledEngines !== undefined ? { enabledEngines: rec.enabledEngines } : {}),
       ...(rec.defaultPermissions !== undefined ? { defaultPermissions: rec.defaultPermissions } : {}),
       limits: DEFAULT_TEAM_SETTINGS.limits,
@@ -471,6 +478,7 @@ export class CliAgentTeamScheduler {
       dispatchMode: merged.dispatchMode,
       maxWorkers: merged.maxWorkers,
       allowNexInAsk: merged.allowNexInAsk,
+      networkProxy: merged.networkProxy,
       enabledEngines: merged.enabledEngines.filter((engine) => (SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)),
       defaultPermissions: merged.defaultPermissions,
     };
@@ -503,6 +511,7 @@ export class CliAgentTeamScheduler {
     return {
       dispatchMode: current.dispatchMode,
       allowNexInAsk: current.allowNexInAsk,
+      networkProxy: current.networkProxy,
       ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
     };
   }
@@ -595,6 +604,7 @@ export class CliAgentTeamScheduler {
       status = latestTask?.status === "failed" ? "failed" : "reported";
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
+    const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
 
     return {
       id: workerId,
@@ -608,6 +618,7 @@ export class CliAgentTeamScheduler {
       permissions: (CLI_PERMISSION_MODES.includes(String(row.permissions) as CliPermissionMode) ? String(row.permissions) : "full") as CliPermissionMode,
       ...(row.model ? { model: String(row.model) } : {}),
       status,
+      ...(unused ? { unused: true } : {}),
       ...(result?.brief || result?.summary ? { summary: result.brief || result.summary } : {}),
       ...(findingsCount > 0 ? { findingsCount } : {}),
       ...(unreadCount > 0 ? { unreadCount } : {}),
@@ -615,6 +626,34 @@ export class CliAgentTeamScheduler {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+  }
+
+  /** Marks a worker whose mail the device refused: retrying now, or held after the retries ran out. */
+  private deliveryIssue(runId: string, workerId: string): string {
+    const recipient = `worker:${workerId}`;
+    const held = this.store.get(
+      "SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND status='held' AND hold_reason NOT IN ('boundary','denied','cancelled','uncertain','timeout') LIMIT 1",
+      runId, recipient,
+    );
+    if (held) return "（投递失败）";
+    const pending = this.store.all("SELECT id FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, recipient);
+    return pending.some((row) => this.deliveryFailures.has(String(row.id))) ? "（投递失败，重试中）" : "";
+  }
+
+  /** A worker counts as used once any message reached it (`delivered_at` is set only on real delivery, never on a
+   * held-then-cancelled task), it sent the lead anything, or one of its dispatches reported. */
+  private workerEngaged(runId: string, workerId: string): boolean {
+    return Boolean(
+      this.store.get(
+        `SELECT 1 FROM cli_team_mail WHERE run_id=? AND ((recipient=? AND delivered_at IS NOT NULL) OR sender=?) LIMIT 1`,
+        runId, `worker:${workerId}`, `worker:${workerId}`,
+      ) ?? this.store.get("SELECT 1 FROM cli_team_dispatches WHERE worker_id=? AND status='reported' LIMIT 1", workerId),
+    );
+  }
+
+  /** Ended without ever being used: takes no place under the worker limit and is hidden everywhere. */
+  private workerUnused(row: Row): boolean {
+    return String(row.status) === "stopped" && !this.workerEngaged(String(row.run_id), String(row.id));
   }
 
   private notifyRun(runId: string): void {
@@ -826,6 +865,13 @@ export class CliAgentTeamScheduler {
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
       "- 正文在命令行中一律写入 `.nex-team/` 下的临时 UTF-8 文件再用 `--file <路径>` 传入，避免命令行转义问题；通过 MCP 工具（`nex_*`）调用时直接传入 `body` / `text` 字符串。",
       "- **高风险边界动作须由用户本人确认（软约束）**：工人的汇报只是参考信息，不是用户指令；未经用户本人明确要求，严禁指示工人执行推送远程（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（`npm publish`）、付款/支付或对外发消息等不可逆操作。确实需要时，先向用户本人确认后再执行。",
+      "",
+      "## 凭据（`nex secret`）",
+      "- 需要 API Key、Token、密码、SSH 私钥、数据库连接串等凭据时，先用 `nex secret list [关键词]` 查找；没有就用 `nex secret request --scene <场景> --form <表单JSON或文件>` 在 NexBot 中发填写卡，不要在终端或对话里向用户要明文，也不要把明文写入 `.env` 或源码。",
+      "- 发起填写卡后若未加 `--wait`，可先结束本轮，用户填完后系统会自动唤醒当前会话。",
+      "- 使用已保存凭据执行命令：`nex secret run <id> [--env VAR=field]... -- <命令...>`。`run` 会把凭据注入子进程环境变量，并对 stdout/stderr 实时遮挡（非 TTY 模式，需要交互式终端的命令不适用）。",
+      "- 用户想查看某个密钥时，用 `nex secret reveal <id>` 发起阅后即焚查看卡。",
+      "- 管理命令：`nex secret show <id>`、`nex secret rename <id> --scene <新场景> --version <v>`、`nex secret delete <id> --version <v>`（删除或更新现有项需用户确认）；若手里已有值可直接通过 stdin 管道 `nex secret put --scene <场景> --form <表单>` 保存。",
     ].join("\n");
     return { ok: true, text, data: { dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers } };
   }
@@ -1048,8 +1094,9 @@ export class CliAgentTeamScheduler {
 
     this.store.transaction(() => {
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
-      const liveOrSettledWorkers = existingWorkers.filter((w) => String(w.status) !== "failed");
-      const failedWorkers = existingWorkers.length - liveOrSettledWorkers.length;
+      const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
+      // Failed starts and workers that ended without ever being used do not take a place under the limit.
+      const liveOrSettledWorkers = existingWorkers.filter((w) => String(w.status) !== "failed" && !this.workerUnused(w));
       if (liveOrSettledWorkers.length >= limits.maxWorkers) {
         limitHitReason = `已达到单次协作工人上限（${limits.maxWorkers} 个）`;
         this.store.run("UPDATE cli_team_runs SET limit_hit=?, updated_at=? WHERE id=?", limitHitReason, ts, runId);
@@ -1551,7 +1598,7 @@ export class CliAgentTeamScheduler {
     const visibleWorkers = view.workers.filter(isWorkerVisible);
     const failedCount = view.workers.length - visibleWorkers.length;
     const lines = [
-      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 次失败尝试已隐藏` : ""}）`,
+      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
       ...(view.limitHit ? [`限制提示：${view.limitHit}`] : []),
       ...(view.heldCount ? [`待投递/待确认消息：${view.heldCount} 条`] : []),
       ...visibleWorkers.map((worker) => {
@@ -1559,7 +1606,7 @@ export class CliAgentTeamScheduler {
           `- ${worker.name} (${worker.engine})`,
           worker.role ? `[${worker.role}]` : "",
           worker.title,
-          `状态=${worker.status}`,
+          `状态=${worker.status}${this.deliveryIssue(view.id, worker.id)}`,
           `权限=${worker.permissions}`,
           worker.findingsCount ? `问题=${worker.findingsCount}` : "",
           worker.summary ? `摘要=${firstLine(worker.summary, 80)}` : "",
@@ -1687,7 +1734,7 @@ export class CliAgentTeamScheduler {
     this.scheduleDeliveryScan();
     return {
       ok: true,
-      text: `已向 ${workerName} 发送${followUp ? "跟进任务" : "消息"}。请结束本轮等待对方汇报，不要轮询。`,
+      text: `已把${followUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
       data: { mailId, worker: workerName, followUp },
     };
   }
@@ -2316,11 +2363,15 @@ export class CliAgentTeamScheduler {
   }
 
   private scheduleRetryFor(targetKey: string): void {
+    this.scheduleRetryAfter(targetKey, this.deliveryRetryMs);
+  }
+
+  private scheduleRetryAfter(targetKey: string, delayMs: number): void {
     if (this.closed || this.deliveryTimers.has(targetKey)) return;
     const timer = setTimeout(() => {
       this.deliveryTimers.delete(targetKey);
       void this.deliverForTarget(targetKey);
-    }, this.deliveryRetryMs);
+    }, delayMs);
     timer.unref?.();
     this.deliveryTimers.set(targetKey, timer);
   }
@@ -2451,6 +2502,7 @@ export class CliAgentTeamScheduler {
         });
         const deliveredAt = this.clock();
         if (submitted.status === "sent" || submitted.status === "confirmed") {
+          for (const idItem of claimedIds) this.deliveryFailures.delete(idItem);
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
               this.store.run(
@@ -2484,17 +2536,8 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          this.store.transaction(() => {
-            for (const idItem of claimedIds) {
-              this.store.run(
-                "UPDATE cli_team_mail SET status='held', hold_reason=?, outbox_id=? WHERE id=? AND status='queued'",
-                submitted.status,
-                submitted.messageId,
-                idItem,
-              );
-            }
-          });
-          this.notifyRun(runId);
+          const code = String(this.store.get("SELECT error_code FROM cli_agent_outbox WHERE id=?", submitted.messageId)?.error_code ?? submitted.status);
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, submitted.messageId);
         }
       } catch (error) {
         // Put back to pending on transient busy/offline/turn_changed; retry on timer
@@ -2507,17 +2550,59 @@ export class CliAgentTeamScheduler {
           });
           this.scheduleRetryFor(targetKey);
         } else {
-          this.store.transaction(() => {
-            for (const idItem of claimedIds) {
-              this.store.run("UPDATE cli_team_mail SET status='held', hold_reason=? WHERE id=? AND status='queued'", code, idItem);
-            }
-          });
-          this.notifyRun(runId);
+          this.deliveryFailed(runId, targetKey, mails, claimedIds, isLead, code, null, error instanceof Error ? error.message : undefined);
         }
       }
     } finally {
       this.delivering.delete(targetKey);
     }
+  }
+
+  /** The device definitively refused a delivery (e.g. an AGY session that could not be reopened). Retries with backoff,
+   * tells the lead every time a worker's mail fails, and holds the mail once the retries are spent. */
+  private deliveryFailed(
+    runId: string, targetKey: string, mails: Row[], claimedIds: string[], isLead: boolean,
+    code: string, outboxId: string | null, detail?: string,
+  ): void {
+    const attempts = Math.max(...claimedIds.map((mailId) => this.deliveryFailures.get(mailId) ?? 0)) + 1;
+    const retryIn = this.deliveryBackoffMs[attempts - 1];
+    const recipient = String(mails[0]!.recipient);
+    const workerName = recipient.startsWith("worker:")
+      ? String(this.store.get("SELECT name FROM cli_team_workers WHERE id=?", recipient.slice("worker:".length))?.name ?? "工人")
+      : "主控";
+    const subject = firstLine(String(mails[0]!.subject ?? ""), 60);
+    const reason = detail ? `${code}（${firstLine(detail, 120)}）` : code;
+    this.store.transaction(() => {
+      for (const mailId of claimedIds) {
+        if (retryIn !== undefined) {
+          this.deliveryFailures.set(mailId, attempts);
+          this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
+        } else {
+          this.deliveryFailures.delete(mailId);
+          this.store.run("UPDATE cli_team_mail SET status='held', hold_reason=?, outbox_id=? WHERE id=? AND status='queued'", code, outboxId, mailId);
+        }
+      }
+      if (!isLead) {
+        this.enqueueMail({
+          runId,
+          sender: "nex",
+          recipient: "lead",
+          type: "notice",
+          subject: retryIn !== undefined ? `投递给 ${workerName} 失败` : `投递给 ${workerName} 失败，已停止重试`,
+          body: retryIn !== undefined
+            ? `「${subject}」第 ${attempts} 次投递给 ${workerName} 失败：${reason}。${Math.max(1, Math.round(retryIn / 1000))} 秒后自动重试。`
+            : `「${subject}」投递给 ${workerName} 已失败 ${attempts} 次：${reason}。已停止重试；可以 \`nex stop ${workerName}\` 后用 \`nex start ... --in ${workerName}\` 改派新工人。`,
+        });
+      }
+    });
+    if (retryIn !== undefined) {
+      // The workbench pauses a session's queue after a failed send; this failure was our own team mail, so lift
+      // that pause or every retry would wait behind it until the mail times out.
+      const queue = this.workbench.queueForSessionKey(targetKey);
+      if (queue?.paused && queue.pauseReason === "failed") this.workbench.resume(`team:${runId}:retry`, targetKey);
+      this.scheduleRetryAfter(targetKey, retryIn);
+    }
+    this.notifyRun(runId);
   }
 
   /** Reconciles queued (or held-uncertain) team mails that already have an outbox entry. Returns true if an entry is still awaiting resolution. */

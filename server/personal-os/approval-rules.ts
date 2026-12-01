@@ -1,4 +1,38 @@
 import { id, now, text, type CoreStore } from "./store.ts";
+import { Vault } from "./vault.ts";
+
+const DISPLAY_REF_RE = /\{\{secret:(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})\}\}|(?<![a-z0-9_])(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})(?![a-z0-9_])/g;
+
+/** Replaces secret references inside arguments with readable `🔑 场景 · 字段` labels for UI display (metadata only). */
+export function formatSecretRefsForDisplay(store: CoreStore, value: unknown): unknown {
+  const vault = new Vault(store);
+  const walk = (node: unknown, depth: number): unknown => {
+    if (depth > 32 || node == null) return node;
+    if (typeof node === "string") {
+      DISPLAY_REF_RE.lastIndex = 0;
+      return node.replace(DISPLAY_REF_RE, (full, tItem?: string, tField?: string, bItem?: string, bField?: string) => {
+        const itemId = tItem ?? bItem;
+        const fieldKey = tField ?? bField;
+        if (!itemId || !fieldKey) return full;
+        const info = vault.describeRef(itemId, fieldKey);
+        return info ? `🔑 ${info.scene} · ${info.fieldLabel}` : full;
+      });
+    }
+    if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1));
+    if (typeof node === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) out[k] = walk(v, depth + 1);
+      return out;
+    }
+    return node;
+  };
+  return walk(value, 0);
+}
+
+export function secretOriginMismatchLabel(scenes: readonly string[]): string {
+  const title = scenes.filter(Boolean).join("、") || "密钥";
+  return `使用密钥「${title}」· 目标域名不一致`;
+}
 
 export function approvalRuleScope(args: Record<string, unknown>) {
   const action = text(args.action, 40);
@@ -14,8 +48,9 @@ export function approvalRuleScope(args: Record<string, unknown>) {
   return { action, target, operation };
 }
 
-export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>): string {
-  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
+export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>, options?: { secretOriginMismatch?: boolean; secretMismatchScenes?: readonly string[] }): string {
+  if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
+  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
     const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
     const name = device ? store.get("SELECT name FROM devices WHERE id=?", device)?.name ?? device : "";
@@ -26,7 +61,17 @@ export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof app
   return [labels[scope.action] ?? scope.action, name, scope.operation].filter(Boolean).join(" · ");
 }
 
-export function rememberApproval(store: CoreStore, botId: string, args: Record<string, unknown>, policyVersion: number, resourceVersion: number) {
+export function rememberApproval(
+  store: CoreStore,
+  botId: string,
+  args: Record<string, unknown>,
+  policyVersion: number,
+  resourceVersion: number,
+  options?: { secretOriginMismatch?: boolean },
+) {
+  if (options?.secretOriginMismatch) {
+    throw new Error("目标域名与密钥不符的审批不能记住");
+  }
   const { action, target, operation } = approvalRuleScope(args);
   store.run(`INSERT INTO agent_approval_rules(id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,action,target_id,operation) DO UPDATE SET

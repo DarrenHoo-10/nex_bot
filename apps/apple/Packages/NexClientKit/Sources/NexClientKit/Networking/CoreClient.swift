@@ -59,7 +59,7 @@ public struct CoreClient: Sendable {
     }
 
     public func post<T: Decodable & Sendable, B: Encodable>(_ path: String, body: B, as: T.Type = T.self, timeout: TimeInterval = 15) async throws -> T {
-        try await send(request(path, query: [], body: JSONEncoder().encode(body), timeout: timeout), as: T.self)
+        try await send(request(path, query: [], body: JSONEncoder().encode(body), method: "POST", timeout: timeout), as: T.self)
     }
 
     /// POST whose response body is ignored.
@@ -67,7 +67,15 @@ public struct CoreClient: Sendable {
         _ = try await post(path, body: body, as: Empty.self, timeout: timeout)
     }
 
-    func request(_ path: String, query: [(String, String)], body: Data?, timeout: TimeInterval = 15) throws -> URLRequest {
+    public func patch<T: Decodable & Sendable, B: Encodable>(_ path: String, body: B, as: T.Type = T.self, timeout: TimeInterval = 15) async throws -> T {
+        try await send(request(path, query: [], body: JSONEncoder().encode(body), method: "PATCH", timeout: timeout), as: T.self)
+    }
+
+    public func delete<T: Decodable & Sendable, B: Encodable>(_ path: String, query: [(String, String)] = [], body: B, as: T.Type = T.self, timeout: TimeInterval = 15) async throws -> T {
+        try await send(request(path, query: query, body: JSONEncoder().encode(body), method: "DELETE", timeout: timeout), as: T.self)
+    }
+
+    func request(_ path: String, query: [(String, String)], body: Data?, method: String? = nil, timeout: TimeInterval = 15) throws -> URLRequest {
         var allowed = CharacterSet.urlQueryAllowed; allowed.remove(charactersIn: "&=+#")
         let q = query.map { "\($0.0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")=\($0.1.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }.joined(separator: "&")
         guard let url = URL(string: origin.string + path + (q.isEmpty ? "" : "?" + q)) else { throw CoreError.invalidOrigin("请求地址无效") }
@@ -75,7 +83,12 @@ public struct CoreClient: Sendable {
         r.httpShouldHandleCookies = false
         r.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        if let body { r.httpMethod = "POST"; r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        if let method {
+            r.httpMethod = method
+            if let body { r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        } else if let body {
+            r.httpMethod = "POST"; r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         return r
     }
 
@@ -130,6 +143,15 @@ struct RevokeApprovalRuleBody: Encodable { let id: String; let botId: String }
 struct SessionBody: Encodable { let token: String }
 struct StartBody: Encodable { let account: String; let name: String; let clientInstanceId: String? }
 struct RevokeBody: Encodable { let sessionId: String }
+struct SecretPatchBody: Encodable {
+    let expectedVersion: Int
+    let scene: String?
+    let form: SecretForm?
+    let values: [String: String]?
+}
+struct SecretDeleteBody: Encodable { let expectedVersion: Int }
+struct SecretRestoreBody: Encodable { let expectedVersion: Int }
+struct SecretSubmitBody: Encodable { let values: [String: String] }
 struct RespondBody: Encodable {
     let transaction: LoginTransaction; let password: String
     func encode(to encoder: Encoder) throws {
@@ -190,4 +212,68 @@ extension CoreClient {
     public func clientSessions() async throws -> ClientSessionList { try await get("/api/clients") }
     public func authStatus() async throws -> AccountStatus { try await get("/api/auth/status") }
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
+
+    // MARK: Secrets
+
+    private static func encodedPathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    public func listSecrets(query: String? = nil) async throws -> SecretListResponse {
+        let trimmed = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return try await get("/api/secrets", query: trimmed.isEmpty ? [] : [("q", trimmed)])
+    }
+
+    public func getSecret(id: String) async throws -> SecretDetailResponse {
+        try await get("/api/secrets/\(Self.encodedPathSegment(id))")
+    }
+
+    public func patchSecret(
+        id: String,
+        expectedVersion: Int,
+        scene: String? = nil,
+        form: SecretForm? = nil,
+        values: [String: String]? = nil
+    ) async throws -> SecretItemSummary {
+        try await patch(
+            "/api/secrets/\(Self.encodedPathSegment(id))",
+            body: SecretPatchBody(expectedVersion: expectedVersion, scene: scene, form: form, values: values)
+        )
+    }
+
+    public func deleteSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await delete(
+            "/api/secrets/\(Self.encodedPathSegment(id))",
+            query: [("expectedVersion", String(expectedVersion))],
+            body: SecretDeleteBody(expectedVersion: expectedVersion)
+        )
+    }
+
+    public func restoreSecret(id: String, expectedVersion: Int) async throws -> SecretItemSummary {
+        try await post(
+            "/api/secrets/\(Self.encodedPathSegment(id))/restore",
+            body: SecretRestoreBody(expectedVersion: expectedVersion)
+        )
+    }
+
+    public func createRevealTicket(id: String) async throws -> SecretTicketResponse {
+        try await post("/api/secrets/\(Self.encodedPathSegment(id))/reveal-ticket", body: EmptyBody())
+    }
+
+    public func submitSecretRequest(requestId: String, values: [String: String]) async throws -> SecretSubmitResponse {
+        try await post(
+            "/api/secret-requests/\(Self.encodedPathSegment(requestId))/submit",
+            body: SecretSubmitBody(values: values)
+        )
+    }
+
+    public func dismissSecretRequest(requestId: String) async throws {
+        try await post("/api/secret-requests/\(Self.encodedPathSegment(requestId))/dismiss", body: EmptyBody())
+    }
+
+    public func revealSecretRequest(requestId: String) async throws -> SecretRevealResponse {
+        try await post("/api/secret-requests/\(Self.encodedPathSegment(requestId))/reveal", body: EmptyBody())
+    }
 }

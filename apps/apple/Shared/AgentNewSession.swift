@@ -280,11 +280,11 @@ struct AgentNewSessionPage: View {
 
             ScrollView {
                 VStack(spacing: 20) {
+                    brandHeader
                     if !calendarDays.isEmpty {
                         AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
                             .frame(maxWidth: 780)
                             .padding(.horizontal, 20)
-                            .padding(.top, 24)
                     } else {
                         Spacer(minLength: 28)
                     }
@@ -306,11 +306,11 @@ struct AgentNewSessionPage: View {
         #else
         ScrollView {
             VStack(spacing: 16) {
+                brandHeader
                 if !calendarDays.isEmpty {
                     AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
                         .frame(maxWidth: 780)
                         .padding(.horizontal, 14)
-                        .padding(.top, 12)
                 } else {
                     Spacer(minLength: 24)
                 }
@@ -369,17 +369,18 @@ struct AgentNewSessionPage: View {
         #endif
     }
 
+    private var brandHeader: some View {
+        HStack(spacing: 10) {
+            BrandMark(size: 38, agent: true)
+            Text("NexAgent")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(Theme.nexAgentInk)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
     private var composerStage: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                BrandMark(size: 38, agent: true)
-                Text("NexAgent")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(Theme.nexAgentInk)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.bottom, 8)
-
             options
             if let status { Text(status).font(.caption).foregroundStyle(Theme.danger).lineLimit(1).padding(.horizontal, 4) }
             box

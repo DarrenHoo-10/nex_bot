@@ -63,6 +63,7 @@ import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, t
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
+import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
@@ -158,6 +159,8 @@ export interface CliAgentBridgeOptions {
   codexInputReadyMs?: number;
   codexReceiptMs?: number;
   codexHasNoDaemonFlag?: typeof codexHasNoDaemonFlag;
+  /** Test seam: the system proxy read for each launch ("网络 · 跟随系统代理"). */
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
   managedCodexQueue?: typeof tryManagedCodexQueue;
   codexDesktopQueue?: Pick<CodexDesktopQueue, "refresh" | "supports" | "send">;
   /** After continuing a Codex session without a lock file: how long an immediate exit counts as "open elsewhere". Default 5 s. */
@@ -282,6 +285,7 @@ export class CliAgentBridge {
   private readonly activeLeadRefs = new Set<CliSessionRef>();
   private teamBin: TeamBinPaths | null = null;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
@@ -540,6 +544,7 @@ export class CliAgentBridge {
     this.closeWatches();
     this.hooks?.linkLost();
     this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
+    this.failPendingSecretCalls("设备与 Core 断开连接");
   }
 
   /** Core asked for the whole list again, or the link was just re-established. */
@@ -575,6 +580,7 @@ export class CliAgentBridge {
     const hooks = this.hooks;
     this.hooks = null;
     this.failPendingTeamCalls("本机控制已停止");
+    this.failPendingSecretCalls("本机控制已停止");
     if (hooks) this.track(hooks.close());
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
     for (const driver of this.drivers.values()) {
@@ -630,6 +636,30 @@ export class CliAgentBridge {
       case "cli.team.result":
         this.onTeamResult(message);
         return;
+      case "cli.secret.result":
+        this.onSecretResult(message);
+        return;
+    }
+  }
+
+  private onSecretResult(message: Extract<CoreCliMessage, { type: "cli.secret.result" }>): void {
+    const entry = this.pendingSecretCalls.get(message.callId);
+    if (!entry) return;
+    this.pendingSecretCalls.delete(message.callId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: message.ok,
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.error !== undefined ? { error: message.error } : {}),
+    });
+  }
+
+  private failPendingSecretCalls(error: string): void {
+    for (const [callId, entry] of Array.from(this.pendingSecretCalls)) {
+      this.pendingSecretCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
     }
   }
 
@@ -686,6 +716,29 @@ export class CliAgentBridge {
         this.pendingTeamCalls.delete(callId);
         clearTimeout(timer);
         finish({ ok: false, error: "当前电脑未连接到 Core" });
+      }
+    });
+  }
+
+  private callCoreSecret(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.detached || !this.link_) {
+      return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
+    }
+    const callId = randomUUID();
+    const waitLong = (command === "request" && args.wait === true) || command === "delete" || (command === "put" && Boolean(args.update || args.itemId));
+    const timeoutMs = waitLong ? 550_000 : 60_000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingSecretCalls.delete(callId)) return;
+        resolve({ ok: false, error: "密钥请求响应超时" });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingSecretCalls.set(callId, { resolve, timer });
+      const sent = this.sendJson({ type: "cli.secret.call", callId, ref, command, args });
+      if (!sent) {
+        this.pendingSecretCalls.delete(callId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "当前电脑未连接到 Core" });
       }
     });
   }
@@ -969,6 +1022,7 @@ export class CliAgentBridge {
           allowNexInAsk: () => this.teamConfig.allowNexInAsk,
           isActiveTeamLead: (ref) => this.isActiveTeamLead(ref),
           teamCall: (ref, command, args) => this.callCoreTeam(ref, command, args),
+          secretCall: (ref, command, args) => this.callCoreSecret(ref, command, args),
           platform: this.platform,
           ...(this.options.hookSocketDir ? { socketDir: this.options.hookSocketDir } : {}),
           ...(this.options.hookTtlMs ? { ttlMs: this.options.hookTtlMs } : {}),
@@ -1706,6 +1760,22 @@ export class CliAgentBridge {
     return file;
   }
 
+  /** "网络 · 跟随系统代理" (default): every terminal launch gets this computer's system proxy, read at launch time.
+   * Claude Code applies its user settings "env" (e.g. `NO_PROXY=*`) over the process environment, so it also gets
+   * the same variables as `--settings`, which outranks user settings. "不干预" leaves every CLI as configured. */
+  private async applyNetwork(engine: CliEngine, plan: { argv: string[]; env: Record<string, string> }): Promise<void> {
+    if (this.teamConfig.networkProxy === "off") return;
+    const proxyEnv = await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, this.options.env ?? process.env).catch(() => ({}));
+    if (!Object.keys(proxyEnv).length) return;
+    plan.env = { ...plan.env, ...proxyEnv };
+    const settings = engine === "claude" ? claudeNetworkSettings(proxyEnv) : null;
+    if (!settings) return;
+    const file = path.join(this.options.dir, "claude-network-settings.json");
+    await mkdir(this.options.dir, { recursive: true });
+    await writeFile(file, settings, { mode: 0o600 });
+    plan.argv.push("--settings", file);
+  }
+
   private launchEnvironment(engine: CliEngine, configDir: string | undefined): Record<string, string> {
     const homedir = this.options.homedir ?? os.homedir();
     const env = launchEnv(engine, { platform: this.platform, homedir, ...(this.options.env ? { env: this.options.env } : {}) });
@@ -1900,6 +1970,7 @@ export class CliAgentBridge {
     if (newCodex) plan.labels[FIRST_CODEX_INPUT] = "1";
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
+    await this.applyNetwork(args.engine, plan);
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const teamEnv = await this.teamSessionEnv(ref);
@@ -1990,6 +2061,7 @@ export class CliAgentBridge {
     );
     const teamEnv = await this.teamSessionEnv(args.ref);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, row.configDir), ...extraEnv, ...teamEnv };
+    await this.applyNetwork(parsed.engine, plan);
     const observerEnv = await this.streamObserver.sessionEnvFor(parsed.engine, parsed.nativeId, { ...(this.options.env ?? process.env), ...plan.env });
     plan.env = { ...plan.env, ...observerEnv };
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {

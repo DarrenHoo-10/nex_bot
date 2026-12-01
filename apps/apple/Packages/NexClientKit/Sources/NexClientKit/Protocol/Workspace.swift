@@ -52,10 +52,11 @@ public struct Approval: RowBacked {
     public var taskID: String { row.string("task_id") ?? "" }
     public var toolName: String { row.string("tool_name") ?? "" }
     public var argumentHash: String { row.string("argument_hash") ?? "" }
-    /// Pretty-printed tool arguments (`arguments_json`).
+    /// Pretty-printed tool arguments (`display_arguments_json` when Core provides secret labels, else `arguments_json`).
     public var argumentsText: String {
-        guard let raw = row.string("arguments_json"), let data = raw.data(using: .utf8),
-              let value = try? JSONDecoder().decode(JSONValue.self, from: data) else { return row.string("arguments_json") ?? "" }
+        let raw = row.string("display_arguments_json").flatMap { $0.isEmpty ? nil : $0 } ?? row.string("arguments_json")
+        guard let raw, let data = raw.data(using: .utf8),
+              let value = try? JSONDecoder().decode(JSONValue.self, from: data) else { return raw ?? "" }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return (try? encoder.encode(value)).flatMap { String(data: $0, encoding: .utf8) } ?? raw
     }
@@ -63,6 +64,9 @@ public struct Approval: RowBacked {
     public var title: String { ToolLabels.approvalTitle(toolName) }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
+    /// True when Core disables "始终允许" (e.g. cross-origin secret usage).
+    public var rememberDisabled: Bool { row.bool("remember_disabled") ?? false }
+    public var canRemember: Bool { !rememberDisabled && rememberLabel != nil }
 }
 
 public struct ApprovalRule: RowBacked {
@@ -268,6 +272,8 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    /// Structured secret fill/reveal card projected by Core on `secret:*` messages.
+    public var secretCard: SecretCardView? { row["secret"].flatMap(SecretCardView.decode(from:)) }
     /// The report text without its first line, which repeats the title.
     public var jobReportBody: String {
         guard content.hasPrefix("后台任务「"), let end = content.firstIndex(of: "\n") else { return content.hasPrefix("后台任务「") ? "" : content }

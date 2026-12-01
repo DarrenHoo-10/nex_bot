@@ -64,5 +64,5 @@ export function dangerousEffect(args: Record<string, unknown>, connectorTool?: C
   if (args.action === "connector.call") return connectorNeedsApproval(args, connectorTool);
   if (args.action === "device.exec") return commandNeedsApproval(String(args.command), args.risk === "standard");
   // Creating or rewriting an Agent changes who can act and what they are told, so the user confirms it.
-  return args.action === "memory.delete" || args.action === "memory.forget" || args.action === "agent.create" || args.action === "agent.update";
+  return args.action === "memory.delete" || args.action === "memory.forget" || args.action === "secret.delete" || args.action === "agent.create" || args.action === "agent.update";
 }

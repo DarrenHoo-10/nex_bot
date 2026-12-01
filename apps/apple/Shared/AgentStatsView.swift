@@ -2406,8 +2406,8 @@ struct AgentTokenCalendarView: View {
         guard n > 0 else { return "" }
         let d = Double(n)
         if d >= 1e9 { return String(format: d >= 1e10 ? "%.1fB" : "%.2fB", d / 1e9).replacingOccurrences(of: ".00B", with: "B").replacingOccurrences(of: ".0B", with: "B") }
-        if d >= 1e6 { return String(format: "%.1fM", d / 1e6).replacingOccurrences(of: ".0M", with: "M") }
-        if d >= 1e3 { return String(format: "%.0fK", d / 1e3) }
+        if d >= 1e6 { return "\(Int((d / 1e6).rounded()))M" }
+        if d >= 1e3 { return "\(Int((d / 1e3).rounded()))K" }
         return "\(n)"
     }
 

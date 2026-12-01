@@ -8,9 +8,11 @@ import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts"
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
-import { directory, evaluateTool, jobActions } from "./policy.ts";
+import { actions as policyActions, directory, evaluateTool, jobActions } from "./policy.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
+import { SECRET_FIELD_TYPES, StreamMasker, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry, type MaskOptions, type SecretItemSummary } from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 import { cliToolDevice } from "./cli-agents/tool-args.ts";
 import { ChatFiles } from "./chat-files.ts";
 import { ImageModels } from './image-models.ts';
@@ -24,11 +26,36 @@ import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
 import { MAINTAIN_IDLE_MS, OUTPUT_TRUNCATED, entryTarget, maintenanceWork, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
 import { commonToolPrompt, missingToolArguments, searchTools, type TaskOrigin } from "./tool-catalog.ts";
+import { SECRET_EXTERNAL_CHANNEL_RULE, SECRET_SYSTEM_RULE } from "./request-prompt.ts";
 import type { ModelScope } from './calibration.ts';
 import { isolateSource } from './topic-access.ts';
 import { discoverPiExtensionPaths, extensionToolStepName, isBridgedExtensionTool, resolveBridgedExtensionTool } from './pi-extensions/index.ts';
 
-interface Running { child: ChildProcess; taskId: string; runId: string; runtimeId: string; generation: number; model: ModelScope; timer?: NodeJS.Timeout; waitingCalls: Set<string>; finished: boolean; streaming: string; controller:AbortController }
+interface Running {
+  child: ChildProcess;
+  taskId: string;
+  runId: string;
+  runtimeId: string;
+  generation: number;
+  model: ModelScope;
+  timer?: NodeJS.Timeout;
+  waitingCalls: Set<string>;
+  finished: boolean;
+  streaming: string;
+  rawStreamLen: number;
+  streamBoundaries: Map<number, number>;
+  streamMasker?: StreamMasker;
+  streamMaskEntries?: readonly MaskEntry[];
+  /** Every vault value seen since the run started: a value rotated or deleted mid-run stays protected until the run ends. */
+  maskSeen: Map<string, MaskEntry>;
+  /** `maskSeen` as an array; replaced (never mutated) when it grows, so it keys compiled matchers. */
+  maskUnion: readonly MaskEntry[];
+  /** The vault list last merged into `maskSeen`. */
+  maskSource?: readonly MaskEntry[];
+  /** `maskUnion` without url-type field values, for tool-call arguments; rebuilt when either input changes. */
+  argumentMask?: { source: readonly MaskEntry[]; urls: string; entries: readonly MaskEntry[] };
+  controller: AbortController;
+}
 /** A background maintenance run of one conversation's projection: a worker process without a task. `summaries`/`failures` count its summarizer outcomes. */
 interface Maintenance { child: ChildProcess; runId: string; conversationId: string; botId: string; runtimeId: string; stopped: boolean; done: boolean; failure?: string; controller: AbortController; summaries: number; failures: number; lastError?: string }
 /** Per-assistant capacity. Background work leaves one slot for owner chat. */
@@ -44,8 +71,143 @@ const RECOVERABLE_TOOLS = new Set<string>([
   "skill.list", "skill.read",
   "todo.list", "todo.save", "todo.delete",
   "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete",
-  "connector.list", "connector.tools", "attachment.read",
+  "connector.list", "connector.tools", "attachment.read", "secret.list",
 ]);
+/** The tool error for a proposal whose arguments contain a stored secret value; it never repeats the value. */
+const SECRET_PROPOSAL_REFUSED = "工具参数包含已保存的密钥明文，已拒绝执行。请改用密钥引用（sec_xxx.field 或 {{secret:sec_xxx.field}}），不要写出明文。";
+/**
+ * Whole-library masking keeps these protocol tokens verbatim (exact matches only): keys that Core, the worker
+ * and clients read structurally, and fixed enum values. Everything else in a structure is dynamic data and is masked.
+ */
+const MASK_OPTIONS: MaskOptions = {
+  keep: {
+    keys: new Set(["action", "type", "text", "error", "isError", "masked", "status", "images", "videos", "data", "mimeType", "content", "details", "result", "items"]),
+    values: new Map<string, ReadonlySet<string>>([
+      ["action", new Set<string>([...policyActions, ...jobActions])],
+      ["type", new Set<string>(["text", "image", "thinking", "toolCall", ...SECRET_FIELD_TYPES])],
+      ["mimeType", new Set(["image/png", "image/jpeg", "image/webp"])],
+      ["status", new Set(["pending", "provided", "dismissed", "superseded", "expired", "revealed", "published", "saved", "queued", "running", "succeeded", "failed", "cancelled", "rejected"])],
+      ["kind", new Set(["fill", "reveal"])],
+      ["outcome", new Set(["success", "failure", "unknown"])],
+    ]),
+  },
+};
+/**
+ * Masks a tool result by its shape: secret.list keeps item ids, field keys and field types; other results keep
+ * protocol tokens, and an image or video whose bytes contain a stored value is dropped whole (masking inside it
+ * would corrupt it and break every later model request).
+ */
+function maskResultValue<T>(action: string | undefined, value: T, entries: readonly MaskEntry[]): { value: T; count: number } {
+  const items = action === "secret.list" && value && typeof value === "object" ? (value as { items?: unknown }).items : undefined;
+  if (!Array.isArray(items)) {
+    let dropped = 0;
+    let result: unknown = value;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const key of ["images", "videos"]) {
+        const media = (result as Record<string, unknown>)[key];
+        if (!Array.isArray(media)) continue;
+        const kept = media.filter((item) => !(item && typeof item === "object" && typeof (item as { data?: unknown }).data === "string" && hasSecretMatch((item as { data: string }).data, entries)));
+        if (kept.length === media.length) continue;
+        dropped += media.length - kept.length;
+        result = { ...(result as Record<string, unknown>), [key]: kept };
+      }
+    }
+    const masked = maskDeep(result as T, entries, MASK_OPTIONS);
+    return { value: masked.value, count: masked.count + dropped };
+  }
+  let count = 0;
+  const dynamic = <V>(input: V): V => {
+    const masked = maskDeep(input, entries, MASK_OPTIONS);
+    count += masked.count;
+    return masked.value;
+  };
+  const rebuilt = items.map((raw) => {
+    const item = (raw && typeof raw === "object" ? raw : {}) as Partial<SecretItemSummary>;
+    const fields = Array.isArray(item.form?.fields) ? item.form.fields : [];
+    return {
+      id: item.id,
+      scene: dynamic(item.scene),
+      form: {
+        fields: fields.map((field) => ({
+          key: field.key,
+          label: dynamic(field.label),
+          type: field.type,
+          ...(field.required !== undefined ? { required: field.required } : {}),
+          ...(field.default !== undefined ? { default: dynamic(field.default) } : {}),
+          ...(field.placeholder !== undefined ? { placeholder: dynamic(field.placeholder) } : {}),
+        })),
+      },
+      createdBy: dynamic(item.createdBy),
+      version: item.version,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      lastUsedAt: item.lastUsedAt,
+      deletedAt: item.deletedAt,
+    };
+  });
+  return { value: { items: rebuilt } as T, count };
+}
+/**
+ * Masks one projection entry's model-visible content by part type. Protocol fields (part `type`, ids, tool names,
+ * provider signatures) stay untouched; a tool result body Core serialized as JSON is masked as a structure.
+ */
+function projectionMasker(mask: readonly MaskEntry[], actions: ReadonlyMap<string, string>, argumentMask: readonly MaskEntry[]) {
+  let changed = false;
+  const text = (value: string): string => {
+    const masked = maskText(value, mask);
+    if (masked.count > 0) changed = true;
+    return masked.text;
+  };
+  const deep = <V>(value: V): V => {
+    const masked = maskDeep(value, mask, MASK_OPTIONS);
+    if (masked.count > 0) changed = true;
+    return masked.value;
+  };
+  const body = (value: string, toolCallId?: string): string => {
+    const action = toolCallId === undefined ? undefined : actions.get(toolCallId);
+    if (action !== undefined && /^\s*[[{]/.test(value)) {
+      try {
+        const masked = maskResultValue(action, JSON.parse(value) as unknown, mask);
+        if (masked.count === 0) return value;
+        changed = true;
+        return JSON.stringify(masked.value);
+      } catch { /* not JSON: masked as text */ }
+    }
+    return text(value);
+  };
+  const part = (raw: unknown, toolCallId?: string): unknown => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+    const item = raw as Record<string, unknown>;
+    if (item.type === "text") return typeof item.text === "string" ? { ...item, text: body(item.text, toolCallId) } : item;
+    if (item.type === "thinking") return typeof item.thinking === "string" ? { ...item, thinking: text(item.thinking) } : item;
+    if (item.type === "toolCall") {
+      // Same set as the proposal check, so a recovered call replays with the arguments its tool_calls row holds.
+      const masked = argumentMask.length ? maskDeep(item.arguments, argumentMask, MASK_OPTIONS) : { value: item.arguments, count: 0 };
+      if (masked.count > 0) changed = true;
+      return { ...item, arguments: masked.value };
+    }
+    if (item.type === "image") {
+      // Masking inside image bytes would corrupt the image and break every later request; drop the image instead.
+      if (typeof item.data !== "string" || !hasSecretMatch(item.data, mask)) return item;
+      changed = true;
+      return { type: "text", text: "[已隐藏]" };
+    }
+    if (typeof item.type !== "string") return deep(item);
+    const { type, ...rest } = item;
+    return { type, ...deep(rest) };
+  };
+  return {
+    text,
+    deep,
+    content: (value: unknown, toolCallId?: string): unknown => typeof value === "string" ? body(value, toolCallId) : Array.isArray(value) ? value.map((item) => part(item, toolCallId)) : value,
+    /** Whether anything was masked since the last call. */
+    take: (): boolean => {
+      const result = changed;
+      changed = false;
+      return result;
+    },
+  };
+}
 // Summarizer instructions. A digest of one tool result stays plain text and has its own short instruction (the
 // conversation one asks for a working note and overran the output cap); a turn summary returns JSON whose
 // workingNote Core writes into the assistant's working note; an episode archive is validated structured JSON.
@@ -93,6 +255,7 @@ export class TaskRuntime {
   agentExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   onResult?: (task: Row, role: string, content: string, source: string) => void;
   onSettled?: (taskId: string) => void;
+  onIdle?: () => void;
   onDelegation?: (link: Row, completed: boolean) => void;
   prepareConversation?: (conversationId:string)=>void;
   agentHistory?: (botId: string, taskId: string) => string;
@@ -100,8 +263,14 @@ export class TaskRuntime {
   authorizeTask?: (task: Row) => Promise<boolean>;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
   piExtensionPaths?: string[];
+  /** Personal secret vault service for secret.* tools and web.fetch injection. */
+  vault?: Vault;
+  /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
+  isExternalTask?: (taskId: string) => boolean;
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
+  /** The last vault vocabulary read, used while the vault cannot be read. */
+  private lastVaultMask: readonly MaskEntry[] = [];
   constructor(readonly store: CoreStore, readonly changed: () => void) {
     this.projection = new ProjectionStore(path.join(store.dir, "runtime.db"));
     this.episodes = new Episodes(store);
@@ -167,9 +336,9 @@ export class TaskRuntime {
     for (const run of this.maintenance.values()) if (plan.bots.includes(run.botId)) this.abortRun(run);
     for (const bot of plan.bots) for (const runtime of this.store.all("SELECT id FROM runtime_sessions WHERE bot_id=?", bot)) { this.projection.clear(String(runtime.id)); this.failures.clearRuntime(String(runtime.id)); }
   }
-  input(conversationId: string, content: string, clientId: string, sessionId = this.store.session) {
+  input(conversationId: string, content: string, clientId: string, sessionId = this.store.session, role: "user" | "system" = "user") {
     this.stopMaintenance(conversationId);
-    const taskId = this.store.accept(conversationId, content, clientId, sessionId), worker = this.workers.get(taskId);
+    const taskId = this.store.accept(conversationId, content, clientId, sessionId, undefined, role), worker = this.workers.get(taskId);
     if (worker && !worker.child.killed) {
       for (const input of this.store.pending(taskId)) worker.child.send({ type: "steer", input: this.inputRecord(input) });
       for (const [callId, pending] of this.pendingReplies) if (pending.worker === worker) {
@@ -261,7 +430,9 @@ export class TaskRuntime {
     });
     const child = this.spawnWorker(workerDir);
     const scope: ModelScope = { provider: model.provider, endpoint: model.endpoint, model: model.model };
-    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "",controller:new AbortController() }; this.workers.set(taskId, worker);
+    const worker: Running = { child, taskId, runId, runtimeId, generation, model: scope, waitingCalls: new Set(), finished: false, streaming: "", rawStreamLen: 0, streamBoundaries: new Map(), maskSeen: new Map(), maskUnion: [], controller: new AbortController() }; this.workers.set(taskId, worker);
+    // The run's protected set starts with the vault as it is now, so a value deleted before the first output stays masked.
+    this.runMask(worker);
     child.on("message", (event: WorkerEvent) => { void this.event(worker, event).catch((error: unknown) => { if (event.requestId) this.reply(worker, event.requestId, undefined, error instanceof Error ? error.message : "Core error"); else this.fail(worker, error); }); });
     child.once("error", (error) => this.fail(worker, error));
     child.once("close", () => {
@@ -280,6 +451,7 @@ export class TaskRuntime {
         this.completeDelegations();
         for (const t of this.store.all("SELECT id FROM tasks WHERE status='queued' AND ended_at IS NULL ORDER BY created_at")) this.kick(String(t.id));
         if (current) this.scheduleMaintenance(String(current.conversation_id));
+        setImmediate(() => { if (!this.closing) this.onIdle?.(); });
       }
       this.changed();
     });
@@ -363,7 +535,7 @@ export class TaskRuntime {
     const name = (key: unknown) => String(this.store.get('SELECT name FROM bots WHERE id=?', String(key))?.name ?? '另一个助手');
     return isolateSource(source, rows.map((row) => ({ entry: String(row.assistant_entry_id), line: `（已转交 ${name(row.target_bot_id)} 回答 ${String(this.store.get('SELECT title FROM assistant_memories WHERE id=?', String(row.topic_id))?.title ?? '该主题')} 的问题，内容不归档）` })));
   }
-  private async summarize(who: { botId: string; conversationId: string; runtimeId: string; owner: string; taskId?: string; purpose: "compact" | "maintain"; signal: AbortSignal; recheck: () => Promise<void>; outcome?: (error?: string) => void }, event: WorkerEvent): Promise<{ summary: string; checkpoint: string; episode?: string }> {
+  private async summarize(who: { botId: string; conversationId: string; runtimeId: string; owner: string; taskId?: string; purpose: "compact" | "maintain"; signal: AbortSignal; recheck: () => Promise<void>; outcome?: (error?: string) => void; mask?: () => readonly MaskEntry[] }, event: WorkerEvent): Promise<{ summary: string; checkpoint: string; episode?: string }> {
     const { firstEntry, lastEntry } = event;
     if(!event.text || !firstEntry || !lastEntry)throw new Error('压缩来源缺失');
     // What came back from another assistant about a topic this one may not read is not archived (6.1); the transcript keeps it.
@@ -410,6 +582,12 @@ export class TaskRuntime {
     }
     // A note over the cap is compressed by the tidy-up model before it is written; if that fails the old note stays.
     if(workingNote&&tokens(workingNote)>WORKING_NOTE_TOKENS)workingNote=await this.compressNote(who,tidy,workingNote);
+    const summaryMask = who.mask?.() ?? this.vaultMaskEntries();
+    if (summaryMask.length > 0) {
+      summary = maskText(summary, summaryMask).text;
+      if (workingNote) workingNote = maskText(workingNote, summaryMask).text;
+      if (archive) archive = maskDeep(archive, summaryMask, MASK_OPTIONS).value;
+    }
     await who.recheck();
     const key=id();
     let episode:string|undefined;
@@ -599,6 +777,7 @@ export class TaskRuntime {
     const systemPrompt = `当前权限模式：${fullAccess ? "完全权限。所有可用操作均已放开，无需请求审批，直接调用工具执行即可。" : ""}
 你运行在 NexBot Personal AI OS。遵守用户指示，通过 Broker 或已启用的 Pi 插件工具调用能力；仅在工具成功后确认结果；失败或未知如实说明。${financeEvidence}${topicNote}
 需要网页、GitHub Releases/API 或公开资料时可直接调用 web.fetch；需要本机文件或终端操作时可直接调用 device.*；需要操控电脑桌面界面时优先直接调用 Pi 插件工具 computer_use；需要操作电脑上的 Claude/Codex 会话时可直接调用 cli.*。
+${SECRET_SYSTEM_RULE}
 ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 你的最新身份资料：名字是身份的一部分，补充说明可为空；结合名字、补充说明和用户任务理解自己的角色。\n${JSON.stringify(profile)}
 你实际获准的能力：${JSON.stringify(capabilities)}。
@@ -617,10 +796,11 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       jobs: this.store.all("SELECT j.id,j.title FROM agent_jobs j JOIN agent_topic_children ch ON ch.conversation_id=j.conversation_id WHERE ch.root_conversation_id=? AND j.stopped_at IS NULL", topic.conversation_id),
       workingNote: this.store.get("SELECT content,version FROM conversation_working_notes WHERE conversation_id=?", topic.conversation_id) ?? null,
     })}` : feishuMessage ? `\n当前飞书消息上下文：${JSON.stringify({ feishuMessage })}` : "";
+    const externalRule = this.isExternalTask?.(taskId) ? `\n${SECRET_EXTERNAL_CHANNEL_RULE}` : "";
     const volatilePrompt = `<system-reminder>
 当前 Core 时间：${new Date().toISOString()}；时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}。
 同伴当前状态（busy 表示正在执行任务，ready 表示空闲；目录资料本身不含状态）：${JSON.stringify(peerStatus)}
-设备实时目录（role=core 是主设备，node 是其他电脑；online/supported/granted 分别表示在线、已安装执行器和当前可用能力。先用 device.inventory 刷新、device.info 验证）：\n${devices}${topicVolatile}
+设备实时目录（role=core 是主设备，node 是其他电脑；online/supported/granted 分别表示在线、已安装执行器和当前可用能力。先用 device.inventory 刷新、device.info 验证）：\n${devices}${topicVolatile}${externalRule}
 你在同一段长期连续会话中工作，执行结束不代表用户目标结束。换话题不清空上下文。关键决定变化或阶段结束时，用 memory.write(scope="context",title="工作笔记",content,expectedVersion) 更新本会话的简短工作笔记（每个会话一份，不超过 ${WORKING_NOTE_TOKENS} Token）：当前目标、有效约束、未完成事项和原文引用。需要早期细节时用 memory.search，query="entry:<id>" 或 "message:<id>" 展开原文。\n${this.agentHistory?.(String(bot.id), taskId) ?? ""}${recalled ? "\n" + recalled : ""}
 </system-reminder>`;
     return { systemPrompt, volatilePrompt };
@@ -636,10 +816,200 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   reply(worker: Pick<Running, "child">, requestId: string, result?: unknown, error?: string) {
     if (worker.child.connected) worker.child.send({ type: "reply", requestId, result, error });
   }
+  /** The vault vocabulary. When the vault cannot be read, the last one read and `verified` false. */
+  private vaultMask(): { entries: readonly MaskEntry[]; verified: boolean } {
+    if (!this.vault) return { entries: [], verified: true };
+    try {
+      this.lastVaultMask = this.vault.allMaskEntries();
+      return { entries: this.lastVaultMask, verified: true };
+    } catch {
+      return { entries: this.lastVaultMask, verified: false };
+    }
+  }
+
+  private vaultMaskEntries(): readonly MaskEntry[] {
+    return this.vaultMask().entries;
+  }
+
+  /**
+   * The run's protected set: every vault value seen since the run started, so a value rotated or deleted
+   * during the run is still masked in its stream, final text, tool records and projection.
+   */
+  private runMask(worker: Running): { entries: readonly MaskEntry[]; verified: boolean } {
+    const { entries, verified } = this.vaultMask();
+    if (entries !== worker.maskSource) {
+      worker.maskSource = entries;
+      let grew = false;
+      for (const entry of entries) {
+        if (!worker.maskSeen.has(entry.value)) {
+          worker.maskSeen.set(entry.value, entry);
+          grew = true;
+        }
+      }
+      if (grew) worker.maskUnion = [...worker.maskSeen.values()];
+    }
+    return { entries: worker.maskUnion, verified };
+  }
+
+  /** Defense-in-depth masking for assistant outputs before reaching transcript, messages, SSE, memory, or Feishu. */
+  maskAssistantText(value: string): string {
+    if (!value) return value;
+    const entries = this.vaultMaskEntries();
+    if (entries.length === 0) return value;
+    return maskText(value, entries).text;
+  }
+
+  /** `maskAssistantText` with the run's protected set. */
+  private maskRunText(worker: Running, value: string): string {
+    if (!value) return value;
+    const { entries } = this.runMask(worker);
+    return entries.length ? maskText(value, entries).text : value;
+  }
+
+  /** Defense-in-depth masking for any tool result before persistence or return to the model. */
+  private maskToolResult<T>(value: T, action?: string, entries: readonly MaskEntry[] = this.vaultMaskEntries()): T {
+    if (entries.length === 0) return value;
+    const masked = maskResultValue(action, value, entries);
+    if (masked.count > 0 && masked.value && typeof masked.value === "object" && !Array.isArray(masked.value)) {
+      const rec = masked.value as Record<string, unknown>;
+      const prior = typeof rec.masked === "number" ? rec.masked : 0;
+      return { ...rec, masked: prior + masked.count } as T;
+    }
+    return masked.value;
+  }
+
+  /**
+   * The protected set for tool-call arguments: the run's set without url-type field values. A url field is the
+   * binding target that web.fetch URLs and commands have to write literally (design §6.3), so it is neither
+   * refused nor rewritten in arguments; it is still masked in every output.
+   */
+  private argumentMask(worker: Running): readonly MaskEntry[] {
+    const { entries } = this.runMask(worker);
+    let urls: string[] = [];
+    if (this.vault && entries.length > 0) {
+      try {
+        const refs = this.vault.list().flatMap((item) => item.form.fields.filter((field) => field.type === "url").map((field) => ({ itemId: item.id, field: field.key })));
+        if (refs.length > 0) urls = this.vault.maskEntriesForRefs(refs).map((entry) => entry.value);
+      } catch {
+        urls = [];
+      }
+    }
+    const key = urls.join("\0");
+    if (worker.argumentMask?.source !== entries || worker.argumentMask.urls !== key) {
+      const exempt = new Set(urls);
+      worker.argumentMask = { source: entries, urls: key, entries: exempt.size > 0 ? entries.filter((entry) => !exempt.has(entry.value)) : entries };
+    }
+    return worker.argumentMask.entries;
+  }
+
+  /** True when a tool proposal's arguments contain a stored secret value (or nest too deep to check). */
+  private carriesStoredSecret(worker: Running, event: WorkerEvent): boolean {
+    const entries = this.argumentMask(worker);
+    if (entries.length === 0) return false;
+    return [event.args, event.rawArgs].some((args) => args !== undefined && maskDeep(args, entries, MASK_OPTIONS).count > 0);
+  }
+
+  /**
+   * Clones projection entries and masks assistant outputs, tool calls and tool results by their structure, while
+   * leaving user inputs (`nex.input`, `user`) and protocol fields untouched. Tool-call arguments use `argumentMask`.
+   */
+  private sanitizeProjectionEntries(entries: FileEntry[], mask: readonly MaskEntry[], argumentMask: readonly MaskEntry[] = mask): FileEntry[] {
+    if (mask.length === 0) return entries;
+    const byId = new Map<string, FileEntry>();
+    const actions = new Map<string, string>();
+    for (const entry of entries) {
+      if (entry.type === "session") continue;
+      byId.set(entry.id, entry);
+      if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+      for (const part of entry.message.content) {
+        if (part?.type === "toolCall") actions.set(part.id, part.name === "broker" ? String((part.arguments as { action?: unknown } | undefined)?.action ?? "") : "");
+      }
+    }
+    const m = projectionMasker(mask, actions, argumentMask);
+    return entries.map((entry) => {
+      if (entry.type === "message") {
+        const msg = entry.message as unknown as Record<string, unknown>;
+        if (msg.role === "assistant") {
+          const content = m.content(msg.content);
+          const errorMessage = typeof msg.errorMessage === "string" ? m.text(msg.errorMessage) : msg.errorMessage;
+          if (!m.take()) return entry;
+          return { ...entry, message: { ...entry.message, content, ...(errorMessage !== undefined ? { errorMessage } : {}) } } as FileEntry;
+        }
+        if (msg.role === "toolResult") {
+          const content = m.content(msg.content, typeof msg.toolCallId === "string" ? msg.toolCallId : undefined);
+          const details = msg.details !== undefined ? m.deep(msg.details) : undefined;
+          if (!m.take()) return entry;
+          return { ...entry, message: { ...entry.message, content, ...(msg.details !== undefined ? { details } : {}) } } as FileEntry;
+        }
+        return entry;
+      }
+      if (entry.type === "compaction" || entry.type === "branch_summary") {
+        if (typeof entry.summary !== "string") return entry;
+        const summary = m.text(entry.summary);
+        return m.take() ? { ...entry, summary } as FileEntry : entry;
+      }
+      if (entry.type === "custom" && entry.customType === "nex.settled") {
+        const data = entry.data as { text?: unknown } | undefined;
+        if (!data || typeof data.text !== "string") return entry;
+        const text = m.text(data.text);
+        return m.take() ? { ...entry, data: { ...data, text } } as FileEntry : entry;
+      }
+      if (entry.type === "context_edit") {
+        if (!entry.replacement) return entry;
+        const target = byId.get(entry.targetId);
+        const toolCallId = target?.type === "message" && target.message.role === "toolResult" ? target.message.toolCallId : undefined;
+        const content = m.content(entry.replacement.content, toolCallId);
+        return m.take() ? { ...entry, replacement: { ...entry.replacement, content } } as FileEntry : entry;
+      }
+      return entry;
+    });
+  }
+
+  private emitMaskedDelta(worker: Running, running: Row, maskedChunk: string) {
+    if (!maskedChunk) return;
+    const offset = worker.streaming.length;
+    worker.streaming += maskedChunk;
+    if (this.onStreamDelta) {
+      if (this.taskOrigin(worker.taskId) === "owner") {
+        this.onStreamDelta({ botId: String(running.bot_id), conversationId: String(running.conversation_id), taskId: worker.taskId, offset, text: maskedChunk });
+      }
+    } else this.changed();
+  }
+
+  private pushStreamDelta(worker: Running, running: Row, rawText: string) {
+    worker.rawStreamLen += rawText.length;
+    const { entries, verified } = this.runMask(worker);
+    if (!verified) {
+      // The current vault cannot be read, so neither the held tail nor this chunk can be checked: drop both from
+      // the live stream. The final text is still masked with the run's protected set when the turn ends.
+      worker.streamMasker?.discard();
+      return;
+    }
+    if (worker.streamMaskEntries !== entries) {
+      // The protected set only grows during a run, so the held tail is re-checked against old and new values.
+      const pending = worker.streamMasker?.takeBuffer() ?? "";
+      worker.streamMaskEntries = entries;
+      worker.streamMasker = entries.length > 0 ? new StreamMasker(entries) : undefined;
+      if (pending) {
+        const out = worker.streamMasker ? worker.streamMasker.push(pending) : pending;
+        this.emitMaskedDelta(worker, running, out);
+      }
+    }
+    if (!rawText) return;
+    const out = worker.streamMasker ? worker.streamMasker.push(rawText) : rawText;
+    this.emitMaskedDelta(worker, running, out);
+  }
+
+  private flushStreamMasker(worker: Running, running: Row) {
+    if (!worker.streamMasker) return;
+    const tail = worker.streamMasker.flush();
+    this.emitMaskedDelta(worker, running, tail);
+  }
+
   persist(worker: Running, event: WorkerEvent) {
     this.assert(worker);
     if (!event.entries) return;
-    this.projection.save(worker.runtimeId, event.entries);
+    this.projection.save(worker.runtimeId, this.sanitizeProjectionEntries(event.entries, this.runMask(worker).entries, this.argumentMask(worker)));
     this.failures.prune(worker.runtimeId, event.entries);
     const inputs = event.entries.filter((e) => e.type === "custom_message" && e.customType === "nex.input");
     this.store.transaction(() => {
@@ -658,25 +1028,27 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const running = this.assert(worker);
     if (["request", "tool", "compact"].includes(event.type)) await this.requireIdentity(worker);
     if (event.type === "delta") {
-      const text = event.text ?? "";
-      const offset = worker.streaming.length;
-      worker.streaming += text;
-      if (this.onStreamDelta) {
-        if (text && this.taskOrigin(worker.taskId) === "owner") {
-          this.onStreamDelta({ botId: String(running.bot_id), conversationId: String(running.conversation_id), taskId: worker.taskId, offset, text });
-        }
-      } else this.changed();
+      this.pushStreamDelta(worker, running, event.text ?? "");
       return;
     }
     if (event.type === "error") { this.fail(worker, new Error(event.error ?? "运行错误")); return; }
     if (event.type === "extension_tool") { this.recordExtensionTool(worker, event); return; }
+    if (event.type === "tool" && event.requestId && this.carriesStoredSecret(worker, event)) {
+      // Refused before this snapshot reaches the projection and before any tool_calls row exists. Later
+      // snapshots carry the proposal too; the projection masks tool-call arguments.
+      this.flushStreamMasker(worker, running);
+      this.reply(worker, event.requestId, { error: SECRET_PROPOSAL_REFUSED });
+      return;
+    }
     this.persist(worker, event);
     if(event.type==='snapshot' && event.requestId)this.reply(worker,event.requestId,{saved:true});
     if(event.type==='compact' && event.requestId){
       const task=this.assert(worker);
-      this.reply(worker,event.requestId,await this.summarize({botId:String(task.bot_id),conversationId:String(task.conversation_id),runtimeId:worker.runtimeId,owner:String(task.id),taskId:worker.taskId,purpose:'compact',signal:worker.controller.signal,recheck:async()=>{this.assert(worker);await this.requireIdentity(worker);}},event));return;
+      this.reply(worker,event.requestId,await this.summarize({botId:String(task.bot_id),conversationId:String(task.conversation_id),runtimeId:worker.runtimeId,owner:String(task.id),taskId:worker.taskId,purpose:'compact',signal:worker.controller.signal,recheck:async()=>{this.assert(worker);await this.requireIdentity(worker);},mask:()=>this.runMask(worker).entries},event));return;
     }
     if (event.type === "snapshot" && event.invokeId) {
+      this.flushStreamMasker(worker, running);
+      worker.streamBoundaries.set(worker.rawStreamLen, worker.streaming.length);
       this.store.run('UPDATE model_invocations SET cache_read=?,cache_write=? WHERE id=? AND run_id=?',event.cacheRead??null,event.cacheWrite??null,event.invokeId,worker.runId);
       if (event.inputTokens !== undefined && event.outputTokens !== undefined) {
         const known = !(event.modelStatus && event.modelStatus !== "succeeded" && event.inputTokens === 0 && event.outputTokens === 0);
@@ -700,6 +1072,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.reply(worker, event.requestId, { invokeId, systemPrompt, volatilePrompt } satisfies ModelPermit);
     }
     if (event.type === "tool" && event.requestId) {
+      this.flushStreamMasker(worker, running);
       const call = this.propose(worker, event);
       const interim = worker.streaming.trim();
       if (interim && this.onTaskProgress && this.taskOrigin(worker.taskId) === "owner") {
@@ -721,20 +1094,26 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     if (event.type === "done") {
       const task = this.assert(worker);
+      this.flushStreamMasker(worker, task);
+      const safeText = this.maskRunText(worker, event.text ?? "");
+      const progressRawLen = event.progressLength ?? 0;
+      const maskedProgressLen = progressRawLen > 0 ? (worker.streamBoundaries.get(progressRawLen) ?? 0) : 0;
+      const safeProgress = maskedProgressLen > 0 ? worker.streaming.slice(0, maskedProgressLen) : "";
       this.store.transaction(() => {
         const accepted = new Set(event.inputs ?? []);
         for (const row of this.store.pending(worker.taskId)) if (accepted.has(String(row.id))) this.store.run("UPDATE runtime_input_deliveries SET status='consumed',consumed_at=? WHERE input_id=? AND status='applied'", now(), row.id);
-        this.store.message(String(task.conversation_id), worker.taskId, "assistant", event.text ?? "", `answer:${worker.runId}`, worker.streaming.slice(0, event.progressLength ?? 0));
-        this.onResult?.(task, "assistant", event.text ?? "", `answer:${worker.runId}`);
+        this.store.message(String(task.conversation_id), worker.taskId, "assistant", safeText, `answer:${worker.runId}`, safeProgress);
+        this.onResult?.(task, "assistant", safeText, `answer:${worker.runId}`);
         if (this.store.pending(worker.taskId).length) this.store.run("UPDATE tasks SET status='queued',version=version+1 WHERE id=?", worker.taskId);
         else {
-          this.store.run("UPDATE tasks SET status='succeeded',result_summary=?,ended_at=?,version=version+1 WHERE id=?", event.text ?? "", now(), worker.taskId);
+          this.store.run("UPDATE tasks SET status='succeeded',result_summary=?,ended_at=?,version=version+1 WHERE id=?", safeText, now(), worker.taskId);
           this.onSettled?.(worker.taskId);
         }
       });
       // The reply is now a transcript row. Drop the live copy before notifying,
       // or the client paints both and then deletes the live one.
       worker.streaming = "";
+      worker.streamMasker?.discard();
       worker.finished = true;
       if (event.requestId) this.reply(worker, event.requestId, { accepted: true });
       this.changed();
@@ -872,7 +1251,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       const entryId = event.entryId || `ext:${event.providerId}`;
       const existing = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, entryId, event.providerId);
       if (existing) return;
-      const args = event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args : {};
+      // Core only records an extension call (the worker runs it), so a stored value in its arguments is masked here.
+      const rawArgs = event.args && typeof event.args === "object" && !Array.isArray(event.args) ? event.args : {};
+      const mask = this.argumentMask(worker);
+      const args = mask.length ? maskDeep(rawArgs, mask, MASK_OPTIONS).value : rawArgs;
       const callId = id();
       const targetId = event.toolName.slice(0, 100);
       const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: stepName, targetId, arguments: args });
@@ -903,7 +1285,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (event.phase === "end") {
       const call = this.store.get("SELECT id FROM tool_calls WHERE runtime_session_id=? AND provider_tool_call_id=? AND tool_name=? ORDER BY created_at DESC LIMIT 1", worker.runtimeId, event.providerId, stepName);
       if (!call) return;
-      const json = JSON.stringify(event.result ?? {});
+      const safeResult = this.maskToolResult(event.result ?? {}, stepName, this.runMask(worker).entries);
+      const json = JSON.stringify(safeResult);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", event.isError ? "failed" : "succeeded", json, hash(json), call.id);
       this.changed();
     }
@@ -923,15 +1306,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const args = event.args, action = text(args.action, 40);
     const task = this.assert(worker);
     this.assertTopicTool(worker.taskId,action,args);
-    const { policy, local: localGrant, approvalRequired: ask } = evaluateTool(this.store, String(task.bot_id), args);
+    const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
     if (old) { if (canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict"); return old; }
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : action === "attachment.read" ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : action === "attachment.read" ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list", "skill.read"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
-      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
+      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
       if (ask) {
         this.store.insert("approvals", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: hash(envelope), bot_policy_version: policy.version, status: "pending", created_at: now(), expires_at: now() + 24 * 60 * 60_000 });
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
@@ -1112,9 +1495,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     if (task.ended_at !== null || call.status !== "awaiting_approval" || Number(approval.expires_at) <= now() || policy.version !== approval.bot_policy_version) throw new Error("任务、权限或审批已变化");
     const args = JSON.parse(String(call.arguments_json));
+    const snapshot = JSON.parse(String(call.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean };
     const evaluated = remember ? evaluateTool(this.store, String(call.bot_id), args) : undefined;
+    if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
+      throw new Error("目标域名与密钥不符的审批不能记住");
+    }
     this.store.transaction(() => {
-      if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion);
+      if (evaluated) rememberApproval(this.store, String(call.bot_id), args, Number(policy.version), evaluated.resourceVersion, { secretOriginMismatch: Boolean(snapshot.secretOriginMismatch || evaluated.secretOriginMismatch) });
       this.store.run("UPDATE approvals SET status=?,decided_by_session_id=?,decided_at=?,version=version+1 WHERE id=?", allow ? "approved" : "rejected", sessionId, now(), approvalId);
       this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=?", allow ? "ready" : "rejected", allow ? null : JSON.stringify({ error: "用户拒绝" }), allow ? null : hash(JSON.stringify({ error: "用户拒绝" })), call.id);
       this.store.run("UPDATE tasks SET status=?,version=version+1 WHERE id=?", this.workers.get(String(task.id)) && !this.workers.get(String(task.id))!.child.killed ? "running" : "queued", task.id);
@@ -1160,10 +1547,20 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     try {
       let result: unknown;
       if (call.tool_name === "tool.search") result = searchTools(this.store, String(call.bot_id), args, this.taskOrigin(String(call.task_id)));
-      else if (call.tool_name === "web.fetch") result = await webFetch(args, worker.controller.signal);
+      else if (call.tool_name === "web.fetch") {
+        const refs = secretRefsIn(args);
+        if (refs.length > 0) {
+          const vault = this.vault ?? new Vault(this.store, this.changed);
+          const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+          const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, "fetch", channel, String(call.id));
+          result = await webFetch(args, worker.controller.signal, { material: resolved.material, mask: resolved.mask });
+        } else {
+          result = await webFetch(args, worker.controller.signal);
+        }
+      }
       else if (String(call.tool_name).startsWith("job.") && this.jobExecutor) result = this.jobExecutor(call, args);
       else if (call.tool_name === 'html.render') {
-        const content = htmlRenderMessage(args.content), source = `html:${call.id}`;
+        const content = this.maskRunText(worker, htmlRenderMessage(args.content)), source = `html:${call.id}`;
         this.store.transaction(() => {
           const task = this.assert(worker);
           this.store.message(String(task.conversation_id), String(task.id), 'assistant', content, source);
@@ -1253,6 +1650,66 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };
       else if (call.tool_name === "skill.list") result = { skills: skillList() };
       else if (call.tool_name === "skill.read") result = skillRead(text(args.skillId, 80));
+      else if (String(call.tool_name).startsWith("secret.")) {
+        const vault = this.vault ?? new Vault(this.store, this.changed);
+        const actor = `bot:${String(call.bot_id)}`;
+        if (call.tool_name === "secret.list") {
+          result = { items: vault.list(typeof args.query === "string" ? args.query : undefined) };
+        } else if (call.tool_name === "secret.request") {
+          if (this.isExternalTask?.(String(call.task_id))) {
+            result = { blocked: "external_channel" };
+          } else {
+            const created = vault.createFill({
+              requester: actor,
+              scene: args.scene,
+              form: args.fields !== undefined ? { fields: args.fields } : undefined,
+              itemId: args.secretId,
+              expectedVersion: args.expectedVersion,
+              conversationId: String(call.conversation_id),
+              toolCallId: String(call.id),
+            });
+            this.store.transaction(() => {
+              const task = this.assert(worker);
+              const content = `请填写「${created.card.scene}」`, source = `secret:${created.requestId}`;
+              this.store.message(String(task.conversation_id), String(task.id), "assistant", content, source);
+              this.onResult?.(task, "assistant", content, source);
+              const message = this.store.get("SELECT id FROM agent_messages WHERE source_key=? AND bot_id=?", source, task.bot_id);
+              if (message) vault.attachMessage(created.requestId, String(message.id));
+              this.resolveCall(call, { requestId: created.requestId, status: "pending", scene: created.card.scene, update: created.card.update }, false, worker);
+            });
+            return;
+          }
+        } else if (call.tool_name === "secret.reveal") {
+          if (this.isExternalTask?.(String(call.task_id))) {
+            result = { blocked: "external_channel" };
+          } else {
+            const created = vault.createReveal({
+              requester: actor,
+              itemId: args.secretId,
+              conversationId: String(call.conversation_id),
+              toolCallId: String(call.id),
+            });
+            this.store.transaction(() => {
+              const task = this.assert(worker);
+              const content = `查看「${created.card.scene}」`, source = `secret:${created.requestId}`;
+              this.store.message(String(task.conversation_id), String(task.id), "assistant", content, source);
+              this.onResult?.(task, "assistant", content, source);
+              const message = this.store.get("SELECT id FROM agent_messages WHERE source_key=? AND bot_id=?", source, task.bot_id);
+              if (message) vault.attachMessage(created.requestId, String(message.id));
+              this.resolveCall(call, { requestId: created.requestId, status: "pending", scene: created.card.scene }, false, worker);
+            });
+            return;
+          }
+        } else if (call.tool_name === "secret.rename") {
+          const item = vault.rename(String(args.secretId), args.expectedVersion, args.scene, actor, String(call.id));
+          result = { id: item.id, scene: item.scene, version: item.version };
+        } else if (call.tool_name === "secret.delete") {
+          const item = vault.softDelete(String(args.secretId), args.expectedVersion, actor, String(call.id));
+          result = { deleted: true, id: item.id, version: item.version };
+        } else {
+          throw new Error("未知密钥操作");
+        }
+      }
       else if (String(call.tool_name).startsWith("cli.") && this.cliExecutor) result = await this.cliExecutor(call, args);
       else if (String(call.tool_name).startsWith("todo.") && this.todoExecutor) result = this.todoExecutor(call, args);
       else if (String(call.tool_name).startsWith("routine.") && this.routineExecutor) result = this.routineExecutor(call, args);
@@ -1302,13 +1759,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   resolveCall(call: Row, result: unknown, failed: boolean, worker?: Running) {
     // Fencing prevents cancelled or replaced workers from committing late results.
     if (worker) this.assert(worker);
-    const json = JSON.stringify(result);
+    const safeResult = this.maskToolResult(result, String(call.tool_name), worker ? this.runMask(worker).entries : undefined);
+    const json = JSON.stringify(safeResult);
     this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('ready','executing')", failed ? "failed" : "succeeded", json, hash(json), call.id);
     const pending = this.pendingReplies.get(String(call.id));
     if (pending) {
       this.pendingReplies.delete(String(call.id));
       pending.worker.waitingCalls.delete(String(call.id));
-      this.reply(pending.worker, pending.requestId, result);
+      this.reply(pending.worker, pending.requestId, safeResult);
       this.syncWait(pending.worker);
     }
     this.changed();
@@ -1360,7 +1818,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   }
   completeDelegations() {
     for (const link of this.store.all("SELECT a.*,t.status child_status,t.result_summary child_result FROM a2a_messages a JOIN tasks t ON t.id=a.child_task_id WHERE t.ended_at IS NOT NULL AND a.status IN ('queued','running')")) {
-      const result = { agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_result };
+      const result = this.maskToolResult({ agentId: link.receiver_bot_id, taskId: link.child_task_id, status: link.child_status, result: link.child_result });
       this.store.transaction(() => {
         this.store.run("UPDATE a2a_messages SET status=?,result=?,finished_at=? WHERE id=?", link.child_status === "succeeded" ? "succeeded" : link.child_status === "cancelled" ? "cancelled" : "failed", JSON.stringify(result), now(), link.id);
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE id=?", link.id)!, true);
@@ -1381,19 +1839,22 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       this.store.run("UPDATE tasks SET status=?,result_summary=?,ended_at=?,version=version+1 WHERE id=? AND ended_at IS NULL", status, result, now(), taskId);
       this.onSettled?.(taskId);
     });
+    setImmediate(() => { if (!this.closing) this.onIdle?.(); });
   }
   fail(worker: Running, error: unknown) {
     if (worker.finished) return;
-    const detail = error instanceof Error ? error.message : "运行失败";
+    const rawDetail = error instanceof Error ? error.message : "运行失败";
     const task = this.store.get("SELECT * FROM tasks WHERE id=?", worker.taskId)!;
     if (task.status === "needs_reconciliation" || task.status === "awaiting_approval" || task.status === "cancelling" || this.closing || worker.child.killed) return;
+    this.flushStreamMasker(worker, task);
+    const detail = this.maskRunText(worker, rawDetail);
     this.store.transaction(() => {
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);
       this.finishTask(worker.taskId, "failed", detail);
     });
     this.store.run("UPDATE model_invocations SET status='failed',finished_at=? WHERE run_id=? AND status='in_flight'", now(), worker.runId);
-    worker.streaming = ""; worker.finished = true; worker.child.kill(); this.changed();
+    worker.streaming = ""; worker.streamMasker?.discard(); worker.finished = true; worker.child.kill(); this.changed();
   }
   cancel(taskId: string, reason = "用户取消") {
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);

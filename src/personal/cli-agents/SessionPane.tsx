@@ -183,7 +183,14 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     saveHidden(session.key, next);
     return next;
   }), [session.key]);
-  const edit = useCallback((messageId: string, text: string) => { if (revision && revision.messageId !== messageId) hide(revision.messageId, false); hide(messageId, true); setRevision({ messageId, text }); }, [hide, revision]);
+  const edit = useCallback((messageId: string, text: string) => {
+    if (revision && revision.messageId !== messageId) hide(revision.messageId, false);
+    hide(messageId, true);
+    setRevision({ messageId, text });
+    if (!review && (session.state === "running" || session.state === "waiting")) {
+      void interruptSession(resumedKey.current ?? session.key).catch(() => { /* best-effort immediate stop */ });
+    }
+  }, [hide, review, revision, session.key, session.state]);
   const cancelEdit = () => { if (revision) hide(revision.messageId, false); setRevision(null); };
   useEffect(() => {
     if (!back) return;

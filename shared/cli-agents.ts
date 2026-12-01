@@ -16,8 +16,9 @@ import {
   type CliTeamRunView,
   type CliTeamStartMeta,
 } from "./cli-team.ts";
+import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 
-export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta };
+export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -468,7 +469,18 @@ export function translatableCliReplies(items: readonly CliItem[], running: boole
 }
 
 const LITERAL_PROSE_LINE = /^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))/;
-const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|css|html?|py|rs|go|java|kt|swift|sh|ya?ml|toml|lock|sql|txt|log)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b/g;
+const LIST_ITEM_PROSE_LINE = /^\s*(?:[-*+]|\d+[.)])\s/;
+const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b/g;
+const HAN_CHAR = /\p{Script=Han}/gu;
+const LETTER_CHAR = /\p{L}/gu;
+
+export type CliTranslationVerdict = "chinese" | "non_chinese";
+export type CliTranslationDecider = "jev" | "rule";
+export interface CliTranslationVerdictRecord {
+  verdict: CliTranslationVerdict;
+  offerManual: boolean;
+  decidedBy: CliTranslationDecider;
+}
 
 function stripCliProseLines(source: string): string[] {
   const out: string[] = [];
@@ -480,6 +492,7 @@ function stripCliProseLines(source: string): string[] {
       continue;
     }
     if (mark) { fence = mark; continue; }
+    if (/^(?: {4}|\t)/.test(line) && !LIST_ITEM_PROSE_LINE.test(line)) continue;
     if (LITERAL_PROSE_LINE.test(line)) continue;
     const cleaned = line.replace(INLINE_NON_PROSE, " ").trim();
     if (cleaned) out.push(cleaned);
@@ -487,23 +500,31 @@ function stripCliProseLines(source: string): string[] {
   return out;
 }
 
-/** True when Markdown prose outside code/links/paths contains English words worth checking for translation. */
+/** True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation. */
 export function hasTranslatableEnglishCandidate(source: string): boolean {
   return stripCliProseLines(source).some((line) => /[a-z]{3,}/i.test(line));
 }
 
-/** True when a reply contains readable English prose (not just code, paths, or stray technical nouns in Chinese). */
+/**
+ * Fallback rule for exposing the manual "翻译成中文" button:
+ * strip code blocks, inline code, links, paths, and filenames; if translatable English words
+ * remain and Chinese characters make up less than 50% of the remaining prose letters, allow
+ * showing the translation button.
+ */
 export function canOfferManualCliTranslation(source: string): boolean {
-  return stripCliProseLines(source).some(
-    (line) => /[a-z]{3,}/i.test(line) && (!/\p{Script=Han}/u.test(line) || /[a-z]{2,}(?:[ \t]+[a-z]{2,}){2,}/i.test(line)),
-  );
+  const prose = stripCliProseLines(source).join("\n");
+  if (!/[a-z]{3,}/i.test(prose)) return false;
+  const letters = prose.match(LETTER_CHAR)?.length ?? 0;
+  if (letters === 0) return false;
+  const han = prose.match(HAN_CHAR)?.length ?? 0;
+  return han * 2 < letters;
 }
 
 export type CliTurnReason = "end" | "error" | "interrupted";
 export const CLI_TURN_REASONS: readonly CliTurnReason[] = ["end", "error", "interrupted"];
 
-export type CliRequestKind = "permission" | "question";
-export const CLI_REQUEST_KINDS: readonly CliRequestKind[] = ["permission", "question"];
+export type CliRequestKind = "permission" | "question" | "secret-fill" | "secret-reveal";
+export const CLI_REQUEST_KINDS: readonly CliRequestKind[] = ["permission", "question", "secret-fill", "secret-reveal"];
 
 /** Who closed a request: the CLI in the terminal, the CLI's own timeout,
  * nex_bot's answer, or the session went away. */
@@ -530,6 +551,8 @@ export interface CliRequestWire {
   questions?: CliRequestQuestion[];
   /** the device can allow this kind of call for the rest of the session (answer with `always`) */
   always?: boolean;
+  /** present for secret-fill / secret-reveal requests */
+  secret?: SecretCardView;
   /** epoch ms */
   expiresAt: number;
 }
@@ -545,6 +568,7 @@ export interface CliRequestView {
   options?: string[];
   questions?: CliRequestQuestion[];
   always?: boolean;
+  secret?: SecretCardView;
   /** epoch ms */
   createdAt: number;
   expiresAt: number;
@@ -1167,7 +1191,8 @@ export type DeviceCliMessage =
   | { type: "cli.term.size"; sid: number; cols: number; rows: number }
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
-  | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
+  | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
 
 /** Core -> device. `deadlineMs` is how long the device has, counted from receipt. */
 export type CoreCliMessage =
@@ -1178,7 +1203,8 @@ export type CoreCliMessage =
   | { type: "cli.term.close"; sid: number }
   | { type: "cli.resync"; reconcileOps?: string[] }
   | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
-  | { type: "cli.team.config"; config: CliTeamDeviceConfig };
+  | { type: "cli.team.config"; config: CliTeamDeviceConfig }
+  | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
 
 // ---------------------------------------------------------------------------
 // Browser <-> Core WebSocket (plan 5.5)
@@ -1683,6 +1709,12 @@ function requestOptions(value: unknown): string[] {
 }
 
 function requestFields(o: Rec) {
+  let secret: SecretCardView | undefined;
+  if (present(o, "secret")) {
+    const parsed = parseSecretCardView(o.secret);
+    if (!parsed) fail();
+    secret = parsed;
+  }
   return {
     id: str(o.id, CLI_LIMITS.requestId, 1),
     kind: oneOf(o.kind, CLI_REQUEST_KINDS),
@@ -1692,6 +1724,7 @@ function requestFields(o: Rec) {
     options: present(o, "options") ? requestOptions(o.options) : undefined,
     questions: present(o, "questions") ? requestQuestions(o.questions) : undefined,
     always: optBool(o, "always") === true ? true : undefined,
+    secret,
     expiresAt: int(o.expiresAt, 0, COUNTER_MAX),
   };
 }
@@ -1709,6 +1742,7 @@ function requestView(value: unknown): CliRequestView {
     options: fields.options,
     questions: fields.questions,
     always: fields.always,
+    secret: fields.secret,
     createdAt: int(o.createdAt, 0, COUNTER_MAX),
     expiresAt: fields.expiresAt,
   });
@@ -2164,6 +2198,14 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
         };
+      case "cli.secret.call":
+        return {
+          type: "cli.secret.call",
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
+        };
       default:
         return fail();
     }
@@ -2226,6 +2268,21 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
         const config = parseTeamDeviceConfig(o.config);
         if (!config) fail();
         return { type: "cli.team.config", config };
+      }
+      case "cli.secret.result": {
+        const ok = bool(o.ok);
+        const text = optStr(o, "text", ITEM_TEXT_MAX);
+        const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
+        const error = optStr(o, "error", CLI_LIMITS.message);
+        if (!ok && !error) fail();
+        return pick({
+          type: "cli.secret.result" as const,
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ok,
+          text,
+          data,
+          error,
+        });
       }
       default:
         return fail();

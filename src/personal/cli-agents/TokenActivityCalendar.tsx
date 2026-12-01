@@ -2,7 +2,7 @@
 // quantile intensity scaling, token-only cells, and hover date tooltips.
 // Reused in both Settings -> 用量统计 and the NexAgent New Session page.
 import { useMemo, useState } from "react";
-import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Flame } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight, Flame } from "lucide-react";
 import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 
 export interface TokenActivityCalendarProps {
@@ -11,8 +11,6 @@ export interface TokenActivityCalendarProps {
   activeDays?: number;
   /** Compact visual density for the New Session landing page. */
   compact?: boolean;
-  /** Optional shortcut to jump to full Settings -> 用量统计. */
-  onOpenStats?(): void;
 }
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as const;
@@ -21,8 +19,8 @@ const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五
 function formatCompact(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "";
   if (value >= 1e9) return `${(value / 1e9).toFixed(value >= 1e10 ? 1 : 2).replace(/\.0+$/, "")}B`;
-  if (value >= 1e6) return `${(value / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
-  if (value >= 1e3) return `${(value / 1e3).toFixed(value >= 1e4 ? 0 : 1).replace(/\.0$/, "")}K`;
+  if (value >= 1e6) return `${Math.round(value / 1e6)}M`;
+  if (value >= 1e3) return `${Math.round(value / 1e3)}K`;
   return String(Math.round(value));
 }
 
@@ -98,7 +96,6 @@ export function TokenActivityCalendar({
   streakDays = 0,
   activeDays: totalActiveDays,
   compact = false,
-  onOpenStats,
 }: TokenActivityCalendarProps) {
   const records = useMemo(
     () => days.filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day.date)).sort((a, b) => a.date.localeCompare(b.date)),
@@ -153,22 +150,16 @@ export function TokenActivityCalendar({
         <div className="na-tcal-title">
           <CalendarDays size={15} aria-hidden="true" />
           <h3>Token 活跃热力图</h3>
-        </div>
-        <div className="na-tcal-badges">
           {streakDays > 0 ? (
             <span className="na-tcal-streak">
               <Flame size={12} aria-hidden="true" />
               <span>连续 {streakDays} 天</span>
             </span>
           ) : null}
+        </div>
+        <div className="na-tcal-badges">
           {!compact && typeof totalActiveDays === "number" && totalActiveDays > 0 ? (
             <span className="na-stats-badge">累计活跃 {totalActiveDays} 天</span>
-          ) : null}
-          {onOpenStats ? (
-            <button type="button" className="na-tcal-more" onClick={onOpenStats}>
-              <span>详细统计</span>
-              <ArrowUpRight size={13} aria-hidden="true" />
-            </button>
           ) : null}
         </div>
       </div>

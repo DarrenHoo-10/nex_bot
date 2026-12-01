@@ -74,6 +74,7 @@ struct SettingsDetailView: View {
                 case .team: AgentTeamSettingsView(workspace: workspace)
                 case .stats: AgentStatsView(client: workspace.client, devices: [])
                 case .connectors: ConnectorsView(workspace: workspace)
+                case .secrets: SecretsManagementView(workspace: workspace)
                 case .devices: DevicesView(workspace: workspace)
                 case .about: AboutSettingsView(workspace: workspace)
                 }

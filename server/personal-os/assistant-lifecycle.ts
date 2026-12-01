@@ -75,6 +75,14 @@ export class AssistantLifecycle {
       else s.run("DELETE FROM agent_roles WHERE bot_id=?",bot);
       s.run("UPDATE stock_history_aliases SET deleted_at=COALESCE(deleted_at,?) WHERE bot_id=?",now(),bot);
       s.run("UPDATE todos SET bot_id=?,task_id=NULL,version=version+1 WHERE bot_id=?",replacement,bot);
+      s.run(
+        "UPDATE vault_requests SET status='expired',decided_at=? WHERE status='pending' AND (requester=? OR conversation_id IN (SELECT id FROM conversations WHERE bot_id=?) OR message_id IN (SELECT id FROM agent_messages WHERE bot_id=?))",
+        now(),
+        `bot:${bot}`,
+        bot,
+        bot,
+      );
+      s.run("UPDATE vault_wakeups SET status='dead' WHERE status='pending' AND target_kind='bot' AND target_id=?", bot);
       s.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
       s.audit("agent."+action,"bot",bot,{operationId:request,replacement});
     });
@@ -155,10 +163,12 @@ export class AssistantLifecycle {
       }
       case "messages": {
         const page=s.all("SELECT id FROM agent_messages WHERE bot_id=? LIMIT 256",bot);
+        const closedAt=now();
         for(const row of page){
           s.run("DELETE FROM assistant_memory_uses WHERE message_id=?",row.id);
           s.run("UPDATE agent_job_reports SET message_id=NULL WHERE message_id=?",row.id);
-          s.run("UPDATE stock_history_messages SET message_id=NULL,deleted_at=COALESCE(deleted_at,?) WHERE message_id=?",now(),row.id);
+          s.run("UPDATE stock_history_messages SET message_id=NULL,deleted_at=COALESCE(deleted_at,?) WHERE message_id=?",closedAt,row.id);
+          s.run("UPDATE vault_requests SET status=CASE WHEN status='pending' THEN 'expired' ELSE status END,decided_at=CASE WHEN status='pending' THEN COALESCE(decided_at,?) ELSE decided_at END,message_id=NULL WHERE message_id=?",closedAt,row.id);
           s.run("DELETE FROM agent_messages WHERE id=?",row.id);
         }
         if(page.length<256)next("tasks");
@@ -228,6 +238,13 @@ export class AssistantLifecycle {
         s.run("DELETE FROM agent_topic_children WHERE root_conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)",bot);
         s.run("DELETE FROM stock_history_compactions WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)",bot);
         for(const table of ["agent_topic_inputs","agent_topic_edits","agent_topics"])s.run(`DELETE FROM ${table} WHERE bot_id=?`,bot);
+        s.run(
+          "UPDATE vault_requests SET status='expired',decided_at=? WHERE status='pending' AND (requester=? OR conversation_id IN (SELECT id FROM conversations WHERE bot_id=?))",
+          now(),
+          `bot:${bot}`,
+          bot,
+        );
+        s.run("UPDATE vault_wakeups SET status='dead' WHERE status='pending' AND target_kind='bot' AND target_id=?", bot);
         const disconnected=this.removeIdentity(bot);
         next("done");
         return disconnected;

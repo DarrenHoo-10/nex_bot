@@ -113,8 +113,9 @@ export class JobModule {
     if (job.stopped_at !== null) throw new Error("后台任务已停止，不能再补充");
     const value = text(content, 30_000), client = text(clientId, 100);
     const session = sessionId ?? String(this.currentTask(job)?.authorized_session_id ?? this.store.session);
+    const inputRole = via === "system" ? "system" : "user";
     const taskId = this.store.transaction(() => {
-      const taskId = this.store.accept(String(job.conversation_id), value, client, session);
+      const taskId = this.store.accept(String(job.conversation_id), value, client, session, undefined, inputRole);
       this.store.run("INSERT OR IGNORE INTO agent_task_links(task_id,bot_id,origin,source_key) VALUES(?,?,'job',?)", taskId, job.bot_id, `job-task:${taskId}`);
       if (job.todo_id && !ownsTodo) {
         const todo = this.store.get("SELECT status,task_id FROM todos WHERE id=? AND deleted_at IS NULL AND (task_id IS NULL OR task_id IN (SELECT id FROM tasks WHERE conversation_id=?))", job.todo_id, job.conversation_id);
@@ -126,7 +127,7 @@ export class JobModule {
       if (via === "direct") this.agents.publish(String(job.bot_id), "user", "message", value, `job-input:${job.id}:${client}`, taskId);
       return taskId;
     });
-    this.runtime.input(String(job.conversation_id), value, client, session);
+    this.runtime.input(String(job.conversation_id), value, client, session, inputRole);
     return { jobId: String(job.id), taskId };
   }
   /** Stops a job for good: no more input, its unfinished round is cancelled and its leases are released. */
@@ -337,14 +338,14 @@ export class JobModule {
     const job = origin === "job" ? this.jobOfTask(taskId) : undefined;
     if (!job) return { error: "只有后台任务自己可以回报或记录进度" };
     if (action === "job.progress") {
-      this.store.run("UPDATE agent_jobs SET progress=?,progress_at=? WHERE id=?", text(args.text, 200), now(), job.id);
+      this.store.run("UPDATE agent_jobs SET progress=?,progress_at=? WHERE id=?", this.runtime.maskAssistantText(text(args.text, 200)), now(), job.id);
       return { saved: true };
     }
     if (action !== "job.report") throw new Error("未知的后台任务能力");
     const state = String(args.state ?? "");
     if (!reportStates.includes(state)) return { error: "state 须为 ready、question、blocked、failed 或 dropped" };
-    const summary = text(args.summary, SUMMARY_LIMIT);
-    const question = state === "question" ? text(args.question, QUESTION_LIMIT) : undefined;
+    const summary = this.runtime.maskAssistantText(text(args.summary, SUMMARY_LIMIT));
+    const question = state === "question" ? this.runtime.maskAssistantText(text(args.question, QUESTION_LIMIT)) : undefined;
     if (state !== "question" && args.question !== undefined) return { error: "只有 state=question 时才能附问题" };
     const waitingFor = args.waitingFor === undefined ? undefined : text(args.waitingFor, 200);
     if (waitingFor !== undefined && (state !== "blocked" || !/^resource:[\w-]+:[\w-]+$/.test(waitingFor))) return { error: "waitingFor 只用于 blocked，取值为工具返回的 resource:<设备>:<资源>" };

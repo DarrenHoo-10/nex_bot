@@ -2,14 +2,20 @@ package com.nexorai.nexbot.ui
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.os.SystemClock
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.WindowManager
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -92,7 +98,17 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
             }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); workspace.close() }
+        // Back in front: an expired sensitive copy can be checked now that the clipboard is readable.
+        val focusTree = (context as? ComponentActivity)?.window?.decorView?.viewTreeObserver
+        val focus = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus) SensitiveClipboardCleaner.check(context.applicationContext, focused = true)
+        }
+        focusTree?.addOnWindowFocusChangeListener(focus)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            if (focusTree?.isAlive == true) focusTree.removeOnWindowFocusChangeListener(focus)
+            workspace.close()
+        }
     }
     AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().safeDrawingPadding())
 }
@@ -359,6 +375,8 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 when (name) {
                     "forget" -> repository.forgetWorkspace()
                     "copy" -> (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("NexBot", value))
+                    "copySensitive" -> copySensitive(value)
+                    "contentProtection" -> setContentProtection(value == "1")
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
@@ -403,6 +421,14 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
         }
     }
+    private fun copySensitive(value: String) {
+        SensitiveClipboardCleaner.copyAndScheduleClear(context.applicationContext, value)
+    }
+    private fun setContentProtection(on: Boolean) {
+        val window = (context as? ComponentActivity)?.window ?: return
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
     private fun external(url: String) {
         openWorkspaceExternal(context, url)
     }
@@ -446,7 +472,82 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+}
+
+internal enum class ClipboardCleanup { WAIT, CLEAR, FORGET }
+
+/**
+ * Decides a pending sensitive copy. [current] reads the clipboard and returns null when Android
+ * hides it (Android 10+ does so while the app has no window focus); it is only called once the
+ * deadline has passed. Hidden keeps the copy pending, except with focus, where it means empty.
+ * Only an exact match of [copied] is cleared; anything else is the user's and is left alone.
+ */
+internal fun sensitiveClipboardCleanup(copied: String, now: Long, deadline: Long, focused: Boolean, current: () -> String?): ClipboardCleanup {
+    if (now < deadline) return ClipboardCleanup.WAIT
+    val text = current() ?: return if (focused) ClipboardCleanup.FORGET else ClipboardCleanup.WAIT
+    return if (text == copied) ClipboardCleanup.CLEAR else ClipboardCleanup.FORGET
+}
+
+/**
+ * Process-scoped sensitive clipboard cleaner: survives AndroidWorkspace close so closing
+ * the WebView screen never cancels the 30-second auto-clear of copied secrets. The copy stays
+ * pending (digest and deadline) until the clipboard is readable again: the timer checks it, and
+ * so does every window focus gain, because a backgrounded app cannot read the clipboard.
+ */
+private object SensitiveClipboardCleaner {
+    private const val LABEL = "NexBot"
+    private const val CLEAR_AFTER_MS = 30_000L
+    private const val OTHER_CLIP = "other"
+    private class Pending(val digest: String, val deadline: Long)
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var pending: Pending? = null
+    private var clearJob: Job? = null
+
+    fun copyAndScheduleClear(appContext: Context, value: String) {
+        val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText(LABEL, value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        manager.setPrimaryClip(clip)
+        pending = Pending(digest(value), SystemClock.elapsedRealtime() + CLEAR_AFTER_MS)
+        clearJob?.cancel()
+        clearJob = appScope.launch {
+            delay(CLEAR_AFTER_MS)
+            check(appContext, focused = false)
+        }
+    }
+
+    /** [focused] is true only on a window focus gain. */
+    fun check(appContext: Context, focused: Boolean) {
+        val marker = pending ?: return
+        val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val action = sensitiveClipboardCleanup(marker.digest, SystemClock.elapsedRealtime(), marker.deadline, focused) {
+            runCatching { currentClip(manager, appContext) }.getOrNull()
+        }
+        when (action) {
+            ClipboardCleanup.WAIT -> Unit
+            ClipboardCleanup.FORGET -> pending = null
+            ClipboardCleanup.CLEAR -> runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) manager.clearPrimaryClip()
+                else manager.setPrimaryClip(ClipData.newPlainText(LABEL, ""))
+                pending = null
+            }
+        }
+    }
+
+    /** Another app's clip is judged by its label only: reading it would show Android 12+'s paste notice. */
+    private fun currentClip(manager: ClipboardManager, appContext: Context): String? {
+        val description = manager.primaryClipDescription ?: return null
+        if (description.label?.toString() != LABEL) return OTHER_CLIP
+        return manager.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()?.let(::digest)
+    }
+
+    private fun digest(text: String) =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
 internal fun openWorkspaceExternal(context: Context, url: String) {

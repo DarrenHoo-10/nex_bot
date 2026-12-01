@@ -467,7 +467,7 @@ struct AgentImageMessage: View {
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
         let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        // with words, the media sits in the bubble's top-left corner above them; without, it stands on its own
+        // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         if markdown {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path) }
@@ -477,30 +477,20 @@ struct AgentImageMessage: View {
             let parsedAnn = CliTranscript.parseSentAnnotations(caption)
             let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
             VStack(alignment: .trailing, spacing: 6) {
-                if bodyText.isEmpty {
-                    if !images.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
-                            ForEach(images, id: \.path) { item in
-                                mediaTile(name: item.name, path: item.path)
-                            }
+                if !images.isEmpty {
+                    OutlineFlow(spacing: 6, trailing: true) {
+                        ForEach(images, id: \.path) { item in
+                            mediaTile(name: item.name, path: item.path)
                         }
                     }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !images.isEmpty {
-                            OutlineFlow(spacing: 6, trailing: false) {
-                                ForEach(images, id: \.path) { item in
-                                    mediaTile(name: item.name, path: item.path)
-                                }
-                            }
-                        }
-                        AgentUserCaptionView(caption: bodyText)
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(
-                        LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: Bubble.user
-                    )
+                }
+                if !bodyText.isEmpty {
+                    AgentUserCaptionView(caption: bodyText)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(
+                            LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: Bubble.user
+                        )
                 }
                 if !parsedAnn.annotations.isEmpty {
                     AgentSentAnnotationsPill(annotations: parsedAnn.annotations)

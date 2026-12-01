@@ -7,9 +7,22 @@ import { htmlRenderContent } from '../../shared/html-render.ts';
 import { TopicAccess } from "./topic-access.ts";
 import { isCliToolAction, validateCliToolArgs } from "./cli-agents/tool-args.ts";
 import { validateWebFetchArgs } from "./web-fetch.ts";
+import {
+  SECRET_ENV_NAME_RE,
+  SECRET_ID_RE,
+  SECRET_MAX_ENV_BINDINGS,
+  SECRET_TEMPLATE_RE,
+  parseExactSecretTemplate,
+  parseSecretRef,
+  secretRefsIn,
+  validateScene,
+  validateSecretForm,
+  type SecretRef,
+} from "../../shared/secrets.ts";
+import { Vault } from "./vault.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
-export const actions = ["memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call", "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
+export const actions = ["memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call", "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -99,6 +112,31 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   }
   else if (action === 'html.render') htmlRenderContent(args.content);
   else if (action === "skill.read") text(args.skillId, 80);
+  else if (action === "secret.list") {
+    if (args.query !== undefined) optionalText(args.query, 200);
+  } else if (action === "secret.request") {
+    if (args.secretId !== undefined && args.secretId !== null && args.secretId !== "") {
+      if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+      if (args.expectedVersion !== undefined && (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1)) throw new Error("密钥版本号无效");
+      if (args.scene !== undefined) validateScene(args.scene);
+      if (args.fields !== undefined) validateSecretForm({ fields: args.fields });
+    } else {
+      validateScene(args.scene);
+      validateSecretForm({ fields: args.fields });
+    }
+  } else if (action === "secret.reveal") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+  } else if (action === "secret.rename") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+    if (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1) throw new Error("密钥版本号无效");
+    validateScene(args.scene);
+  } else if (action === "secret.delete") {
+    if (typeof args.secretId !== "string" || !SECRET_ID_RE.test(args.secretId.trim())) throw new Error("密钥 ID 格式无效");
+    if (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 1) throw new Error("密钥版本号无效");
+    const item = store.get("SELECT version FROM vault_items WHERE id=? AND workspace_id=? AND owner_user_id=? AND deleted_at IS NULL", args.secretId.trim(), store.workspace, store.owner);
+    if (!item) throw new Error("密钥不存在或已删除");
+    if (Number(item.version) !== Number(args.expectedVersion)) throw new Error("密钥版本已变化，请重新查询");
+  }
   else if (action === "connector.tools" || action === "connector.call") {
     const connector = connectorAccess(store, args);
     resourceVersion = Number(connector.version);
@@ -106,7 +144,118 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   }
   // Validate risk/riskReason shape if provided, without gating execution behind approvals.
   dangerousEffect(args, connectorTool);
-  return { policy, local, resourceVersion, approvalRequired: false };
+
+  const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
+  let approvalRequired = action === "secret.delete" && approvalMode === "standard";
+  let secretOriginMismatch = false;
+  const secretMismatchScenes: string[] = [];
+  const secretRefs = validateSecretReferences(store, action, args);
+  if (secretRefs.length > 0 && action === "web.fetch") {
+    const targetOrigin = new URL(String(args.url)).origin;
+    const vault = new Vault(store);
+    const seenItems = new Set<string>();
+    for (const ref of secretRefs) {
+      if (seenItems.has(ref.itemId)) continue;
+      seenItems.add(ref.itemId);
+      const info = vault.itemUrlOrigins(ref.itemId);
+      if (info && info.origins.length > 0 && !info.origins.includes(targetOrigin)) {
+        secretOriginMismatch = true;
+        approvalRequired = true;
+        secretMismatchScenes.push(info.scene);
+      }
+    }
+  }
+  return { policy, local, resourceVersion, approvalRequired, secretOriginMismatch, secretMismatchScenes, secretRefs };
+}
+
+function validateSecretReferences(store: CoreStore, action: string, args: Record<string, unknown>): SecretRef[] {
+  const allRefs = secretRefsIn(args);
+  const hasSecretEnv = args.secretEnv !== undefined;
+  if (allRefs.length === 0 && !hasSecretEnv) return [];
+
+  if (action === "device.exec") {
+    const rest = { ...args, secretEnv: undefined };
+    if (secretRefsIn(rest).length > 0) {
+      throw new Error("该参数不支持密钥引用");
+    }
+    if (!hasSecretEnv) return [];
+    if (!args.secretEnv || typeof args.secretEnv !== "object" || Array.isArray(args.secretEnv)) {
+      throw new Error("secretEnv 须为环境变量名到密钥引用的键值对象");
+    }
+    const entries = Object.entries(args.secretEnv as Record<string, unknown>);
+    if (entries.length > SECRET_MAX_ENV_BINDINGS) {
+      throw new Error(`secretEnv 最多绑定 ${SECRET_MAX_ENV_BINDINGS} 个环境变量`);
+    }
+    const refs: SecretRef[] = [];
+    for (const [envName, rawRef] of entries) {
+      if (!SECRET_ENV_NAME_RE.test(envName)) {
+        throw new Error(`secretEnv 环境变量名无效：${envName}`);
+      }
+      if (typeof rawRef !== "string") {
+        throw new Error(`secretEnv.${envName} 须为 sec_xxxxxxxxxxxx.field 引用`);
+      }
+      refs.push(parseSecretRef(rawRef));
+    }
+    new Vault(store).validateRefs(refs);
+    return refs;
+  }
+
+  if (action === "web.fetch") {
+    const rest = { ...args, headers: undefined, body: undefined };
+    if (secretRefsIn(rest).length > 0) {
+      throw new Error("该参数不支持密钥引用");
+    }
+    const checkTemplateOnly = (value: unknown) => {
+      if (typeof value !== "string") return;
+      SECRET_TEMPLATE_RE.lastIndex = 0;
+      const stripped = value.replace(SECRET_TEMPLATE_RE, "");
+      if (secretRefsIn(stripped).length > 0) {
+        throw new Error("web.fetch 中请使用 {{secret:sec_x.field}} 格式引用密钥");
+      }
+    };
+    if (args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)) {
+      for (const [headerName, value] of Object.entries(args.headers as Record<string, unknown>)) {
+        if (secretRefsIn(headerName).length > 0) {
+          throw new Error("该参数不支持密钥引用");
+        }
+        checkTemplateOnly(value);
+      }
+    }
+    checkTemplateOnly(args.body);
+    new Vault(store).validateRefs(allRefs);
+    return allRefs;
+  }
+
+  if (action === "device.computer") {
+    const op = String(args.operation ?? "");
+    if (op !== "type_text" && op !== "set_value") {
+      throw new Error("该参数不支持密钥引用");
+    }
+    const params = args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters)
+      ? (args.parameters as Record<string, unknown>)
+      : {};
+    const targetKey = typeof params.text === "string" && secretRefsIn(params.text).length > 0
+      ? "text"
+      : op === "set_value" && typeof params.value === "string" && secretRefsIn(params.value).length > 0
+        ? "value"
+        : null;
+    if (!targetKey) {
+      throw new Error("该参数不支持密钥引用");
+    }
+    const exact = parseExactSecretTemplate(String(params[targetKey]));
+    if (!exact) {
+      throw new Error("device.computer 中该参数必须是完整的 {{secret:sec_x.field}} 模板");
+    }
+    const restParams = { ...params, [targetKey]: undefined };
+    const restArgs = { ...args, parameters: restParams };
+    if (secretRefsIn(restArgs).length > 0) {
+      throw new Error("该参数不支持密钥引用");
+    }
+    new Vault(store).validateRefs([exact]);
+    return [exact];
+  }
+
+  throw new Error("该参数不支持密钥引用");
 }
 export function directory(store: CoreStore) {
   const grantVersions = store.all("SELECT g.device_id,g.policy_version,g.status,g.scope_json,d.status device_status FROM device_local_grants g JOIN devices d ON d.id=g.device_id ORDER BY g.device_id");

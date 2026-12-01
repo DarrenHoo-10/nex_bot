@@ -174,7 +174,7 @@ function claudeTranscript(claudeDir: string, id: string, text: string, cwd: stri
 
 it("lets Windows AGY use a local system proxy while preserving an explicit proxy", async () => {
   const windows: CommandRunner = async () => ({ code: 0, stdout: "http=127.0.0.1:1234;https=127.0.0.1:2345" });
-  expect(await agyProxyEnvironment("win32", {}, windows)).toEqual({ HTTP_PROXY: "http://127.0.0.1:1234", HTTPS_PROXY: "http://127.0.0.1:2345" });
+  expect(await agyProxyEnvironment("win32", {}, windows)).toMatchObject({ HTTP_PROXY: "http://127.0.0.1:1234", HTTPS_PROXY: "http://127.0.0.1:2345", NO_PROXY: "localhost,127.0.0.1,::1" });
   expect(await agyProxyEnvironment("win32", { https_proxy: "http://example.invalid:7890" }, windows)).toEqual({});
   expect(await agyProxyEnvironment("darwin", {}, windows)).toEqual({});
 });
@@ -267,6 +267,36 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   const after = await s.call(`cli-agents/items?key=${encodeURIComponent(freshKey)}`);
   expect(after.data.items).toContainEqual(expect.objectContaining({ kind: "assistant", text: "approved fixture" }));
 }, 40_000);
+
+it("continues an AGY conversation whose reopening outlasts the 8 s request timeout", async () => {
+  const root = tempDir("nex-agy-slow-");
+  const agyDir = path.join(root, "agy-home");
+  const fixture = path.join(root, "fake-agy.mjs");
+  copyFileSync(fileURLToPath(new URL("./testdata/agy-acp-fixture.mjs", import.meta.url)), fixture);
+  chmodSync(fixture, 0o755);
+  const executable = process.platform === "win32" ? path.join(root, "agy.cmd") : fixture;
+  if (process.platform === "win32") writeFileSync(executable, '@node "%~dp0fake-agy.mjs" %*\r\n');
+  const nativeId = "c75d00aa-0000-4000-8000-000000000001";
+  const transcript = path.join(agyDir, "brain", nativeId, ".system_generated", "logs", "transcript_full.jsonl");
+  const s = await stack({
+    agyDir, binary: null,
+    resolveCli: async (engine: string) => engine === "agy" ? executable : null,
+    agyWriters: async () => ({ sessions: new Set<string>(), unknown: false }),
+  }, ({ workDir }) => {
+    mkdirSync(path.dirname(transcript), { recursive: true });
+    const at = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(transcript, JSON.stringify({ type: "USER_INPUT", step_index: 0, created_at: at, content: "long context" }) + "\n");
+    mkdirSync(path.join(agyDir, "cache"), { recursive: true });
+    writeFileSync(path.join(agyDir, "cache", "conversation_metadata.json"), JSON.stringify({
+      conversations: { [nativeId]: { summary: { Title: "Long AGY", UpdatedAt: at, WorkspaceURIs: [pathToFileURL(workDir).href] } } },
+    }));
+  }, root);
+  await s.listed(1);
+  // The real backend took longer than 8 s to reopen a long worker conversation (2026-12-01).
+  writeFileSync(path.join(agyDir, "resume-delay-ms"), "9000");
+  const key = `${s.deviceId}:agy:${nativeId}`;
+  expect(await s.call("cli-agents/continue", { key })).toEqual({ status: 200, data: { key } });
+}, 60_000);
 
 describe("Agent mode through Core, a real node and a fake herdr-core", () => {
   it("lists sessions, starts one, streams its terminal both ways and keeps it alive when the node pauses", async () => {

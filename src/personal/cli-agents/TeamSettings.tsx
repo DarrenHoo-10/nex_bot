@@ -6,6 +6,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings, saveTeamSettings } from "./api";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { CLI_NETWORK_PROXY_LABEL, CLI_NETWORK_PROXY_MODES, type CliNetworkProxyMode } from "../../../shared/cli-team";
 import {
   DEFAULT_TEAM_SETTINGS,
   TEAM_DISPATCH_MODE_LABEL,
@@ -114,6 +115,19 @@ export function TeamSettings({ active }: { active: boolean }) {
             disabled={saving}
             onChange={(event) => void update({ allowNexInAsk: event.target.checked })}
           />
+        </label>
+
+        <label className="field">
+          网络
+          <select
+            value={settings.networkProxy}
+            disabled={saving}
+            onChange={(event) => void update({ networkProxy: event.target.value as CliNetworkProxyMode })}
+          >
+            {CLI_NETWORK_PROXY_MODES.map((mode) => (
+              <option key={mode} value={mode}>{CLI_NETWORK_PROXY_LABEL[mode]}</option>
+            ))}
+          </select>
         </label>
       </section>
 

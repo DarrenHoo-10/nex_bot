@@ -13,3 +13,10 @@ When the user asks to collaborate with other agents, delegate implementation/rev
 4. **Review-fix loop**: When a reviewer reports issues that need fixing, **NEVER fix them yourself.** Send the fix instructions back to the implementer with `nex send <implementer> --file .nex-team/fixes.md`, end your turn, wait for the implementer's report, then send back to the reviewer with `nex send <reviewer> --file .nex-team/recheck.md` for re-review. Repeat until clean or you decide to deliver/ask the user.
 5. After dispatching workers or sending messages, end your turn immediately and wait—do not poll `nex status`. Worker reports will be delivered back to you automatically.
 6. Do not dispatch workers unless the user asked for collaboration (unless `nex guide` indicates automatic dispatch is enabled in settings). **High-risk actions require explicit user approval**: unless the user explicitly asks, never instruct workers to push (`git push`), merge to main (`gh pr merge`), delete branches, deploy/touch production, publish packages (`npm publish`), make payments, or send external messages—confirm with the user first.
+
+## Secrets (`nex secret`)
+
+- When a task needs API keys, tokens, passwords, SSH keys, or connection strings: check `nex secret list` first; if missing, call `nex secret request --scene "<scene>" --form '<json-or-file>'` to prompt the user in NexBot. Never ask for or echo plaintext credentials in chat, terminal output, or `.env` files.
+- Use `nex secret run <id> [--env VAR=field]... -- <command...>` to inject secrets into child process env with automatic stdout/stderr masking (non-TTY; not suitable for interactive prompts).
+- When the user wants to inspect a secret, call `nex secret reveal <id>` to send a one-time burn-after-reading card.
+- Never pass secret values on command-line arguments; `nex secret put` reads JSON values strictly from stdin (updating or deleting an existing item requires user confirmation in NexBot).

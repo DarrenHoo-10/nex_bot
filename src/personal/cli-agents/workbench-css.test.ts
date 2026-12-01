@@ -26,4 +26,19 @@ describe("workbench tree styles", () => {
     expect(themeCss).toMatch(/\.na-stage\s+\.cli-app\s+\.na-older\s*\{[^}]*padding:\s*2px 8px 2px 25px/);
     expect(themeCss).toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{\s*\.na-stage\s+\.cli-app\s+\.na-older\s*\{[^}]*min-height:\s*36px/);
   });
+
+  it("keeps the project manager drag grip touch-safe and footer buttons single-line with high-contrast primary", () => {
+    const grip = rule(".na-project-manager .na-pm-grip");
+    expect(grip).toContain("touch-action:none");
+    expect(grip).toContain("-webkit-touch-callout:none");
+    expect(grip).toContain("user-select:none");
+    const btn = rule(".na-project-manager .na-pm-btn");
+    expect(btn).toContain("white-space:nowrap");
+    const done = rule(".na-project-manager .na-pm-done");
+    expect(done).toContain("background:var(--pm-solid)");
+    expect(done).toContain("color:#ffffff");
+    const list = rule(".na-pm-list");
+    expect(list).toContain("display:flex");
+    expect(list).toContain("overflow-x:hidden");
+  });
 });
