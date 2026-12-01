@@ -10,6 +10,7 @@ import { BOTTOM_FOLLOW_THRESHOLD, shouldResumeBottomFollow, useBottomFollowResiz
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
+import { ChatFileReader } from "./components/ChatFileReader";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageId } from "../../shared/cli-images";
@@ -123,7 +124,7 @@ function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
 }
 function MarkdownCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
   const onPreviewFile = useContext(FilePreviewContext), raw = String(children ?? "").trim();
-  if (!className && onPreviewFile && filePathPattern.test(raw)) return <button type="button" className="file-chip" onClick={() => onPreviewFile(raw)} title={`在右侧面板预览 ${raw}`}><FileText size={11}/><span>{raw}</span></button>;
+  if (!className && onPreviewFile && filePathPattern.test(raw)) return <button type="button" className="file-chip" onClick={() => onPreviewFile(raw)} title={`预览 ${raw}`}><FileText size={11}/><span>{raw}</span></button>;
   return <code className={className}>{children}</code>;
 }
 // Stable component types preserve focused links/buttons across conversation
@@ -339,12 +340,12 @@ export function AgentDesktop() {
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
-  const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<PreviewItem>();
+  const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<string>();
   const [historyLoading, setHistoryLoading] = useState(true);
   const chatVisible = page === "agent" && !jobView;
   const chatInView = chatVisible && (wide || !sidebarOpen);
   const chatInViewRef = useRef(chatInView);
-  chatInViewRef.current = chatInView;
+  chatInViewRef.current = chatInView && (wide || !preview);
   const prevChatInView = useRef(false);
   const prevChatVisible = useRef(false);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
@@ -385,6 +386,7 @@ export function AgentDesktop() {
       if (page === "cli" && agentSection) return;
       if (closeTopLayer()) return;
       if (dialog) { setDialog(null); return; }
+      if (preview) { setPreview(undefined); return; }
       if (detail) { setDetail(false); return; }
       if (page === "settings" && !wide && settingsDetailOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
@@ -402,7 +404,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-agent", select);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, detail, page, sidebarOpen, wide, settingsDetailOpen, closeSettings]);
+  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, closeSettings]);
   const stickToBottom = useRef(true), memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
   useEffect(() => { void desktop?.workspaceReady?.(); }, []);
@@ -820,7 +822,32 @@ export function AgentDesktop() {
       void reload(false).catch(() => {});
     }
   }, [chatInView, chatVisible, botId, conversation, draftKey, armChatEntry, reload]);
-  const openFilePreview = useCallback((targetPath: string) => { void api<PreviewItem>(`preview?path=${encodeURIComponent(targetPath)}`).then((item) => { setPreview(item); setTab("profile"); setDetail(true); }).catch((e: Error) => setError(userErrorText(e))); }, []);
+  const fileHistoryEntry = useRef<string | undefined>(undefined);
+  const openFilePreview = useCallback((path: string) => {
+    if (!desktop && !window.matchMedia("(min-width: 721px)").matches && !fileHistoryEntry.current) {
+      fileHistoryEntry.current = crypto.randomUUID();
+      history.pushState({ ...history.state, fileReader: fileHistoryEntry.current }, "");
+    }
+    setPreview(path);
+  }, []);
+  useEffect(() => {
+    const back = () => {
+      if (fileHistoryEntry.current && history.state?.fileReader !== fileHistoryEntry.current) {
+        fileHistoryEntry.current = undefined;
+        setPreview(undefined);
+      }
+    };
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
+  useEffect(() => {
+    if (!preview && fileHistoryEntry.current) {
+      if (history.state?.fileReader === fileHistoryEntry.current) history.back();
+      fileHistoryEntry.current = undefined;
+    }
+  }, [preview]);
+  useEffect(() => { setPreview(undefined); }, [page, jobView]);
+  const closeFilePreview = useCallback(() => setPreview(undefined), []);
   const run = useCallback(async (operation: () => Promise<unknown>) => { setBusy(true); setError(""); try { await operation(); await reload(); } catch (e) { setError(userErrorText(e, "操作失败")); } finally { setBusy(false); } }, [reload]);
   const loadSkills = useCallback(async (signal: AbortSignal) => (await api<SkillCatalog>("agents/skills", undefined, signal)).skills, []);
   const changeDraft = useCallback((value: string) => { setDraft(value); drafts.current.set(draftKey, value); setAtDismissed(false); setAtIndex(0); }, [draftKey]);
@@ -1227,10 +1254,10 @@ export function AgentDesktop() {
   if (page === "todo") return <TodoWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
 
   return <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
-    <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
+    <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
     {sidebarNode}
 
-    <main>
+    <main inert={!!preview && !wide}>
       <header>
         <div className="header-side">{page === "settings"
           ? (!wide && settingsDetailOpen
@@ -1356,6 +1383,8 @@ export function AgentDesktop() {
       </> : <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/> }
     </main>
 
+    {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} path={preview} mobile={!wide} close={closeFilePreview}
+      copy={value => void copyText(`file:${preview}`, value)} copied={copiedId === `file:${preview}`}/>}
     {page === "agent" && bot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
         <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${bot.name} 的头像`} onClick={editAvatar}><span className="hero-halo"><Avatar bot={bot} allBots={state.bots} size={96} state={avatarState} animate/></span></button>
@@ -1368,8 +1397,6 @@ export function AgentDesktop() {
       </div>
 
       <div className="inspector-content">
-        {preview && tab === "profile" ? <section className="preview-card" aria-label="内容预览"><div className="preview-header"><div><strong>{preview.kind === "file" ? preview.title : toolLabel(preview.title)}</strong><small>{preview.kind === "file" ? `${preview.path ?? preview.title}${preview.size !== undefined ? ` · ${preview.size} B` : ""}` : `${statuses[preview.status ?? ""] ?? preview.status ?? ""}${preview.createdAt ? ` · ${formatTime(preview.createdAt)}` : ""}`}</small></div><div className="preview-actions"><button type="button" onClick={() => copyText("preview", preview.content)}>{copiedId === "preview" ? "已复制" : "复制"}</button><button type="button" aria-label="关闭预览" onClick={() => setPreview(undefined)}><X size={14}/></button></div></div>{preview.arguments ? <details><summary>调用参数</summary><pre>{preview.arguments}</pre></details> : null}<pre>{preview.content || "暂无内容"}</pre></section> : null}
-
         {tab === "profile" ? <>
           {openJobs.length > 0 ? <>
             <h2>后台任务</h2>

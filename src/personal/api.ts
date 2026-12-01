@@ -66,7 +66,8 @@ export const openJob = (job: Job) => job.endedAt === null && job.stage !== "stop
 /** Jobs running or about to run (they make the assistant "working"). */
 export const busyJob = (job: Job) => job.stage === "running" || job.stage === "queued" || job.stage === "approval";
 export interface PreviewImage { mimeType: string; data: string }
-export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[] }
+export interface FileAnnotation { id: string; start: number; end: number; body: string }
+export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; truncated?: boolean; annotations?: FileAnnotation[] }
 /** A model provider ("供应商"). `models` is its 启用 list; null means every model the provider lists. */
 export interface ModelOptions { imageInput: boolean | null; reasoning: ReasoningLevel[]; version: number }
 export interface Connection {

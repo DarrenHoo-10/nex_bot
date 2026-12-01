@@ -7,6 +7,7 @@ import os from "node:os";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, text, optionalText, id } from "./store.ts";
+import { changeFileAnnotation, filePreview } from "./file-preview.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
 import { DeviceGateway } from "./devices.ts";
@@ -1060,28 +1061,7 @@ export async function createPersonalApp(options: AppOptions) {
           }
           json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
-        const targetPath = text(url.searchParams.get("path"), 1024);
-        const rootDir = node.config?.root ? path.resolve(node.config.root) : "";
-        if (rootDir && existsSync(rootDir)) {
-          const resolved = path.resolve(rootDir, targetPath);
-          if ((resolved === rootDir || resolved.startsWith(rootDir + path.sep)) && existsSync(resolved) && statSync(resolved).isFile()) {
-            const stat = statSync(resolved);
-            const content = readFileSync(resolved, "utf8").slice(0, 24_000);
-            json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: true, size: stat.size, updatedAt: stat.mtimeMs, content }); return;
-          }
-        }
-        for (const call of store.all("SELECT task_id,arguments_json,result_json,created_at FROM tool_calls WHERE tool_name='device.read' AND status='succeeded' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 30")) {
-          if (store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) continue;
-          try {
-            const args = JSON.parse(String(call.arguments_json)) as { path?: string };
-            if (args.path === targetPath || path.basename(String(args.path ?? "")) === path.basename(targetPath)) {
-              const res = JSON.parse(String(call.result_json)) as { content?: string; text?: string };
-              const content = String(res.content ?? res.text ?? call.result_json).slice(0, 24_000);
-              json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: true, size: Buffer.byteLength(content), updatedAt: call.created_at, content }); return;
-            }
-          } catch { /* ignore */ }
-        }
-        json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: false, content: "未在当前授权共享目录或最近读取记录中找到该文件。可在「设备网络」中配置后端允许读取的目录或让 Agent 调用 device.read 读取。" }); return;
+        json(response, 200, filePreview(store, node.config?.root, text(url.searchParams.get("path"), 1024), targetBot)); return;
       }
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
@@ -1099,6 +1079,9 @@ export async function createPersonalApp(options: AppOptions) {
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
       if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
+        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
+      }
       if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
         json(response, 200, url.pathname.endsWith("/test") ? await memoryPlugin.test(data) : await memoryPlugin.save(data, async () => {

@@ -20,6 +20,7 @@
 @import "./components/model-picker.css" layer(legacy);
 @import "./components/model-menu.css" layer(legacy);
 @import "./components/html-preview.css" layer(legacy);
+@import "./components/chat-file-reader.css" layer(components);
 @import "./components/q-avatar.css" layer(legacy);
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
@@ -3424,16 +3425,11 @@
   .cli-app .na-notes-chip:hover {
     background: var(--secondary, var(--na-inset));
   }
-  .na-notes-chip-close {
-    display: inline-grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    margin-left: 2px;
-    border-radius: 999px;
-    background: var(--foreground, #111827);
-    color: var(--card, #ffffff);
-  }
+  .na-stage .cli-app .na-notes-chip { padding: 0 3px 0 0; gap: 0; }
+  .na-notes-chip button { display: inline-flex; align-items: center; justify-content: center; color: inherit; background: transparent; border: 0; cursor: pointer; }
+  .na-notes-chip .na-notes-chip-toggle { gap: 6px; padding: 0 6px 0 10px; height: 100%; }
+  .na-notes-chip .na-notes-chip-close { width: 24px; height: 24px; padding: 0; border-radius: 50%; }
+  .na-notes-chip .na-notes-chip-close:hover { background: var(--secondary); }
 
   .na-message-box .na-compose-pop[data-panel="notes"] {
     left: 12px;

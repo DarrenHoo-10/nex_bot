@@ -418,26 +418,17 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
         <div className="na-composer-chips">
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
           {notes.length > 0 ? (
-            <button
-              className="na-notes-chip"
-              type="button"
-              data-panel-trigger="notes"
-              data-open={panel === "notes" ? "1" : undefined}
-              aria-expanded={panel === "notes"}
-              title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
-              onClick={() => {
-                if (panel === "notes") {
-                  setPanel(null);
-                  setEditingNote(null);
-                } else {
-                  setPanel("notes");
-                }
-              }}
-            >
-              <MessageSquareText size={14} aria-hidden="true"/>
-              <span>{notes.length} 条注释</span>
-              {panel === "notes" ? <span className="na-notes-chip-close" aria-hidden="true"><X size={10} strokeWidth={2.6}/></span> : null}
-            </button>
+            <span className="na-notes-chip" data-panel-trigger="notes" data-open={panel === "notes" ? "1" : undefined}>
+              <button type="button" className="na-notes-chip-toggle" aria-expanded={panel === "notes"}
+                title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
+                onClick={() => { setEditingNote(null); setPanel(panel === "notes" ? null : "notes"); }}>
+                <MessageSquareText size={14} aria-hidden="true"/><span>{notes.length} 条注释</span>
+              </button>
+              <button type="button" className="na-notes-chip-close" aria-label="清除待发送注释" title="清除待发送注释"
+                onClick={() => { onNotes?.([]); setEditingNote(null); setPanel(null); draftRef.current?.focus(); }}>
+                <X size={12} aria-hidden="true"/>
+              </button>
+            </span>
           ) : null}
         </div>
       )}

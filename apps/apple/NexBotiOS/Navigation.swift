@@ -17,7 +17,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
-    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), todos, agentSessions }
+    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, agentSessions }
     var path: [Route] = []
     /// Top-level dual-brand mode (`NexBot` vs `NexAgent`), matching Android/Web and Mac.
     var agentMode = false
@@ -35,7 +35,7 @@ final class Navigation {
     /// The agent of the chat (or its detail screen) on top of the stack.
     var currentBotID: String? {
         switch path.last {
-        case .chat(let id)?, .agentDetail(let id)?: id
+        case .chat(let id)?, .agentDetail(let id)?, .file(let id, _)?: id
         default: nil
         }
     }
@@ -56,7 +56,7 @@ final class Navigation {
     /// Connectors and devices are Settings categories, not pages of their own.
     func openConnectors() { openSettings(.connectors) }
     func openDevices() { openSettings(.devices) }
-    /// Pushes the agent detail screen, optionally at a tab (e.g. 工作 for a file preview).
+    /// Pushes the agent detail screen at the requested tab.
     func openAgentDetail(_ botID: String, tab: AgentDetailTab = .work) { detailTab = tab; push(.agentDetail(botID)) }
     /// Pushes the Settings index (when `category` is nil) or pushes directly into a Settings category
     /// with the Settings index underneath so Back returns to the index list.
@@ -97,6 +97,7 @@ final class Navigation {
         case .settings: SettingsView(model: model, workspace: workspace)
         case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)
+        case .file(let bot, let path): ChatFileReader(workspace: workspace, botID: bot, path: path).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
         }
     }
 }
