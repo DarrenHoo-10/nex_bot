@@ -7,7 +7,8 @@ import { isIP } from "node:net";
 import { WebSocket } from "ws";
 import { hash, now, text, type CoreStore } from "./store.ts";
 import os from "node:os";
-import { ComputerExecutor } from "./computer.ts";
+import { ComputerExecutor, isDeviceRead } from "./computer.ts";
+import { nodeRetentionSchema, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
 import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
@@ -204,6 +205,7 @@ function stopOwnedCommand(child: ChildProcess) {
 }
 export class DeviceNode {
   readonly journal: DatabaseSync;
+  private readonly retentionTimer: NodeJS.Timeout;
   socket?: WebSocket;
   config?: NodeConfig;
   timer?: NodeJS.Timeout;
@@ -265,7 +267,21 @@ export class DeviceNode {
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));
     this.journal.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+    this.journal.exec(nodeRetentionSchema);
+    const prune = () => {
+      try { pruneNodeCalls(this.journal); } catch { console.warn("Device call retention will retry"); }
+    };
+    prune();
+    this.retentionTimer = setInterval(prune,60_000);
+    this.retentionTimer.unref();
     this.journal.prepare("UPDATE node_calls SET status='unknown' WHERE status IN ('running','received')").run();
+    // On restart these reads have no surviving executor or usable observation.
+    // Persist a failed receipt so reconnect can acknowledge it without manual review.
+    for (const row of this.journal.prepare("SELECT binding_id,call_id,capability,arguments_json FROM node_calls WHERE status='unknown'").all()) {
+      if (!isDeviceRead(String(row.capability), JSON.parse(String(row.arguments_json)))) continue;
+      const json = JSON.stringify({ error: "设备读取中断，未保存读取结果。", reconciled: true, outcome: "confirmed_stopped" });
+      this.journal.prepare("UPDATE node_calls SET status='failed',result_json=?,result_hash=?,finished_at=?,version=version+1 WHERE binding_id=? AND call_id=? AND status='unknown'").run(json, hash(json), now(), row.binding_id, row.call_id);
+    }
     const saved = store.get("SELECT ciphertext FROM secrets WHERE id='node-config'");
     if (saved && enabled) { this.config = JSON.parse(store.decrypt(String(saved.ciphertext))); this.connect(); }
   }
@@ -348,12 +364,13 @@ export class DeviceNode {
       }
       return;
     }
-    if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=? WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
+    if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=coalesce(result_acknowledged_at,?) WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
     if (event.type === "reconcile" && this.binding && ws === this.socket && Array.isArray(event.calls)) {
       const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
       for (const call of event.calls.slice(0, 100) as Array<{ id: string; argument_hash: string }>) {
         const row = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, call.id);
         if (row) this.deliver(ws, row);
+        else if (this.wasRetired(bindingId,String(call.id))) ws.send(JSON.stringify({ type: "unknown", callId: call.id }));
         else {
           const result = { error: "设备持久日志确认未收到该调用，未执行", reconciled: true, outcome: "confirmed_not_executed" };
           ws.send(JSON.stringify({ type: "result", callId: call.id, argumentHash: call.argument_hash, resultHash: hash(JSON.stringify(result)), result, failed: true }));
@@ -380,6 +397,7 @@ export class DeviceNode {
     const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
     const old = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId);
     if (old) { if (old.argument_hash !== digest || old.canonical_envelope !== envelope) throw new Error("Immutable call conflict"); this.deliver(ws, old); return; }
+    if (this.wasRetired(bindingId,callId)) { ws.send(JSON.stringify({ type: "unknown",callId })); return; }
     // Past this point the call is not in the journal, so each refusal is answered
     // with a confirmed "not executed". Dropping the socket instead would hide the
     // reason and leave Core waiting out its timeout and a reconnect.
@@ -579,7 +597,11 @@ export class DeviceNode {
     if (this.socket) this.deliver(this.socket, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(row.binding_id, callId)!);
     this.changed();
   }
+  private wasRetired(bindingId: string, callId: string) {
+    return this.journal.prepare("SELECT 1 FROM retired_call_keys WHERE digest=?").get(retentionKey("node",bindingId,callId));
+  }
   async close() {
+    clearInterval(this.retentionTimer);
     this.stopping = true; clearTimeout(this.timer); this.socket?.terminate();
     this.activeCall?.controller.abort();
     for (const child of this.commands) stopOwnedCommand(child);

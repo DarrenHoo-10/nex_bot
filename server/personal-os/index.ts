@@ -1,4 +1,5 @@
 import { WecomModule, type WecomOptions } from "./wecom/module.ts";
+import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
@@ -1058,7 +1059,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
           const callId = text(url.searchParams.get("callId"), 100);
-          const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
+          const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND retention_stage<2 AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
           if (!call || groups.isExecution(String(call.task_id)) || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
           let previewImages: Array<{ mimeType: string; data: string }> | undefined;
@@ -1405,6 +1406,7 @@ export async function createPersonalApp(options: AppOptions) {
   let archiveJob: Promise<unknown> | undefined;
   const archive = () => {
     if (closing) return;
+    try { if (pruneCoreCalls(store)) changed(); } catch { console.warn("Call retention will retry"); }
     try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
     if (!options.attachmentObjects || archiveJob) return;
     archiveJob = files.migrate(() => closing).catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });

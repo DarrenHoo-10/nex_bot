@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { mkdirSync, readFileSync, realpathSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { callRetentionSchema } from "./call-retention.ts";
 import { basicActions, isSkillMutation } from "./policy.ts";
 import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
@@ -812,6 +813,10 @@ CREATE TABLE personal_connector_deliveries (
         CREATE TABLE message_forward_receipts(id TEXT PRIMARY KEY,request_hash TEXT NOT NULL) STRICT;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 72, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=73")) this.transaction(() => {
+      this.db.exec(callRetentionSchema);
+      this.insert("schema_migrations", { version: 73, checksum: hash(callRetentionSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

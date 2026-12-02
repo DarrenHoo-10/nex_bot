@@ -12,6 +12,7 @@ import { nextDaily } from "./routines.ts";
 import { evaluateTool } from "./policy.ts";
 import { listSkills, readBotSkill, skillRead } from "./skills.ts";
 import { createClientNode } from "./client-node.ts";
+import { pruneCoreCalls, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 function pdfFixture(content: string) {
   const stream = `BT /F1 12 Tf 60 750 Td (${content}) Tj ET`;
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`];
@@ -86,6 +87,55 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     const attachment = String(message.content).match(/attachments\/([a-zA-Z0-9-]+)/)![1];
     const response = await fetch(`${f.app.origin}/api/attachments/${attachment}`, { headers: { Authorization: "Bearer " + f.token } });
     expect(Buffer.from(await response.arrayBuffer()).equals(png)).toBe(true);
+  });
+  it("stores one device result, expires details and summaries, and still acknowledges a late duplicate", async () => {
+    const { app, bots, fake } = await fixture(), store = app.store, journal = app.node.journal;
+    await wait(() => app.node.status === "已连接");
+    const deviceId = app.gateway.hostDeviceId!;
+    fake.scripts.push({ kind: "openai-tool", calls: [{ id: "info", name: "broker",
+      args: JSON.stringify({ action: "device.info", deviceId }) }] }, { kind: "openai-text", text: "完成" });
+    const { taskId } = app.agents.send(String(bots[1].id), "查询设备信息", "receipt-retention");
+    await wait(() => store.get("SELECT status FROM tasks WHERE id=?",taskId)?.status === "succeeded");
+    const call = store.get("SELECT * FROM tool_calls WHERE task_id=?",taskId)!;
+    await wait(() => !!journal.prepare("SELECT 1 FROM node_calls WHERE call_id=? AND result_acknowledged_at IS NOT NULL").get(call.id));
+    const local = journal.prepare("SELECT * FROM node_calls WHERE call_id=?").get(call.id)!;
+    expect(store.get("SELECT result_json,result_in_tool FROM device_calls WHERE id=?",call.id)).toMatchObject({ result_json: "null",result_in_tool: 1 });
+    expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).toBe(call.result_json);
+    const base = Math.max(Number(local.result_acknowledged_at),Number(store.get("SELECT ended_at FROM tasks WHERE id=?",taskId)!.ended_at));
+    const day = 86_400_000;
+    pruneCoreCalls(store,base+6*day);
+    expect(store.get("SELECT retention_stage FROM tool_calls WHERE id=?",call.id)?.retention_stage).toBe(0);
+    pruneCoreCalls(store,base+7*day);
+    expect(store.get("SELECT * FROM tool_calls WHERE id=?",call.id)).toMatchObject({ retention_stage: 1, arguments_json: "{}",canonical_envelope: "{}",status: "succeeded",tool_name: "device.info" });
+    expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).not.toBe(call.result_json);
+    // An unacknowledged executor must keep the original bytes regardless of age.
+    journal.prepare("UPDATE node_calls SET result_acknowledged_at=NULL WHERE call_id=?").run(call.id);
+    pruneNodeCalls(journal,base+31*day);
+    expect(journal.prepare("SELECT result_json FROM node_calls WHERE call_id=?").get(call.id)?.result_json).toBe(local.result_json);
+    journal.prepare("UPDATE node_calls SET result_acknowledged_at=? WHERE call_id=?").run(base,call.id);
+    pruneNodeCalls(journal,base+7*day);
+    expect(journal.prepare("SELECT 1 FROM node_calls WHERE call_id=?").get(call.id)).toBeUndefined();
+    expect(journal.prepare("SELECT capability FROM node_call_summaries WHERE call_id=?").get(call.id)?.capability).toBe("device.info");
+    pruneNodeCalls(journal,base+30*day);
+    pruneCoreCalls(store,base+30*day);
+    expect(journal.prepare("SELECT 1 FROM node_call_summaries WHERE call_id=?").get(call.id)).toBeUndefined();
+    expect(store.get("SELECT 1 FROM tool_calls WHERE id=? AND retention_stage<2",call.id)).toBeUndefined();
+    expect(store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("proposal",call.runtime_session_id,call.assistant_entry_id,call.provider_tool_call_id))).toBeTruthy();
+    const ws = app.gateway.sockets.get(deviceId)!;
+    let acknowledged = false;
+    const receive = (raw: import("ws").RawData, binary: boolean) => {
+      if (binary) return;
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === "ack" && frame.callId === call.id && frame.resultHash === local.result_hash) acknowledged = true;
+    };
+    const socket = app.node.socket!;
+    socket.on("message", receive);
+    try {
+      ws.emit("message",Buffer.from(JSON.stringify({ type: "result",callId: call.id,argumentHash: call.argument_hash,
+        resultHash: local.result_hash,result: JSON.parse(String(local.result_json)) })),false);
+      await wait(() => acknowledged);
+    } finally { socket.off("message",receive); }
+    expect(store.get("SELECT 1 FROM device_calls WHERE id=?",call.id)).toBeUndefined();
   });
   it("runs parallel calls to one device one after another instead of rejecting the second", async () => {
     const f = await fixture(), botId = String(f.bots[1].id);
@@ -324,6 +374,67 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", unknownTask)?.status === "needs_reconciliation");
     expect(f.app.node.publicState().unknownCalls).toHaveLength(1);
     expect(f.app.store.get("SELECT status FROM tool_calls WHERE task_id=?", unknownTask)?.status).toBe("unknown");
+    const later = Date.now() + 31 * 86_400_000;
+    pruneCoreCalls(f.app.store,later);
+    pruneNodeCalls(f.app.node.journal,later);
+    expect(f.app.node.publicState().unknownCalls).toHaveLength(1);
+    expect(f.app.store.get("SELECT retention_stage FROM tool_calls WHERE task_id=?",unknownTask)?.retention_stage).toBe(0);
+  }, 60_000);
+  it("handles a missing historical write receipt after the original device is revoked", async () => {
+    const f = await fixture(), botId = String(f.bots[1].id);
+    await wait(() => f.app.node.status === "已连接");
+    f.app.node.computer.available = () => true;
+    f.app.node.configure({ ...f.app.node.config, computer: true });
+    await wait(() => f.app.node.status === "已连接" && f.app.gateway.inventory()[0].granted.computer);
+    const deviceId = f.app.gateway.hostDeviceId!;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    f.app.node.computer.execute = async () => { await gate; return { text: "合成输入", images: [], isError: false, structured: undefined, errorCode: undefined }; };
+    f.fake.scripts.push({ kind: "openai-tool", calls: [{ id: "write", name: "broker",
+      args: JSON.stringify({ action: "device.computer", deviceId, operation: "type_text", parameters: { text: "合成输入", pid: 123, window_id: 456 } }) }] });
+    try {
+      const old = f.app.agents.send(botId, "输入文字", "old-write");
+      await wait(() => !!f.app.node.activeCall);
+      f.app.runtime.cancel(old.taskId);
+      await wait(() => !f.app.runtime.workers.size);
+      f.app.store.run("UPDATE devices SET status='revoked',revoked_at=? WHERE id=?", Date.now(), deviceId);
+      f.fake.scripts.push({ kind: "openai-text", text: "可以继续整理已有记录" });
+      const next = f.app.agents.send(botId, "整理已有记录", "after-device-change");
+      expect(next.conversationId).toBe(old.conversationId);
+      await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", next.taskId)?.status === "succeeded");
+      expect(f.fake.requests.at(-1)!.body).toContain("核实前请勿重复执行");
+      expect(f.app.store.all("SELECT delivery_count FROM device_calls")).toEqual([{ delivery_count: 1 }]);
+    } finally { finish(); }
+  }, 60_000);
+  it("continues an owner conversation after losing a window read and accepts its late receipt", async () => {
+    const f = await fixture(), botId = String(f.bots[1].id);
+    await wait(() => f.app.node.status === "已连接");
+    f.app.node.computer.available = () => true;
+    f.app.node.configure({ ...f.app.node.config, computer: true });
+    await wait(() => f.app.node.status === "已连接" && f.app.gateway.inventory()[0].granted.computer);
+    const deviceId = f.app.gateway.hostDeviceId!;
+    let finishRead!: () => void;
+    const gate = new Promise<void>(resolve => { finishRead = resolve; });
+    let executions = 0;
+    f.app.node.computer.execute = async () => {
+      executions++;
+      f.app.gateway.sockets.get(deviceId)!.terminate();
+      await gate;
+      return { text: "合成窗口列表", images: [], isError: false, structured: undefined, errorCode: undefined };
+    };
+    f.fake.scripts.push({ kind: "openai-tool", calls: [{ id: "windows", name: "broker", args: JSON.stringify({ action: "device.computer", deviceId, operation: "list_windows" }) }] },
+      { kind: "openai-text", text: "暂时无法读取原电脑的窗口" }, { kind: "openai-text", text: "继续整理之前的记录" });
+    try {
+      const first = f.app.agents.send(botId, "查看窗口", "lost-read");
+      await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", first.taskId)?.status === "succeeded");
+      expect(f.fake.requests.at(-1)!.body).toContain("读取结果");
+      expect(f.app.store.get("SELECT status FROM tool_calls WHERE task_id=?", first.taskId)?.status).toBe("unknown");
+      const next = f.app.agents.send(botId, "整理之前的记录", "independent-followup");
+      expect(next.conversationId).toBe(first.conversationId);
+      await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", next.taskId)?.status === "succeeded");
+    } finally { finishRead(); }
+    await wait(() => f.app.store.get("SELECT status FROM device_calls")?.status === "succeeded");
+    expect(executions).toBe(1);
   }, 60_000);
   it("forgets a task-derived routine, its receipt and future wakeup along with the source message", async () => {
     const f = await fixture(), botId = String(f.bots[1].id);

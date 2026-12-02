@@ -298,7 +298,7 @@ export class JobModule {
     const ids = tasks.map((task) => String(task.id)), marks = ids.map(() => "?").join(",");
     const messages = ids.length ? this.store.all(`SELECT id,task_id,role,content,source_key,created_at,stream_progress FROM transcript WHERE task_id IN (${marks}) ORDER BY created_at,rowid`, ...ids)
       .map((message) => message.role === "system" ? { ...message, content: publicModelFailure(String(message.content)) } : message) : [];
-    const steps = ids.length ? this.store.all(`SELECT id,task_id,tool_name,status,created_at FROM tool_calls WHERE task_id IN (${marks}) ORDER BY created_at,rowid`, ...ids).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
+    const steps = ids.length ? this.store.all(`SELECT id,task_id,tool_name,status,created_at FROM tool_calls WHERE task_id IN (${marks}) AND retention_stage<2 ORDER BY created_at,rowid`, ...ids).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
     const reports = ids.length ? this.store.all(`SELECT id,task_id,state,summary,question,automatic,message_id,created_at FROM agent_job_reports WHERE task_id IN (${marks}) ORDER BY created_at,rowid`, ...ids)
       .map((report) => ({ ...report, summary: reportSummary(report) })) : [];
     const current = tasks.at(-1);

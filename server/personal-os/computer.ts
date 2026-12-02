@@ -42,6 +42,11 @@ export const computerWrites: readonly string[] = [
 
 export const computerOperations: readonly string[] = [...computerReads, ...computerWrites];
 
+export function isDeviceRead(action: string, args: Record<string, unknown>) {
+  return ["device.info", "device.list", "device.read"].includes(action)
+    || (action === "device.computer" && computerReads.includes(String(args.operation)));
+}
+
 const RUN_STEPS_ALLOWED_TOOLS = new Set([
   "click",
   "double_click",

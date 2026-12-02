@@ -37,7 +37,7 @@ function source(store: CoreStore, root: string | undefined, target: string, bot:
     }
   }
   const calls = store.all(`SELECT arguments_json,result_json,target_id,created_at FROM tool_calls
-    WHERE tool_name='device.read' AND status='succeeded' AND (? IS NULL OR bot_id=?)
+    WHERE tool_name='device.read' AND status='succeeded' AND retention_stage=0 AND (? IS NULL OR bot_id=?)
       AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')
       AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=tool_calls.task_id)
       AND NOT EXISTS (SELECT 1 FROM group_task_origins g WHERE g.task_id=tool_calls.task_id AND g.execution=1)

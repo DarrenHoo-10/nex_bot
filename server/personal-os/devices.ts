@@ -9,6 +9,8 @@ import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
+import { isDeviceRead } from "./computer.ts";
+import { retentionKey } from "./call-retention.ts";
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
 export const DEVICE_LEASE_MS = 30_000;
@@ -164,9 +166,19 @@ export class DeviceGateway {
         }
         if (event.type === "result") {
           const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
-          if (!call || event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
           const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
           if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
+          if (!call) {
+            const key = retentionKey("receipt",deviceId,callId,String(event.argumentHash),wireResultHash);
+            if (!this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",key)) throw new Error("Result source mismatch");
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
+          if (event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
+          if (call.received_at && (call.wire_hash ?? call.result_hash) === wireResultHash) {
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
           let maskEntries = this.callMasks.get(callId)?.entries;
           this.callMasks.delete(callId);
           if (!maskEntries && typeof call.arguments_json === "string") {
@@ -189,10 +201,22 @@ export class DeviceGateway {
           }
           const json = JSON.stringify(storedResult), resultHash = hash(json);
           if (call.result_hash && call.result_hash !== resultHash && call.result_hash !== wireResultHash) throw new Error("Immutable result conflict");
+          if (call.received_at) {
+            // Older gateways persisted only the masked hash. A verified resend
+            // can establish the wire proof, but must never restore expired data.
+            if (call.wire_hash) throw new Error("Immutable wire result conflict");
+            this.store.run("UPDATE device_calls SET wire_hash=? WHERE id=?",wireResultHash,callId);
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
           this.store.transaction(() => {
             if (call.status === "unknown" && storedResult && typeof storedResult === "object" && (storedResult as { reconciled?: boolean }).reconciled) this.store.insert("call_reconciliations", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: call.argument_hash, decision_key: resultHash, expected_call_version: call.version, source: "device_result", outcome: (storedResult as { outcome?: string }).outcome === "confirmed_not_executed" ? "confirmed_not_executed" : "confirmed_stopped", evidence_json: json, created_at: now() });
-            this.store.run("UPDATE device_calls SET status=?,result_json=?,result_hash=?,received_at=?,version=version+1 WHERE id=?", event.failed === true ? "failed" : "succeeded", json, resultHash, now(), callId);
-            this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('executing','unknown','ready')", event.failed === true ? "failed" : "succeeded", json, resultHash, callId);
+            const status = event.failed === true ? "failed" : "succeeded";
+            const updated = this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('executing','unknown','ready')", status, json, resultHash, callId);
+            // If cancellation won the race its tool record may have a different
+            // result. Keep that device's late receipt separately in that case.
+            const shared = Number(updated.changes)>0;
+            this.store.run("UPDATE device_calls SET status=?,result_json=?,result_in_tool=?,result_hash=?,wire_hash=?,received_at=?,version=version+1 WHERE id=?", status, shared ? "null" : json, Number(shared), resultHash,wireResultHash,now(),callId);
             this.store.run(
               "UPDATE tasks SET status='queued' WHERE id=(SELECT task_id FROM tool_calls WHERE id=?) AND status='needs_reconciliation' AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=tasks.id AND status='unknown')",
               callId,
@@ -208,8 +232,9 @@ export class DeviceGateway {
         if (event.type === "unknown") {
           const callId = text(event.callId, 100);
           this.callMasks.delete(callId);
-          this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=?", callId, deviceId);
-          this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=?", callId, deviceId);
+          const outstanding = this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=? AND received_at IS NULL", callId, deviceId);
+          if (!outstanding.changes) return;
+          this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=? AND result_json IS NULL", callId, deviceId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.reject(new Error("设备运行中断，执行结果未知；请在设备上核实")); }
           this.changed();
@@ -255,10 +280,19 @@ export class DeviceGateway {
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
     const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; identity?: { supported?: unknown } };
     if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
-    const old = this.store.get("SELECT * FROM device_calls WHERE id=?", call.id);
+    const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status='unknown' AND id!=?", deviceId, call.id)) throw new Error("设备上有一次结果未知的调用，需在设备上核实后才能继续执行");
+    // The original device journal fences retries on that computer. Changing the
+    // target must not let an automatic continuation repeat an uncertain write.
+    if (!isDeviceRead(String(call.tool_name), args)) {
+      const outstanding = this.store.all(`SELECT t.tool_name,t.arguments_json FROM tool_calls t
+        JOIN device_calls d ON d.id=t.id WHERE t.conversation_id=? AND d.device_id!=? AND d.status='unknown'`, call.conversation_id, deviceId);
+      if (outstanding.some(row => !isDeviceRead(String(row.tool_name), JSON.parse(String(row.arguments_json))))) {
+        throw new Error("原设备上的操作可能已经生效。请先核实其结果，再在另一台设备上执行更改。");
+      }
+    }
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status IN ('delivered','running') AND id!=?", deviceId, call.id)) throw new Error("设备仍在执行上一项调用，请稍后重试");
     const refs = secretRefsIn(args);
     let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;

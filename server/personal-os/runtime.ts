@@ -21,7 +21,8 @@ import { saveChatSticker } from "./feishu/stickers.ts";
 import { ImageModels } from './image-models.ts';
 import type { ForgetPlan } from "./memory-privacy.ts";
 import { changeSkill, listSkills, readBotSkill, skillList } from "./skills.ts";
-import { computerReads } from "./computer.ts";
+import { computerReads, isDeviceRead } from "./computer.ts";
+import { retentionKey } from "./call-retention.ts";
 import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens } from './assistant-model.ts';
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
@@ -65,6 +66,8 @@ interface Maintenance { child: ChildProcess; runId: string; conversationId: stri
 const BOT_WORKER_SLOTS = 4;
 const BACKGROUND_SLOTS = BOT_WORKER_SLOTS - 1;
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
+// CLI sessions also use target_kind='device', but have a separate delivery protocol.
+const deviceCallSql = "target_kind='device' AND tool_name LIKE 'device.%'";
 const RECOVERABLE_TOOLS = new Set<string>([
   ...groupActions, ...jobActions,
   "agent.feishuDelivery", "html.render", "web.fetch", "tool.search",
@@ -302,11 +305,22 @@ export class TaskRuntime {
           store.run("UPDATE tool_calls SET status='failed',result_json=?,result_hash=? WHERE id=?", aborted, hash(aborted), call.id);
           continue;
         }
-        const recoverable = this.isRecoverableTool(call);
+        const dispatched = call.target_kind === "device" && store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
+        if (dispatched && dispatched.result_json) {
+          store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=? WHERE id=?", dispatched.status === "failed" ? "failed" : "succeeded", dispatched.result_json, dispatched.result_hash, call.id);
+          continue;
+        }
+        const recoverable = !dispatched && this.isRecoverableTool(call);
         store.run("UPDATE tool_calls SET status=? WHERE id=?", recoverable ? "ready" : "unknown", call.id);
-        if (!recoverable) store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=?", call.task_id);
+        if (!recoverable) store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=? AND ended_at IS NULL", call.task_id);
       }
       store.run("UPDATE tasks SET status='queued' WHERE status IN ('running','paused')");
+      // The gateway keeps the original receipt open for reconciliation. A chat can
+      // recover the missing tool result independently, including pre-upgrade chats.
+      store.run(`UPDATE tasks SET status='queued' WHERE status='needs_reconciliation' AND ended_at IS NULL
+        AND id IN (SELECT task_id FROM agent_task_links WHERE origin='owner')
+        AND EXISTS (SELECT 1 FROM tool_calls WHERE task_id=tasks.id AND status='unknown' AND ${deviceCallSql})
+        AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=tasks.id AND status='unknown' AND NOT (${deviceCallSql}))`);
       // Upgrade only outstanding approvals for effects that are now automatic.
       // Never reinterpret a previous rejection/cancellation as user consent.
       for (const call of store.all("SELECT t.* FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.status IN ('awaiting_approval','ready') AND k.ended_at IS NULL AND EXISTS(SELECT 1 FROM approvals a WHERE a.tool_call_id=t.id AND a.status IN ('pending','approved'))")) {
@@ -1080,7 +1094,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       await this.requireIdentity(worker);
       const task = this.assert(worker);
       if(this.store.get('SELECT task_id FROM task_model_selections WHERE task_id=?',task.id))this.store.taskModelConfig(String(task.id));
-      if (this.store.get("SELECT id FROM tool_calls WHERE task_id=? AND status IN ('awaiting_approval','unknown')", task.id)) throw new Error("等待审批或处理不确定结果");
+      const ownerChat = this.taskOrigin(worker.taskId) === "owner";
+      if (this.store.get(`SELECT id FROM tool_calls WHERE task_id=? AND (status='awaiting_approval' OR
+        (status='unknown' AND NOT (? AND ${deviceCallSql})))`, task.id, Number(ownerChat))) throw new Error("等待审批或处理不确定结果");
       const invokeId = id();
       this.store.insert("model_invocations", { id: invokeId, run_id: worker.runId, request_key: event.requestId, purpose: event.purpose === "compact" ? "compact" : "answer", status: "in_flight", created_at: now() });
       this.store.run('UPDATE model_invocations SET memory_tokens=? WHERE id=?',recall?.tokens ?? 0,invokeId);
@@ -1095,7 +1111,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         this.onTaskProgress({ botId: String(running.bot_id), conversationId: String(running.conversation_id), taskId: worker.taskId, text: interim });
       }
       if (terminal.includes(String(call.status))) { this.reply(worker, event.requestId, this.replayToolResult(call)); return; }
-      if (call.status === "unknown") throw new Error("执行结果未知，请先人工核对");
+      if (call.status === "unknown") {
+        if (this.reportDeviceInterruption(call, worker, event.requestId)) return;
+        throw new Error("执行结果未知，请先人工核对");
+      }
       this.pendingReplies.set(String(call.id), { worker, requestId: event.requestId });
       if (call.status === "awaiting_approval") {
         worker.waitingCalls.add(String(call.id));
@@ -1252,6 +1271,18 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   replayToolResult(call: Row) {
     return call.result_json ? JSON.parse(String(call.result_json)) : { error: call.status };
   }
+  private reportDeviceInterruption(call: Row, worker: Running, requestId: string) {
+    if (call.target_kind !== "device" || !String(call.tool_name).startsWith("device.")) return false;
+    if (call.task_id === worker.taskId && this.taskOrigin(worker.taskId) !== "owner") return false;
+    const args = JSON.parse(String(call.arguments_json));
+    const device = this.store.get("SELECT name FROM devices WHERE id=?", call.target_id)?.name ?? "原设备";
+    const read = isDeviceRead(String(call.tool_name), args);
+    const error = read ? `未收到「${device}」的读取结果。` : `「${device}」上的操作可能已生效，核实前请勿重复执行。`;
+    // A result for the model only. A late receipt still belongs to the original call.
+    this.reply(worker, requestId, { error, operation: args.operation ?? call.tool_name, outcome: "unknown",
+      guidance: "继续处理不依赖该结果的请求。需要设备时先检查在线设备；目标不明确时询问用户。" });
+    return true;
+  }
   inheritTopic(taskId: string, conversationId: string) {
     const topic=this.isTopicTask(taskId);
     if(topic) this.store.run('INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)',conversationId,topic.conversation_id);
@@ -1324,9 +1355,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const task = this.assert(worker);
     this.assertTopicTool(worker.taskId,action,args);
     this.groupScope?.(worker.taskId, action, args);
-    const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
-    if (old) { if (canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict"); return old; }
+    if (Number(old?.retention_stage)>0 || (!old && this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("proposal",worker.runtimeId,event.entryId,event.providerId)))) {
+      return { status: "failed", result_json: JSON.stringify({ error: "历史调用详情已过期，此操作未再次执行。" }) };
+    }
+    if (old && canonical(args) !== canonical(JSON.parse(String(old.arguments_json)))) throw new Error("Immutable proposal argument conflict");
+    // A missing receipt can be explained even after the old device grant was revoked.
+    if (old?.status === "unknown" && old.target_kind === "device" && action.startsWith("device.")) return old;
+    const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
+    if (old) return old;
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
     const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list"].includes(action) ? action : text(args.botId, 100);
@@ -1372,14 +1409,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
           continue;
         }
         if (call.target_kind === "device") {
-          const dc = this.store.get("SELECT status,result_json,result_hash FROM device_calls WHERE id=?", callId);
+          const dc = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", callId);
           if (!dc) {
             this.store.run("UPDATE tool_calls SET status='ready',version=version+1 WHERE id=? AND status='executing'", callId);
           } else if (dc.result_json) {
             this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status='executing'", dc.status === "failed" ? "failed" : "succeeded", dc.result_json, dc.result_hash ?? hash(String(dc.result_json)), callId);
           } else if (dc.status === "unknown") {
             this.store.run("UPDATE tool_calls SET status='unknown',version=version+1 WHERE id=? AND status='executing'", callId);
-            this.store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=? AND ended_at IS NULL AND status NOT IN ('cancelling','cancelled')", targetTaskId);
+            const status = this.taskOrigin(targetTaskId) === "owner" ? "queued" : "needs_reconciliation";
+            this.store.run("UPDATE tasks SET status=? WHERE id=? AND ended_at IS NULL AND status IN ('running','paused')", status, targetTaskId);
           }
           continue;
         }
@@ -1411,6 +1449,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     } else if (call.status === "unknown") {
       this.pendingReplies.delete(callId);
       pending.worker.waitingCalls.delete(callId);
+      if (this.reportDeviceInterruption(call, pending.worker, pending.requestId)) {
+        this.syncWait(pending.worker);
+        return;
+      }
       this.store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=? AND ended_at IS NULL AND status NOT IN ('cancelling','cancelled')", pending.worker.taskId);
       pending.worker.child.kill();
       this.changed();
@@ -1452,7 +1494,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       return;
     }
     if (call.target_kind === "device") {
-      const deviceCall = this.store.get("SELECT * FROM device_calls WHERE id=?", callId);
+      const deviceCall = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", callId);
       if (deviceCall?.result_json) {
         const failed = deviceCall.status === "failed";
         this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status='executing'", failed ? "failed" : "succeeded", deviceCall.result_json, deviceCall.result_hash ?? hash(String(deviceCall.result_json)), callId);
@@ -1466,9 +1508,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       }
       if (deviceCall?.status === "unknown") {
         this.store.run("UPDATE tool_calls SET status='unknown',version=version+1 WHERE id=? AND status='executing'", callId);
-        this.store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=? AND ended_at IS NULL AND status NOT IN ('cancelling','cancelled')", worker.taskId);
-        this.pendingReplies.delete(callId);
-        throw new Error("执行结果未知，请先人工核对");
+        this.deliverSettledCall(callId);
+        return;
       }
     }
     const owningRunActive = [...this.workers.values()].some((running) => running.runId === call.run_id && running !== worker && !running.finished && !running.child.killed);
@@ -1762,7 +1803,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       // particular, do not replace the stop barrier with needs_reconciliation.
       if (worker.finished || worker.child.killed || !this.store.get("SELECT id FROM tasks WHERE id=? AND ended_at IS NULL AND run_generation=? AND status NOT IN ('cancelling','cancelled')", worker.taskId, worker.generation)) return;
       const current = this.store.get("SELECT status FROM tool_calls WHERE id=?", call.id);
-      if (current?.status === "unknown") { this.store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=?", call.task_id); worker.child.kill(); this.changed(); return; }
+      if (current?.status === "unknown") { this.deliverSettledCall(String(call.id)); return; }
       this.resolveCall(call, { error: error instanceof Error ? error.message : "工具执行失败" }, true, worker);
     }
   }

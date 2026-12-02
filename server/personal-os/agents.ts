@@ -1,3 +1,4 @@
+import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
 import { entryPage, entryText } from './context-tools.ts';
@@ -412,7 +413,7 @@ export class AgentModule {
   }
   topicTasks(botId: string, conversationId: string) {
     this.topic(botId,conversationId);
-    return this.store.all('SELECT id,bot_id,conversation_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?) ORDER BY created_at,rowid',conversationId,conversationId).map(task=>({...task,effects:this.store.all('SELECT id,tool_name,status FROM tool_calls WHERE task_id=? ORDER BY created_at,rowid',task.id)}));
+    return this.store.all('SELECT id,bot_id,conversation_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?) ORDER BY created_at,rowid',conversationId,conversationId).map(task=>({...task,effects:this.store.all('SELECT id,tool_name,status FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid',task.id)}));
   }
   retryTopic(botId: string, conversationId: string, taskId: string, clientId: string, sessionId = this.store.session) {
     this.topic(botId,conversationId);
@@ -421,8 +422,8 @@ export class AgentModule {
     const tree=this.store.all(`WITH RECURSIVE work(id) AS (SELECT ? UNION SELECT a.child_task_id FROM a2a_messages a JOIN work w ON a.parent_task_id=w.id UNION SELECT t.id FROM tasks t JOIN agent_jobs j ON t.conversation_id=j.conversation_id JOIN work w ON j.origin_task_id=w.id) SELECT id FROM work`,taskId).map(row=>String(row.id));
     const marks=tree.map(()=>'?').join(',');
     if(this.store.get(`SELECT id FROM tasks WHERE id IN (${marks}) AND ended_at IS NULL LIMIT 1`,...tree)) throw new Error('子任务仍在进行，请先核对并停止');
-    const unsafe=this.store.get(`SELECT id FROM tool_calls WHERE task_id IN (${marks}) AND status IN ('succeeded','executing','unknown') AND tool_name NOT IN ('tool.search','memory.search','memory.read','connector.list','connector.tools','device.inventory','device.info','device.list','device.read','skill.list','skill.read') LIMIT 1`,...tree);
-    if(unsafe) throw new Error('本任务含已执行或结果未知的操作，请核对效果后发送新的要求');
+    const unsafe=this.store.get(`SELECT id FROM tool_calls WHERE task_id IN (${marks}) AND status IN ('succeeded','executing','unknown') AND retention_stage<2 AND tool_name NOT IN (${retrySafeTools.map(()=>'?').join(',')}) LIMIT 1`,...tree,...retrySafeTools);
+    if(unsafe || tree.some(id=>this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("effect",id)))) throw new Error('本任务含已执行或结果未知的操作，请核对效果后发送新的要求');
     return this.send(botId,String(task.objective),text(clientId,200),sessionId,{conversationId,...(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)?{modelSelection:JSON.parse(String(this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId)!.selection_json))}:{})});
   }
   editTopic(botId: string, conversationId: string, messageId: string, content: string, clientId: string, sessionId=this.store.session) {
@@ -693,7 +694,7 @@ export class AgentModule {
         if (record && progress == null && /^(answer|error):/.test(String(record.source_key)) &&
             !this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", message.task_id)) {
           const runId = String(record.source_key).split(":")[1];
-          const entries = this.store.all("SELECT runtime_session_id,assistant_entry_id FROM tool_calls WHERE task_id=? AND run_id=? GROUP BY runtime_session_id,assistant_entry_id ORDER BY min(rowid)", message.task_id, runId);
+          const entries = this.store.all("SELECT runtime_session_id,assistant_entry_id FROM tool_calls WHERE task_id=? AND run_id=? AND retention_stage<2 GROUP BY runtime_session_id,assistant_entry_id ORDER BY min(rowid)", message.task_id, runId);
           progress = entries.flatMap(row => {
             const entry = this.runtime.projection.entry(String(row.runtime_session_id), String(row.assistant_entry_id));
             return entry?.type === "message" && entry.message.role === "assistant"
@@ -715,7 +716,7 @@ export class AgentModule {
         if (card) projected = { ...projected, secret: card };
       }
       if (projected.role === "assistant" && projected.kind === "message" && !String(projected.source_key).startsWith("image:") && projected.task_id && projected.content !== "[已遗忘]" && !this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", String(projected.task_id))) {
-        const calls = this.store.all("SELECT id,tool_name,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE task_id=? ORDER BY created_at,rowid", String(projected.task_id));
+        const calls = this.store.all("SELECT id,tool_name,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid", String(projected.task_id));
         if (calls.length) {
           projected = {
             ...projected,
