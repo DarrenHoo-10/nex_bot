@@ -1,6 +1,6 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { canonical, hash, id, now, text, type CoreStore, type Row } from './store.ts';
-import type { AgentModule } from './agents.ts';
+import { agentMessageColumns, type AgentModule } from './agents.ts';
 import type { TaskRuntime } from './runtime.ts';
 import { IdentityError } from './identity-provider.ts';
 import { assistantCompletion } from './assistant-model.ts';
@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
     }
     async get(sessionId: string, legacySessionId: string, before?: number, after?: number) {
         const alias = await this.resolved(sessionId, legacySessionId), botId = String(alias.bot_id), conversationId = String(alias.conversation_id);
-        const messages = this.store.all(`SELECT * FROM (SELECT * FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq<? AND seq>? ORDER BY seq ${after !== undefined ? 'ASC' : 'DESC'} LIMIT 200) ORDER BY seq`, botId, conversationId, before ?? Number.MAX_SAFE_INTEGER, after ?? -1);
+        const messages = this.store.all(`SELECT * FROM (SELECT ${agentMessageColumns} FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq<? AND seq>? ORDER BY seq ${after !== undefined ? 'ASC' : 'DESC'} LIMIT 200) ORDER BY seq`, botId, conversationId, before ?? Number.MAX_SAFE_INTEGER, after ?? -1);
         const hasMore = messages.length > 0 && !!this.store.get(`SELECT id FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq ${after !== undefined ? '>' : '<'} ? LIMIT 1`, botId, conversationId, after !== undefined ? messages.at(-1)!.seq : messages[0].seq);
         return { botId, conversationId, sessionId: legacySessionId, messages, hasMore, nextBefore: messages[0]?.seq ?? null, nextAfter: messages.at(-1)?.seq ?? null, streaming: [...this.runtime.workers.values()].filter(w => this.store.get('SELECT conversation_id FROM tasks WHERE id=?', w.taskId)?.conversation_id === conversationId).map(w => ({ taskId: w.taskId, text: w.streaming })) };
     }

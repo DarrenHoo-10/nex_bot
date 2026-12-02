@@ -15,7 +15,8 @@ export type TopicInputOptions = { conversationId?: string; newConversation?: boo
 export type PublishedMessage = { botId: string; messageId: string; conversationId: string | null; taskId: string | null };
 // Keep receipts and referenced rows in storage while excluding removed conversations from inbox reads.
 const withoutTopics = " AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=agent_messages_scope.conversation_id)";
-const visibleInbox = "visible_agent_messages";
+export const agentMessageColumns = "id,bot_id,workspace_id,owner_user_id,seq,role,kind,sender_bot_id,task_id,content,source_key,created_at,conversation_id";
+const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages)`;
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -338,7 +339,7 @@ export class AgentModule {
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
-    return this.projectMessages(this.store.all(`SELECT m.*,(SELECT status FROM agent_topic_inputs i WHERE i.message_id=m.id) input_status FROM (SELECT * FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND seq<? AND seq>? ${until === undefined ? '' : 'AND created_at<=?'} ORDER BY seq ${after>=0?'ASC':'DESC'} LIMIT ?) m ORDER BY seq`,botId,conversationId,before,after,...(until === undefined ? [] : [until]),limit));
+    return this.projectMessages(this.store.all(`SELECT m.*,(SELECT status FROM agent_topic_inputs i WHERE i.message_id=m.id) input_status FROM (SELECT ${agentMessageColumns} FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND seq<? AND seq>? ${until === undefined ? '' : 'AND created_at<=?'} ORDER BY seq ${after>=0?'ASC':'DESC'} LIMIT ?) m ORDER BY seq`,botId,conversationId,before,after,...(until === undefined ? [] : [until]),limit));
   }
   contextUsage(botId: string, topicId?: string) {
     if (topicId) this.topic(botId, topicId);
