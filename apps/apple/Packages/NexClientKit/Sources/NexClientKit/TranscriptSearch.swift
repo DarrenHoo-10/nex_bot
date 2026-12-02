@@ -92,7 +92,7 @@ public struct TranscriptSearchMatch: Sendable, Hashable, Identifiable {
 /// Pure in-session fuzzy search engine (mirrors Web `src/personal/transcript-search.ts`).
 public enum TranscriptSearch {
     private static let maxFuzzyGap = 6
-    private static let defaultSnippetMax = 88
+    public static let defaultSnippetMax = 88
     private static let defaultSnippetLead = 26
 
     /// Whitespace-separated unique lower-cased search terms.
