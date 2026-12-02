@@ -11,6 +11,7 @@ import {
   type GroupRules,
 } from "../../shared/personal-groups";
 import "./groups.css";
+import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
 
 type Input = Record<string, unknown>;
 async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal): Promise<T> {
@@ -421,6 +422,8 @@ function GroupChat({
   leave(): void;
 }) {
   const [before, setBefore] = useState<number | undefined>(focus ? focus + 1 : undefined);
+  const [selection,setSelection] = useState<Set<string> | null>(null);
+  const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before });
   const [editing, setEditing] = useState(false),
     [draft, setDraft] = useState(""),
@@ -488,7 +491,7 @@ function GroupChat({
         saved={(result) => (result ? setEditing(false) : leave())}
       />
     );
-  const messages = data.messages;
+  const messages = data.messages.filter(message => !deleted.includes(message.id));
   async function jumpToQuote(messageId: string) {
     const element = document.getElementById("group-message-" + messageId);
     if (element) {
@@ -614,7 +617,12 @@ function GroupChat({
           </button>
         )}
         {messages.map((m) => (
-          <article key={m.id} id={"group-message-" + m.id} data-mine={!m.senderId}>
+          <SelectableMessage key={m.id} id={m.id} selection={selection} toggle={id => setSelection(current => {
+            const next = new Set(current);
+            if (next.has(id)) next.delete(id); else next.add(id);
+            return next;
+          })}>
+          <article id={"group-message-" + m.id} data-mine={!m.senderId}>
             <strong className="group-author">
               {m.senderId && <AgentAvatar bot={bots.find((b) => b.id === m.senderId)} allBots={bots} size={22} />}{" "}
               {m.author}
@@ -692,9 +700,15 @@ function GroupChat({
               </button>
             )}
           </article>
+          </SelectableMessage>
         ))}
       </div>
-      {group.archived ? (
+      {selection ? <MessageSelectionBar groupId={id} ids={messages.filter(m => selection.has(m.id)).map(m => m.id)}
+        close={() => setSelection(null)} updated={refreshGroups} deleted={ids => {
+          setDeleted(previous => [...previous,...ids]);
+          if (quote && ids.includes(quote.id)) setQuote(undefined);
+          if (assign && ids.includes(assign.id)) setAssign(undefined);
+        }}/> : group.archived ? (
         <p>已归档</p>
       ) : (
         <div className="group-compose">

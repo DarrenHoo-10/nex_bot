@@ -28,6 +28,7 @@ struct ConversationView: View {
     @State private var imagePreview: ChatImagePreview?
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
+    @State private var messageSelection: Set<String>?
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -65,6 +66,7 @@ struct ConversationView: View {
                     workspace: workspace,
                     conversation: conv,
                     bot: bot,
+                    messageSelection: $messageSelection,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { openTopicID = $0 }
@@ -75,7 +77,11 @@ struct ConversationView: View {
                         ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
-                    Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                    if messageSelection != nil {
+                        ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
+                    } else {
+                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                    }
                 }
                 .frame(maxWidth: Theme.readingWidth)
                 .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
@@ -83,6 +89,8 @@ struct ConversationView: View {
             }
         }
         .overlay { if dropTargeted { dropHighlight } }
+        .onChange(of: botID) { messageSelection = nil }
+        .onChange(of: openTopicID) { messageSelection = nil }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
         .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
@@ -219,6 +227,7 @@ private struct MessageList: View {
     let workspace: WorkspaceStore
     let conversation: ConversationStore
     let bot: Bot?
+    @Binding var messageSelection: Set<String>?
     let onOpenImage: (ChatImagePreview) -> Void
     let onOpenVideo: (ChatVideoPreview) -> Void
     let onOpenTopic: (String) -> Void
@@ -352,6 +361,7 @@ private struct MessageList: View {
                                                 .padding(-6).allowsHitTesting(false)
                                         }
                                     }
+                                    .chatSelectable(message.id, selection: $messageSelection)
                                     .padding(.top, joined ? 4 : 14)
                             }
                             .id(item.id)

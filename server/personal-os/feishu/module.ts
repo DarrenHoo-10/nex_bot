@@ -1761,7 +1761,7 @@ export class FeishuModule {
   /** Explicit publication ids avoid racing simultaneous topic completions. Recovery enumerates all unsent publications. */
   onPublished(botId?: string, publication?: { messageId: string }) {
     if (this.closed) return;
-    const rows = publication ? this.store.all("SELECT * FROM agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
+    const rows = publication ? this.store.all("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM visible_agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
     for (const message of rows) {
       if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
       const mapping = this.replyMappingFor(String(message.task_id ?? ""));

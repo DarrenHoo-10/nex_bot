@@ -20,6 +20,7 @@ struct NativeGroupPanel: View {
     @State private var groupID: String
     @State private var before: Int?
     @State private var history: NativeGroupHistory?
+    @State private var messageSelection: Set<String>?
     @State private var editing: NativeGroup?
     @State private var draft = ""
     @State private var targets: [String] = []
@@ -75,7 +76,14 @@ struct NativeGroupPanel: View {
             } else if let history {
                 messages(history)
                 Divider()
-                if history.group.archived { Text("已归档").padding() } else { composer(history) }
+                if messageSelection != nil {
+                    ChatSelectionBar(workspace: workspace, groupID: groupID, selection: $messageSelection) { ids in
+                        self.history?.messages.removeAll { ids.contains($0.id) }
+                        if let reply, ids.contains(reply.id) { self.reply = nil }
+                        if let assigning, ids.contains(assigning.id) { self.assigning = nil }
+                        revision += 1
+                    }
+                } else if history.group.archived { Text("已归档").padding() } else { composer(history) }
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -146,7 +154,7 @@ struct NativeGroupPanel: View {
                                 Button { download(file) } label: { Label(file.name, systemImage: "paperclip") }
                             }
                             messageActions(message, page)
-                        }.id(message.id)
+                        }.chatSelectable(message.id, selection: $messageSelection).id(message.id)
                     }
                 }.padding().frame(maxWidth: .infinity, alignment: .leading)
             }

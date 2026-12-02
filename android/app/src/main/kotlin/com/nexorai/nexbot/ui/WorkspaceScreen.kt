@@ -385,6 +385,10 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "updateState" -> { reply(id, JSONObject().put("value", updater.state)); return@launch }
                     "checkUpdate" -> { updater.check(); reply(id, JSONObject().put("value", updater.state)); return@launch }
                     "installUpdate" -> updater.install()
+                    "saveTranscriptPdf" -> {
+                        check(save == null && !preparingDownload) { "请先完成当前保存" }
+                        beginSave(Save(id, { writeTranscriptPdf(value, it) }), "聊天记录.pdf"); return@launch
+                    }
                     "save" -> {
                         check(save == null && !preparingDownload) { "请先完成当前保存" }
                         val data = JSONObject(value)

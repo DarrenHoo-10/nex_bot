@@ -97,7 +97,7 @@ export class GroupChats {
     const group = String(row.id),
       members = this.members(group);
     const last = this.store.get(
-      "SELECT author,content FROM group_messages WHERE group_id=? ORDER BY seq DESC LIMIT 1",
+      "SELECT author,content FROM group_messages WHERE deleted_at IS NULL AND group_id=? ORDER BY seq DESC LIMIT 1",
       group,
     );
     return {
@@ -112,7 +112,7 @@ export class GroupChats {
       readSeq: Number(row.read_seq),
       unread: Number(
         this.store.get(
-          "SELECT count(*) n FROM group_messages WHERE group_id=? AND seq>? AND sender_id IS NOT NULL",
+          "SELECT count(*) n FROM group_messages WHERE deleted_at IS NULL AND group_id=? AND seq>? AND sender_id IS NOT NULL",
           group,
           row.read_seq,
         )!.n,
@@ -140,7 +140,7 @@ export class GroupChats {
       input.through === undefined
         ? undefined
         : this.store.get(
-            "SELECT seq FROM group_messages WHERE id=? AND group_id=?",
+            "SELECT seq FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=?",
             text(input.through, 100),
             group.id,
           );
@@ -150,7 +150,7 @@ export class GroupChats {
     if (!Number.isSafeInteger(before) || !Number.isSafeInteger(limit) || limit < 1 || limit > 200)
       throw new Error("分页参数无效");
     const rows = this.store.all(
-      "SELECT * FROM group_messages WHERE group_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+      "SELECT * FROM group_messages WHERE deleted_at IS NULL AND group_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
       group.id,
       before,
       limit + 1,
@@ -243,7 +243,7 @@ export class GroupChats {
       const q = text(input.query, 200);
       return this.store.all(
         `SELECT m.group_id groupId,g.name,m.id,m.seq,m.content FROM group_messages m JOIN native_groups g ON g.id=m.group_id
-        WHERE instr(lower(m.content),lower(?))>0 ORDER BY seq DESC LIMIT 40`,
+        WHERE m.deleted_at IS NULL AND instr(lower(m.content),lower(?))>0 ORDER BY seq DESC LIMIT 40`,
         q,
       );
     }
@@ -457,7 +457,7 @@ export class GroupChats {
     this.candidates(group, summary ? [...targets, summary] : targets);
     if (summary && (!targets.length || actor.bot)) throw new Error("讨论需要显式选择发言人及汇总人");
     const quote = input.quoteId ? text(input.quoteId, 100) : null;
-    if (quote && !this.store.get("SELECT 1 FROM group_messages WHERE id=? AND group_id=?", quote, group))
+    if (quote && !this.store.get("SELECT 1 FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=?", quote, group))
       throw new Error("引用消息不在本群");
     const fileIds = ids(input.fileIds);
     const content = fileIds.length ? optionalText(input.content, 16000) : text(input.content, 16000);
@@ -569,14 +569,14 @@ export class GroupChats {
       current = rules(JSON.parse(String(row.rules)), defaults.rules);
     const recent = this.store
       .all(
-        "SELECT author,substr(content,1,1200) content FROM group_messages WHERE group_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+        "SELECT author,substr(content,1,1200) content FROM group_messages WHERE deleted_at IS NULL AND group_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
         group,
         message.seq,
         current.history,
       )
       .reverse() as { author: string; content: string }[];
     const quote = this.store.get(
-      "SELECT author,substr(content,1,3000) content FROM group_messages WHERE id=? AND group_id=?",
+      "SELECT author,substr(content,1,3000) content FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=?",
       message.quote_id,
       group,
     );
@@ -598,7 +598,7 @@ export class GroupChats {
 
   private control(group: string, op: string, input: Input) {
     const message = this.store.get(
-      "SELECT * FROM group_messages WHERE id=? AND group_id=?",
+      "SELECT * FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=?",
       text(input.messageId, 100),
       group,
     );
@@ -789,7 +789,7 @@ export class GroupChats {
         const answers =
           d.stage === "summary"
             ? this.store.all(
-                "SELECT m.id,m.author,substr(m.content,1,1800) content FROM group_messages m JOIN group_deliveries a ON a.task_id=m.source_task WHERE a.message_id=? AND a.stage='opinion' AND a.status='done' AND m.group_id=? ORDER BY m.seq",
+                "SELECT m.id,m.author,substr(m.content,1,1800) content FROM group_messages m JOIN group_deliveries a ON a.task_id=m.source_task WHERE m.deleted_at IS NULL AND a.message_id=? AND a.stage='opinion' AND a.status='done' AND m.group_id=? ORDER BY m.seq",
                 d.message_id,
                 group.id,
               )

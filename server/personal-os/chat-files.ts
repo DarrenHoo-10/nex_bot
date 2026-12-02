@@ -75,7 +75,7 @@ export class ChatFiles {
     // image transcript is its durable ownership proof in the meantime; arbitrary
     // user/tool text containing an attachment URL is never sufficient.
     const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
-      EXISTS(SELECT 1 FROM agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
+      EXISTS(SELECT 1 FROM visible_agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
       OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
     )`, fileId);
     if (!row || (botId && row.bot_id !== botId)) throw new Error("附件不存在或不可访问");
@@ -148,7 +148,7 @@ export class ChatFiles {
   /** Delete one sent image. Text and other attachments stay in the message;
    * a message that held only this image is removed with its attachment rows. */
   async deleteMessageImage(botId: string, messageId: string, fileId: string) {
-    const message = this.store.get("SELECT id,content,task_id FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
+    const message = this.store.get("SELECT id,content,task_id FROM visible_agent_messages WHERE id=? AND bot_id=?", messageId, botId);
     if (!message || !String(message.content).includes(`/api/attachments/${fileId}`)) throw new Error("图片不存在或已删除");
     const attachment = this.store.get("SELECT id,mime,name FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
     const mime = String(attachment?.mime ?? "");

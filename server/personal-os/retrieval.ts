@@ -105,7 +105,7 @@ export class Retrieval {
     const [, prefix, ident] = match, found: Candidate[] = [];
     const other = (kind: CandidateKind, row: Row, title: string, text: string, ref: string) => found.push({ kind, refId: ident, ref, title, text, tokens: tokens(text), score: 1, sources: ['exact'], updatedAt: Number(row.created_at ?? 0), row });
     if (prefix === 'message') {
-      const row = this.store.get("SELECT id,role,content,created_at FROM agent_messages WHERE bot_id=? AND id=? AND content<>'[已遗忘]'", botId, ident);
+      const row = this.store.get("SELECT id,role,content,created_at FROM visible_agent_messages WHERE bot_id=? AND id=? AND content<>'[已遗忘]'", botId, ident);
       if (row) other('message', row, String(row.role), String(row.content), `message:${ident}`);
     } else if (prefix === 'entry') {
       const entry = this.resolveEntry?.(botId, ident);

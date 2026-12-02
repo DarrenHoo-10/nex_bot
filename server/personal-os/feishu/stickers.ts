@@ -46,7 +46,7 @@ export async function saveChatSticker(
   const files = new ChatFiles(store);
   const assertSource = () => {
     const request = store.get(`
-      SELECT m.id,m.seq,m.content FROM agent_messages m
+      SELECT m.id,m.seq,m.content FROM visible_agent_messages m
       JOIN agent_task_links l ON l.task_id=m.task_id AND l.origin='owner'
       WHERE m.task_id=? AND m.bot_id=? AND m.conversation_id=? AND m.role='user' AND m.kind='message'
         AND m.source_key LIKE 'agent-input:%'
@@ -58,7 +58,7 @@ export async function saveChatSticker(
     if (!request || !instruction) throw new Error("请在 NexBot 聊天中明确说明要把图片加入表情包库");
 
     const attachment = files.authorize(fileId, task.botId);
-    const source = store.get("SELECT seq FROM agent_messages WHERE id=? AND bot_id=? AND conversation_id=? AND role='user' AND kind='message'",
+    const source = store.get("SELECT seq FROM visible_agent_messages WHERE id=? AND bot_id=? AND conversation_id=? AND role='user' AND kind='message'",
       attachment.message_id, task.botId, task.conversationId);
     if (!source || Number(source.seq) > Number(request.seq)) throw new Error("请选择当前对话中你已发送的图片");
     if (Number(attachment.size) > MAX_STICKER_BYTES) throw new Error("表情包图片不能超过 10 MB");

@@ -131,6 +131,7 @@ export interface ClientUpdateState { status: "idle" | "checking" | "current" | "
 type Bridge = {
   platform?: "android";
   saveFile?(name: string, content: string): Promise<unknown>;
+  saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;

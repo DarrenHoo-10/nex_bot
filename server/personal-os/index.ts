@@ -35,6 +35,7 @@ import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
+import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { JobModule } from "./jobs.ts";
@@ -173,6 +174,7 @@ export async function createPersonalApp(options: AppOptions) {
   const memoryPlugin = new ExternalMemoryPlugin(store, runtime.memory.ledger, changed);
 
   const agents = new AgentModule(store, runtime);
+  const messageActions = new MessageActions(store,agents);
   const groups = new GroupChats(store, runtime, changed, options.groupJudge, runtimeId => runtime.projection.clear(runtimeId));
   runtime.groupPrompt = taskId => groups.prompt(taskId);
   runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
@@ -979,6 +981,10 @@ export async function createPersonalApp(options: AppOptions) {
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
         json(response, 200, stateBody(view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
       }
+      if (url.pathname === "/api/agents/messages/destinations" && request.method === "GET") {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "无权转发聊天记录");
+        json(response, 200, { destinations: messageActions.destinations() }); return;
+      }
       if (url.pathname === "/api/agents/search" && request.method === "GET") {
         if(session.user_id!==store.owner){json(response,403,{error:'此账号没有搜索会话的权限'});return;}
         const result=agents.searchConversations(text(url.searchParams.get('q'),200),url.searchParams.has('before')?Number(url.searchParams.get('before')):undefined);
@@ -1209,6 +1215,15 @@ export async function createPersonalApp(options: AppOptions) {
       if(url.pathname==='/api/finance/alias'){json(response,202,await stockHistory.send(String(session.id),data));return;}
       if(url.pathname==='/api/finance/alias/compact'){json(response,200,await stockHistory.compact(String(session.id),text(data.sessionId,200)));return;}
       if(url.pathname==='/api/finance/alias/delete'){json(response,200,await stockHistory.remove(String(session.id),text(data.sessionId,200)));return;}
+      const messageAction = url.pathname.match(/^\/api\/agents\/messages\/(delete|export|forward)$/)?.[1];
+      if (messageAction === 'delete' || messageAction === 'export' || messageAction === 'forward') {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "无权操作聊天记录");
+        const result = await messageActions.apply(messageAction, data, String(session.id), async () => {
+          if ((await authenticate(token))?.user_id !== store.owner) throw new IdentityError(401,"登录已失效");
+        });
+        if (messageAction !== 'export') changed();
+        json(response, messageAction === 'delete' ? 202 : 200, result); return;
+      }
       if (url.pathname === "/api/agents/input") {
         const botId = text(data.botId, 100), clientId = text(data.clientId, 200), attachments = data.attachments ?? [];
         if(data.newConversation!==undefined&&typeof data.newConversation!=='boolean'||data.conversationId!==undefined&&typeof data.conversationId!=='string'||data.sourceContext!==undefined&&(!data.sourceContext||typeof data.sourceContext!=='object'||Array.isArray(data.sourceContext))) throw new Error('话题参数无效');

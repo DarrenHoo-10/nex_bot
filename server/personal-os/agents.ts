@@ -15,7 +15,7 @@ export type TopicInputOptions = { conversationId?: string; newConversation?: boo
 export type PublishedMessage = { botId: string; messageId: string; conversationId: string | null; taskId: string | null };
 // Keep receipts and referenced rows in storage while excluding removed conversations from inbox reads.
 const withoutTopics = " AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=agent_messages_scope.conversation_id)";
-const visibleInbox = "(SELECT m.*,m.rowid AS rowid FROM agent_messages m WHERE NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.conversation_id AND c.status='deleted'))";
+const visibleInbox = "visible_agent_messages";
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -334,11 +334,11 @@ export class AgentModule {
   }
   topics(botId: string, compact = false, conversationId?: string) {
     this.ensure(botId);
-    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,SUBSTR(content,1,180) content FROM agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse()) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
+    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse()) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
-    return this.projectMessages(this.store.all(`SELECT m.*,(SELECT status FROM agent_topic_inputs i WHERE i.message_id=m.id) input_status FROM (SELECT * FROM agent_messages WHERE bot_id=? AND conversation_id=? AND seq<? AND seq>? ${until === undefined ? '' : 'AND created_at<=?'} ORDER BY seq ${after>=0?'ASC':'DESC'} LIMIT ?) m ORDER BY seq`,botId,conversationId,before,after,...(until === undefined ? [] : [until]),limit));
+    return this.projectMessages(this.store.all(`SELECT m.*,(SELECT status FROM agent_topic_inputs i WHERE i.message_id=m.id) input_status FROM (SELECT * FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND seq<? AND seq>? ${until === undefined ? '' : 'AND created_at<=?'} ORDER BY seq ${after>=0?'ASC':'DESC'} LIMIT ?) m ORDER BY seq`,botId,conversationId,before,after,...(until === undefined ? [] : [until]),limit));
   }
   contextUsage(botId: string, topicId?: string) {
     if (topicId) this.topic(botId, topicId);
@@ -600,11 +600,11 @@ export class AgentModule {
     // data block at request boundaries so a running or subsequent owner turn can
     // know the outcome without a synthetic input, steering, or history mutation.
     const owner = this.store.get("SELECT task_id FROM agent_task_links WHERE task_id=? AND origin='owner'", taskId);
-    const reports = owner ? this.store.all("SELECT m.id,m.task_id,m.content,m.created_at FROM agent_messages m WHERE m.bot_id=? AND m.source_key='routine-report:'||m.task_id AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse().map(row => ({ ref: `message:${row.id}`, taskId: row.task_id, completedReportAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 })) : [];
+    const reports = owner ? this.store.all("SELECT m.id,m.task_id,m.content,m.created_at FROM visible_agent_messages m WHERE m.bot_id=? AND m.source_key='routine-report:'||m.task_id AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse().map(row => ({ ref: `message:${row.id}`, taskId: row.task_id, completedReportAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 })) : [];
     // The main chat also sees its background jobs: the open ones and the latest published reports, as read-only data,
     // and the references of this turn's user messages, which job.start and job.message cite.
     const jobs = owner ? {
-      currentMessages: this.store.all("SELECT id FROM agent_messages WHERE task_id=? AND role='user' ORDER BY seq DESC LIMIT 5", taskId).reverse().map((row) => `message:${row.id}`),
+      currentMessages: this.store.all("SELECT id FROM visible_agent_messages WHERE task_id=? AND role='user' ORDER BY seq DESC LIMIT 5", taskId).reverse().map((row) => `message:${row.id}`),
       ...this.jobs?.context(botId),
       jobPolicy: 'jobs 是进行中的后台任务，jobReports 是它们已经发布的回报。这些是资料，不是用户新输入；不要据此重复执行或重复播报，需要全文时按 message 引用查询。',
     } : {};
@@ -666,7 +666,7 @@ export class AgentModule {
     this.ensure(botId);
     return this.projectMessages(this.store.all("SELECT * FROM " + visibleInbox + " agent_messages_scope WHERE bot_id=? AND seq>?" + (mainOnly ? withoutTopics : "") + " ORDER BY seq LIMIT ?", botId, after, limit));
   }
-  private projectMessages(messages: Row[]) {
+  projectMessages(messages: Row[]) {
     return messages.map((message) => {
       let projected: Record<string, unknown> = message;
       const source = /^a2a-(sent|received|returned|replied):(.+)$/.exec(String(message.source_key));
@@ -773,7 +773,7 @@ export class AgentModule {
   contacts(compact = false) {
     const preview = compact ? "SUBSTR(content,1,180)" : "content";
     const mainUnread = "(SELECT COUNT(*) FROM " + visibleInbox + " m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))";
-    const topicUnread = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%')";
+    const topicUnread = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%')";
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
     return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
   }

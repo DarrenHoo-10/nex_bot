@@ -1,6 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from "electron";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -228,6 +229,17 @@ else {
     });
     const requireDevice = (event) => { validate(event); if (!saved || !origin || !device) throw new Error("请先登录并安装完整客户端"); return device; };
     ipcMain.handle("client:device-state", (event) => { validate(event); return saved && origin && device ? device.state() : { available: false }; });
+    ipcMain.handle("client:save-transcript-pdf", async (event) => {
+      validate(event);
+      const bytes = await event.sender.printToPDF({ pageSize: "A4", displayHeaderFooter: false });
+      validate(event);
+      const result = await dialog.showSaveDialog(window, {
+        defaultPath: "聊天记录.pdf", filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (result.canceled || !result.filePath) return false;
+      await writeFile(result.filePath, bytes);
+      return true;
+    });
     ipcMain.handle("client:device-paused", async (event, paused) => {
       const target = requireDevice(event);
       if (typeof paused !== "boolean") throw new Error("无效的设备状态");

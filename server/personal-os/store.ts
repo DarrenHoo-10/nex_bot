@@ -798,6 +798,21 @@ CREATE TABLE personal_connector_deliveries (
       }
       this.insert("schema_migrations", { version: 71, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=72")) this.transaction(() => {
+      const schema = `ALTER TABLE agent_messages ADD COLUMN deleted_at INTEGER;
+        CREATE VIEW visible_agent_messages AS SELECT m.*,m.rowid AS rowid FROM agent_messages m
+          WHERE m.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.conversation_id AND c.status='deleted');
+        ALTER TABLE group_messages ADD COLUMN deleted_at INTEGER;
+        CREATE TABLE message_deletion_jobs(id TEXT PRIMARY KEY,bot_id TEXT REFERENCES bots(id),group_id TEXT,
+          message_ids TEXT NOT NULL CHECK(json_valid(message_ids)),cursor INTEGER NOT NULL DEFAULT 0,
+          document_cursor INTEGER NOT NULL DEFAULT 0,ledger_cursor INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,next_attempt INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,completed_at INTEGER,
+          CHECK((bot_id IS NULL) != (group_id IS NULL))) STRICT;
+        CREATE INDEX message_deletion_pending ON message_deletion_jobs(bot_id,created_at) WHERE completed_at IS NULL;
+        CREATE TABLE message_forward_receipts(id TEXT PRIMARY KEY,request_hash TEXT NOT NULL) STRICT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 72, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

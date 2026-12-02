@@ -1,6 +1,7 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
+import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
 import { AssistantActionDialog } from "./components/AssistantActions";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicSource, type FinanceTopic } from './FinanceTopics';
@@ -1160,6 +1161,13 @@ export function AgentDesktop() {
   }), [openJobDetail, run, closeDialog]);
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
+  const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
+  useEffect(() => setMessageSelection(null), [draftKey, showingChat]);
+  const toggleSelected = useCallback((id: string) => setMessageSelection(current => {
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  }), []);
   // Composer-only changes, including a model choice, can reuse the history subtree.
   const historyRows = useMemo(() => {
     if (!showingChat || !bots) return null;
@@ -1177,11 +1185,11 @@ export function AgentDesktop() {
       return <div key={transcriptMessageKey(m)} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <AgentMessage message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing]);
+  }, [showingChat, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -1358,7 +1366,14 @@ export function AgentDesktop() {
 
         <div className="composer-dock">
           {showScrollPill ? <button type="button" className={`scroll-pill ${newBelowCount > 0 ? "has-new" : ""}`} aria-label={focusedMessage ? "返回最新消息" : "回到底部"} onClick={() => { if (focusedMessage) { latestMessages(); return; } setFollowing(true); scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" }); }}><ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/><span>{focusedMessage ? "返回最新消息" : newBelowCount > 0 ? `${newBelowCount} 条新消息` : "回到底部"}</span></button> : null}
-        <div className="composer-area">
+        {messageSelection ? <MessageSelectionBar key={draftKey} botId={botId}
+          ids={messages.filter(m => messageSelection.has(str(m.id))).map(m => str(m.id))}
+          close={() => { if (destination.current === draftKey) setMessageSelection(null); }}
+          deleted={ids => {
+            if (destination.current !== draftKey) return;
+            ++serial.current; loaded.current = undefined; localHistory.current.clear();
+            setMessages(rows => rows.filter(row => !ids.includes(str(row.id))));
+          }} updated={reload}/> : <div className="composer-area">
           {state.approvals.filter((a) => a.bot_id === botId).map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); return <section className="approval" key={str(a.id)}><strong>{bot?.name} 需要你的批准{(() => { const job = botJobs.find((item) => item.taskId === a.task_id); return job ? ` · 后台任务「${job.title}」` : ""; })()}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small><details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions"><ConversationActionButton disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true }))}>允许一次</ConversationActionButton>{!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许当前 Agent：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}<ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: false }))}>拒绝</ConversationActionButton></div></section>; })}
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => setReplyJob(undefined)}><X size={14}/></button></div> : null}
@@ -1410,7 +1425,7 @@ export function AgentDesktop() {
                 : <button className="send" aria-label="发送消息" disabled={busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
-        </div>
+        </div>}
         </div>
       </> : <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/> }
     </main>

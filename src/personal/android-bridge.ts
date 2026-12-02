@@ -150,6 +150,7 @@ export function installAndroidBridge() {
     forgetLogin: () => action("forget"), disconnect: () => action("forget"),
     deviceState: async () => ({ available: false }),
     saveFile: (name: string, content: string) => action("save", JSON.stringify({ name, content })),
+    saveTranscriptPdf: (content: string) => action("saveTranscriptPdf", content),
     downloadAttachment: (url: string, name: string) => action("download", JSON.stringify({ url, name })),
     minimize: () => action("background"),
     workspaceReady: () => action("ready"),

@@ -7,6 +7,10 @@ public final class ConversationStore {
     public let botID: String
     /// Oldest first, strictly increasing `seq`.
     public private(set) var messages: [AgentMessage] = []
+    public func hideDeletedMessages(_ ids: Set<String>) {
+        messages.removeAll { ids.contains($0.id) }
+        if let focusedMessageID, ids.contains(focusedMessageID) { self.focusedMessageID = nil }
+    }
     /// Compact topic cards (Feishu / forked / private topics) interleaved inline in the main timeline.
     public private(set) var topics: [FinanceTopic] = []
     /// Live partial replies, one per running task.

@@ -395,7 +395,7 @@ export class WecomModule {
         UNION ALL SELECT a.id,r.id FROM agent_job_reports r JOIN agent_messages a ON a.id=r.message_id AND a.task_id=r.task_id
           AND a.source_key='job-report:'||r.id WHERE a.role IN ('assistant','system'))
         SELECT a.*,p.report_id FROM candidates p JOIN agent_messages a ON a.id=p.id LEFT JOIN conversations c ON c.id=a.conversation_id
-        WHERE (a.conversation_id IS NULL OR c.status!='deleted') AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks WHERE task_id=a.task_id)
+        WHERE a.deleted_at IS NULL AND (a.conversation_id IS NULL OR c.status!='deleted') AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks WHERE task_id=a.task_id)
           AND NOT EXISTS(SELECT 1 FROM personal_wecom_outbound o WHERE o.answer_id=a.id AND
             (o.state IN ('unknown','sending') OR (o.state='retry' AND o.retry_at>?) OR (o.state='sent' AND o.source_key='answer:'||a.id)))
         ORDER BY a.created_at,a.seq`, now())) {
@@ -403,7 +403,7 @@ export class WecomModule {
         if (!source || !app) continue;
         if (row.report_id && source.chat_type === 'group' && this.runtime.isTopicTask(String(row.task_id))?.audience !== 'public') continue;
         const allowed = () => !!this.destination(source) && this.visible(source.task_id) && this.visible(row.task_id) && !!this.store.get(`SELECT 1 FROM agent_messages a
-          LEFT JOIN conversations c ON c.id=a.conversation_id WHERE a.id=? AND a.content=? AND (a.conversation_id IS NULL OR c.status!='deleted')`, row.id, row.content);
+          LEFT JOIN conversations c ON c.id=a.conversation_id WHERE a.id=? AND a.deleted_at IS NULL AND a.content=? AND (a.conversation_id IS NULL OR c.status!='deleted')`, row.id, row.content);
         const parts = chunks(source.chat_type === 'group' && row.role === 'system' ? '任务执行失败，请在 NexBot 中查看详情' : this.redact(String(row.content)));
         for (const [index, part] of parts.entries()) {
           if (!allowed()) break;

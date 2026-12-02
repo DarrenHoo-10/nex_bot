@@ -42,13 +42,13 @@ export class JobModule {
   /** The user messages a brief cites: at most five unforgotten user messages, and always the one that triggered the dispatch. */
   private sources(botId: string, value: unknown, originTaskId?: string, excludeJob?: Row) {
     if (value !== undefined && (!Array.isArray(value) || value.length > 5 || value.some((ref) => typeof ref !== "string" || !/^message:[\w-]{1,100}$/.test(ref)))) throw new Error("sources 须为 1 到 5 个 message:<id> 引用");
-    const usable = "bot_id=? AND role='user' AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=agent_messages.task_id)";
+    const usable = "bot_id=? AND role='user' AND content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=visible_agent_messages.task_id)";
     const rows = ((value ?? []) as string[]).map((ref) => {
-      const row = this.store.get(`SELECT id,seq,content,created_at,source_key FROM agent_messages WHERE id=? AND ${usable}`, ref.slice(8), botId);
+      const row = this.store.get(`SELECT id,seq,content,created_at,source_key FROM visible_agent_messages WHERE id=? AND ${usable}`, ref.slice(8), botId);
       if (!row) throw new Error(`${ref} 不存在、不是用户原话或已遗忘`);
       return row;
     });
-    const trigger = originTaskId ? this.store.get(`SELECT id,seq,content,created_at,source_key FROM agent_messages WHERE task_id=? AND ${usable} ORDER BY seq DESC LIMIT 1`, originTaskId, botId) : undefined;
+    const trigger = originTaskId ? this.store.get(`SELECT id,seq,content,created_at,source_key FROM visible_agent_messages WHERE task_id=? AND ${usable} ORDER BY seq DESC LIMIT 1`, originTaskId, botId) : undefined;
     let others = [...new Map(rows.filter((row) => row.id !== trigger?.id).map((row) => [String(row.id), row])).values()].sort((a, b) => Number(a.seq) - Number(b.seq));
     if (excludeJob) {
       // Avoid re-forwarding messages that were already sent directly to this job or quoted into it earlier.
@@ -286,7 +286,7 @@ export class JobModule {
   /** The main chat's read-only view of its jobs: the open ones and the latest published reports. */
   context(botId: string) {
     const jobs = this.openFor(botId,true).map((job) => ({ id: job.id, title: job.title, stage: job.stage, ...(job.progress ? { progress: job.progress } : {}), ...(job.stage === "question" && job.latestReport?.question ? { question: job.latestReport.question } : {}) }));
-    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state FROM agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
+    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
       .map((row) => ({ ref: `message:${row.id}`, jobId: row.job_id, state: row.state, reportedAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 }));
     return { jobs, jobReports };
   }

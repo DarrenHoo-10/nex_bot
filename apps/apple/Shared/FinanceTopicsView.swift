@@ -123,6 +123,7 @@ struct FinanceTopicsView: View {
     @State private var topics: [FinanceTopic] = []
     @State private var selected: String?
     @State private var messages: [AgentMessage] = []
+    @State private var messageSelection: Set<String>?
     @State private var hasOlder = false
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @State private var drafts: [String: String] = [:]
@@ -271,7 +272,11 @@ struct FinanceTopicsView: View {
                         .padding(.horizontal, 16).padding(.bottom, 4)
                 }
 
-                if onClose == nil || current != nil {
+                if messageSelection != nil {
+                    ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection) { ids in
+                        messages.removeAll { ids.contains($0.id) }
+                    }
+                } else if onClose == nil || current != nil {
                     composerDock
                 }
             }
@@ -292,6 +297,7 @@ struct FinanceTopicsView: View {
         })
         .task(id: workspace.sync) { await reload() }
         .task(id: selected) { workspace.watchTopic(botID: botID, conversationID: selected); await loadSelected() }
+        .onChange(of: selected) { messageSelection = nil }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
         .onChange(of: workspace.connection) { _, value in
@@ -433,6 +439,7 @@ struct FinanceTopicsView: View {
         }
         ForEach(messages) { message in
             topicMessageRow(message, topicID: topic.id)
+                .chatSelectable(message.id, selection: $messageSelection)
                 .id(message.id)
         }
         ForEach(workspace.approvals.filter { approval in taskRows.contains { $0.id == approval.taskID } }) { approval in

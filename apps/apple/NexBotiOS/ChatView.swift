@@ -23,6 +23,7 @@ struct ChatView: View {
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
     @State private var openTopicID: String?
+    @State private var messageSelection: Set<String>?
     private let bottomID = "bottom"
 
     /// The search hit being viewed; the window around it replaces the latest messages.
@@ -156,8 +157,14 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 12).padding(.top, 4)
             }
-            ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
+            if messageSelection != nil {
+                ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
+            } else {
+                ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
+            }
         }
+        .onChange(of: botID) { messageSelection = nil }
+        .onChange(of: openTopicID) { messageSelection = nil }
     }
 
     private func transcriptReader(_ conv: ConversationStore) -> some View {
@@ -297,6 +304,7 @@ struct ChatView: View {
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
+                    .chatSelectable(message.id, selection: $messageSelection)
                     .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
             }
             .id(item.id)
