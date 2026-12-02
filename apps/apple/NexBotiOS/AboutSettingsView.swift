@@ -60,13 +60,14 @@ struct AboutSettingsView: View {
 
 @MainActor @Observable
 final class IOSAppUpdater {
-    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-    /// True when packaged for TestFlight or App Store (must not prompt or link to external .ipa files).
-    let isStoreDistribution: Bool = {
+    /// True when packaged for TestFlight or App Store (must not prompt or link to external .ipa files or external signup).
+    static var isStoreChannel: Bool {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "NexBotDistributionChannel") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw == "appstore" || raw == "testflight"
-    }()
+    }
+    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    let isStoreDistribution = IOSAppUpdater.isStoreChannel
     let appStoreURL: URL? = {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "NexBotAppStoreURL") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
