@@ -143,7 +143,7 @@ struct ConnectedView: View {
     }
 
     private func pollUpdates() async {
-        guard scenePhase == .active else { return }
+        guard scenePhase == .active, !updater.isStoreDistribution else { return }
         while !Task.isCancelled {
             if let offer = await updater.checkIfDue(workspace.client), offer.version != skipped {
                 update = offer

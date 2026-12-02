@@ -199,7 +199,7 @@ export class ComputerExecutor {
       if (process.platform === "darwin") {
         // Stay inside NexBot.app's process responsibility chain so macOS TCC grants inherit cleanly.
         process.env.CUA_DRIVER_EMBEDDED = "1";
-        if (!process.env.CUA_DRIVER_HOST_BUNDLE_ID) process.env.CUA_DRIVER_HOST_BUNDLE_ID = "com.nexbot.mac";
+        if (!process.env.CUA_DRIVER_HOST_BUNDLE_ID) process.env.CUA_DRIVER_HOST_BUNDLE_ID = "cn.nexorai.nexbot.mac";
       }
       const sdk = await import(pathToFileURL(path.join(this.resources, "sdk.mjs")).href);
       this.driver = sdk.CuaDriver.create({ embedded: true }) as Driver;

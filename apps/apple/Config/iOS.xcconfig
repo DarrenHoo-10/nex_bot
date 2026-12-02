@@ -1,0 +1,9 @@
+// iOS signing. Ad-hoc by default so Simulator builds keep Keychain entitlements without
+// requiring an Apple Developer team. Override locally via Signing.local.xcconfig or run
+// scripts/release-signed.sh for TestFlight / App Store archive and upload.
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_STYLE = Automatic
+NEXBOT_IOS_BUNDLE_ID = cn.nexorai.nexbot.ios
+NEXBOT_DISTRIBUTION_CHANNEL = sideload
+NEXBOT_APP_STORE_URL =
+#include? "Signing.local.xcconfig"

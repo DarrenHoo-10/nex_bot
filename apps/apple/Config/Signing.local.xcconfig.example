@@ -1,4 +1,10 @@
-// Copy to Signing.local.xcconfig (git-ignored). Find your identity with:
+// Copy to Signing.local.xcconfig (git-ignored) for stable local Mac / iOS dev signing.
+// Find your identity and 10-character Team ID with:
 //   security find-identity -v -p codesigning
+CODE_SIGN_STYLE = Automatic
 CODE_SIGN_IDENTITY = Apple Development
 DEVELOPMENT_TEAM = YOURTEAMID
+
+// Optional: override Bundle IDs if you registered custom reverse-DNS identifiers.
+// NEXBOT_MAC_BUNDLE_ID = cn.nexorai.nexbot.mac
+// NEXBOT_IOS_BUNDLE_ID = cn.nexorai.nexbot.ios
