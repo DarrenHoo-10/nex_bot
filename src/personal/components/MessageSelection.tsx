@@ -10,11 +10,11 @@ export function SelectableMessage({ id, selection, toggle, children, disabled }:
   const held = useRef(false);
   const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
   useEffect(() => cancel, []);
-  if (disabled) return <>{children}</>;
-  return <div className={selection ? "selectable-message selecting" : "selectable-message"}
+  const selecting = !!selection && !disabled;
+  return <div className={selecting ? "selectable-message selecting" : "selectable-message"}
     onPointerDown={event => {
       cancel(); held.current = false;
-      if (selection || event.button !== 0 || !event.isPrimary) return;
+      if (disabled || selection || event.button !== 0 || !event.isPrimary) return;
       press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(() => {
         held.current = true; toggle(id); window.getSelection()?.removeAllRanges(); cancel();
       }, 500) };
@@ -24,22 +24,23 @@ export function SelectableMessage({ id, selection, toggle, children, disabled }:
     }}
     onPointerCancel={cancel} onPointerLeave={cancel} onPointerUp={cancel}
     onContextMenu={event => {
+      if (disabled) return;
       event.preventDefault(); cancel();
       if (!selection && !held.current) { held.current = true; toggle(id); }
     }}
     onClickCapture={event => {
-      if (!selection && !held.current) return;
+      if (disabled || (!selection && !held.current)) return;
       event.preventDefault(); event.stopPropagation();
       if (!held.current) toggle(id);
       held.current = false;
     }}
     onKeyDown={event => {
-      if (event.target === event.currentTarget && (event.key === " " || event.key === "Enter")) {
+      if (!disabled && event.target === event.currentTarget && (event.key === " " || event.key === "Enter")) {
         event.preventDefault(); toggle(id);
       }
-    }} tabIndex={selection ? undefined : 0} aria-label={selection ? undefined : "选择消息"}>
-    {selection && <input type="checkbox" aria-label="选择消息" checked={selection.has(id)} readOnly/>}
-    <div className="selectable-message-content" inert={!!selection}>{children}</div>
+    }} tabIndex={disabled || selection ? undefined : 0} aria-label={disabled || selection ? undefined : "选择消息"}>
+    {selecting && <input type="checkbox" aria-label="选择消息" checked={selection.has(id)} readOnly/>}
+    <div className="selectable-message-content" inert={selecting}>{children}</div>
   </div>;
 }
 
