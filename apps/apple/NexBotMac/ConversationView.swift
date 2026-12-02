@@ -66,6 +66,7 @@ struct ConversationView: View {
                     workspace: workspace,
                     conversation: conv,
                     bot: bot,
+                    isActive: isMainChatActive,
                     messageSelection: $messageSelection,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
@@ -227,6 +228,7 @@ private struct MessageList: View {
     let workspace: WorkspaceStore
     let conversation: ConversationStore
     let bot: Bot?
+    let isActive: Bool
     @Binding var messageSelection: Set<String>?
     let onOpenImage: (ChatImagePreview) -> Void
     let onOpenVideo: (ChatVideoPreview) -> Void
@@ -236,6 +238,11 @@ private struct MessageList: View {
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastObservedSeq = 0
+    @State private var findOpen = false
+    @State private var findQuery = ""
+    @State private var findFocusTick = 0
+    @State private var findSelectedID: String?
+    @State private var findNavTick = 0
     /// False until a freshly loaded transcript has been placed at its end. Until then the
     /// top row must not page in older history: on a cold start the lazy stack first lays
     /// out from the top, and loading older messages there left the view on unmeasured rows.
@@ -306,6 +313,18 @@ private struct MessageList: View {
     }
 
     var body: some View {
+        let items = conversation.timelineItems
+        let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: items), query: findQuery) : []
+        let findIndex: Int = {
+            guard !findMatches.isEmpty else { return 0 }
+            if let findSelectedID, let existing = findMatches.firstIndex(where: { $0.id == findSelectedID }) {
+                return existing
+            }
+            return findMatches.count - 1
+        }()
+        let activeFindMatch: TranscriptSearchMatch? = findMatches.indices.contains(findIndex) ? findMatches[findIndex] : nil
+        let findMatchedIDs = Set(findMatches.map(\.scrollID))
+
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -326,11 +345,12 @@ private struct MessageList: View {
                         .onAppear { if settled { loadOlder(proxy) } }
                         .id("older")
                     }
-                    let items = conversation.timelineItems
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         let previous = index > 0 ? items[index - 1] : nil
                         let next = index + 1 < items.count ? items[index + 1] : nil
                         let day = Self.dayLabel(item.createdAt)
+                        let isFindActive = findOpen && activeFindMatch?.scrollID == item.id
+                        let isFindHit = findOpen && !isFindActive && findMatchedIDs.contains(item.id)
                         if let day, day != Self.dayLabel(previous?.createdAt) {
                             DayDivider(label: day)
                         }
@@ -359,6 +379,15 @@ private struct MessageList: View {
                                         if message.id == focusedID {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
                                                 .padding(-6).allowsHitTesting(false)
+                                        } else if isFindActive {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                .padding(-5).allowsHitTesting(false)
+                                        } else if isFindHit {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                                .padding(-4).allowsHitTesting(false)
                                         }
                                     }
                                     .chatSelectable(message.id, selection: $messageSelection)
@@ -376,6 +405,17 @@ private struct MessageList: View {
                                     highlighted: focusedID == nil && topic.id == conversation.unreadTopicAnchorID
                                 ) {
                                     onOpenTopic(topic.id)
+                                }
+                                .overlay {
+                                    if isFindActive {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                            .padding(-4).allowsHitTesting(false)
+                                    } else if isFindHit {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                            .padding(-3).allowsHitTesting(false)
+                                    }
                                 }
                                 .padding(.top, 14)
                             }
@@ -468,6 +508,51 @@ private struct MessageList: View {
                     .padding(.trailing, 14).padding(.bottom, 10)
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if findOpen {
+                    SessionFindBar(
+                        query: $findQuery,
+                        index: findIndex,
+                        total: findMatches.count,
+                        focusTrigger: findFocusTick,
+                        activeSnippet: activeFindMatch?.snippet,
+                        surface: .chat,
+                        hasOlder: focusedID == nil && conversation.hasOlder,
+                        loadingOlder: conversation.isLoadingOlder,
+                        onLoadOlder: { loadOlder(proxy) },
+                        onStep: { dir in
+                            guard !findMatches.isEmpty else { return }
+                            let next = (findIndex + dir + findMatches.count) % findMatches.count
+                            findSelectedID = findMatches[next].id
+                            findNavTick += 1
+                        },
+                        onClose: {
+                            findOpen = false
+                            findQuery = ""
+                            findSelectedID = nil
+                        }
+                    )
+                    .padding(.top, 10)
+                    .padding(.trailing, 16)
+                }
+            }
+            .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
+                guard findOpen, let hit = activeFindMatch else { return }
+                atBottom = false
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(hit.scrollID, anchor: .center)
+                }
+            }
+            .onChange(of: botID) { _, _ in
+                findOpen = false
+                findQuery = ""
+                findSelectedID = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
+                guard isActive else { return }
+                findOpen = true
+                findFocusTick += 1
+            }
             .onChange(of: conversation.messages.last?.seq) { _, nextSeq in
                 guard let nextSeq else { return }
                 if lastObservedSeq > 0 && nextSeq > lastObservedSeq && !atBottom && focusedID == nil {
@@ -510,6 +595,27 @@ private struct MessageList: View {
             NSWorkspace.shared.open(url)
             return .handled
         })
+    }
+
+    // MARK: Search
+
+    private func searchEntries(from items: [ChatTimelineItem]) -> [TranscriptSearchEntry] {
+        var out: [TranscriptSearchEntry] = []
+        for item in items {
+            switch item {
+            case .message(let message):
+                let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    out.append(TranscriptSearchEntry(id: item.id, scrollID: item.id, text: message.content))
+                }
+            case .topic(let topic):
+                let text = [topic.title, topic.lastAssistantPreview].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
+                if !text.isEmpty {
+                    out.append(TranscriptSearchEntry(id: item.id, scrollID: item.id, text: text))
+                }
+            }
+        }
+        return out
     }
 
     // MARK: Welcome

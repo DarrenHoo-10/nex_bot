@@ -832,6 +832,51 @@ describe("session pane", () => {
     expect(text()).toContain("你好");
     expect(text()).toContain("已经修好");
   });
+
+  it("opens PC fuzzy find with Ctrl+F, matches across messages, steps with Enter, and closes with Escape", async () => {
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        { kind: "user", id: "u1", ts: 1, text: "检查 StreamObserver 与 quota_cache.json" },
+        { kind: "assistant", id: "a1", ts: 2, text: "已完成配额数据手动刷新" },
+        { kind: "user", id: "u2", ts: 3, text: "再确认一次 quota cache" },
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    await flush();
+    await flush();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    const input = container.querySelector<HTMLInputElement>('[data-testid="session-find-bar"] input')!;
+    expect(input).not.toBeNull();
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "quotacache");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("2/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u2");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u1");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "配额刷新");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/1");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("a1");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="session-find-bar"]')).toBeNull();
+  });
 });
 
 it("opens attachable sessions directly in chat without subscribing to terminal output", async () => {

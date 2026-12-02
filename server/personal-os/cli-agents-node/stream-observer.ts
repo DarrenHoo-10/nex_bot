@@ -9,7 +9,8 @@
 // so `tokendance-collector` uploads them as orthogonal `model_timing_recorded` events
 // (never double-counting tokens, requests, or costs).
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -82,9 +83,16 @@ export interface StreamObserverOptions {
   env?: NodeJS.ProcessEnv;
   homedir?: string;
   metricsDir?: string;
+  /** Directory for per-session Claude `--settings` override files. Default: `<metricsDir>/.claude-settings`. */
+  settingsDir?: string;
   disabled?: boolean;
   onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   log?: (level: "debug" | "warn", message: string) => void;
+}
+
+export interface StreamObserverLaunch {
+  env: Record<string, string>;
+  argv: string[];
 }
 
 function estimateChunkTokens(text: string): number {
@@ -169,10 +177,58 @@ function appendNoProxy(existing: string | undefined): string {
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
+  if (parts.includes("*")) return "*";
   for (const host of ["127.0.0.1", "localhost"]) {
     if (!parts.some((entry) => entry.toLowerCase() === host)) parts.push(host);
   }
   return parts.join(",");
+}
+
+const MAX_CLAUDE_SETTINGS_BYTES = 2 * 1024 * 1024;
+
+/** Reads Claude Code's effective `env.ANTHROPIC_BASE_URL` and `env.NO_PROXY` from
+ * project/user settings.json in Claude's precedence order (local > project > user). */
+export function readClaudeSettingsEnv(
+  configDir: string,
+  cwd?: string,
+): { anthropicBaseUrl?: string; noProxy?: string } {
+  const candidates: string[] = [];
+  if (cwd?.trim()) {
+    candidates.push(path.join(cwd, ".claude", "settings.local.json"));
+    candidates.push(path.join(cwd, ".claude", "settings.json"));
+  }
+  if (configDir.trim()) {
+    candidates.push(path.join(configDir, "settings.json"));
+  }
+
+  let anthropicBaseUrl: string | undefined;
+  let noProxy: string | undefined;
+  for (const file of candidates) {
+    if (anthropicBaseUrl && noProxy) break;
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > MAX_CLAUDE_SETTINGS_BYTES) continue;
+      const parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const env = (parsed as Record<string, unknown>).env;
+      if (!env || typeof env !== "object" || Array.isArray(env)) continue;
+      const rec = env as Record<string, unknown>;
+      if (!anthropicBaseUrl && typeof rec.ANTHROPIC_BASE_URL === "string" && rec.ANTHROPIC_BASE_URL.trim()) {
+        anthropicBaseUrl = rec.ANTHROPIC_BASE_URL.trim();
+      }
+      if (!noProxy) {
+        const np = typeof rec.NO_PROXY === "string" && rec.NO_PROXY.trim()
+          ? rec.NO_PROXY.trim()
+          : typeof rec.no_proxy === "string" && rec.no_proxy.trim()
+            ? rec.no_proxy.trim()
+            : undefined;
+        if (np) noProxy = np;
+      }
+    } catch {
+      // Missing or unreadable settings file is normal.
+    }
+  }
+  return { anthropicBaseUrl, noProxy };
 }
 
 function sanitizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -457,7 +513,9 @@ function createSseTap(
 export class StreamObserver {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly homedir: string;
   private readonly metricsDir: string;
+  private readonly settingsDir: string;
   private readonly disabled: boolean;
   private readonly onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   private readonly log?: (level: "debug" | "warn", message: string) => void;
@@ -472,12 +530,14 @@ export class StreamObserver {
   private readonly tokenByRef = new Map<CliSessionRef, string>();
   private readonly buckets = new Map<CliSessionRef, SessionMetricsBucket>();
   private readonly externalStreams = new Map<CliSessionRef, ExternalStreamState>();
+  private readonly createdSettingsFiles = new Set<string>();
 
   constructor(options: StreamObserverOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
-    const home = options.homedir ?? os.homedir();
-    this.metricsDir = options.metricsDir ?? path.join(home, ".nexbot", "stream-metrics");
+    this.homedir = options.homedir ?? os.homedir();
+    this.metricsDir = options.metricsDir ?? path.join(this.homedir, ".nexbot", "stream-metrics");
+    this.settingsDir = options.settingsDir ?? path.join(this.metricsDir, ".claude-settings");
     this.disabled = options.disabled === true || envLookup(this.env, "NEX_DISABLE_STREAM_OBSERVER", this.platform) === "1";
     this.onTelemetry = options.onTelemetry;
     this.log = options.log;
@@ -515,24 +575,27 @@ export class StreamObserver {
     return this.starting;
   }
 
-  /** Returns zero-config env overrides for a NexBot-launched CLI session, or `{}` if unsupported/unavailable. */
-  async sessionEnvFor(
+  /** Returns zero-config env + CLI flag overrides for a NexBot-launched CLI session.
+   * For Claude Code, reads settings.json to preserve custom `env.ANTHROPIC_BASE_URL` upstreams
+   * and passes `--settings <file>` so user/project settings.json does not overwrite the observer URL. */
+  async sessionLaunchFor(
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-  ): Promise<Record<string, string>> {
-    if (this.disabled || this.closed) return {};
-    if (engine !== "claude" && engine !== "codex") return {};
+    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+  ): Promise<StreamObserverLaunch> {
+    if (this.disabled || this.closed) return { env: {}, argv: [] };
+    if (engine !== "claude" && engine !== "codex") return { env: {}, argv: [] };
     // For Codex, only intercept OpenAI REST/SSE when OPENAI_BASE_URL or OPENAI_API_KEY is present,
     // leaving ChatGPT WebSocket OAuth untouched so auth/WS transport is never disrupted.
     if (engine === "codex") {
       const hasOpenAiUrl = Boolean(envLookup(childEnv, "OPENAI_BASE_URL", this.platform)?.trim());
       const hasOpenAiKey = Boolean(envLookup(childEnv, "OPENAI_API_KEY", this.platform)?.trim());
-      if (!hasOpenAiUrl && !hasOpenAiKey) return {};
+      if (!hasOpenAiUrl && !hasOpenAiKey) return { env: {}, argv: [] };
     }
 
     const port = await this.ensurePort();
-    if (!port) return {};
+    if (!port) return { env: {}, argv: [] };
 
     const ref = `${engine}:${nativeId}` as CliSessionRef;
     let token = this.tokenByRef.get(ref);
@@ -540,8 +603,19 @@ export class StreamObserver {
       token = randomBytes(12).toString("hex");
       this.tokenByRef.set(ref, token);
     }
+
+    const claudeSettings =
+      engine === "claude"
+        ? readClaudeSettingsEnv(
+            context?.claudeConfigDir?.trim() ||
+              envLookup(childEnv, "CLAUDE_CONFIG_DIR", this.platform)?.trim() ||
+              path.join(this.homedir, ".claude"),
+            context?.cwd,
+          )
+        : {};
+
     const anthropicUpstream = sanitizeBaseUrl(
-      envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
+      claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
       DEFAULT_ANTHROPIC_UPSTREAM,
     );
     const openaiUpstream = sanitizeBaseUrl(
@@ -550,21 +624,50 @@ export class StreamObserver {
     );
     this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream });
 
-    const existingNoProxy = envLookup(childEnv, "NO_PROXY", this.platform) ?? envLookup(childEnv, "no_proxy", this.platform);
+    const existingNoProxy =
+      claudeSettings.noProxy ??
+      envLookup(childEnv, "NO_PROXY", this.platform) ??
+      envLookup(childEnv, "no_proxy", this.platform);
     const nextNoProxy = appendNoProxy(existingNoProxy);
 
     if (engine === "claude") {
-      return {
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}/s/${token}/anthropic`,
+      const loopbackUrl = `http://127.0.0.1:${port}/s/${token}/anthropic`;
+      const env: Record<string, string> = {
+        ANTHROPIC_BASE_URL: loopbackUrl,
         NO_PROXY: nextNoProxy,
         no_proxy: nextNoProxy,
       };
+      const settingsEnv: Record<string, string> = { ...context?.extraSettingsEnv, ...env };
+      const argv: string[] = [];
+      try {
+        await mkdir(this.settingsDir, { recursive: true, mode: 0o700 });
+        const settingsFile = path.join(this.settingsDir, `claude-${token}.json`);
+        await writeFile(settingsFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
+        this.createdSettingsFiles.add(settingsFile);
+        argv.push("--settings", settingsFile);
+      } catch (err) {
+        this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
+      }
+      return { env, argv };
     }
     return {
-      OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,
-      NO_PROXY: nextNoProxy,
-      no_proxy: nextNoProxy,
+      env: {
+        OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,
+        NO_PROXY: nextNoProxy,
+        no_proxy: nextNoProxy,
+      },
+      argv: [],
     };
+  }
+
+  /** Returns zero-config env overrides for a NexBot-launched CLI session, or `{}` if unsupported/unavailable. */
+  async sessionEnvFor(
+    engine: CliEngine,
+    nativeId: string,
+    childEnv: NodeJS.ProcessEnv,
+    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+  ): Promise<Record<string, string>> {
+    return (await this.sessionLaunchFor(engine, nativeId, childEnv, context)).env;
   }
 
   /** Returns the current verified telemetry snapshot for a session, or undefined if none recorded. */
@@ -676,6 +779,9 @@ export class StreamObserver {
     this.tokenByRef.clear();
     this.externalStreams.clear();
     for (const bucket of this.buckets.values()) clearTimeout(bucket.expiry);
+    const files = [...this.createdSettingsFiles];
+    this.createdSettingsFiles.clear();
+    await Promise.allSettled(files.map((file) => rm(file, { force: true })));
     if (srv) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

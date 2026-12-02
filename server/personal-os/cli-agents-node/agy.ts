@@ -380,7 +380,6 @@ export class AgyRuntime {
     if (known) {
       if (!Object.keys(settings).length) return;
       if (known.active) throw new AgyError("busy", "等当前轮结束后再更改 Antigravity 设置");
-      if (!known.acp) await this.requireAvailableWriter(row.nativeId);
       const acp = await this.connect(known, true);
       try {
         await this.configure(known, acp, settings);
@@ -392,7 +391,6 @@ export class AgyRuntime {
       }
       return;
     }
-    await this.requireAvailableWriter(row.nativeId, row.configDir);
     const session = this.session(row.nativeId, row.cwd, settings, row.configDir);
     await this.connect(session, true);
     this.sessions.set(session.id, session);
@@ -599,7 +597,6 @@ export class AgyRuntime {
     let turn = session.active;
     if (steer && (!turn || turn.stopping)) throw new AgyError("turn_changed", "目标轮次已经结束");
     if (!steer && turn) throw new AgyError("busy", "当前轮次还在运行");
-    if (!steer && !session.acp) await this.requireAvailableWriter(id);
     const acp = await this.connect(session, true);
     const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
     if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");

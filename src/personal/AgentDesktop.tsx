@@ -37,6 +37,8 @@ import { WorkspaceAccount } from "./components/WorkspaceAccount";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import type { ConversationMatch } from "./components/ConversationSearch";
 import { MoreContent } from "./components/MoreContent";
+import { applyTranscriptHighlights, clearTranscriptHighlights, SessionFindBar, useSessionFindShortcut } from "./components/SessionFindBar";
+import { searchTranscriptEntries, type SearchableEntry } from "./transcript-search";
 import type { SkillCatalog } from "../../shared/cli-agents";
 import { ToolStepDetail } from "./components/ToolStepDetail";
 import { companionState, companionLabels, type CompanionState } from "./avatars/appearance";
@@ -1168,6 +1170,109 @@ export function AgentDesktop() {
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   }), []);
+
+  // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
+  const [chatFindOpen, setChatFindOpen] = useState(false);
+  const [chatFindQuery, setChatFindQuery] = useState("");
+  const [chatFindFocusNonce, setChatFindFocusNonce] = useState(0);
+  const [chatFindSelectedId, setChatFindSelectedId] = useState<string | null>(null);
+  const [chatFindNavNonce, setChatFindNavNonce] = useState(0);
+  const [chatFindLoadingOlder, setChatFindLoadingOlder] = useState(false);
+  const lastChatFindScrollRef = useRef<{ id: string | null; nav: number; query: string }>({ id: null, nav: -1, query: "" });
+
+  const closeChatFind = useCallback(() => {
+    setChatFindOpen(false);
+    setChatFindQuery("");
+    setChatFindSelectedId(null);
+    clearTranscriptHighlights();
+  }, []);
+
+  useEffect(() => {
+    closeChatFind();
+  }, [draftKey, showingChat, closeChatFind]);
+
+  useEffect(() => () => clearTranscriptHighlights(), []);
+
+  useSessionFindShortcut(showingChat, (selected) => {
+    if (selected) setChatFindQuery(selected);
+    setChatFindOpen(true);
+    setChatFindFocusNonce((n) => n + 1);
+  });
+
+  useEffect(() => {
+    if (!chatFindOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      closeChatFind();
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [chatFindOpen, closeChatFind]);
+
+  const chatSearchEntries = useMemo<SearchableEntry[]>(() => {
+    if (!chatFindOpen || !chatFindQuery.trim()) return [];
+    const entries: SearchableEntry[] = [];
+    for (const m of messages) {
+      const id = str(m.id);
+      if (!id) continue;
+      const text = m.kind === "finance-topic"
+        ? [str(m.title), str(m.summary), str(m.content)].filter(Boolean).join("\n")
+        : parseMessageMedia(str(m.content)).text || str(m.content);
+      if (text.trim()) entries.push({ id, text });
+    }
+    return entries;
+  }, [chatFindOpen, chatFindQuery, messages]);
+
+  const chatFindMatches = useMemo(
+    () => (chatFindOpen ? searchTranscriptEntries(chatSearchEntries, chatFindQuery) : []),
+    [chatFindOpen, chatSearchEntries, chatFindQuery],
+  );
+  const chatFindMatchedIds = useMemo(() => new Set(chatFindMatches.map((m) => m.id)), [chatFindMatches]);
+  const chatFindIndex = useMemo(() => {
+    if (!chatFindMatches.length) return 0;
+    if (chatFindSelectedId) {
+      const existing = chatFindMatches.findIndex((m) => m.id === chatFindSelectedId);
+      if (existing >= 0) return existing;
+    }
+    return chatFindMatches.length - 1;
+  }, [chatFindMatches, chatFindSelectedId]);
+  const activeChatFindMatch = chatFindMatches[chatFindIndex] ?? null;
+
+  const stepChatFind = useCallback((dir: 1 | -1) => {
+    if (!chatFindMatches.length) return;
+    const nextIndex = (chatFindIndex + dir + chatFindMatches.length) % chatFindMatches.length;
+    setChatFindSelectedId(chatFindMatches[nextIndex]!.id);
+    setChatFindNavNonce((n) => n + 1);
+  }, [chatFindMatches, chatFindIndex]);
+
+  useEffect(() => {
+    if (!showingChat || !chatFindOpen || !chatFindQuery.trim() || !chatFindMatches.length) {
+      clearTranscriptHighlights();
+      lastChatFindScrollRef.current = { id: null, nav: -1, query: "" };
+      return;
+    }
+    const activeId = activeChatFindMatch?.id ?? null;
+    const raf = requestAnimationFrame(() => {
+      const scroller = scroll.current;
+      if (!scroller) return;
+      let activeEl: HTMLElement | null = null;
+      if (activeId) {
+        for (const el of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+          if (el.dataset.findId === activeId) { activeEl = el; break; }
+        }
+      }
+      const anchor = applyTranscriptHighlights(scroller, chatFindMatchedIds, activeId, chatFindQuery);
+      const last = lastChatFindScrollRef.current;
+      if (activeId && (last.id !== activeId || last.nav !== chatFindNavNonce || last.query !== chatFindQuery)) {
+        lastChatFindScrollRef.current = { id: activeId, nav: chatFindNavNonce, query: chatFindQuery };
+        setFollowing(false);
+        (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [showingChat, chatFindOpen, chatFindQuery, chatFindMatches, chatFindMatchedIds, activeChatFindMatch, chatFindNavNonce, setFollowing]);
+
   // Composer-only changes, including a model choice, can reuse the history subtree.
   const historyRows = useMemo(() => {
     if (!showingChat || !bots) return null;
@@ -1181,15 +1286,18 @@ export function AgentDesktop() {
       const prev = messages[idx - 1], next = messages[idx + 1], curDay = formatDay(m.created_at);
       const prevDay = prev ? formatDay(prev.created_at) : "";
       const joined = sameGroup(prev, m) && prevDay === curDay, ends = !(next && sameGroup(m, next) && formatDay(next.created_at) === curDay);
-      const isUnreadTarget = !!unreadAnchor && unreadAnchor.key === draftKey && str(m.id) === unreadAnchor.id && (unreadAnchor.kind === "topic") === (m.kind === "finance-topic");
-      return <div key={transcriptMessageKey(m)} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
+      const msgId = str(m.id);
+      const isUnreadTarget = !!unreadAnchor && unreadAnchor.key === draftKey && msgId === unreadAnchor.id && (unreadAnchor.kind === "topic") === (m.kind === "finance-topic");
+      const isFindHit = chatFindOpen && chatFindMatchedIds.has(msgId);
+      const isFindActive = chatFindOpen && activeChatFindMatch?.id === msgId;
+      return <div key={transcriptMessageKey(m)} data-find-id={msgId || undefined} data-find-hit={isFindHit ? "1" : undefined} data-find-active={isFindActive ? "1" : undefined} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing]);
+  }, [showingChat, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -1331,6 +1439,26 @@ export function AgentDesktop() {
       </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
       : page === "agent" ? <>
         {conversation ? <div className="topic-context"><button type="button" onClick={() => openTopic()}>‹ 返回聊天</button><strong>{topic?.title}</strong><small>{topic?.sourceContext?.channel === "wecom" ? topicSource(topic) : topic?.audience === "public" ? "回复到飞书话题" + (topic.sourceContext.chatName ? " · " + topic.sourceContext.chatName : "") : "私人话题"}</small></div> : null}
+        <div className="session-find-stage">
+        {chatFindOpen ? (
+          <SessionFindBar
+            query={chatFindQuery}
+            onQuery={setChatFindQuery}
+            index={chatFindIndex}
+            total={chatFindMatches.length}
+            focusNonce={chatFindFocusNonce}
+            onStep={stepChatFind}
+            onClose={closeChatFind}
+            hasOlder={!focusedMessage && !olderEnd && Number(rawMessages[0]?.seq) > 1}
+            loadingOlder={chatFindLoadingOlder}
+            onLoadOlder={() => {
+              setChatFindLoadingOlder(true);
+              void loadOlder()
+                .catch((failure: unknown) => setError(userErrorText(failure, "加载失败")))
+                .finally(() => setChatFindLoadingOlder(false));
+            }}
+          />
+        ) : null}
         <div className="transcript" ref={scroll} onPointerDown={(event) => { const el = scroll.current; if (el && event.target === el && event.nativeEvent.offsetX >= el.clientWidth) setFollowing(false); }} onWheel={(event) => { if (event.deltaY < 0) setFollowing(false); else if (atEnd()) setFollowing(true); }} onTouchStart={(event) => { touchY.current = event.touches[0]?.clientY ?? 0; }} onTouchMove={(event) => { const y = event.touches[0]?.clientY ?? 0; if (y > touchY.current + 4) setFollowing(false); else if (atEnd()) setFollowing(true); }} onScroll={() => { const el = scroll.current; if (!el) return; const scrollTop = el.scrollTop; const distance = Math.max(0, el.scrollHeight - scrollTop - el.clientHeight); const movedUp = scrollTop < previousScrollTop.current - 1; const resume = shouldResumeBottomFollow({ following: stickToBottom.current, previousScrollTop: previousScrollTop.current, scrollTop, distanceFromBottom: distance }); previousScrollTop.current = scrollTop; if (resume) setFollowing(true); else if (movedUp && stickToBottom.current) setFollowing(false); else syncScrollPill(); }}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
@@ -1362,6 +1490,7 @@ export function AgentDesktop() {
             </div>
           </article> : null}
           </div>
+        </div>
         </div>
 
         <div className="composer-dock">

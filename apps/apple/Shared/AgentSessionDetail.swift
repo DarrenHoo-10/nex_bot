@@ -1374,6 +1374,14 @@ private struct AgentTranscript: View {
     @State private var flashTurnID: String?
     @State private var flashTask: Task<Void, Never>?
     #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    @State private var findOpen = false
+    @State private var findQuery = ""
+    @State private var findFocusTick = 0
+    @State private var findSelectedID: String?
+    @State private var findNavTick = 0
+    #endif
+    #if os(macOS)
     private static let turnSpacing: CGFloat = 18
     private static let padH: CGFloat = 24
     private static let padV: CGFloat = 16
@@ -1419,6 +1427,19 @@ private struct AgentTranscript: View {
         let translatable = CliTranscript.translatableReplies(t.items, running: running)
         let conclusions = CliTranscript.replyTails(blocks).intersection(completed)
         let lastUserId = timeline.last(where: { $0.kind == .user && !$0.queued })?.id
+        let displayList = displayRows(from: rows)
+        #if os(macOS)
+        let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: displayList), query: findQuery) : []
+        let findIndex: Int = {
+            guard !findMatches.isEmpty else { return 0 }
+            if let findSelectedID, let existing = findMatches.firstIndex(where: { $0.id == findSelectedID }) {
+                return existing
+            }
+            return findMatches.count - 1
+        }()
+        let activeFindMatch: TranscriptSearchMatch? = findMatches.indices.contains(findIndex) ? findMatches[findIndex] : nil
+        let findMatchedScrollIDs = Set(findMatches.map(\.scrollID))
+        #endif
 
         Group {
             if blocks.isEmpty && (echo != nil || !sent.isEmpty) {
@@ -1458,19 +1479,30 @@ private struct AgentTranscript: View {
                                             .frame(maxWidth: .infinity)
                                     }
                                 }
-                                ForEach(displayRows(from: rows)) { entry in
+                                ForEach(displayList) { entry in
                                     let userTurnID: String? = {
                                         if case .user = entry.block { return entry.id }
                                         return nil
                                     }()
+                                    #if os(macOS)
+                                    let forceOpenProgress = findOpen && entry.progress != nil && activeFindMatch?.progressID == entry.progress?.id
+                                    let isFindActive = findOpen && activeFindMatch?.scrollID == entry.id
+                                    let isFindHit = findOpen && !isFindActive && findMatchedScrollIDs.contains(entry.id)
+                                    #endif
                                     Group {
                                         if entry.byline || entry.progress != nil {
                                             VStack(alignment: .leading, spacing: 8) {
                                                 if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                                                 if let progress = entry.progress {
+                                                    #if os(macOS)
+                                                    MoreContent(durationMs: progress.durationMs, forceOpen: forceOpenProgress) {
+                                                        ForEach(progress.blocks) { block in rendered(block, conclusions: [], translatable: translatable, translate: t.translationEnabled, lastUserId: nil) }
+                                                    }
+                                                    #else
                                                     MoreContent(durationMs: progress.durationMs) {
                                                         ForEach(progress.blocks) { block in rendered(block, conclusions: [], translatable: translatable, translate: t.translationEnabled, lastUserId: nil) }
                                                     }
+                                                    #endif
                                                 }
                                                 if let block = entry.block {
                                                     rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
@@ -1480,6 +1512,7 @@ private struct AgentTranscript: View {
                                             rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
                                         }
                                     }
+                                    .id(entry.id)
                                     .overlay {
                                         if let userTurnID, flashTurnID == userTurnID {
                                             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1487,6 +1520,20 @@ private struct AgentTranscript: View {
                                                 .padding(-4)
                                                 .allowsHitTesting(false)
                                         }
+                                        #if os(macOS)
+                                        if isFindActive {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                .padding(-5)
+                                                .allowsHitTesting(false)
+                                        } else if isFindHit {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                                .padding(-4)
+                                                .allowsHitTesting(false)
+                                        }
+                                        #endif
                                     }
                                     .onAppear {
                                         if let userTurnID {
@@ -1521,6 +1568,18 @@ private struct AgentTranscript: View {
                         .onChange(of: working) { _, _ in if following { proxy.scrollTo("bottom", anchor: .bottom) } }
                         .onChange(of: sent.count) { _, _ in following = true; proxy.scrollTo("bottom", anchor: .bottom) }
                         .onChange(of: t.items.last?.text.count) { _, _ in if following { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        #if os(macOS)
+                        .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
+                            guard findOpen, let hit = activeFindMatch else { return }
+                            if let activityID = hit.activityID {
+                                expandedActivities.insert(activityID)
+                            }
+                            following = false
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(hit.scrollID, anchor: .center)
+                            }
+                        }
+                        #endif
 
                         if !following {
                             Button {
@@ -1550,6 +1609,36 @@ private struct AgentTranscript: View {
                         }
                         .padding(.trailing, Self.timelineTrailingInset)
                     }
+                    #if os(macOS)
+                    .overlay(alignment: .topTrailing) {
+                        if findOpen {
+                            SessionFindBar(
+                                query: $findQuery,
+                                index: findIndex,
+                                total: findMatches.count,
+                                focusTrigger: findFocusTick,
+                                activeSnippet: activeFindMatch?.snippet,
+                                surface: .nexAgent,
+                                hasOlder: t.more,
+                                loadingOlder: t.loadingOlder,
+                                onLoadOlder: { Task { await model.loadOlder(key) } },
+                                onStep: { dir in
+                                    guard !findMatches.isEmpty else { return }
+                                    let next = (findIndex + dir + findMatches.count) % findMatches.count
+                                    findSelectedID = findMatches[next].id
+                                    findNavTick += 1
+                                },
+                                onClose: {
+                                    findOpen = false
+                                    findQuery = ""
+                                    findSelectedID = nil
+                                }
+                            )
+                            .padding(.top, 10)
+                            .padding(.trailing, 16)
+                        }
+                    }
+                    #endif
                 }
             }
         }
@@ -1558,7 +1647,19 @@ private struct AgentTranscript: View {
             activeTurnID = nil
             flashTurnID = nil
             flashTask?.cancel()
+            #if os(macOS)
+            findOpen = false
+            findQuery = ""
+            findSelectedID = nil
+            #endif
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
+            guard controlActiveState == .key else { return }
+            findOpen = true
+            findFocusTick += 1
+        }
+        #endif
         .onDisappear { flashTask?.cancel() }
         .task(id: receiptID) {
             lateReceipt = nil
@@ -1605,6 +1706,52 @@ private struct AgentTranscript: View {
         case .notice: return nil
         }
     }
+
+    #if os(macOS)
+    private func searchEntries(from displayList: [DisplayRow]) -> [TranscriptSearchEntry] {
+        var out: [TranscriptSearchEntry] = []
+        func appendBlock(_ block: CliBlock, scrollID: String, progressID: String?) {
+            switch block {
+            case .user(let item):
+                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    out.append(TranscriptSearchEntry(id: block.id, scrollID: scrollID, progressID: progressID, text: item.text))
+                }
+            case .assistant(let item):
+                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    out.append(TranscriptSearchEntry(id: block.id, scrollID: scrollID, progressID: progressID, text: item.text))
+                }
+            case .activity(let actID, let items):
+                var parts: [String] = []
+                for item in items {
+                    if item.kind == .thinking {
+                        if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append(item.text) }
+                    } else {
+                        let pieces = [item.name, item.input, item.output ?? ""].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        if !pieces.isEmpty { parts.append(pieces.joined(separator: "\n")) }
+                    }
+                }
+                if !parts.isEmpty {
+                    out.append(TranscriptSearchEntry(id: block.id, scrollID: scrollID, progressID: progressID, activityID: actID, text: parts.joined(separator: "\n")))
+                }
+            case .notice(_, _, let text):
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    out.append(TranscriptSearchEntry(id: block.id, scrollID: scrollID, progressID: progressID, text: text))
+                }
+            }
+        }
+        for row in displayList {
+            if let progress = row.progress {
+                for block in progress.blocks { appendBlock(block, scrollID: row.id, progressID: progress.id) }
+            }
+            if let block = row.block {
+                appendBlock(block, scrollID: row.id, progressID: nil)
+            }
+        }
+        return out
+    }
+    #endif
 
     private func displayRows(from rows: [CliTranscriptRow]) -> [DisplayRow] {
         var heads: Set<String> = []
