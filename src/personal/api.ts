@@ -1,7 +1,7 @@
 import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
 import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
-import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView } from "../../shared/personal-connectors";
-export type { ConnectorTool, ConnectorView } from "../../shared/personal-connectors";
+import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
+export type { ConnectorTool, ConnectorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
 export interface FeishuAppView { id: string; appId: string; brand: string; status: string; error: string | null; ownerBound: boolean; botId: string; botName: string; enabled: boolean; version: number; userAuthorized: boolean; userScopes: string[]; userExpiresAt: number | null; name?: string | null; avatarUrl?: string | null; profileStatus?: string | null; groupCount?: number }
 export interface FeishuState { job?: { stage: string; url?: string; scanPath?: string; expiresAt?: number; error?: string }; userAuth?: { id?: string; stage: string; url?: string; expiresAt?: number; error?: string }; apps: FeishuAppView[] }
 export interface FeishuJevConfigView {
@@ -108,6 +108,7 @@ export interface State {
   connectorCatalog?: ConnectorCatalogEntry[];
   connectorMonitors?: ConnectorMonitorView[];
   feishu?: FeishuState;
+  wecom?: WecomState;
   sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number };
   config?: RecordRow; bots: RecordRow[]; conversations: RecordRow[]; approvals: RecordRow[];
   approvalRules?: Array<{ id: string; bot_id: string; label: string; active?: boolean }>;
@@ -189,3 +190,12 @@ export const str = (value: string | number | null | undefined) => String(value ?
 export const toolLabel = (tool: string) => toolLabels[tool] ?? (tool.startsWith("pi.") ? `Pi 插件 · ${tool.slice(3)}` : tool);
 export const toolPhrase = (tool: string) => toolPhrases[tool] ?? (tool.startsWith("pi.") ? `正在运行插件 ${tool.slice(3)}` : undefined);
 export const taskPhrase = (task?: RecordRow) => !task ? "" : task.status === "needs_reconciliation" ? "等待核对执行结果" : task.status === "cancelling" ? "正在停止…" : task.status === "awaiting_approval" ? "等你批准" : (task.active_tool && toolPhrase(str(task.active_tool))) || statuses[str(task.status)] || "执行中";
+
+type WecomConfig = { id?: string; version?: number; wecomBotId: string; secret: string; botId: string; name: string };
+export const wecomApi = {
+  list: () => api<WecomState>("wecom"),
+  save: (config: WecomConfig) => api<{ id: string }>("wecom/save", config),
+  bind: ({ id, version }: WecomAppView) => api<{ code: string }>("wecom/bind/start", { id, version }),
+  toggle: ({ id, version, enabled }: WecomAppView) => api("wecom/toggle", { id, version, enabled: !enabled }),
+  remove: ({ id, version }: WecomAppView) => api("wecom/delete", { id, version }),
+};

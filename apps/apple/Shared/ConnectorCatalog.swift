@@ -2,7 +2,7 @@ import SwiftUI
 import NexClientKit
 
 enum ConnectorCatalogTarget: Hashable {
-    case gmail, github, feishu, mcp(String)
+    case gmail, github, feishu, wecom, mcp(String)
 }
 
 private extension EnvironmentValues {
@@ -155,18 +155,29 @@ struct ConnectorCatalog: View {
         let apps = feishu?.apps ?? []
         let showGmail = matches(["gmail google 邮箱 邮件"] + connectors.filter(\.isGmail).compactMap(\.account))
         let showGithub = matches(["github 仓库 pr ci issue"] + connectors.filter(\.isGithub).compactMap(\.account))
+        let wecom = workspace.state?.wecom
+        let showWecom = wecom != nil && matches(["企业微信 企微 wecom wework"] + (wecom?.apps.flatMap { [$0.displayName, $0.wecomBotID, $0.botName] } ?? []))
         let showFeishu = feishu != nil && matches(["飞书 feishu lark 群聊"] + apps.flatMap { [$0.displayName, $0.appID, $0.botName] })
         let appIDs = Set(apps.map(\.id))
         let custom = connectors.filter {
-            !$0.isGmail && !$0.isGithub && $0.kind != "feishu" && !appIDs.contains($0.id) && matches(["自定义 mcp", $0.name, $0.url])
+            !$0.isGmail && !$0.isGithub && $0.kind != "feishu" && $0.kind != "wecom" && !appIDs.contains($0.id) && matches(["自定义 mcp", $0.name, $0.url])
         }
         VStack(alignment: .leading, spacing: 22) {
-            if showGmail || showGithub || showFeishu {
+            if showGmail || showGithub || showFeishu || showWecom {
                 VStack(alignment: .leading, spacing: 8) {
                     heading("应用")
                     appLayout {
                         if showGmail { GmailCatalogButton(workspace: workspace) { open(.gmail) } }
                         if showGithub { GithubCatalogButton(workspace: workspace) { open(.github) } }
+                        if showWecom, let wecom {
+                            Button { open(.wecom) } label: {
+                                ConnectorAppLabel(name: "企业微信", description: "智能机器人 · WebSocket 长连接",
+                                                  status: ConnectorCatalogStatus(label: wecom.statusLabel),
+                                                  count: wecom.apps.isEmpty ? nil : "\(wecom.apps.count) 个机器人") {
+                                    Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(Theme.brandInk).frame(width: 36, height: 36)
+                                }
+                            }.buttonStyle(.plain).modifier(ConnectorCatalogCard())
+                        }
                         if showFeishu, let feishu {
                             let summary = feishuReceivers(apps)
                             Button { open(.feishu) } label: {
@@ -188,7 +199,7 @@ struct ConnectorCatalog: View {
                     }.modifier(ConnectorCatalogCard())
                 }
             }
-            if !showGmail && !showGithub && !showFeishu && custom.isEmpty {
+            if !showGmail && !showGithub && !showFeishu && !showWecom && custom.isEmpty {
                 VStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").font(.title3).accessibilityHidden(true)
                     Text("没有匹配的连接器").font(.subheadline)

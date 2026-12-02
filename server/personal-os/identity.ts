@@ -17,6 +17,8 @@ export class CoreIdentity {
   routeVerified?: (session: UpstreamSession, client: LoginClient) => Promise<ReturnType<CoreIdentity["acceptVerified"]>>;
   /** Core-owned work whose authorization anchor is a live channel (e.g. a connected Feishu app), not a client session. */
   channelAuthorize?: (task: Row) => Promise<boolean> | boolean;
+  /** A bound task cannot substitute a client session when its channel is revoked. */
+  boundChannelAuthorization?: (task: Row) => boolean | undefined;
   private closed = false;
   private revoking?: Promise<void>;
   constructor(readonly store: CoreStore, readonly clients: ClientIdentity, readonly fixtureOrigin?: string) {
@@ -265,13 +267,13 @@ export class CoreIdentity {
   async authorizeTask(task: Row, fresh = false) {
     const sessionId = String(task.authorized_session_id);
     if (!this.connected()) return false;
+    const bound = this.boundChannelAuthorization?.(task);
+    if (bound !== undefined) return bound;
     if (sessionId === this.store.session) {
       // Core-owned routines have no browser principal. They still need a live
       // associated owner session; one client's logout does not revoke another.
       for (const candidate of this.store.all("SELECT * FROM user_sessions WHERE protocol='native-v1' AND external_identity_id=? AND workspace_id=? AND user_id=? AND revoked_at IS NULL AND expires_at>? ORDER BY created_at DESC", this.configuration()!.external_identity_id, this.store.workspace, this.store.owner, now())) if (this.clients.authenticateTokenSession(String(candidate.id)) && await this.verify(candidate, fresh)) return true;
-      // A channel task keeps working while its channel is connected; disconnecting the channel revokes it.
-      if (this.channelAuthorize && await this.channelAuthorize(task)) return true;
-      return false;
+      return await this.channelAuthorize?.(task) ?? false;
     }
     const session = this.clients.authenticateTokenSession(sessionId);
     if (!session) return false;

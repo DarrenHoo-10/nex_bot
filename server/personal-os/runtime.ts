@@ -267,12 +267,14 @@ export class TaskRuntime {
   agentHistory?: (botId: string, taskId: string) => string;
   historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }) => unknown[];
   authorizeTask?: (task: Row) => Promise<boolean>;
+  localTaskAllowed?: (task: Row) => boolean;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
   piExtensionPaths?: string[];
   /** Personal secret vault service for secret.* tools and web.fetch injection. */
   vault?: Vault;
   /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
-  isExternalTask?: (taskId: string) => boolean;
+  externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
+  isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
   /** The last vault vocabulary read, used while the vault cannot be read. */
@@ -343,8 +345,13 @@ export class TaskRuntime {
     for (const bot of plan.bots) for (const runtime of this.store.all("SELECT id FROM runtime_sessions WHERE bot_id=?", bot)) { this.projection.clear(String(runtime.id)); this.failures.clearRuntime(String(runtime.id)); }
   }
   input(conversationId: string, content: string, clientId: string, sessionId = this.store.session, role: "user" | "system" = "user") {
+    const taskId = this.store.accept(conversationId, content, clientId, sessionId, undefined, role);
+    this.notifyAcceptedInput(conversationId, taskId);
+    return taskId;
+  }
+  notifyAcceptedInput(conversationId: string, taskId: string) {
     this.stopMaintenance(conversationId);
-    const taskId = this.store.accept(conversationId, content, clientId, sessionId, undefined, role), worker = this.workers.get(taskId);
+    const worker = this.workers.get(taskId);
     if (worker && !worker.child.killed) {
       for (const input of this.store.pending(taskId)) worker.child.send({ type: "steer", input: this.inputRecord(input) });
       for (const [callId, pending] of this.pendingReplies) if (pending.worker === worker) {
@@ -357,7 +364,7 @@ export class TaskRuntime {
         }
       }
     } else { this.store.run("UPDATE tasks SET status='queued' WHERE id=? AND status IN ('running','paused','awaiting_approval')", taskId); this.kick(taskId); }
-    this.changed(); return taskId;
+    this.changed();
   }
   inputRecord(row: Row): RuntimeInput { return { id: String(row.id), text: JSON.parse(String(row.content_json)).text, hash: String(row.request_hash), seq: Number(row.input_seq) }; }
   taskRoot(taskId: string): string { return String(this.store.get("SELECT root_task_id FROM a2a_messages WHERE child_task_id=?", taskId)?.root_task_id ?? taskId); }
@@ -393,7 +400,7 @@ export class TaskRuntime {
   private kickAuthorized(taskId: string) {
     if (this.closing || this.workers.has(taskId)) return;
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);
-    if (!task || !["queued", "running"].includes(String(task.status))) return;
+    if (!task || !["queued", "running"].includes(String(task.status)) || this.localTaskAllowed?.(task) === false) return;
     const occurrence = this.store.get("SELECT id,expires_at FROM routine_occurrences WHERE task_id=?", taskId);
     // Lateness limits the first execution, not recovery of already-started work.
     // Check after authorization as a login/capacity wait may outlive the window.
@@ -805,7 +812,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       jobs: this.store.all("SELECT j.id,j.title FROM agent_jobs j JOIN agent_topic_children ch ON ch.conversation_id=j.conversation_id WHERE ch.root_conversation_id=? AND j.stopped_at IS NULL", topic.conversation_id),
       workingNote: this.store.get("SELECT content,version FROM conversation_working_notes WHERE conversation_id=?", topic.conversation_id) ?? null,
     })}` : feishuMessage ? `\n当前飞书消息上下文：${JSON.stringify({ feishuMessage })}` : "";
-    const externalRule = this.isExternalTask?.(taskId) ? `\n${SECRET_EXTERNAL_CHANNEL_RULE}` : "";
+    const externalRule = this.isExternalTask(taskId) ? `\n${SECRET_EXTERNAL_CHANNEL_RULE}` : "";
     const volatilePrompt = `<system-reminder>
 当前 Core 时间：${new Date().toISOString()}；时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}。
 同伴当前状态（busy 表示正在执行任务，ready 表示空闲；目录资料本身不含状态）：${JSON.stringify(peerStatus)}
@@ -1572,7 +1579,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         const refs = secretRefsIn(args);
         if (refs.length > 0) {
           const vault = this.vault ?? new Vault(this.store, this.changed);
-          const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+          const channel = this.externalChannel?.(String(call.task_id)) ?? "app";
           const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, "fetch", channel, String(call.id));
           result = await webFetch(args, worker.controller.signal, { material: resolved.material, mask: resolved.mask });
         } else {
@@ -1686,7 +1693,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         if (call.tool_name === "secret.list") {
           result = { items: vault.list(typeof args.query === "string" ? args.query : undefined) };
         } else if (call.tool_name === "secret.request") {
-          if (this.isExternalTask?.(String(call.task_id))) {
+          if (this.isExternalTask(String(call.task_id))) {
             result = { blocked: "external_channel" };
           } else {
             const created = vault.createFill({
@@ -1710,7 +1717,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
             return;
           }
         } else if (call.tool_name === "secret.reveal") {
-          if (this.isExternalTask?.(String(call.task_id))) {
+          if (this.isExternalTask(String(call.task_id))) {
             result = { blocked: "external_channel" };
           } else {
             const created = vault.createReveal({
@@ -1924,7 +1931,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   }
   private async requireIdentity(worker: Running) {
     const task = this.assert(worker);
-    if (this.authorizeTask && !await this.authorizeTask(task).catch(() => false)) {
+    if (this.localTaskAllowed?.(task) === false || (this.authorizeTask && !await this.authorizeTask(task).catch(() => false))) {
       this.cancel(worker.taskId, "登录失效或无法验证，任务已停止"); throw new Error("登录已失效，请重新登录后发送新消息");
     }
     this.assert(worker);

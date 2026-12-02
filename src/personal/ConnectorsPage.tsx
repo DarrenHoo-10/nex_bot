@@ -1,3 +1,4 @@
+import { WecomCard, WecomIcon, wecomStatus } from "./WecomCard";
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LoaderCircle, MoreHorizontal, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
@@ -98,7 +99,7 @@ function CatalogApp({ id, name, icon, description, status, count, open, children
 
 export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Promise<void> }) {
   const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId, state.sync.privacyEpoch]);
-  const [view, setView] = useState<"catalog" | "gmail" | "github" | "mcp" | "feishu">(() => typeof location !== "undefined" && new URLSearchParams(location.search).get("settings") === "feishu" ? "feishu" : "catalog");
+  const [view, setView] = useState<"catalog" | "gmail" | "github" | "mcp" | "feishu" | "wecom">(() => typeof location !== "undefined" && new URLSearchParams(location.search).get("settings") === "feishu" ? "feishu" : "catalog");
   const [feishuAppId, setFeishuAppId] = useState("");
   const [editing, setEditing] = useState<ConnectorView | "new" | null>(null);
   const [selectedId, setSelectedId] = useState("");
@@ -156,13 +157,18 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const accounts = (state.connectors ?? []).filter((item) => item.provider === "gmail");
   const githubAccounts = (state.connectors ?? []).filter((item) => item.provider === "github");
   const feishuApps = state.feishu?.apps ?? [];
-  const connections = (state.connectors ?? []).filter((item) => item.provider === "mcp" && item.kind !== "feishu" && !feishuApps.some((app) => app.id === item.id));
+  const connections = (state.connectors ?? []).filter((item) => item.provider === "mcp" && item.kind !== "feishu" && item.kind !== "wecom" && !feishuApps.some((app) => app.id === item.id));
   const feishuApp = feishuApps.find((app) => app.id === feishuAppId);
   const feishuNames = [...new Set(feishuApps.map((app) => app.botName).filter(Boolean))].join("、");
   const selected = connections.find((item) => item.id === selectedId);
   const gmailAvailable = state.connectorCatalog?.find((item) => item.id === "gmail")?.available === true;
   const githubAvailable = state.connectorCatalog?.find((item) => item.id === "github")?.available === true;
   const query = search.trim().toLowerCase();
+  const wecomApps = state.wecom?.apps ?? [];
+  const showWecom = !!state.wecom && `企业微信 企微 wecom wework ${wecomApps.map(app => [app.name, app.wecomBotId, app.botName].join(" ")).join(" ")}`.toLowerCase().includes(query);
+  const wecomConnections = new Set(wecomApps.map(app => app.connection));
+  const wecomLabel = wecomConnections.has("error") ? "连接异常" : wecomConnections.size > 1 && wecomConnections.has("connected") ? "部分已连接"
+    : wecomConnections.has("idle") ? "未连接" : wecomStatus[wecomApps[0]?.connection] ?? "未连接";
   const showFeishu = `飞书 feishu lark 群聊 ${feishuNames} ${feishuApps.map((app) => `${app.name ?? ""} ${app.appId}`).join(" ")}`.toLowerCase().includes(query);
   const showGmail = `gmail google 邮箱 邮件 ${accounts.map((item) => item.account).join(" ")}`.toLowerCase().includes(query);
   const showGithub = `github 仓库 pr ci issue ${githubAccounts.map((item) => item.account).join(" ")}`.toLowerCase().includes(query);
@@ -172,7 +178,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const githubConnectorIds = new Set(githubAccounts.map((item) => item.id));
   const usableTools = new Set(gmailAvailable ? accounts.filter(ready).flatMap((item) => item.tools.map((tool) => tool.name)) : []);
   const usableGithubTools = new Set(githubAccounts.filter(ready).flatMap((item) => item.tools.map((tool) => tool.name)));
-  const openDetail = (provider: "gmail" | "github" | "mcp" | "feishu", id = "") => {
+  const openDetail = (provider: "gmail" | "github" | "mcp" | "feishu" | "wecom", id = "") => {
     returnTo.current = provider === "mcp" ? id : provider;
     setView(provider); setSelectedId(id); setFeishuAppId(""); setManagedAccount(""); setConfirmRemove(""); setError(""); setNotice("");
   };
@@ -230,6 +236,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   return <div className="connectors-page" ref={page}>
     {view !== "catalog" && <div className="connector-navigation">{view === "feishu" && feishuApp ? <button className="connector-back" onClick={() => setFeishuAppId("")}><ChevronLeft size={20}/>飞书</button> : <button className="connector-back" onClick={() => { setView("catalog"); setFeishuAppId(""); setError(""); setNotice(""); }}><ChevronLeft size={20}/>连接器</button>}</div>}
     {error && <div className="connector-feedback is-error" role="alert">{error}</div>}{notice && <div className="connector-feedback" role="status"><Check size={16}/>{notice}</div>}
+    {view === "wecom" && <WecomCard state={state} refresh={refresh}/>}
     {view === "feishu" && (feishuApp ? <FeishuAppDetail key={feishuApp.id} app={feishuApp} bots={state.bots} cache={groupsCache} refresh={refresh}/> : <FeishuCard state={state} refresh={refresh} onOpenApp={setFeishuAppId}/>)}
     {view === "catalog" && <section className="connector-catalog" aria-labelledby="connector-directory-title">
       <div className="connector-catalog-heading">
@@ -241,7 +248,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
         </div>
         <button type="button" className="primary" onClick={() => { setEditing("new"); setError(""); }}><Plus size={16} aria-hidden="true"/>添加连接器</button>
       </div>
-      {(showGmail || showGithub || showFeishu) && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
+      {(showGmail || showGithub || showFeishu || showWecom) && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
         <h2 id="connector-apps-heading">应用</h2>
         <div className="connector-app-grid">
           {showGmail && <CatalogApp id="gmail" name="Gmail" icon={<ConnectorIcon gmail/>} description="搜索和读取邮件"
@@ -252,6 +259,9 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
             status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
             {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
           </CatalogApp>}
+          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description="智能机器人 · WebSocket 长连接"
+            status={{ label: wecomLabel, tone: wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined }}
+            count={wecomApps.length ? `${wecomApps.length} 个机器人` : undefined} open={() => openDetail("wecom")}/>}
           {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}
             status={feishuCatalogStatus(state.feishu)} count={feishuApps.length ? `${feishuApps.length} 个应用` : undefined} open={() => openDetail("feishu")}/>}
         </div>
@@ -267,7 +277,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
           </button>)}
         </div>
       </section>}
-      {!showGmail && !showGithub && !showFeishu && !otherConnections.length && <div className="connector-no-results">
+      {!showGmail && !showGithub && !showFeishu && !showWecom && !otherConnections.length && <div className="connector-no-results">
         <Search size={24} aria-hidden="true"/><p role="status">没有匹配的连接器</p><button type="button" className="text-button" onClick={clearSearch}>清除搜索</button>
       </div>}
     </section>}

@@ -1,9 +1,10 @@
+import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
-import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry } from "../../../shared/secrets.ts";
+import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, type MaskEntry } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -301,6 +302,7 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   authorizeActor?: (appId:string,actor:string,chatId:string,chatType:string)=>Promise<boolean>;
   sendRequest?: (appId: string, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, beforeSend?:()=>void) => Promise<Record<string, unknown>>;
   uploadImage?: (appId: string, bytes: Uint8Array<ArrayBuffer>, mime: string, filename: string, beforeSend?: () => void) => Promise<string>;
+  otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
 }
 
@@ -449,37 +451,7 @@ export class FeishuModule {
    * 飞书里直接回复回报消息时，后台任务这一轮本身就有映射。只用于来源追溯（拦截、审批卡片、审计），回复投递用 replyMappingFor。
    */
   private mappingFor(taskId: string): Row | undefined {
-    const visited = new Set<string>();
-    const queue: string[] = [taskId];
-    const enqueue = (candidate: unknown) => {
-      if (typeof candidate === "string" && candidate && !visited.has(candidate)) {
-        queue.push(candidate);
-      }
-    };
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (!current || visited.has(current)) continue;
-      visited.add(current);
-
-      const direct = this.directMappingFor(current);
-      if (direct) return direct;
-
-      // Walk delegation ancestors (parent & root tasks).
-      const link = this.store.get("SELECT parent_task_id, root_task_id FROM a2a_messages WHERE child_task_id=? LIMIT 1", current);
-      if (link) {
-        enqueue(link.parent_task_id);
-        enqueue(link.root_task_id);
-      }
-      // Walk background job origin task.
-      const job = this.store.get(
-        "SELECT j.origin_task_id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=? LIMIT 1",
-        current,
-      );
-      if (job) {
-        enqueue(job.origin_task_id);
-      }
-    }
-    return undefined;
+    return channelOrigin(this.store, taskId, id => this.directMappingFor(id));
   }
 
   /** 直接对应某条飞书消息的任务（含排队输入被接收后的任务）。 */
@@ -803,8 +775,6 @@ export class FeishuModule {
     if (args.action === "connector.tools") return { connectorId: row.id, connectorVersion: row.version, tools: feishuTools };
     if (args.tool === "feishu_delivery") {
       await authorize();
-      const mapping = this.mappingFor(String(call.task_id ?? ""));
-      if (mapping && (mapping.chat_type !== "p2p" || mapping.sender_open_id !== this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
       const params = record(args.parameters);
       const value = this.manageDelivery(call,params);
       return { text: JSON.stringify(value), images: [] };
@@ -825,7 +795,7 @@ export class FeishuModule {
       // Generic message/file/webhook writes have no verified public content view. Managed delivery uses the ledger.
       if (request.method !== "GET" && /^\/open-apis\/(im|bot|application)\//.test(request.path)) throw new Error("消息投递必须使用已核实内容和目的地的投递通道");
       const origin = this.mappingFor(String(call.task_id ?? ""));
-      if (origin?.chat_type === "group" && request.as === "user") throw new Error("群话题不能使用主人的私人飞书授权");
+      if (request.as === "user" && (origin?.chat_type === "group" || this.options.otherChannelGroup?.(String(call.task_id)))) throw new Error("群话题不能使用主人的私人飞书授权");
       if (!this.store.get("SELECT 1 FROM personal_feishu_apps WHERE connector_id=?", String(row.id))) throw new Error("飞书应用不存在");
       let result: Record<string, unknown>;
       try {
@@ -1119,7 +1089,7 @@ export class FeishuModule {
   }
   manageDelivery(call:Row,args:Record<string,unknown>) {
     const mapping=this.mappingFor(String(call.task_id??""));
-    if(mapping&&(mapping.chat_type!=="p2p"||mapping.sender_open_id!==this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
+    if(this.options.otherChannelGroup?.(String(call.task_id)) || mapping && (mapping.chat_type!=="p2p"||mapping.sender_open_id!==this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
     if(args.operation==="list")return this.subscriptions();
     if(args.operation!=="upsert")throw new Error("未知投递设置操作");
     return this.store.transaction(()=>{
@@ -2019,19 +1989,6 @@ export class FeishuModule {
     } finally { this.draining = false;for(const resolve of this.drainWaiters)resolve();this.drainWaiters.clear(); }
   }
 
-  /** 判断待审批调用是否涉及密钥（仅允许在 NexBot 应用内查看和审批，飞书不展示参数与场景名）。 */
-  private isSecretApproval(toolName: unknown, argumentsJson: unknown, snapshotJson: unknown): boolean {
-    if (typeof toolName === "string" && toolName.startsWith("secret.")) return true;
-    const snap = record(safeJson(snapshotJson));
-    if (snap.secretOriginMismatch === true || snap.rememberDisabled === true) return true;
-    if (typeof argumentsJson === "string" && argumentsJson.includes("{{secret:")) return true;
-    try {
-      return secretRefsIn(safeJson(argumentsJson)).length > 0;
-    } catch {
-      return true;
-    }
-  }
-
   /** 有飞书来源任务等待审批时发审批卡片；changed() 触发，去重靠 outbound 表。 */
   scanApprovals() {
     if (this.closed || this.scanning) return;
@@ -2048,7 +2005,7 @@ export class FeishuModule {
           if (!app || app.enabled !== 1) continue;
           const privateDestination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_type='p2p' AND actor_open_id=? AND enabled=1",mapping.app_id,app.owner_open_id);
           if (!privateDestination) continue;
-          const card = this.isSecretApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json)
+          const card = appOnlyApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json)
             ? markdownCard("有一项涉及密钥的操作需要审批，请在 NexBot 应用内处理。")
             : markdownCard(`${job ? `后台任务「${String(job.title)}」\n` : ""}请求批准：${String(row.tool_name)}\n${JSON.stringify(record(safeJson(row.arguments_json))).slice(0, 800)}`, [
                 { text: "同意", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "allow" }, style: "primary" },
@@ -2076,7 +2033,7 @@ export class FeishuModule {
       if (value.kind === "approval") {
         const approvalId = typeof value.id === "string" ? value.id : "", digest = typeof value.hash === "string" ? value.hash : "";
         const task = this.store.get("SELECT t.task_id,t.tool_name,t.arguments_json,t.authorization_snapshot_json FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.id=?",approvalId);
-        if (task && this.isSecretApproval(task.tool_name, task.arguments_json, task.authorization_snapshot_json)) {
+        if (task && appOnlyApproval(task.tool_name, task.arguments_json, task.authorization_snapshot_json)) {
           return { toast: { type: "error", content: "涉及密钥的审批请在 NexBot 应用内处理" } };
         }
         const mapping = task ? this.mappingFor(String(task.task_id)) : undefined;
@@ -2389,7 +2346,7 @@ export class FeishuModule {
     const taskId = String(call.task_id ?? "");
     const origin = this.mappingFor(taskId);
     const requireOwnerPrivate = () => {
-      if (origin && (origin.chat_type !== "p2p" || origin.sender_open_id !== app.owner_open_id)) {
+      if (this.options.otherChannelGroup?.(taskId) || origin && (origin.chat_type !== "p2p" || origin.sender_open_id !== app.owner_open_id)) {
         throw new Error("此配置工具仅限在本人私聊或 NexBot 内操作");
       }
     };

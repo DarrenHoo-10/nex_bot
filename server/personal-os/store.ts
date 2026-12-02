@@ -746,6 +746,58 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 70, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=71")) this.transaction(() => {
+      const schema = `CREATE TABLE personal_wecom_apps (
+        connector_id TEXT PRIMARY KEY REFERENCES personal_connectors(id) ON DELETE CASCADE,
+        wecom_bot_id TEXT NOT NULL UNIQUE, bot_secret TEXT NOT NULL, name TEXT, owner_userid TEXT,
+        bind_code TEXT, bind_expires_at INTEGER, bind_attempts INTEGER NOT NULL DEFAULT 0,
+        bot_id TEXT NOT NULL REFERENCES bots(id), receiver_generation INTEGER NOT NULL DEFAULT 1, verified_at INTEGER,
+        connection TEXT NOT NULL CHECK(connection IN ('idle','connected','disabled','error')),
+        error TEXT, created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE personal_wecom_messages (
+        message_id TEXT NOT NULL, wecom_bot_id TEXT NOT NULL REFERENCES personal_wecom_apps(wecom_bot_id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL, chat_type TEXT NOT NULL CHECK(chat_type IN ('single','group')), req_id TEXT, sender_userid TEXT NOT NULL,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, input_seq INTEGER, created_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('processing','completed','failed')), lease_until INTEGER, lease_token TEXT,
+        CHECK((state='processing')=(lease_until IS NOT NULL) AND (state='processing')=(lease_token IS NOT NULL)),
+        PRIMARY KEY(wecom_bot_id,message_id)
+      ) STRICT;
+      CREATE INDEX wecom_message_task ON personal_wecom_messages(task_id,input_seq);
+      CREATE INDEX wecom_message_age ON personal_wecom_messages(created_at);
+      CREATE TABLE personal_wecom_task_origins (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        connector_id TEXT REFERENCES personal_connectors(id) ON DELETE SET NULL,
+        bot_id TEXT NOT NULL REFERENCES bots(id), receiver_generation INTEGER NOT NULL,
+        chat_id TEXT, chat_type TEXT, sender_userid TEXT
+      ) STRICT;
+      CREATE INDEX wecom_private_origin ON personal_wecom_task_origins(connector_id,receiver_generation,chat_type,sender_userid);
+      CREATE TRIGGER wecom_config_changed AFTER UPDATE OF bot_id,bot_secret,name ON personal_wecom_apps BEGIN
+        UPDATE personal_connectors SET name=COALESCE(NEW.name,'企业微信'),version=version+1 WHERE id=NEW.connector_id;
+      END;
+      CREATE TRIGGER wecom_receiver_changed AFTER UPDATE OF bot_id ON personal_wecom_apps WHEN OLD.bot_id!=NEW.bot_id BEGIN
+        UPDATE personal_wecom_apps SET receiver_generation=OLD.receiver_generation+1 WHERE connector_id=NEW.connector_id;
+      END;
+      CREATE TRIGGER wecom_immutable_origin BEFORE UPDATE ON personal_wecom_task_origins
+        WHEN NEW.connector_id IS NOT NULL OR NEW.task_id!=OLD.task_id OR NEW.bot_id!=OLD.bot_id OR NEW.receiver_generation!=OLD.receiver_generation
+        BEGIN SELECT RAISE(ABORT,'immutable WeCom task origin'); END;
+      CREATE TRIGGER wecom_forget_destination AFTER UPDATE OF connector_id ON personal_wecom_task_origins
+        WHEN NEW.connector_id IS NULL BEGIN
+          UPDATE personal_wecom_task_origins SET chat_id=NULL, chat_type=NULL, sender_userid=NULL WHERE task_id=NEW.task_id;
+        END;
+      CREATE TABLE personal_wecom_outbound (
+        source_key TEXT PRIMARY KEY, wecom_bot_id TEXT NOT NULL REFERENCES personal_wecom_apps(wecom_bot_id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL, message_id TEXT, answer_id TEXT, actionable INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'sending' CHECK(state IN ('sending','sent','retry','unknown')), retry_at INTEGER
+      ) STRICT;
+      CREATE INDEX wecom_outbound_answer ON personal_wecom_outbound(answer_id,state);`;
+      this.db.exec(schema);
+      for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+        this.db.exec(`CREATE TRIGGER sync_wecom_apps_${operation} AFTER ${operation} ON personal_wecom_apps
+          BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
+      }
+      this.insert("schema_migrations", { version: 71, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

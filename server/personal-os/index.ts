@@ -1,3 +1,4 @@
+import { WecomModule, type WecomOptions } from "./wecom/module.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
@@ -69,7 +70,7 @@ import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
+export interface AppOptions { groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -90,6 +91,7 @@ export async function createPersonalApp(options: AppOptions) {
   let lastLegacyStreamRefresh = 0;
   const verifyingStreams = new Set<ServerResponse>();
   let closing = false;
+  let wecom!: WecomModule;
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
   let secretEventHook: { onSubmit: (res: SubmitResult) => void; onDismiss: (res: DismissResult) => void; onReveal: (requestId: string) => void } | undefined;
@@ -122,6 +124,7 @@ export async function createPersonalApp(options: AppOptions) {
       else response.write(`id: ${snapshot.cursor}\nevent: change\ndata: ${JSON.stringify(snapshot)}\n\n`);
     }
     feishu?.scanApprovals();
+    wecom?.scan();
   };
   const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
   const vault = new Vault(store, changed);
@@ -149,7 +152,7 @@ export async function createPersonalApp(options: AppOptions) {
   };
   runtime.memory.retrieval.config.defaults = options.retrieval ?? {};
   const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin);
-  runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
+  runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" || wecom?.isGroupTask(String(call.task_id)) ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
   if (identity) {
     runtime.authorizeTask = (task) => finance.hasSession(String(task.authorized_session_id)) ? finance.authorizeTask(String(task.authorized_session_id)) : identity.authorizeTask(task, finance.hasBinding());
@@ -158,7 +161,7 @@ export async function createPersonalApp(options: AppOptions) {
       cliStream.closeSession(sessionId, temporary);
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
-        for (const worker of runtime.workers.values()) if (store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
       }
       changed();
     };
@@ -181,12 +184,12 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.onSettled = taskId => { if (!groups.settle(taskId)) previousSettlement?.(taskId); };
   runtime.groupExecutor = (call, args) => {
     const auth = store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id);
-    if (finance.hasSession(String(auth?.authorized_session_id)) || runtime.isExternalTask?.(String(call.task_id))) throw new IdentityError(403, "原生群操作需要 NexBot 工作区身份");
+    if (finance.hasSession(String(auth?.authorized_session_id)) || runtime.isExternalTask(String(call.task_id))) throw new IdentityError(403, "原生群操作需要 NexBot 工作区身份");
     return groups.tool(call, args);
   };
   const monitors = new GithubMonitorModule(store, changed, connectors.oauth, agents);
   connectors.monitors = monitors;
-  const lifecycle = new AssistantLifecycle(store,runtime,ids=>feishu?.detachDeleted(ids));
+  const lifecycle = new AssistantLifecycle(store,runtime,ids => { feishu?.detachDeleted(ids); wecom?.detachDeleted(ids); });
   const stockHistory=new StockHistory(store,agents,runtime,finance);
   finance.onHistorySession=(sessionId)=>stockHistory.schedule(sessionId);
   runtime.prepareConversation=(conversationId)=>stockHistory.prepare(conversationId);
@@ -207,20 +210,26 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.agentExecutor = (call, args) => args.action === "agent.feishuDelivery" ? feishu.manageDelivery(call,args) : agents.tool(call, args);
   // A change of who may see a topic is told in the conversation where the user asked for it.
   runtime.memory.personal.tree.notify = (botId, taskId, text, key) => agents.publish(botId, "system", "activity", text, key, taskId);
+  wecom = new WecomModule(store, changed, agents, runtime, files, vault, options.wecom);
   feishu = new FeishuModule(store, changed, agents, runtime, {
     ...(options.feishu ?? { registerApp: sdkRegisterApp, transport: wsTransportFactory }),
+    otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
   });
   feishu.vault = vault;
-  runtime.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
+  runtime.externalChannel = taskId => wecom.isExternalTask(taskId) ? "wecom" : feishu.isExternalTask(taskId) ? "feishu" : undefined;
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
   runtime.onTaskProgress = ({ taskId, text }) => { if (!closing) feishu.onTaskProgress(taskId, text); };
   finance.startReports(report => feishu.ingestReport(report));
-  if (identity) identity.channelAuthorize = (task) => feishu.channelAuthorize(task);
+  if (identity) {
+    identity.boundChannelAuthorization = task => wecom.authorization(task);
+    identity.channelAuthorize = task => feishu.channelAuthorize(task);
+  } else runtime.localTaskAllowed = task => wecom.authorization(task) !== false;
   agents.onPublished = (botId, publication) => {
     if (closing) return;
     feishu.onPublished(botId,publication);
+    wecom.scan();
     const unread = agents.contacts().reduce((count, bot) => count + Number(bot.unread_count), 0);
     process.send?.({ type: "inbox", unread, botId, name: store.get("SELECT name FROM bots WHERE id=?", botId)?.name });
   };
@@ -233,7 +242,7 @@ export async function createPersonalApp(options: AppOptions) {
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   gateway.leases = leases;
   gateway.vault = vault;
-  gateway.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
+  gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
@@ -424,6 +433,7 @@ export async function createPersonalApp(options: AppOptions) {
       } : {}),
       ...(settings ? { connectors: connectors.list(), connectorCatalog: connectors.catalog(), connectorMonitors: monitors.list() } : {}),
       feishu: feishu.state(),
+      wecom: wecom.state(),
       sync: sync.snapshot(),
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
@@ -922,6 +932,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response,403,{error:"此账号没有管理待办的权限"});return; }
         if (url.pathname === "/api/todos" && request.method === "GET") { json(response,200,{items:todos.list()});return; }
       }
+      if (url.pathname === "/api/wecom" && request.method === "GET") { json(response, 200, wecom.state()); return; }
       if(url.pathname === "/api/feishu/destinations" && request.method === "GET"){json(response,200,feishu.destinations());return;}
       if(url.pathname === "/api/feishu/subscriptions" && request.method === "GET") { json(response,200,feishu.subscriptions());return; }
       if(url.pathname === "/api/feishu/deliveries" && request.method === "GET") {
@@ -1130,6 +1141,10 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/feishu/register/start") { json(response, 200, feishu.startRegister(data)); return; }
       if (url.pathname === "/api/feishu/register/cancel") { feishu.cancelRegister(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/wecom/save") { json(response, 200, wecom.save(data)); return; }
+      if (url.pathname === "/api/wecom/bind/start") { json(response, 200, wecom.bindStart(data)); return; }
+      if (url.pathname === "/api/wecom/toggle") { json(response, 200, wecom.toggle(data)); return; }
+      if (url.pathname === "/api/wecom/delete") { json(response, 200, wecom.remove(data)); return; }
       if (url.pathname === "/api/feishu/save") { json(response, 200, feishu.save(data)); return; }
       if (url.pathname === "/api/feishu/bind/start") { json(response, 200, feishu.bindStart(data)); return; }
       if (url.pathname === "/api/feishu/user-auth/start") { json(response, 200, feishu.startUserAuth(data)); return; }
@@ -1271,7 +1286,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/model") { json(response, 200, { ok: true, selection: agents.updateModel(data) }); return; }
       if (url.pathname === "/api/bots/policy") { agents.updatePolicy(data); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/bots/approval-mode") { agents.updateApprovalMode(data); json(response, 200, { ok: true }); return; }
-      if (url.pathname === "/api/bots/archive") { agents.archive(data); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/bots/archive") { agents.archive(data); wecom.pauseReceiver(String(data.id)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/conversations") { const conversationId = store.createConversation(text(data.botId, 100)); changed(); json(response, 200, { id: conversationId }); return; }
       if (url.pathname === "/api/input") { const taskId = runtime.input(text(data.conversationId, 100), text(data.text), typeof data.clientId === "string" ? data.clientId : id(), String(session.id)); json(response, 202, { taskId }); return; }
       if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
@@ -1337,7 +1352,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1381,14 +1396,14 @@ export async function createPersonalApp(options: AppOptions) {
   };
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
-  if(!options.accountWorkspaces) feishu.start();
-  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  if (!options.accountWorkspaces) { feishu.start(); wecom.start(); }
+  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await heartbeatJob;
     routines.close();
-    await finance.close(); await stockHistory.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
+    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.

@@ -28,7 +28,7 @@ export class DeviceGateway {
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
   vault?: Vault;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
-  isExternalTask?: (taskId: string) => boolean;
+  externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
   /** Transient in-memory mask entries keyed by in-flight callId (never persisted, bounded by TTL). */
   private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
@@ -271,7 +271,7 @@ export class DeviceGateway {
       }
       const vault = this.vault ?? new Vault(this.store, this.changed);
       const sink = call.tool_name === "device.computer" ? "type" : "exec";
-      const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+      const channel = this.externalChannel?.(String(call.task_id)) ?? "app";
       const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, sink, channel, String(call.id));
       maskEntries = resolved.mask;
       if (call.tool_name === "device.exec" && args.secretEnv && typeof args.secretEnv === "object" && !Array.isArray(args.secretEnv)) {

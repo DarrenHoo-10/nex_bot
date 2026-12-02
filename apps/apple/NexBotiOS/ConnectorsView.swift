@@ -44,6 +44,10 @@ struct ConnectorsView: View {
             switch target {
             case .gmail: GmailConnectorView(workspace: workspace)
             case .github: GithubConnectorView(workspace: workspace)
+            case .wecom:
+                ScrollView { WecomConnectorView(workspace: workspace).padding() }
+                    .navigationTitle("企业微信").navigationBarTitleDisplayMode(.inline)
+                    .refreshable { await workspace.refresh() }
             case .feishu: FeishuDetailView(workspace: workspace)
             case .mcp(let id): ConnectorDetailView(workspace: workspace, connectorID: id, notice: notice)
             }
@@ -54,7 +58,7 @@ struct ConnectorsView: View {
                 let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
                 editor = ConnectorEditorRequest(name: f.first ?? "", url: f.count > 1 ? f[1] : "", transport: f.count > 2 && !f[2].isEmpty ? f[2] : "http", token: f.count > 3 ? f[3] : "")
             case "c-open":
-                if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.kind != "feishu" && $0.name == arg }) {
+                if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.kind != "feishu" && $0.kind != "wecom" && $0.name == arg }) {
                     notice = nil; selection = .mcp(c.id)
                 }
             case "c-back": selection = nil

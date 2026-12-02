@@ -1185,7 +1185,7 @@ export class Vault {
     refs: readonly SecretRef[],
     actor: string,
     sink: "exec" | "fetch" | "type" | "cli-run",
-    channel: "app" | "feishu",
+    channel: "app" | "feishu" | "wecom",
     toolCallId?: string | null,
     options?: { skipEmpty?: boolean },
   ): { material: Map<string, string>; mask: MaskEntry[]; scenes: string[] } {

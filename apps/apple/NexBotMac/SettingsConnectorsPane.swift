@@ -38,7 +38,9 @@ struct SettingsConnectorsPane: View {
                                 header
                             }
                             if let feedback { MBBanner(text: feedback.text, isError: feedback.isError) }
-                            if selection == .feishu {
+                            if selection == .wecom {
+                                WecomConnectorView(workspace: workspace)
+                            } else if selection == .feishu {
                                 SettingsFeishuCard(workspace: workspace)
                             } else if let c = selected {
                                 detail(c).modifier(ConnectorCatalogCard())
@@ -221,7 +223,7 @@ struct SettingsConnectorsPane: View {
         case "add": editor = Editor(id: "new", existing: nil)
         case "edit": if let c = selected { editor = Editor(id: c.id, existing: c) }
         case "search": goBack(); search = cmd.arg
-        case "open": if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.name == cmd.arg }) { selection = .mcp(c.id) }
+        case "open": if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.kind != "wecom" && $0.kind != "feishu" && $0.name == cmd.arg }) { selection = .mcp(c.id) }
         case "test": if let c = selected { test(c) }
         case "toggle": if let c = selected { perform(nil) { try await workspace.setConnectorEnabled(c.id, enabled: !c.enabled) } }
         case "expand": if let c = selected { openTools.insert(c.id + "/" + cmd.arg) }

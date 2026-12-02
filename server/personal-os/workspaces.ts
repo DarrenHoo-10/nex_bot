@@ -25,14 +25,16 @@ export async function createWorkspaceService(options: AppOptions) {
   const issuer = String(primary.identity!.configuration()!.base_url);
   const workspaceKey = (subject: string) => hash(JSON.stringify([issuer, subject]));
   let closing = false;
+  let channelsReady = false;
   const apps = () => [primary, ...workspaces.values()];
   const feishuRouter=new FeishuWorkspaceRouter(primary.store,apps);
   feishuRouter.setSharedApp(options.sharedFeishuAppId ?? options.stock?.managedAppId ?? process.env.NEX_CORE_STOCK_FEISHU_APP_ID);
-  function installFeishu(app:App) {
+  function installChannels(app:App) {
+    app.wecom.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.wecom);
     feishuRouter.install(app);
     app.setFeishuAccounts((action,data)=> action==='list'?feishuRouter.appsFor(app):action==='bind'?feishuRouter.startBinding(app,data):action==='unbind'?feishuRouter.unbind(app,data):feishuRouter.claim(app,data));
   }
-  installFeishu(primary);
+  installChannels(primary);
   const feishuRecovery=setInterval(()=>{if(!closing)void feishuRouter.recover();},1000);feishuRecovery.unref();
   function existingSubject(app: App) {
     return app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id WHERE e.issuer=? AND e.status='active'", issuer)?.subject;
@@ -50,7 +52,7 @@ export async function createWorkspaceService(options: AppOptions) {
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false,accountWorkspaces:true });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
-      workspaces.set(key, app); installFeishu(app); app.feishu.start(); return app;
+      workspaces.set(key, app); installChannels(app); app.feishu.start(); if (channelsReady) app.wecom.start(); return app;
     })();
     pending.set(key, promise);
     try { return await promise; } finally { pending.delete(key); }
@@ -60,7 +62,7 @@ export async function createWorkspaceService(options: AppOptions) {
       if (!/^[a-f0-9]{64}$/.test(entry.name) || !entry.isDirectory() || lstatSync(path.join(directory, entry.name)).isSymbolicLink()) throw new Error("工作区目录无效");
       await load(entry.name);
     }
-    primary.feishu.start();
+    primary.feishu.start(); channelsReady = true; for (const app of apps()) app.wecom.start();
     primary.finance.routeGrant = async (grant) => {
       if (closing || grant.issuer !== issuer) throw new IdentityError(403, "金融账号的签发方不匹配");
       const target = existingSubject(primary) === grant.subject ? primary : await load(workspaceKey(grant.subject));

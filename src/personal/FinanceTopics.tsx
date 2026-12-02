@@ -29,6 +29,7 @@ export function topicTimeline(messages: RecordRow[], topics: FinanceTopic[]) {
 /** Where a topic came from: the Feishu group's name, a Feishu private chat, or the app itself. */
 export function topicSource(topic: FinanceTopic) {
   const source = topic.sourceContext ?? {};
+  if (source.channel === 'wecom') return source.chatType === 'group' ? '企业微信群聊' : '企业微信私聊';
   if (source.channel === 'feishu') return source.chatName ? '飞书 · ' + source.chatName : source.chatType === 'p2p' ? '飞书私聊' : '飞书话题';
   return topic.audience === 'public' ? '飞书话题' : '私人话题';
 }
