@@ -699,8 +699,7 @@ it("opens an inline finance topic in the shared chat and replies to its original
   const topic = {conversationId:"finance-test-thread", title:"示例讨论", audience:"private", sourceContext:{}, last_activity_at:1, message_count:1, unread_count:0, activeTask:null};
   const message = {id:"original", seq:1, role:"user", kind:"message", content:"主题内容", conversation_id:topic.conversationId, created_at:1};
   fixture.api.mockImplementation(async (route:string) => {
-    if (route.startsWith("state?view=workspace")) return state;
-    if (route === "agents/finance") return {botId:"agent"};
+    if (route.startsWith("state?view=workspace")) return { ...state, bots: [{ ...state.bots[0], chat_mode: "topics" }] };
     if (route.startsWith("agents/topics?")) return {topics:[topic]};
     if (route.startsWith("agents/tasks?")) return {tasks:[]};
     if (route.startsWith("agents/messages?")) return {messages: /[?&]after=[1-9]/.test(route) ? [] : [message], sync, streaming:[], hasMore:false};
@@ -715,6 +714,10 @@ it("opens an inline finance topic in the shared chat and replies to its original
   expect(container.querySelector(".transcript")?.textContent).toContain("主题内容");
   await type("继续会话"); await enter();
   expect(fixture.api).toHaveBeenCalledWith("agents/input",expect.objectContaining({conversationId:topic.conversationId,text:"继续会话"}));
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await type("新的研究"); await enter();
+  expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({ botId: "agent", text: "新的研究", newConversation: true }));
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
 });
 
 describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
@@ -800,7 +803,6 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   const withTopics: State = { ...state, bots: [{ id: "agent", name: "开发专家", instructions: "", topic_count: 1, topic_unread_count: 1, unread_count: 1 }] };
   fixture.api.mockImplementation(async (route: string) => {
     if (route.startsWith("state?view=workspace")) return withTopics;
-    if (route === "agents/finance") return { botId: "other-finance" };
     if (route.startsWith("agents/topics?")) return { topics: [topic] };
     if (route.startsWith("agents/messages?")) {
       if (route.includes("conversationId=forked-thread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : [topicMessage], sync, streaming: [], hasMore: false };
@@ -811,6 +813,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   fixture.api.mockClear();
   await act(async () => { root.render(createElement(AgentDesktop, { key: "non-finance-topics" })); });
   const bubble = container.querySelector<HTMLButtonElement>(".transcript-inner .topic-bubble");
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
   expect(bubble?.textContent).toContain("分支排查");
   expect(bubble?.textContent).toContain("1 未读");
   await type("主对话追问"); await enter();
@@ -872,7 +875,6 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     };
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return topicBotState;
-      if (route === "agents/finance") return { botId: "other-finance" };
       if (route.startsWith("agents/topics?")) return { topics: [unreadTopic] };
       if (route.startsWith("agents/messages?")) {
         if (route.includes("conversationId=topic-unread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : topicMessages, sync, streaming: [], hasMore: false };

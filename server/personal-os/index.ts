@@ -156,6 +156,7 @@ export async function createPersonalApp(options: AppOptions) {
   const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin);
   runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" || wecom?.isGroupTask(String(call.task_id)) ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
+  runtime.isStockAssistant = (botId) => finance.connectedAssistantId() === botId;
   if (identity) {
     runtime.authorizeTask = (task) => finance.hasSession(String(task.authorized_session_id)) ? finance.authorizeTask(String(task.authorized_session_id)) : identity.authorizeTask(task, finance.hasBinding());
     identity.onSessionLost = (sessionId, temporary) => {
@@ -421,6 +422,7 @@ export async function createPersonalApp(options: AppOptions) {
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
     const base = store.state(view === "full");
+    const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
       ...base.tasks.filter(task => task.ended_at == null),
       ...base.tasks.filter(task => task.ended_at != null && task.bot_id === botId && task.origin === "owner").slice(0, 12),
@@ -441,7 +443,7 @@ export async function createPersonalApp(options: AppOptions) {
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
       memoryPlugin: memoryPlugin.status(),
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -712,7 +714,8 @@ export async function createPersonalApp(options: AppOptions) {
       const session = await authenticate(token);
       if (!session) { json(response, 401, { error: "Unauthorized" }); return; }
       if (finance.hasSession(String(session.id))) {
-        const botId = agents.finance().botId;
+        const botId = finance.connectedAssistantId();
+        if (!botId) throw new IdentityError(403, "此账号尚未连接金融助手");
         const route = request.method + " " + url.pathname;
         const get = ["GET /api/agents/topics", "GET /api/agents/messages", "GET /api/agents/tasks", "GET /api/agents/context"];
         const post = ["POST /api/agents/input", "POST /api/agents/read", "POST /api/agents/cancel", "POST /api/agents/retry", "POST /api/agents/edit", "POST /api/agents/delete-topic"];
@@ -751,7 +754,8 @@ export async function createPersonalApp(options: AppOptions) {
         json(response,404,{error:"Not found"});return;
       }
       if (url.pathname === "/api/finance/models" && request.method === "GET") {
-        const {botId} = agents.finance();
+        const botId = finance.connectedAssistantId();
+        if (!botId) throw new IdentityError(404, "金融助手尚未连接");
         const profile = store.get("SELECT version FROM bots WHERE id=?", botId);
         json(response, 200, {botId, version: profile?.version, selection: store.botModelSelection(botId), connections: store.connections()}); return;
       }
@@ -1000,13 +1004,12 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === '/api/agents/tasks' && request.method === 'GET') { json(response,200,{tasks:agents.topicTasks(text(url.searchParams.get('bot'),100),text(url.searchParams.get('conversationId'),100))}); return; }
       if (url.pathname === '/api/agents/finance' && request.method === 'GET') {
-        const result = agents.finance();
-        if (finance.hasBinding()) stockHistory.schedule(String(session.id));
-        json(response, 200, result); return;
+        // Legacy clients call this even from ordinary chat. Discovery must never create an assistant.
+        json(response, 200, {botId: finance.connectedAssistantId() ?? null}); return;
       }
       if (url.pathname === '/api/agents/topics' && request.method === 'GET') {
         const botId = text(url.searchParams.get('bot'), 100);
-        if (finance.hasBinding() && agents.finance().botId === botId) stockHistory.schedule(String(session.id));
+        if (finance.connectedAssistantId() === botId) stockHistory.schedule(String(session.id));
         json(response, 200, {topics: agents.topics(botId, url.searchParams.get("view") === "compact", optionalText(url.searchParams.get("conversationId"), 100) || undefined)}); return;
       }
       if (url.pathname === "/api/agents/skills" && request.method === "GET") {

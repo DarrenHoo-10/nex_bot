@@ -14,7 +14,6 @@ struct MainView: View {
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
-    @State private var restoredSelection = false
     @State private var windowWidth: CGFloat = 0
 
     init(workspace: WorkspaceStore) {
@@ -192,14 +191,9 @@ struct MainView: View {
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
         .task(id: workspace.connection) {
-            if workspace.connection == .connected {
-                await workspace.loadFinanceAssistant()
-                if !restoredSelection {
-                    restoredSelection = true
-                    if workspace.selectedBotID == nil, let saved = preferences.selectedAgentID, workspace.bot(saved) != nil {
-                        workspace.select(saved)
-                    }
-                }
+            if workspace.connection == .connected, workspace.selectedBotID == nil {
+                let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
+                if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
             }
         }
         .onChange(of: model.credential?.token) { old, new in

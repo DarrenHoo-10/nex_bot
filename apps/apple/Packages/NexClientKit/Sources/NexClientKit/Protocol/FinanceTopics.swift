@@ -51,7 +51,7 @@ public struct FinanceTopic: RowBacked, Identifiable {
     }
 }
 public struct FinanceTopicList: Decodable, Sendable { public let topics: [FinanceTopic] }
-public struct FinanceAssistant: Decodable, Sendable { public let botId: String }
+public struct FinanceAssistant: Decodable, Sendable { public let botId: String? }
 public struct FinanceTopicTasks: Decodable, Sendable {public let tasks:[AgentTask]}
 public struct TopicInputResult: Decodable, Sendable { public let taskId: String?; public let conversationId: String; public let messageId: String; public let queued: Bool? }
 public struct TopicSourceContext: Encodable, Sendable, Equatable {

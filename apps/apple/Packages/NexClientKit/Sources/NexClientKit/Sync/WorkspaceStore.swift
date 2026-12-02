@@ -44,8 +44,8 @@ public final class WorkspaceStore {
     public private(set) var connection: ConnectionStatus = .connecting
     /// Human-readable status such as "正在重新同步…"; nil when healthy.
     public private(set) var notice: String?
+    public var financeBotID: String? { bots.first(where: \.startsNewTopic)?.id }
     /// The bot whose conversation is kept in sync. Set with ``select(_:)``.
-    public private(set) var financeBotID: String?
     public private(set) var selectedBotID: String?
     public private(set) var sessions: [ClientSession] = []
     public private(set) var currentSessionID: String?
@@ -197,18 +197,6 @@ public final class WorkspaceStore {
 
     public init(client: CoreClient, timing: SyncTiming = SyncTiming()) {
         self.client = client; self.timing = timing
-    }
-
-    public func loadFinanceAssistant() async {
-        guard connection == .connected else { return }
-        let token = client.token
-        do {
-            let assistant = try await client.financeAssistant()
-            guard !ended, token == client.token, connection == .connected else { return }
-            financeBotID = assistant.botId
-            await refresh()
-            if selectedBotID == nil { select(assistant.botId) }
-        } catch { if selectedBotID == nil { select(bots.first?.id) } }
     }
 
     /// The (cached) conversation for a bot. Drafts and the send retry record live as long as the store.
@@ -506,7 +494,7 @@ public final class WorkspaceStore {
             diskCacheScope = nil
             Task { await LocalContentCache.shared.clear(scope) }
         }
-        state = nil; sync = nil; sessions = []; financeBotID = nil
+        state = nil; sync = nil; sessions = []
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         for c in conversations.values { c.reset() }
@@ -553,13 +541,14 @@ public final class WorkspaceStore {
     private func performReload() async throws {
         serial += 1
         let request = serial, current = selectedBotID
-        let showingChat = chatVisible && activeTopic == nil && (current == nil || current != financeBotID)
-        let conv = showingChat ? current.map(conversation(for:)) : nil
-        let target = conv?.focusedMessageID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
         guard request == serial else { return }
+        let nextBot = next.bots.first(where: { $0.id == current })
+        let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
+        let conv = showingChat ? current.map(conversation(for:)) : nil
+        let target = conv?.focusedMessageID
         if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty, !next.sync.bootId.isEmpty {
             let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.bootId):\(next.sync.privacyEpoch)")
             if diskCacheScope != scope {
@@ -580,7 +569,7 @@ public final class WorkspaceStore {
             for c in conversations.values { c.reset() }
         }
         if let current, let conv {
-            if !next.bots.contains(where: { $0.id == current }) {
+            if nextBot == nil {
                 state = next; sync = next.sync; connection = .connected
                 conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
@@ -619,7 +608,6 @@ public final class WorkspaceStore {
                 feed = try await client.feed(bot: current, after: lastRow.seq, at: lastRow.row.int("created_at") ?? 0)
             }
             guard request == serial, selectedBotID == current else { return }
-            let nextBot = next.bots.first(where: { $0.id == current })
             let needsTopics = target == nil && (
                 hasTopics(for: current)
                 || (nextBot?.topicCount ?? 0) > 0

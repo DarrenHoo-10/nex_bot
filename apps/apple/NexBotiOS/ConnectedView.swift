@@ -68,10 +68,7 @@ struct ConnectedView: View {
 
     private var workspaceBoundContacts: some View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
-            .task(id: workspace.connection) {
-                syncAgentStream()
-                if workspace.connection == .connected { await workspace.loadFinanceAssistant() }
-            }
+            .task(id: workspace.connection) { syncAgentStream() }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
             .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
     }

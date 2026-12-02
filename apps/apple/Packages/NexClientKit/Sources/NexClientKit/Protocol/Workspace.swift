@@ -23,6 +23,7 @@ public struct Bot: RowBacked {
     public var unreadCount: Int { row.int("unread_count") ?? 0 }
     /// Number of non-deleted topic conversations belonging to this agent.
     public var topicCount: Int { row.int("topic_count") ?? 0 }
+    public var startsNewTopic: Bool { row.string("chat_mode") == "topics" }
     /// Unread non-user messages inside this agent's non-deleted topics.
     public var topicUnreadCount: Int { row.int("topic_unread_count") ?? 0 }
     public var lastMessage: String? { row.string("last_message") }

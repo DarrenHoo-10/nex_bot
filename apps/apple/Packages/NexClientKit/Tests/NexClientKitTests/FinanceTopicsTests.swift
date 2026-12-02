@@ -10,7 +10,6 @@ final class FinanceTopicsTests:XCTestCase {
     func testStableFirstSendAndQueuedReplyContracts() async throws {
         let core=StubCore()
         core.handle {request in
-            if request.path == "/api/agents/finance" {return .json(["botId":"finance"])}
             if request.path == "/api/agents/input" || request.path == "/api/agents/edit" {return .json(["conversationId":"topic-a","messageId":"input-a","taskId":NSNull(),"queued":true],status:202)}
             return .json(["ok":true])
         }
@@ -29,19 +28,28 @@ final class FinanceTopicsTests:XCTestCase {
         XCTAssertEqual(core.recorded("/api/agents/cancel").last?.json["conversationId"] as? String,"topic-a")
         XCTAssertEqual(core.recorded("/api/agents/read").last?.json["seq"] as? Int,9)
     }
-    @MainActor func testDefaultAssistantUsesServerRole() async throws {
-        let core=StubCore()
-        core.handle {request in
-            if request.path == "/api/agents/finance" {return .json(["botId":"finance-role"])}
-            return .json(stateJSON(bots: ["first", "finance-role"]))
+    @MainActor func testWorkspaceLoadsChatModeWithoutChangingTheSelectedAssistant() async throws {
+        let core = StubCore()
+        core.handle { request in
+            if request.path == "/api/agents/messages" { return .json(feedJSON([])) }
+            if request.path == "/api/agents/topics" { return .json(["topics": []]) }
+            var snapshot = stateJSON()
+            snapshot["bots"] = [
+                ["id": "first", "name": "金融助手", "topic_count": 2],
+                ["id": "stock", "name": "研究", "chat_mode": "topics"],
+            ]
+            return .json(snapshot)
         }
-        let store=WorkspaceStore(client:core.client())
-        await store.refresh();await store.loadFinanceAssistant()
-        XCTAssertEqual(store.financeBotID,"finance-role");XCTAssertEqual(store.selectedBotID,"finance-role")
+        let store = WorkspaceStore(client: core.client())
+        store.select("first")
+        await store.refresh()
+        XCTAssertEqual(store.financeBotID, "stock")
+        XCTAssertEqual(store.selectedBotID, "first")
+        XCTAssertEqual(store.bot("first")?.startsNewTopic, false)
         XCTAssertEqual(store.feishuReceiverID(selection: ""), "")
         XCTAssertEqual(store.feishuReceiverID(selection: "first"), "first")
         XCTAssertEqual(store.feishuReceiverID(selection: "deleted"), "")
-        XCTAssertEqual(core.recorded("/api/agents/finance").count,1)
+        XCTAssertTrue(core.recorded("/api/agents/finance").isEmpty)
         store.stop()
     }
 

@@ -252,6 +252,7 @@ export class TaskRuntime {
   deviceExecutor?: (call: Row, args: Record<string, unknown>) => Promise<unknown>;
   connectorExecutor?: (call: Row, args: Record<string, unknown>, authorize: () => Promise<void>) => Promise<unknown>;
   connectorDirectory?: (botId: string) => unknown[];
+  isStockAssistant?: (botId: string) => boolean;
   onCancel?: (taskId: string) => void;
   deviceDirectory?: () => unknown[];
   todoExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
@@ -798,7 +799,7 @@ export class TaskRuntime {
     const topic = this.isTopicTask(taskId);
     const feishuMessage = this.feishuMessageContext(taskId);
     const feishuNote = this.feishuPromptContext(topic, feishuMessage, origin);
-    const financeEvidence = topic && this.store.get("SELECT 1 AS ok FROM agent_roles WHERE bot_id=? AND role='finance_assistant'", bot.id)
+    const financeEvidence = topic && this.isStockAssistant?.(String(bot.id))
       ? "\n可以跨标的查询。引用价格、涨跌幅或分钟行情时，核对证券或指数身份、市场、交易日、当地时区、单位和数据源观测时点。抓取时间仅表明何时取数；缺少目标分钟时给出实际可用粒度和日期。"
       : "";
     const topicNote = topic
