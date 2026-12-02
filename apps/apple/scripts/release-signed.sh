@@ -64,6 +64,7 @@ _PRE_NEXBOT_DISTRIBUTION_CHANNEL="${NEXBOT_DISTRIBUTION_CHANNEL:-}"
 _PRE_APPLE_IOS_EXPORT_METHOD="${APPLE_IOS_EXPORT_METHOD:-}"
 _PRE_APPLE_IOS_UPLOAD="${APPLE_IOS_UPLOAD:-}"
 _PRE_APPLE_IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-}"
+_PRE_APPLE_IOS_PROVISIONING_PROFILE="${APPLE_IOS_PROVISIONING_PROFILE:-}"
 _PRE_BUILD_NUMBER="${BUILD_NUMBER:-}"
 _PRE_KEYCHAIN_PATH="${KEYCHAIN_PATH:-}"
 _PRE_KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-}"
@@ -93,6 +94,7 @@ fi
 [ -n "$_PRE_APPLE_IOS_EXPORT_METHOD" ] && APPLE_IOS_EXPORT_METHOD="$_PRE_APPLE_IOS_EXPORT_METHOD"
 [ -n "$_PRE_APPLE_IOS_UPLOAD" ] && APPLE_IOS_UPLOAD="$_PRE_APPLE_IOS_UPLOAD"
 [ -n "$_PRE_APPLE_IOS_ARCHIVE_IDENTITY" ] && APPLE_IOS_ARCHIVE_IDENTITY="$_PRE_APPLE_IOS_ARCHIVE_IDENTITY"
+[ -n "$_PRE_APPLE_IOS_PROVISIONING_PROFILE" ] && APPLE_IOS_PROVISIONING_PROFILE="$_PRE_APPLE_IOS_PROVISIONING_PROFILE"
 [ -n "$_PRE_BUILD_NUMBER" ] && BUILD_NUMBER="$_PRE_BUILD_NUMBER"
 [ -n "$_PRE_KEYCHAIN_PATH" ] && KEYCHAIN_PATH="$_PRE_KEYCHAIN_PATH"
 [ -n "$_PRE_KEYCHAIN_PASSWORD" ] && KEYCHAIN_PASSWORD="$_PRE_KEYCHAIN_PASSWORD"
@@ -109,7 +111,12 @@ IOS_BUNDLE_ID="${NEXBOT_IOS_BUNDLE_ID:-cn.nexorai.nexbot.ios}"
 IOS_EXPORT_METHOD="${APPLE_IOS_EXPORT_METHOD:-app-store-connect}"
 IOS_UPLOAD="${APPLE_IOS_UPLOAD:-true}"
 IOS_APP_STORE_URL="${NEXBOT_APP_STORE_URL:-}"
-IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-Apple Development}"
+IOS_PROVISIONING_PROFILE="${APPLE_IOS_PROVISIONING_PROFILE:-}"
+if [ -n "$IOS_PROVISIONING_PROFILE" ]; then
+  IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-Apple Distribution}"
+else
+  IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-Apple Development}"
+fi
 
 if [ -n "${NEXBOT_DISTRIBUTION_CHANNEL:-}" ]; then
   IOS_CHANNEL="$NEXBOT_DISTRIBUTION_CHANNEL"
@@ -209,18 +216,25 @@ if [ "$CHECK_ONLY" = true ]; then
 fi
 
 mkdir -p build/release build/signed
+cleanup_generated() {
+  rm -f Config/Mac.release.generated.xcconfig Config/iOS.release.generated.xcconfig
+}
+trap cleanup_generated EXIT
+cleanup_generated
 
 write_export_plist() {
   local out="$1"
   shift
   python3 - "$out" "$@" <<'PY'
-import plistlib, sys
+import json, plistlib, sys
 out = sys.argv[1]
 data = {}
 for item in sys.argv[2:]:
     k, t, v = item.split(":", 2)
     if t == "bool":
         data[k] = v.lower() == "true"
+    elif t == "json":
+        data[k] = json.loads(v)
     else:
         data[k] = v
 with open(out, "wb") as f:
@@ -270,23 +284,25 @@ if [ "$DO_MAC" = true ]; then
   MAC_ARCH=$(uname -m)
   echo "==> Archiving NexBotMac ($MAC_BUNDLE_ID, $VERSION / $BUILD_NUMBER, arch=$MAC_ARCH)"
   rm -rf build/signed/NexBotMac.xcarchive build/signed/mac-export build/signed/dmg
+  # Scope signing overrides to NexBotMac via its xcconfig so SwiftPM resource bundle targets are unaffected.
   # Archive directly with Developer ID so Executor/bundle-executor.sh signs every nested Mach-O
   # binary (node, herdr-core, tokendance-collector, cua-driver, canvas) with Developer ID + runtime + timestamp.
-  # Pin ARCHS to the staged executor architecture (arm64 on Apple Silicon) instead of building a universal slice.
+  cat > Config/Mac.release.generated.xcconfig <<EOF
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = $APPLE_TEAM_ID
+CODE_SIGN_IDENTITY = $APPLE_MAC_SIGN_IDENTITY
+OTHER_CODE_SIGN_FLAGS = --timestamp
+CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO
+NEXBOT_MAC_BUNDLE_ID = $MAC_BUNDLE_ID
+ARCHS = $MAC_ARCH
+ONLY_ACTIVE_ARCH = YES
+EOF
   xcodebuild archive \
     -project NexBot.xcodeproj \
     -scheme NexBotMac \
     -configuration Release \
     -destination 'generic/platform=macOS' \
     -archivePath build/signed/NexBotMac.xcarchive \
-    ARCHS="$MAC_ARCH" \
-    ONLY_ACTIVE_ARCH=YES \
-    CODE_SIGN_STYLE=Manual \
-    DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-    CODE_SIGN_IDENTITY="$APPLE_MAC_SIGN_IDENTITY" \
-    OTHER_CODE_SIGN_FLAGS="--timestamp" \
-    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-    NEXBOT_MAC_BUNDLE_ID="$MAC_BUNDLE_ID" \
     CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
   write_export_plist build/signed/ExportOptions-mac.plist \
@@ -342,34 +358,70 @@ fi
 if [ "$DO_IOS" = true ]; then
   echo "==> Archiving NexBotiOS ($IOS_BUNDLE_ID, $VERSION / $BUILD_NUMBER, channel=$IOS_CHANNEL)"
   rm -rf build/signed/NexBotiOS.xcarchive build/signed/ios-export
-  xcodebuild archive \
-    -project NexBot.xcodeproj \
-    -scheme NexBotiOS \
-    -configuration Release \
-    -sdk iphoneos \
-    -destination 'generic/platform=iOS' \
-    -archivePath build/signed/NexBotiOS.xcarchive \
-    CODE_SIGN_STYLE=Automatic \
-    DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-    CODE_SIGN_IDENTITY="$IOS_ARCHIVE_IDENTITY" \
-    NEXBOT_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
-    NEXBOT_DISTRIBUTION_CHANNEL="$IOS_CHANNEL" \
-    NEXBOT_APP_STORE_URL="$IOS_APP_STORE_URL" \
-    CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-    "${ASC_XCODE_ARGS[@]}"
+  # Scope signing overrides to NexBotiOS via its xcconfig so SwiftPM resource bundle targets stay clean.
+  if [ -n "$IOS_PROVISIONING_PROFILE" ]; then
+    cat > Config/iOS.release.generated.xcconfig <<EOF
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = $APPLE_TEAM_ID
+CODE_SIGN_IDENTITY = $IOS_ARCHIVE_IDENTITY
+PROVISIONING_PROFILE_SPECIFIER = $IOS_PROVISIONING_PROFILE
+NEXBOT_IOS_BUNDLE_ID = $IOS_BUNDLE_ID
+NEXBOT_DISTRIBUTION_CHANNEL = $IOS_CHANNEL
+NEXBOT_APP_STORE_URL = $IOS_APP_STORE_URL
+EOF
+    xcodebuild archive \
+      -project NexBot.xcodeproj \
+      -scheme NexBotiOS \
+      -configuration Release \
+      -sdk iphoneos \
+      -destination 'generic/platform=iOS' \
+      -archivePath build/signed/NexBotiOS.xcarchive \
+      CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+  else
+    cat > Config/iOS.release.generated.xcconfig <<EOF
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM = $APPLE_TEAM_ID
+CODE_SIGN_IDENTITY = $IOS_ARCHIVE_IDENTITY
+NEXBOT_IOS_BUNDLE_ID = $IOS_BUNDLE_ID
+NEXBOT_DISTRIBUTION_CHANNEL = $IOS_CHANNEL
+NEXBOT_APP_STORE_URL = $IOS_APP_STORE_URL
+EOF
+    xcodebuild archive \
+      -project NexBot.xcodeproj \
+      -scheme NexBotiOS \
+      -configuration Release \
+      -sdk iphoneos \
+      -destination 'generic/platform=iOS' \
+      -archivePath build/signed/NexBotiOS.xcarchive \
+      CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+      "${ASC_XCODE_ARGS[@]}"
+  fi
 
   IOS_DEST="export"
   if [ "$IOS_EXPORT_METHOD" = "app-store-connect" ] && [ "$IOS_UPLOAD" = true ]; then
     IOS_DEST="upload"
   fi
 
-  write_export_plist build/signed/ExportOptions-ios.plist \
-    "method:str:$IOS_EXPORT_METHOD" \
-    "destination:str:$IOS_DEST" \
-    "signingStyle:str:automatic" \
-    "teamID:str:$APPLE_TEAM_ID" \
-    "uploadSymbols:bool:true" \
-    "manageAppVersionAndBuildNumber:bool:false"
+  if [ -n "$IOS_PROVISIONING_PROFILE" ]; then
+    PROFILES_JSON=$(python3 -c 'import json,sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$IOS_BUNDLE_ID" "$IOS_PROVISIONING_PROFILE")
+    write_export_plist build/signed/ExportOptions-ios.plist \
+      "method:str:$IOS_EXPORT_METHOD" \
+      "destination:str:$IOS_DEST" \
+      "signingStyle:str:manual" \
+      "signingCertificate:str:Apple Distribution" \
+      "teamID:str:$APPLE_TEAM_ID" \
+      "provisioningProfiles:json:$PROFILES_JSON" \
+      "uploadSymbols:bool:true" \
+      "manageAppVersionAndBuildNumber:bool:false"
+  else
+    write_export_plist build/signed/ExportOptions-ios.plist \
+      "method:str:$IOS_EXPORT_METHOD" \
+      "destination:str:$IOS_DEST" \
+      "signingStyle:str:automatic" \
+      "teamID:str:$APPLE_TEAM_ID" \
+      "uploadSymbols:bool:true" \
+      "manageAppVersionAndBuildNumber:bool:false"
+  fi
 
   echo "==> Exporting iOS archive (method=$IOS_EXPORT_METHOD, destination=$IOS_DEST)"
   xcodebuild -exportArchive \

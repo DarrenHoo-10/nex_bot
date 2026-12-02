@@ -7,3 +7,4 @@ CODE_SIGN_IDENTITY = -
 CODE_SIGN_STYLE = Manual
 NEXBOT_MAC_BUNDLE_ID = cn.nexorai.nexbot.mac
 #include? "Signing.local.xcconfig"
+#include? "Mac.release.generated.xcconfig"

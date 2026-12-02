@@ -7,3 +7,4 @@ NEXBOT_IOS_BUNDLE_ID = cn.nexorai.nexbot.ios
 NEXBOT_DISTRIBUTION_CHANNEL = sideload
 NEXBOT_APP_STORE_URL =
 #include? "Signing.local.xcconfig"
+#include? "iOS.release.generated.xcconfig"
