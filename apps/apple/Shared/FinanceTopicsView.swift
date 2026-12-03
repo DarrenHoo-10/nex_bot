@@ -128,6 +128,7 @@ struct FinanceTopicsView: View {
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @State private var drafts: [String: String] = [:]
     @State private var pending: TopicInput?
+    @State private var dictating = false
     @State private var sending = false
     @State private var errorText: String?
     @State private var generation = 0
@@ -158,7 +159,7 @@ struct FinanceTopicsView: View {
         Binding(get: { drafts[selected ?? "new"] ?? "" }, set: { drafts[selected ?? "new"] = $0 })
     }
     private var canSend: Bool {
-        !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var body: some View {
@@ -618,6 +619,9 @@ struct FinanceTopicsView: View {
                     if canSend { Task { await send() } }
                     #endif
                 }
+                DictationButton(client: workspace.client, draft: draft, active: $dictating,
+                                disabled: sending || pending != nil || workspace.connection != .connected) { errorText = $0 }
+                    .id([botID, selected ?? "", editingMessageID ?? ""])
                 if let current, current.activeTask != nil {
                     Button { Task { await stop(current.id) } } label: {
                         Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
@@ -725,7 +729,7 @@ struct FinanceTopicsView: View {
     }
 
     private func send() async {
-        guard !sending, workspace.connection == .connected else { return }
+        guard !dictating, !sending, workspace.connection == .connected else { return }
         let input = pending ?? TopicInput(botID: botID, text: draft.wrappedValue, conversationID: selected, editingMessageID: editingMessageID)
         pending = input; sending = true; errorText = nil
         defer { sending = false }

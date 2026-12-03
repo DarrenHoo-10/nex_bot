@@ -55,6 +55,7 @@ targets:
         LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
         NSAccessibilityUsageDescription: "允许 NexBot 读取应用界面元素并代为点击与输入，以完成指定的电脑操作"
         NSScreenCaptureUsageDescription: "允许 NexBot 截取应用窗口或屏幕画面，以便观察界面状态并完成电脑操作"
+        NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
@@ -106,6 +107,7 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSPhotoLibraryAddUsageDescription: "保存对话中的图片和视频到相册"

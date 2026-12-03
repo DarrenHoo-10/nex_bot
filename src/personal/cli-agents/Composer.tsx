@@ -1,3 +1,4 @@
+import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
@@ -128,6 +129,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const realQueue = !draft && showsQueue ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
+  const [dictating, setDictating] = useState(false);
   const draftRef=useRef<HTMLTextAreaElement>(null);
   const formRef=useRef<HTMLFormElement>(null);
   const contextPanel = useRef<HTMLDivElement>(null);
@@ -310,6 +312,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   // the paused note matters only while something waits in the queue
   const pausedNote = !review && queue?.paused && realQueue.length > 0;
   const submit = async () => {
+    if (dictating) return;
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
@@ -588,9 +591,11 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           )}
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
         </>
+        <DictationButton key={JSON.stringify([key, revisionId])} field={draftRef} change={change} error={setError}
+          disabled={busy || sending || !!draft?.busy} activeChange={setDictating}/>
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
-        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
+        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
       </div>
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {mode.kind==="send" && mode.outside && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}

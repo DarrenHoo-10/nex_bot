@@ -1,3 +1,4 @@
+import { DICTATION_PATH } from "../../shared/dictation.ts";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, lstatSync } from "node:fs";
 import path from "node:path";
@@ -118,13 +119,13 @@ export async function createWorkspaceService(options: AppOptions) {
     primary.server.removeListener("upgrade", primary.handleUpgrade);
     primary.server.on("upgrade", (request, socket, head) => {
       const bearer = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
-      if (request.url === CLI_STREAM_PATH) {
-        // Browser terminals log in with the `nex` cookie; the workspace that owns that session serves the socket. An unknown token falls to the primary, which refuses it with 401.
+      if (request.url === CLI_STREAM_PATH || request.url === DICTATION_PATH) {
+        // Browser streams use the nex cookie. The workspace owning that session authenticates the upgrade.
         if (closing) { socket.destroy(); return; }
         const token = bearer || request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) || "";
         const digest = token && token.length <= 200 ? hash(token) : "";
         const target = digest ? apps().find((app) => app.store.get("SELECT id FROM user_sessions WHERE token_hash=?", digest)) : undefined;
-        (target ?? primary).cliStream.handleUpgrade(request, socket, head);
+        (target ?? primary).handleUpgrade(request, socket, head);
         return;
       }
       const token = bearer;

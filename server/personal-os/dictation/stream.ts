@@ -1,0 +1,132 @@
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import { DICTATION_MAX_MS, DICTATION_SAMPLE_RATE, DICTATION_VERSION, type DictationErrorCode, type DictationEvent } from "../../../shared/dictation.ts";
+import { ownerSocketLogin, refuseUpgrade, type OwnerSocketAccess } from "../owner-socket.ts";
+import type { DictationProvider, RecognitionSession } from "./provider.ts";
+
+const FRAME_LIMIT = 32 * 1024;
+const AUDIO_LIMIT = DICTATION_SAMPLE_RATE * 2 * DICTATION_MAX_MS / 1000;
+
+export class DictationStream {
+  private readonly server = new WebSocketServer({ noServer: true, maxPayload: FRAME_LIMIT, perMessageDeflate: false });
+  private readonly sessions = new Map<WebSocket, { id: string; end: (code?: DictationErrorCode) => void }>();
+  private closed = false;
+  constructor(private readonly access: OwnerSocketAccess, private readonly provider?: DictationProvider) {}
+
+  readonly handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => socket.destroy());
+    void ownerSocketLogin(request, this.access).then(login => {
+      if (!login.ok) return refuseUpgrade(socket, login.status);
+      if (this.closed || socket.destroyed) return refuseUpgrade(socket, 503);
+      if (this.sessions.size >= 4) return refuseUpgrade(socket, 429);
+      this.server.handleUpgrade(request, socket, head, ws => this.attach(ws, login.sessionId, login.token));
+    }).catch(() => refuseUpgrade(socket, 503));
+  };
+
+  private attach(ws: WebSocket, id: string, token: string) {
+    let phase: "new" | "starting" | "listening" | "finishing" | "closed" = "new";
+    let upstream: RecognitionSession | undefined;
+    let received = 0;
+    let verifying = false;
+    let reachedLimit = false;
+    let deadline: NodeJS.Timeout | undefined;
+    const send = (event: DictationEvent) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
+    };
+    const end = (code?: DictationErrorCode) => {
+      if (phase === "closed") return;
+      phase = "closed";
+      clearTimeout(deadline);
+      clearTimeout(idle);
+      clearInterval(reauth);
+      this.sessions.delete(ws);
+      try { upstream?.close(); } catch { /* Still release the client if the provider failed during teardown. */ }
+      if (code) send({ type: "error", code });
+      ws.close();
+    };
+    let idle = setTimeout(() => end("timeout"), 15_000).unref();
+    const reauth = setInterval(() => {
+      if (verifying) return;
+      verifying = true;
+      void this.access.authorize(token).then(login => {
+        if (!login.ok || login.sessionId !== id) end("unauthorized");
+      }).catch(() => end("failed")).finally(() => { verifying = false; });
+    }, 15_000).unref();
+    const finish = () => {
+      phase = "finishing";
+      clearTimeout(deadline);
+      clearTimeout(idle);
+      if (!received) {
+        send({ type: "transcript", text: "", final: true });
+        return end();
+      }
+      idle = setTimeout(() => end("timeout"), 8_000).unref();
+      upstream!.finish();
+    };
+    const finishAtLimit = () => {
+      if (phase !== "listening") return;
+      reachedLimit = true;
+      try { finish(); } catch { end("failed"); }
+    };
+    this.sessions.set(ws, { id, end });
+    ws.on("close", () => end());
+    ws.on("error", () => end());
+    ws.on("message", (data, binary) => {
+      if (phase === "closed") return;
+      try {
+        if (binary) {
+          // Frames already in flight at the five-minute cutoff must not discard the final result.
+          if (reachedLimit && phase === "finishing") return;
+          if (!Buffer.isBuffer(data) || phase !== "listening" || !data.length || data.length % 2) return end("invalid");
+          const accepted = data.subarray(0, AUDIO_LIMIT - received);
+          received += accepted.length;
+          idle.refresh();
+          upstream!.write(accepted);
+          if (received === AUDIO_LIMIT) finishAtLimit();
+          return;
+        }
+        if (!Buffer.isBuffer(data) || data.length > 256) return end("invalid");
+        let message;
+        try { message = JSON.parse(data.toString()); } catch { return end("invalid"); }
+        if (message?.type === "cancel") return end();
+        if (message?.type === "start" && message.version === DICTATION_VERSION && phase === "new") {
+          if (!this.provider) return end("unavailable");
+          phase = "starting";
+          const opened = this.provider.open({
+            ready: () => {
+              if (phase !== "starting") return;
+              phase = "listening";
+              idle.refresh();
+              deadline = setTimeout(finishAtLimit, DICTATION_MAX_MS).unref();
+              send({ type: "ready" });
+            },
+            transcript: (text, final) => {
+              if (phase !== "listening" && phase !== "finishing") return;
+              send({ type: "transcript", text, final });
+              if (final) end();
+            },
+            failed: () => end("failed"),
+          });
+          upstream = opened;
+          if (!this.sessions.has(ws)) opened.close();
+          return;
+        }
+        if (message?.type === "stop") {
+          if (phase === "listening") return finish();
+          if (reachedLimit && phase === "finishing") return;
+        }
+        end("invalid");
+      } catch { end("failed"); }
+    });
+  }
+
+  closeSession(id: string) {
+    for (const session of this.sessions.values()) if (session.id === id) session.end("unauthorized");
+  }
+  close() {
+    this.closed = true;
+    for (const session of this.sessions.values()) session.end();
+    this.server.close();
+  }
+}

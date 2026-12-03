@@ -34,6 +34,9 @@ import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
+import { DictationStream } from "./dictation/stream.ts";
+import { configuredDictationProvider } from "./dictation/configuration.ts";
+import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
@@ -72,7 +75,7 @@ import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+export interface AppOptions { dictationProvider?: DictationProvider; groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -162,6 +165,7 @@ export async function createPersonalApp(options: AppOptions) {
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
+      dictation.closeSession(sessionId);
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
@@ -389,18 +393,20 @@ export async function createPersonalApp(options: AppOptions) {
     return hosts.has(host);
   };
   const originFor = (host: string) => options.publicOrigin && host === new URL(options.publicOrigin).host ? new URL(options.publicOrigin).origin : `http://${host}`;
-  const cliStream = new CliAgentStream(cliHub, {
-    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs,
+  const socketAccess = {
+    hostAllowed, originFor,
     // Only the owner's own login may reach a device terminal; a finance delegation never does.
-    authorize: async (token): Promise<StreamAuth> => {
+    authorize: async (token: string): Promise<StreamAuth> => {
       let session;
       try { session = await authenticate(token); } catch { return { ok: false, status: 503 }; }
       if (!session) return { ok: false, status: 401 };
       if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 };
       return { ok: true, sessionId: String(session.id) };
     },
-  });
-  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade });
+  };
+  const cliStream = new CliAgentStream(cliHub, { ...socketAccess, pingMs, pongTimeoutMs, reauthMs });
+  const dictation = new DictationStream(socketAccess, options.dictationProvider ?? configuredDictationProvider());
+  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
@@ -668,7 +674,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
-      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); }
+      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); }
       await identity.logout(token); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return;
     }
     if (identity && url.pathname === "/api/auth/refresh" && request.method === "POST") {
@@ -1099,7 +1105,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
       if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
       }
@@ -1116,7 +1122,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
@@ -1371,7 +1377,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); dictation.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1417,7 +1423,7 @@ export async function createPersonalApp(options: AppOptions) {
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
   if (!options.accountWorkspaces) { feishu.start(); wecom.start(); }
-  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
@@ -1427,7 +1433,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
+    cliStream.close(); dictation.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

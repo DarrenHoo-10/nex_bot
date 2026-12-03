@@ -405,6 +405,7 @@ struct AgentSessionDetail: View {
             }
 
             AgentComposer(
+                client: workspace.client,
                 model: model,
                 session: session,
                 telemetry: AgentComposerTelemetrySnapshot.build(
@@ -2576,6 +2577,8 @@ struct AgentRequestCard: View {
 // MARK: Composer (Direct stopped typing, Inset Queue + Withdraw, Goal Mode, Files, Notes, Edit-Resend, Slash Skills)
 
 private struct AgentComposer: View {
+    let client: CoreClient
+    @State private var dictating = false
     let model: CliAgentsModel
     let session: CliSession
     let telemetry: AgentComposerTelemetrySnapshot?
@@ -2692,7 +2695,7 @@ private struct AgentComposer: View {
     private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
     private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
     private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty }
-    private var canSend: Bool { hasPayload && !goalBlocked && !tooLong && !sending }
+    private var canSend: Bool { !dictating && hasPayload && !goalBlocked && !tooLong && !sending }
 
     var body: some View {
         let _ = nexAgentSkinRaw
@@ -2929,6 +2932,8 @@ private struct AgentComposer: View {
                     telemetry: telemetry,
                     onPulse: { localCelebrate += 1 }
                 )
+                DictationButton(client: client, draft: $draft, active: $dictating, disabled: sending) { error = $0 }
+                    .id([session.key, revision?.messageId ?? ""])
                 if running && !sending && !hasPayload {
                     Button { Task { await interrupt() } } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 26))

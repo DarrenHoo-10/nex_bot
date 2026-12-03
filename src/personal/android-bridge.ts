@@ -125,7 +125,11 @@ export function installAndroidBridge() {
     onmessage: SocketLike["onmessage"] = null;
     onclose: SocketLike["onclose"] = null;
     onerror: SocketLike["onerror"] = null;
-    constructor() { sockets.set(this.id, this); native.streamOpen(this.id); }
+    constructor(dictation = false) {
+      sockets.set(this.id, this);
+      if (dictation) send("dictationOpen", [this.id]);
+      else native.streamOpen(this.id);
+    }
     send(data: string | Uint8Array) {
       if (this.readyState !== 1) throw new Error("连接未就绪");
       if (typeof data === "string") native.streamText(this.id, data); else native.streamBinary(this.id, toBase64(data));
@@ -155,6 +159,7 @@ export function installAndroidBridge() {
     minimize: () => action("background"),
     workspaceReady: () => action("ready"),
     openCliSocket: (): SocketLike => new NativeStreamSocket(),
+    openDictationSocket: (): SocketLike => new NativeStreamSocket(true),
     updateState: () => action("updateState"),
     checkUpdate: () => action("checkUpdate"),
     installUpdate: () => action("installUpdate"),

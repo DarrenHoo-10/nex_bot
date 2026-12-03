@@ -66,6 +66,14 @@ public final class URLSessionCliSocket: NSObject, CliSocket, URLSessionWebSocket
         }
     }
 
+    /// Suspends until the frame is written, so a live audio producer can bound its queue.
+    public func sendAwaiting(_ message: CliSocketMessage) async throws {
+        switch message {
+        case .text(let value): try await task.send(.string(value))
+        case .data(let bytes): try await task.send(.data(bytes))
+        }
+    }
+
     public func receive() async throws -> CliSocketMessage {
         switch try await task.receive() {
         case .string(let s): return .text(s)

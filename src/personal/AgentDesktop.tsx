@@ -45,6 +45,7 @@ import { companionState, companionLabels, type CompanionState } from "./avatars/
 import { BrandMark } from "./components/BrandMark";
 import { SecretCard } from "./components/SecretCards";
 import type { SecretCardView } from "../../shared/secrets";
+import { DictationButton } from "./dictation/DictationButton";
 import { ComposerControls } from "./components/ComposerControls";
 import { DocumentCard } from "./components/DocumentCard";
 import { replyLayout } from "./long-reply";
@@ -237,6 +238,7 @@ export function AgentDesktop() {
   const [editInput,setEditInput] = useState<string>();
   const conversation = topicMode ? topicId : undefined;
   const draftKey = conversation ? JSON.stringify([botId,conversation]) : botId;
+  const [dictating, setDictating] = useState(false);
   const destination = useRef(draftKey);
   destination.current = draftKey;
   const topic = topics.find(item => item.conversationId === conversation);
@@ -897,7 +899,7 @@ export function AgentDesktop() {
     stickToBottom.current = !(targetTopic && Number(targetTopic.unread_count ?? 0) > 0);
   }, [conversation]);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     if (replyJob) { sendJobReply(raw, target, replyJob); return; }
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
@@ -1544,10 +1546,12 @@ export function AgentDesktop() {
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
+              <DictationButton key={JSON.stringify([draftKey, editInput, replyJob?.id, state.sync.privacyEpoch])} field={composerRef}
+                change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
               {tasks.length > 0 && !draft.trim() && !attachments.length && !pending.length
                 ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={14} fill="currentColor"/></button>
-                : <button className="send" aria-label="发送消息" disabled={busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot}><ArrowUp size={19}/></button>}
+                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
         </div>}

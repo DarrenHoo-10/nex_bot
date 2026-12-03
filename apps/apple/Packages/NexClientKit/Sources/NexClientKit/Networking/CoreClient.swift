@@ -45,6 +45,15 @@ public struct CoreClient: Sendable {
     /// The same client with another bearer token (after a session refresh). Origin and URLSession are kept.
     public func withToken(_ token: String?) -> CoreClient { CoreClient(origin: origin, token: token, session: session) }
 
+    func authorizedWebSocketRequest(_ path: String) -> URLRequest? {
+        guard let token, var components = URLComponents(string: origin.string + path) else { return nil }
+        components.scheme = origin.isHTTPS ? "wss" : "ws"
+        guard let url = components.url else { return nil }
+        var r = URLRequest(url: url)
+        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return r
+    }
+
     /// `GET` of a non-JSON body. Returns the bytes and the response headers (lower-cased names).
     func getData(_ path: String, timeout: TimeInterval = 60) async throws -> (data: Data, headers: [String: String]) {
         let r = try request(path, query: [], body: nil, timeout: timeout)

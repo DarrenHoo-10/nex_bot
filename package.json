@@ -88,6 +88,7 @@
   "dependencies": {
     "@clack/prompts": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.0.4",
+    "@google-cloud/speech": "8.2.1",
     "@hpke/core": "1.9.0",
     "@larksuiteoapi/node-sdk": "1.76.0",
     "@trycua/cua-driver": "0.68.0",

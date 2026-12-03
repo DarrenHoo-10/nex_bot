@@ -1,3 +1,4 @@
+import { DictationButton } from "./dictation/DictationButton";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, AtSign, Menu, MoreHorizontal, Paperclip, Send } from "lucide-react";
 import { api, desktop, str, type RecordRow, type State } from "./api";
@@ -425,6 +426,8 @@ function GroupChat({
   const [selection,setSelection] = useState<Set<string> | null>(null);
   const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before });
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [dictating, setDictating] = useState(false);
   const [editing, setEditing] = useState(false),
     [draft, setDraft] = useState(""),
     [targets, setTargets] = useState<string[]>([]);
@@ -522,6 +525,7 @@ function GroupChat({
     follow.current = true;
   };
   const send = () => {
+    if (dictating) return;
     if (assign) {
       void submit("mention", { messageId: assign.id, mentions: targets }, () => {
         setAssign(undefined);
@@ -746,7 +750,7 @@ function GroupChat({
             </button>
           ))}
           {!assign && (
-            <textarea
+            <textarea ref={field}
               value={draft}
               placeholder={data.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手"}
               onChange={(e) => {
@@ -784,11 +788,12 @@ function GroupChat({
                 </button>
               </>
             )}
+            {!assign && <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={busy} activeChange={setDictating}/>}
             <button
               className="group-primary"
               aria-label="发送"
               disabled={
-                busy ||
+                dictating || busy ||
                 (assign
                   ? !targets.length
                   : (!draft.trim() && !files.length) || (discuss && (!summary || !targets.length)))

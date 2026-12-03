@@ -221,6 +221,7 @@ struct JobDetailView: View {
     @State private var stopping = false
     @State private var draft = ""
     @State private var pendingSend: (text: String, clientID: String)?
+    @State private var dictating = false
     @State private var sending = false
     @State private var outgoing: [(id: String, text: String, at: Double)] = []
     @State private var refreshNonce = 0
@@ -230,7 +231,7 @@ struct JobDetailView: View {
     private var bot: Bot? { job.flatMap { workspace.bot($0.botID) } }
     private var working: Bool { job?.isBusy == true }
     private var canSend: Bool {
-        !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && job != nil && job?.stage != "stopped"
+        !dictating && !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && job != nil && job?.stage != "stopped"
     }
 
     private enum EntryKind {
@@ -631,6 +632,8 @@ struct JobDetailView: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
 
+            DictationButton(client: workspace.client, draft: $draft, active: $dictating,
+                            disabled: sending || job == nil || stopped) { error = $0 }.id(jobID)
             Button { Task { await send() } } label: {
                 Group {
                     if sending { ProgressView().controlSize(.small) }
@@ -653,7 +656,7 @@ struct JobDetailView: View {
 
     private func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending, let job, job.stage != "stopped" else { return }
+        guard !dictating, !text.isEmpty, !sending, let job, job.stage != "stopped" else { return }
         if pendingSend?.text != text {
             pendingSend = (text: text, clientID: UUID().uuidString)
         }

@@ -20,6 +20,7 @@ export type StreamEvent =
 /** The slice of WebSocket this client uses, so a test can pass a fake. */
 export interface SocketLike {
   binaryType: string;
+  readonly bufferedAmount?: number;
   readyState: number;
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;

@@ -1,0 +1,48 @@
+.dictation-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.dictation-control .dictation-key {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--muted-foreground, currentColor);
+  background: transparent;
+}
+.dictation-control .dictation-key:hover,
+.dictation-control .dictation-key[aria-pressed="true"] {
+  color: var(--brand, currentColor);
+  background: var(--brand-soft, transparent);
+}
+.dictation-control .dictation-preview {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  bottom: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: max-content;
+  max-width: min(62vw, 22rem);
+  padding: 4px 4px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--card-foreground, CanvasText);
+  background: var(--card, Canvas);
+  box-shadow: var(--shadow-float);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.dictation-preview [role="status"] {
+  min-width: 0;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

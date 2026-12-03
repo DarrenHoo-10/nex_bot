@@ -23,6 +23,7 @@ struct NativeGroupPanel: View {
     @State private var messageSelection: Set<String>?
     @State private var editing: NativeGroup?
     @State private var draft = ""
+    @State private var dictating = false
     @State private var targets: [String] = []
     @State private var reply: NativeGroupMessage?
     @State private var assigning: NativeGroupMessage?
@@ -227,7 +228,11 @@ struct NativeGroupPanel: View {
                     Button(discussion ? "取消讨论" : "讨论一轮") { discussion.toggle() }
                 }
                 Spacer()
+                if assigning == nil {
+                    DictationButton(client: workspace.client, draft: $draft, active: $dictating, disabled: busy) { errorText = $0 }.id(groupID)
+                }
                 Button("发送") { send() }
+                    .disabled(dictating)
                     .disabled(assigning != nil ? targets.isEmpty : (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty) || (discussion && (summarizer.isEmpty || targets.isEmpty)))
             }
         }.padding().disabled(busy)
@@ -254,6 +259,7 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
+        guard !dictating else { return }
         let fields: GroupFields = ["mentions": .array(targets.map(JSONValue.string))]
         if let assigning { submit("mention", fields.merging(["messageId": .string(assigning.id)]) { _, v in v }, clear: true); return }
         var body = fields

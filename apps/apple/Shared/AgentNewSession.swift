@@ -208,6 +208,7 @@ struct AgentNewSessionPage: View {
     @State private var branchListExpanded = false
     /// the user's choice for uncommitted changes on a blocked dirty switch
     @State private var dirtyAction: String?
+    @State private var dictating = false
     @State private var message = ""
     @State private var chosenModel = ""
     @State private var effort = ""
@@ -742,9 +743,12 @@ struct AgentNewSessionPage: View {
                     .accessibilityLabel("模型设置")
                     #endif
                 }
+                if let client {
+                    DictationButton(client: client, draft: $message, active: $dictating, disabled: blocker != nil) { imageError = $0 }
+                }
                 Button(action: start) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)) }
                     .buttonStyle(.plain).foregroundStyle(ready ? Theme.nexAgentSolid : Theme.offline)
-                    .fixedSize().disabled(!ready).accessibilityLabel("开始会话")
+                    .fixedSize().disabled(dictating || !ready).accessibilityLabel("开始会话")
             }
         }
         .padding(14)
@@ -756,7 +760,7 @@ struct AgentNewSessionPage: View {
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(catalog.models, id: id) }
 
     private func start() {
-        guard ready, let dir else { return }
+        guard !dictating, ready, let dir else { return }
         let wtBranch = existingPath.isEmpty ? branch?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 branch: wtBranch,

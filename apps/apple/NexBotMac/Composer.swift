@@ -33,11 +33,12 @@ struct Composer: View {
     private var botName: String { bot?.name ?? "Agent" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil }
+    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil }
     private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
     private var showStop: Bool {
         !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty
     }
+    @State private var dictating = false
     @State private var stopping = false
 
     private func stopAll() {
@@ -88,6 +89,9 @@ struct Composer: View {
                 Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
                     .buttonStyle(.plain).disabled(controlsDisabled)
                     .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                DictationButton(client: workspace.client, draft: $conversation.draft, active: $dictating,
+                                disabled: workspace.connection != .connected || conversation.isSending) { menuError = $0 }
+                    .id([botID, conversation.replyJob?.id ?? ""])
                 sendButton
             }
         }

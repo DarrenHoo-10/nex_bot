@@ -1,11 +1,13 @@
 package com.nexorai.nexbot.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
@@ -16,6 +18,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.webkit.PermissionRequest
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -80,6 +83,10 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         workspace.fileCallback = null
     }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> workspace.finishSave(uri) }
+    val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        workspace.microphonePermissionResult(granted)
+    }
+    workspace.requestMicrophone = { microphone.launch(Manifest.permission.RECORD_AUDIO) }
     workspace.pickFiles = { picker.launch(arrayOf("*/*")) }
     workspace.chooseSave = { saver.launch(it) }
     BackHandler {
@@ -141,6 +148,9 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var fileCallback: ValueCallback<Array<Uri>>? = null
+    var requestMicrophone: () -> Unit = {}
+    private var microphoneRequest: PermissionRequest? = null
+    private var microphonePromptInFlight = false
     var pickFiles: () -> Unit = {}
     var chooseSave: (String) -> Unit = {}
     private val updater = AppUpdater(context, coreOrigin) { state ->
@@ -157,6 +167,20 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         settings.setSupportMultipleWindows(false)
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true)
         webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) {
+                if (!eligibleMicrophoneRequest(request) || microphonePromptInFlight) { request.deny(); return }
+                microphoneRequest = request
+                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    microphonePermissionResult(true)
+                } else {
+                    microphonePromptInFlight = true
+                    try { requestMicrophone() } catch (_: Exception) { microphonePermissionResult(false) }
+                }
+            }
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (microphoneRequest === request) microphoneRequest = null
+            }
+
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (view == null) { callback?.onCustomViewHidden(); return }
                 exitFullscreen()
@@ -504,9 +528,23 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         if (loaded) web.evaluateJavascript("window.dispatchEvent(new CustomEvent('nex-android-agent',{detail:${JSONObject.quote(id)}}))", null)
     }
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
-    fun pause() { active = false; streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
+    private fun eligibleMicrophoneRequest(request: PermissionRequest): Boolean =
+        active && !closed && loaded && web.url == "$origin/index.html" && request.origin.toString().trimEnd('/') == origin &&
+            request.resources.contentEquals(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+
+    fun microphonePermissionResult(granted: Boolean) {
+        microphonePromptInFlight = false
+        val request = microphoneRequest ?: return
+        microphoneRequest = null
+        if (granted && eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        else request.deny()
+    }
+
+    private fun discardMicrophoneRequest() { microphoneRequest?.deny(); microphoneRequest = null }
+
+    fun pause() { active = false; discardMicrophoneRequest(); streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
     fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; discardMicrophoneRequest(); setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
 }
 
 internal enum class ClipboardCleanup { WAIT, CLEAR, FORGET }

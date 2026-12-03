@@ -12,13 +12,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Native half of the Agent mode stream (`/api/cli-agents/stream`) for the bundled
+ * Relays the Agent mode and dictation WebSockets for the bundled
  * workspace. The WebView cannot open a WebSocket (its CSP is `connect-src 'none'`
  * and a page cannot send `Authorization`), so the page asks the app to hold the
  * socket and this class relays frames both ways.
  *
  * The relay is deliberately dumb: one OkHttp WebSocket per page-chosen id, the
- * fixed Core path, the current bearer on the upgrade, text frames as strings and
+ * fixed Core paths, the current bearer on the upgrade, text frames as strings and
  * binary frames as base64. It never retries. When a socket ends for any reason
  * the page is told once with a close code and its own reconnect logic (backoff,
  * subscription replay, keep-alive ping) decides what happens next. Frame
@@ -46,6 +46,7 @@ class CliStreamRelay(
     fun dispatch(method: String, args: List<String>): Boolean {
         when (method) {
             "streamOpen" -> open(args[0])
+            "dictationOpen" -> open(args[0], dictation = true)
             "streamText" -> sendText(args[0], args[1])
             "streamBinary" -> sendBinary(args[0], args[1])
             "streamClose" -> close(args[0], args.getOrNull(1)?.toIntOrNull() ?: CLOSE_NORMAL)
@@ -54,13 +55,13 @@ class CliStreamRelay(
         return true
     }
 
-    fun open(id: String) {
+    fun open(id: String, dictation: Boolean = false) {
         if (!ID.matches(id)) { sink.closed(id.take(MAX_ID), CLOSE_POLICY); return }
         if (sockets.containsKey(id)) return
         val bearer = token()?.takeIf { it.isNotBlank() }
         if (bearer == null) { sink.closed(id, CLOSE_UNAUTHORIZED); return }
         if (sockets.size >= MAX_SOCKETS) { sink.closed(id, CLOSE_TRY_AGAIN); return }
-        val request = Request.Builder().url(streamUrl(origin)).header("Authorization", "Bearer $bearer").build()
+        val request = Request.Builder().url(streamUrl(origin, dictation)).header("Authorization", "Bearer $bearer").build()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (owns(id, webSocket)) sink.opened(id)
@@ -147,14 +148,14 @@ class CliStreamRelay(
         private const val MAX_ID = 40
         private val ID = Regex("^[A-Za-z0-9_-]{1,$MAX_ID}$")
 
-        fun streamUrl(origin: String): String {
+        fun streamUrl(origin: String, dictation: Boolean = false): String {
             val base = origin.trimEnd('/')
             val rest = when {
                 base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
                 base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
                 else -> throw IllegalArgumentException("不支持的服务地址")
             }
-            return "$rest/api/cli-agents/stream"
+            return if (dictation) "$rest/api/dictation/stream" else "$rest/api/cli-agents/stream"
         }
 
         /** OkHttp refuses reserved codes (1005, 1006, 1015...) and the page may pass anything. */
