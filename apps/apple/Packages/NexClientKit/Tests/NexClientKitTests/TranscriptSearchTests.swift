@@ -12,13 +12,14 @@ final class TranscriptSearchTests: XCTestCase {
         XCTAssertEqual(TranscriptSearch.matchTerm("Claude Code session", "claudecode"), TranscriptTermHit(start: 0, end: 11, tier: 1))
         XCTAssertEqual(TranscriptSearch.matchTerm("Read quota_cache.json", "quotacache"), TranscriptTermHit(start: 5, end: 16, tier: 1))
         XCTAssertEqual(TranscriptSearch.matchTerm("配额数据手动刷新完成", "配额刷新"), TranscriptTermHit(start: 0, end: 8, tier: 2))
-        XCTAssertEqual(TranscriptSearch.matchTerm("StreamObserver proxy", "strob"), TranscriptTermHit(start: 0, end: 9, tier: 2))
+        XCTAssertEqual(TranscriptSearch.matchTerm("StreamObserver proxy", "strob"), TranscriptTermHit(start: 0, end: 8, tier: 2))
     }
 
     func testRejectsScatteredCrossParagraphMatches() {
         let distant = "alpha " + String(repeating: "x", count: 40) + " beta " + String(repeating: "y", count: 40) + " gamma"
         XCTAssertNil(TranscriptSearch.matchTerm(distant, "abg"))
         XCTAssertNil(TranscriptSearch.matchTerm("配额\n\n刷新", "配额刷新"))
+        XCTAssertEqual(TranscriptSearch.matchTerm("配额\n \n刷新。配额_刷新", "配额刷新"), TranscriptTermHit(start: 8, end: 13, tier: 1))
     }
 
     func testSearchEntriesChronologicallyAcrossRawAndTranslatedText() {

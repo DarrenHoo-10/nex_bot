@@ -172,11 +172,14 @@ public enum TranscriptSearch {
 
     private static func containsParagraphBreak(_ chars: [Character], from: Int, to: Int) -> Bool {
         guard to - from >= 2 else { return false }
-        var i = max(0, from)
-        let end = min(chars.count - 1, to - 1)
-        while i < end {
-            if chars[i].isNewline && chars[i + 1].isNewline { return true }
-            i += 1
+        var afterNewline = false
+        for char in chars[from..<to] {
+            if char.isNewline {
+                if afterNewline { return true }
+                afterNewline = true
+            } else if !char.isWhitespace {
+                afterNewline = false
+            }
         }
         return false
     }
@@ -212,10 +215,14 @@ public enum TranscriptSearch {
         guard normTerm.count >= 2 else { return nil }
 
         let norm = normalize(origChars)
-        if let normIdx = indexOfSubarray(norm.chars, normTerm) {
+        var candidate = 0
+        while let normIdx = indexOfSubarray(norm.chars, normTerm, from: candidate) {
             let start = norm.map[normIdx]
             let end = norm.map[normIdx + normTerm.count - 1] + 1
-            return TranscriptTermHit(start: start, end: end, tier: 1)
+            if !containsParagraphBreak(origChars, from: start, to: end) {
+                return TranscriptTermHit(start: start, end: end, tier: 1)
+            }
+            candidate = normIdx + 1
         }
 
         let firstChar = normTerm[0]

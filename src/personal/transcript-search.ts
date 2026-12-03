@@ -36,6 +36,7 @@ export interface TranscriptSearchMatch {
 }
 
 const SEPARATOR_RE = /[\s_\-./:\\]+/;
+const PARAGRAPH_BREAK = /\r?\n[^\S\r\n]*\r?\n/;
 const MAX_FUZZY_GAP = 6;
 const MAX_SPANS_PER_TERM = 40;
 const SNIPPET_MAX = 88;
@@ -99,11 +100,10 @@ export function matchFuzzyTerm(text: string, rawTerm: string): FuzzyTermHit | nu
   if (normTerm.length < 2) return null;
 
   const norm = normalizeSeparators(text);
-  const normIdx = norm.chars.indexOf(normTerm);
-  if (normIdx >= 0) {
+  for (let normIdx = norm.chars.indexOf(normTerm); normIdx >= 0; normIdx = norm.chars.indexOf(normTerm, normIdx + 1)) {
     const start = norm.map[normIdx]!;
     const end = norm.map[normIdx + normTerm.length - 1]! + 1;
-    return { start, end, tier: 1 };
+    if (!PARAGRAPH_BREAK.test(text.slice(start, end))) return { start, end, tier: 1 };
   }
 
   // Tier 2: bounded tight subsequence inside a compact span (no cross-paragraph matches).
@@ -126,7 +126,7 @@ export function matchFuzzyTerm(text: string, rawTerm: string): FuzzyTermHit | nu
         if (gap > MAX_FUZZY_GAP || orig - origStart + 1 > maxSpan) break;
         if (norm.chars[cursor] === target) {
           // Never bridge across a blank line / paragraph break.
-          if (!text.slice(prevOrig, orig).includes("\n\n")) {
+          if (!PARAGRAPH_BREAK.test(text.slice(prevOrig, orig))) {
             found = cursor;
             break;
           }

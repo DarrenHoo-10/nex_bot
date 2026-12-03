@@ -20,13 +20,14 @@ describe("transcript fuzzy search", () => {
     expect(matchFuzzyTerm("Claude Code session", "claudecode")).toEqual({ start: 0, end: 11, tier: 1 });
     expect(matchFuzzyTerm("Read quota_cache.json", "quotacache")).toEqual({ start: 5, end: 16, tier: 1 });
     expect(matchFuzzyTerm("配额数据手动刷新完成", "配额刷新")).toEqual({ start: 0, end: 8, tier: 2 });
-    expect(matchFuzzyTerm("StreamObserver proxy", "strob")).toEqual({ start: 0, end: 9, tier: 2 });
+    expect(matchFuzzyTerm("StreamObserver proxy", "strob")).toEqual({ start: 0, end: 8, tier: 2 });
   });
 
   it("rejects noisy scattered matches across distant text or paragraphs", () => {
     const distant = "alpha " + "x".repeat(40) + " beta " + "y".repeat(40) + " gamma";
     expect(matchFuzzyTerm(distant, "abg")).toBeNull();
     expect(matchFuzzyTerm("配额\n\n刷新", "配额刷新")).toBeNull();
+    expect(matchFuzzyTerm("配额\n \n刷新。配额_刷新", "配额刷新")).toEqual({ start: 8, end: 13, tier: 1 });
   });
 
   it("matches multi-term queries across primary and translated text in chronological order", () => {
