@@ -47,8 +47,13 @@ function platforms({ windows, android, mac, ios }: ClientDownloads) {
     { icon: Globe, name: "网页版", detail: "浏览器直接使用", note: "对话和管理助手，无需安装", href: "#login", action: "立即登录" },
   ];
 }
-function releaseNote({ windows, android, mac, ios }: ClientDownloads) {
-  const published = [windows?.publishedAt, android?.publishedAt, mac?.publishedAt, ios?.publishedAt].filter(Boolean).sort().at(-1);
+export function latestClientRelease({ windows, android, mac, ios }: ClientDownloads) {
+  return [windows, android, mac, ios]
+    .filter((client) => client !== undefined)
+    .sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))[0];
+}
+
+function releaseNote(published?: string) {
   const date = published ? new Date(published).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" }) : "";
   return `${date ? `最新预览版发布于 ${date}。` : "安装包发布在 GitHub。"}Windows 包尚无发布者签名，Android 包为测试签名。`;
 }
@@ -105,7 +110,7 @@ function ProductPreview() {
 
 export function HomePage({ login, signedIn = false }: { login: ReactNode; signedIn?: boolean }) {
   const downloads = useClientDownloads();
-  const publishedClient = downloads.windows;
+  const publishedClient = latestClientRelease(downloads);
   return <div className="home">
     <header className="home-nav">
       <a className="home-logo" href="#top"><BrandMark size={30}/><strong>NexBot</strong></a>
@@ -132,7 +137,7 @@ export function HomePage({ login, signedIn = false }: { login: ReactNode; signed
         <div className="home-features">{features.map(({ icon: Icon, title, text }) => <article key={title}><span className="home-icon"><Icon size={19}/></span><h3>{title}</h3><p>{text}</p></article>)}</div>
       </section>
       <section id="platforms" className="home-section">
-        <div className="home-section-head"><p className="home-eyebrow">下载</p><h2>在常用的设备上使用</h2><p>{releaseNote(downloads)}</p></div>
+        <div className="home-section-head"><p className="home-eyebrow">下载</p><h2>在常用的设备上使用</h2><p>{releaseNote(publishedClient?.publishedAt)}</p></div>
         <div className="home-platforms">{platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) => <a key={name} href={signedIn && href === "#login" ? "#workspace" : href} {...external(href)} onClick={!signedIn && href === "#login" ? toLogin : undefined}>
           <span className="home-icon"><Icon size={19}/></span><strong>{name}</strong><span>{detail}</span><small>{note}</small><b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowRight size={14}/></b>
         </a>)}</div>
