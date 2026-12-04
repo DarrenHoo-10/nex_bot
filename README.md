@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.77 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.1/NexBot-0.9.77-x64-Client-Setup.exe) | 运行安装向导；首次可选目录，升级沿用原目录 |
-| Android 8.0+ · 0.2.76 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.2/nexbot-0.2.76-debug.apk) | 可覆盖安装 0.2.75，修复已授权麦克风仍无法开始听写的问题 |
-| Mac（Apple 芯片）· 0.2.70 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.1/NexBot-0.2.70-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.70 | [加入 TestFlight](https://testflight.apple.com/join/HZTgGRER) | 正式签名的测试版由 TestFlight 安装和更新。外部测试的可用版本以 Apple 邀请页为准 |
-| 校验文件 | [Android 0.2.76](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.2/SHA256SUMS.txt) · [四端 0.9.77](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.1/SHA256SUMS.txt) | 核对下载文件完整性 |
+| Windows x64 · 0.9.78 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.9.78-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.77 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/nexbot-0.2.77-debug.apk) | 可覆盖安装 0.2.76 |
+| Mac（Apple 芯片）· 0.2.71 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.2.71-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.71 | [加入 TestFlight](https://testflight.apple.com/join/HZTgGRER) | 通过 TestFlight 安装和更新，外部测试的可用版本以 Apple 邀请页为准 |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-四端输入框均可听写。点击麦克风开始，再点一次结束，识别文字会留在草稿里供编辑。Windows 安装包尚无发布者签名。[Android 0.2.76 修复说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.77-preview.2) · [0.9.77 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.77-preview.1)
+四端输入框均可按住麦克风说话，松开将识别文字填入原草稿，上滑后松开可取消。Windows 安装包尚无发布者签名。[0.9.78 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.78-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -87,7 +87,7 @@ Android 当前为测试版，尚未上架应用商店。
 
 先安装 Apple 的 TestFlight，然后在 iPhone 上打开 NexBot 的邀请链接。内部测试用户可以通过原有邀请更新，外部测试在 Apple 完成该构建的审核后开放。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.77-preview.1/NexBot-0.2.70-ios-unsigned.ipa)
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.2.71-ios-unsigned.ipa)
 
 ## 第一次使用
 

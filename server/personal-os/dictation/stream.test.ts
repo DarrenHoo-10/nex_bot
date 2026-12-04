@@ -7,11 +7,11 @@ import { DICTATION_PATH, type DictationEvent } from "../../../shared/dictation.t
 import type { DictationProvider } from "./provider.ts";
 import { DictationStream } from "./stream.ts";
 
-async function withRecording(provider: DictationProvider | undefined, run: (socket: WebSocket, next: () => Promise<DictationEvent>) => Promise<void>) {
+async function withRecording(provider: DictationProvider | undefined, run: (socket: WebSocket, next: () => Promise<DictationEvent>) => Promise<void>, sessionLifetime = 86_400_000) {
   const stream = new DictationStream({
     hostAllowed: host => !!host && host.startsWith("127.0.0.1:"),
     originFor: host => "http://" + host,
-    authorize: async token => token === "fixture" ? { ok: true, sessionId: "fixture-session" } : { ok: false, status: 401 },
+    session: token => token === "fixture" ? { ok: true, sessionId: "fixture-session", expiresAt: Date.now() + sessionLifetime } : { ok: false, status: 401 },
   }, provider);
   const server = createServer();
   server.on("upgrade", stream.handleUpgrade);
@@ -69,6 +69,12 @@ it("reports an unconfigured backend through the same protocol", async () => {
     socket.send(JSON.stringify({ type: "start", version: 1 }));
     expect(await next()).toEqual({ type: "error", code: "unavailable" });
   });
+});
+
+it("ends a dictation connection at the locally stored session expiry", async () => {
+  await withRecording(undefined, async (_socket, next) => {
+    expect(await next()).toEqual({ type: "error", code: "unauthorized" });
+  }, 100);
 });
 
 it("cancels the upstream session even when its connection is still pending", async () => {

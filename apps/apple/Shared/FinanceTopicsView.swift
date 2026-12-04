@@ -156,7 +156,8 @@ struct FinanceTopicsView: View {
             ?? selected.flatMap { id in workspace.conversation(for: botID).topics.first { $0.id == id } }
     }
     private var draft: Binding<String> {
-        Binding(get: { drafts[selected ?? "new"] ?? "" }, set: { drafts[selected ?? "new"] = $0 })
+        let key = selected ?? "new"
+        return Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })
     }
     private var canSend: Bool {
         !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

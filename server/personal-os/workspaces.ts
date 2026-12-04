@@ -26,8 +26,25 @@ export async function createWorkspaceService(options: AppOptions) {
   const issuer = String(primary.identity!.configuration()!.base_url);
   const workspaceKey = (subject: string) => hash(JSON.stringify([issuer, subject]));
   let closing = false;
+  let shutdown: Promise<void> | undefined;
   let channelsReady = false;
   const apps = () => [primary, ...workspaces.values()];
+  const sessionRoutes = new Map<string, App>();
+  function workspaceForSession(token: string) {
+    if (!token || token.length > 200) return undefined;
+    const digest = hash(token);
+    const owns = (app: App) => app.store.get("SELECT id FROM user_sessions WHERE token_hash=?", digest);
+    // Reuse the route learned while opening the chat. The selected workspace still authorizes the request.
+    const cached = sessionRoutes.get(digest);
+    if (cached && owns(cached)) return cached;
+    if (cached) sessionRoutes.delete(digest);
+    const target = apps().find(app => app !== cached && owns(app));
+    if (target) {
+      sessionRoutes.set(digest, target);
+      if (sessionRoutes.size > 512) sessionRoutes.delete(sessionRoutes.keys().next().value!);
+    }
+    return target;
+  }
   const feishuRouter=new FeishuWorkspaceRouter(primary.store,apps);
   feishuRouter.setSharedApp(options.sharedFeishuAppId ?? options.stock?.managedAppId ?? process.env.NEX_CORE_STOCK_FEISHU_APP_ID);
   function installChannels(app:App) {
@@ -49,7 +66,8 @@ export async function createWorkspaceService(options: AppOptions) {
       const dir = path.join(directory, key);
       // Subject-derived directory names are server-owned; never accept a path from HTTP.
       const keyMaterial = createHmac("sha256", options.key).update("nexbot-workspace-v1:" + key).digest();
-      const app = await createPersonalApp({ ...options, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
+      // Every workspace has its own authenticated stream handler and borrows the Core's recognizer.
+      const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false,accountWorkspaces:true });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
@@ -57,6 +75,20 @@ export async function createWorkspaceService(options: AppOptions) {
     })();
     pending.set(key, promise);
     try { return await promise; } finally { pending.delete(key); }
+  }
+  function closeService() {
+    if (shutdown) return shutdown;
+    closing = true;
+    clearInterval(feishuRecovery);
+    shutdown = (async () => {
+      await Promise.allSettled(pending.values());
+      const closed = await Promise.allSettled([...workspaces.values()].map(app => app.close()));
+      // The primary owns the configured transport. Drain all the borrowing workspaces first.
+      await primary.close();
+      const failed = closed.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    })();
+    return shutdown;
   }
   try {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -109,9 +141,7 @@ export async function createWorkspaceService(options: AppOptions) {
       if (["/api/auth/start", "/api/auth/respond"].includes(route) || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");
-      if (!token || token.length > 200) return false;
-      const digest = hash(token);
-      const target = apps().find((app) => app.store.get("SELECT id FROM user_sessions WHERE token_hash=?", digest));
+      const target = workspaceForSession(token);
       if (!target || target === primary) return false;
       // The chosen Core still checks expiry, revocation, membership and upstream status.
       await target.handleRequest(request, response); return true;
@@ -123,8 +153,7 @@ export async function createWorkspaceService(options: AppOptions) {
         // Browser streams use the nex cookie. The workspace owning that session authenticates the upgrade.
         if (closing) { socket.destroy(); return; }
         const token = bearer || request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) || "";
-        const digest = token && token.length <= 200 ? hash(token) : "";
-        const target = digest ? apps().find((app) => app.store.get("SELECT id FROM user_sessions WHERE token_hash=?", digest)) : undefined;
+        const target = workspaceForSession(token);
         (target ?? primary).handleUpgrade(request, socket, head);
         return;
       }
@@ -135,15 +164,9 @@ export async function createWorkspaceService(options: AppOptions) {
       if (!target) { socket.destroy(); return; }
       target.gateway.handleUpgrade(request, socket, head);
     });
-    return { ...primary, workspaces,feishuRouter, async close() {
-      closing = true;clearInterval(feishuRecovery);
-      await Promise.allSettled(pending.values());
-      await Promise.all([...workspaces.values()].map((app) => app.close()));
-      await primary.close();
-    } };
+    primary.dictation.provider?.warmup?.();
+    return { ...primary, workspaces, feishuRouter, close: closeService };
   } catch (error) {
-    closing = true;clearInterval(feishuRecovery);
-    await Promise.allSettled([...workspaces.values()].map((app) => app.close()));
-    await primary.close(); throw error;
+    await closeService(); throw error;
   }
 }

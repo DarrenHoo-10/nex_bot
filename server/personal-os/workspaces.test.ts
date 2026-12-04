@@ -1,9 +1,13 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { DICTATION_PATH } from "../../shared/dictation.ts";
+import * as dictationConfiguration from "./dictation/configuration.ts";
+import type { DictationProvider } from "./dictation/provider.ts";
 import { createPersonalApp } from "./index.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 import { startFakeGithub } from "./testing/fake-github.ts";
@@ -115,6 +119,55 @@ it("routes cookies and SSE to the correct workspace and does not accept cross-or
   expect(first).toContain(String([...f.app.workspaces.values()][0].store.get("SELECT core_id FROM workspaces")!.core_id));
   expect(first).not.toContain(f.owner.coreId);
   controller.abort(); await reader.cancel().catch(() => {});
+});
+
+it("shares one warmed dictation provider with new and restored accounts for the life of the Core", async () => {
+  const configured = vi.spyOn(dictationConfiguration, "configuredDictationProvider").mockImplementation(() => ({
+    warmup: vi.fn(), open: vi.fn<DictationProvider["open"]>(), close: vi.fn(async () => {}),
+  }));
+  try {
+    const f = await fixture();
+    // The fixture first prepares the owner's database in a separate, already-stopped standalone Core.
+    expect(configured).toHaveBeenCalledTimes(2);
+    const standalone = configured.mock.results[0].value!;
+    expect(standalone.warmup).toHaveBeenCalledOnce();
+    expect(standalone.close).toHaveBeenCalledOnce();
+
+    const shared = f.app.dictation.provider!;
+    expect(shared.warmup).toHaveBeenCalledOnce();
+    expect(shared.open).not.toHaveBeenCalled();
+    expect((await f.login()).status).toBe(200);
+    expect([...f.app.workspaces.values()][0].dictation.provider).toBe(shared);
+    expect(configured).toHaveBeenCalledTimes(2);
+    expect(shared.warmup).toHaveBeenCalledOnce();
+    expect(shared.close).not.toHaveBeenCalled();
+
+    await f.restart();
+    const restored = f.app.dictation.provider!;
+    expect(shared.close).toHaveBeenCalledOnce();
+    expect(restored).not.toBe(shared);
+    expect([...f.app.workspaces.values()][0].dictation.provider).toBe(restored);
+    expect(restored.warmup).toHaveBeenCalledOnce();
+    expect(configured).toHaveBeenCalledTimes(3);
+    await Promise.all([f.app.close(), f.app.close()]);
+    expect(restored.close).toHaveBeenCalledOnce();
+  } finally { configured.mockRestore(); }
+});
+
+it("reuses the chat's workspace route for dictation and closes it on logout", async () => {
+  const f = await fixture(), other = (await f.login()).data;
+  expect((await f.api("state", other.token)).status).toBe(200);
+  const primaryQueries = vi.spyOn(f.app.store, "get");
+  const socket = new WebSocket(f.app.origin.replace("http:", "ws:") + DICTATION_PATH, {
+    headers: { Cookie: "nex=" + other.token, Origin: f.app.origin },
+  });
+  try {
+    await once(socket, "open");
+    expect(primaryQueries.mock.calls.some(([sql]) => sql.includes("FROM user_sessions WHERE token_hash=?"))).toBe(false);
+    const closed = once(socket, "close");
+    expect((await f.api("auth/logout", other.token, {})).status).toBe(200);
+    await closed;
+  } finally { socket.terminate(); primaryQueries.mockRestore(); }
 });
 
 it("keeps device pairing and revocation inside the selected account", async () => {

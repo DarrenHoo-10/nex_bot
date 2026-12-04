@@ -8,7 +8,7 @@ import { networkInterfaces } from "node:os";
 import os from "node:os";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { CoreStore, text, optionalText, id } from "./store.ts";
+import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview } from "./file-preview.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
@@ -75,7 +75,10 @@ import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { dictationProvider?: DictationProvider; groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+export interface AppOptions {
+  /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
+  dictationProvider?: DictationProvider | null;
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -86,6 +89,8 @@ export async function createPersonalApp(options: AppOptions) {
   const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
   const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
+    : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
     if (token.startsWith("stock_")) return finance.authenticate(token);
     const session = identity ? await identity.authenticate(token, finance.hasBinding()) : clients.authenticate(token);
@@ -125,7 +130,7 @@ export async function createPersonalApp(options: AppOptions) {
         }
         continue;
       }
-      if (!(token.startsWith("stock_") ? finance.locallyAllowed(token) : identity ? identity.locallyAllowed(token) : clients.authenticate(token))) endEventStream(response, true);
+      if (!localSession(token)) endEventStream(response, true);
       else response.write(`id: ${snapshot.cursor}\nevent: change\ndata: ${JSON.stringify(snapshot)}\n\n`);
     }
     feishu?.scanApprovals();
@@ -165,7 +170,7 @@ export async function createPersonalApp(options: AppOptions) {
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
-      dictation.closeSession(sessionId);
+      if (!temporary) dictation.closeSession(sessionId);
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
@@ -393,19 +398,26 @@ export async function createPersonalApp(options: AppOptions) {
     return hosts.has(host);
   };
   const originFor = (host: string) => options.publicOrigin && host === new URL(options.publicOrigin).host ? new URL(options.publicOrigin).origin : `http://${host}`;
-  const socketAccess = {
-    hostAllowed, originFor,
-    // Only the owner's own login may reach a device terminal; a finance delegation never does.
+  function ownerSocketSession(session: Row | undefined) {
+    if (!session) return { ok: false, status: 401 } as const;
+    if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 } as const;
+    return { ok: true, sessionId: String(session.id), expiresAt: Number(session.expires_at) } as const;
+  }
+  const cliStream = new CliAgentStream(cliHub, {
+    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs,
     authorize: async (token: string): Promise<StreamAuth> => {
-      let session;
-      try { session = await authenticate(token); } catch { return { ok: false, status: 503 }; }
-      if (!session) return { ok: false, status: 401 };
-      if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 };
-      return { ok: true, sessionId: String(session.id) };
+      try { return ownerSocketSession(await authenticate(token)); } catch { return { ok: false, status: 503 }; }
     },
-  };
-  const cliStream = new CliAgentStream(cliHub, { ...socketAccess, pingMs, pongTimeoutMs, reauthMs });
-  const dictation = new DictationStream(socketAccess, options.dictationProvider ?? configuredDictationProvider());
+  });
+  // An injected provider can be shared by multiple workspace fixtures or apps. Its caller owns the transport.
+  const ownedDictationProvider = options.dictationProvider === undefined ? configuredDictationProvider() : undefined;
+  const dictation = new DictationStream({
+    hostAllowed, originFor, session: token => ownerSocketSession(localSession(token)),
+  }, options.dictationProvider ?? ownedDictationProvider);
+  async function closeDictation() {
+    dictation.close();
+    await ownedDictationProvider?.close?.();
+  }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
@@ -1377,7 +1389,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); dictation.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); await closeDictation(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1422,18 +1434,22 @@ export async function createPersonalApp(options: AppOptions) {
   };
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
-  if (!options.accountWorkspaces) { feishu.start(); wecom.start(); }
+  if (!options.accountWorkspaces) {
+    feishu.start(); wecom.start();
+    dictation.provider?.warmup?.();
+  }
   return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
+    await closeDictation();
     await heartbeatJob;
     routines.close();
     await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); dictation.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
+    cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

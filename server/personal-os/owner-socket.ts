@@ -9,7 +9,7 @@ export interface OwnerSocketAccess {
 }
 
 /** Native clients provide a bearer; a browser cookie is accepted only from this Core's own origin. */
-export async function ownerSocketLogin(request: IncomingMessage, access: OwnerSocketAccess) {
+export function socketCredentials(request: IncomingMessage, access: Pick<OwnerSocketAccess, "hostAllowed" | "originFor">) {
   const host = request.headers.host;
   if (!host || !access.hostAllowed(host)) return { ok: false, status: 403 } as const;
   const header = request.headers.authorization;
@@ -18,8 +18,14 @@ export async function ownerSocketLogin(request: IncomingMessage, access: OwnerSo
   if (origin !== undefined ? origin !== access.originFor(host) : !bearer) return { ok: false, status: 403 } as const;
   const token = bearer || request.headers.cookie?.split(";").map(part => part.trim()).find(part => part.startsWith("nex="))?.slice(4);
   if (!token || token.length > 200) return { ok: false, status: 401 } as const;
-  const auth = await access.authorize(token);
-  return auth.ok ? { ...auth, token } : auth;
+  return { ok: true, token } as const;
+}
+
+export async function ownerSocketLogin(request: IncomingMessage, access: OwnerSocketAccess) {
+  const credentials = socketCredentials(request, access);
+  if (!credentials.ok) return credentials;
+  const auth = await access.authorize(credentials.token);
+  return auth.ok ? { ...auth, token: credentials.token } : auth;
 }
 
 const statusText: Record<number, string> = { 401: "Unauthorized", 403: "Forbidden", 429: "Too Many Requests", 503: "Service Unavailable" };

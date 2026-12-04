@@ -2,7 +2,11 @@
  * Audio is mono 16 kHz PCM16LE. Results are whole-session snapshots; only the last is final.
  * close() must also abort a pending connection. No provider data crosses this interface. */
 export interface DictationProvider {
+  /** Prepare a service-owned transport in the background, independently of individual recordings. */
+  warmup?(): void;
   open(events: RecognitionEvents): RecognitionSession;
+  /** Release any shared transport after this provider's recordings have ended. */
+  close?(): Promise<void>;
 }
 export interface RecognitionEvents {
   ready(): void;

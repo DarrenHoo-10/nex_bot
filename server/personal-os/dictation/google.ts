@@ -5,8 +5,13 @@ import type { DictationProvider, RecognitionEvents, RecognitionSession } from ".
 type GoogleRequest = protos.google.cloud.speech.v2.IStreamingRecognizeRequest;
 type GoogleResponse = protos.google.cloud.speech.v2.IStreamingRecognizeResponse;
 type GoogleStream = ReturnType<v2.SpeechClient["_streamingRecognize"]>;
+interface GoogleTransport {
+  client: v2.SpeechClient;
+  channel: { getConnectivityState(tryToConnect: boolean): number };
+}
 const PACKET_BYTES = 12 * 1024; // The v2 audio field allows up to 15 KB.
 const MAX_QUEUED_BYTES = DICTATION_SAMPLE_RATE * 2 * 4;
+const CHANNEL_WARM_INTERVAL_MS = 60_000;
 
 export function googleFromEnv(env: NodeJS.ProcessEnv, hotwords: string[]): DictationProvider | undefined {
   const projectId = env.NEXBOT_GOOGLE_STT_PROJECT_ID?.trim() || env.GOOGLE_CLOUD_PROJECT?.trim();
@@ -27,17 +32,54 @@ export function googleFromEnv(env: NodeJS.ProcessEnv, hotwords: string[]): Dicta
       streamingFeatures: { interimResults: true },
     },
   };
+  let connection: Promise<GoogleTransport> | undefined;
+  let warmTimer: NodeJS.Timeout | undefined;
+  let shutdown: Promise<void> | undefined;
+  async function connect(): Promise<GoogleTransport> {
+    const { default: speech } = await import("@google-cloud/speech");
+    if (shutdown) throw new Error("Dictation provider closed");
+    const client = new speech.v2.SpeechClient({ apiEndpoint, projectId });
+    try {
+      const stub = await client.initialize();
+      return { client, channel: stub.getChannel() };
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
+  }
+  function getTransport() {
+    return connection ??= connect().catch(error => { connection = undefined; throw error; });
+  }
+  async function warmChannel() {
+    if (shutdown) return;
+    const { channel } = await getTransport();
+    // grpc-js checks local state and wakes an idle channel. This sends no recognition request.
+    if (!shutdown) channel.getConnectivityState(true);
+  }
   return {
+    warmup() {
+      if (warmTimer || shutdown) return;
+      void warmChannel().catch(() => { if (!shutdown) console.warn("Google Speech transport warmup will retry"); });
+      warmTimer = setInterval(() => { void warmChannel().catch(() => {}); }, CHANNEL_WARM_INTERVAL_MS).unref();
+    },
     open(events) {
+      if (shutdown) throw new Error("Dictation provider closed");
       const session = new GoogleSession(events);
-      void session.start({ apiEndpoint, projectId }, request);
+      void session.start(getTransport(), request);
       return session;
+    },
+    close() {
+      if (shutdown) return shutdown;
+      clearInterval(warmTimer);
+      warmTimer = undefined;
+      shutdown = connection?.then(({ client }) => client.close()).catch(() => {}) ?? Promise.resolve();
+      connection = undefined;
+      return shutdown;
     },
   };
 }
 
 class GoogleSession implements RecognitionSession {
-  private client?: v2.SpeechClient;
   private stream?: GoogleStream;
   private cutoff?: NodeJS.Timeout;
   private closed = false;
@@ -47,13 +89,9 @@ class GoogleSession implements RecognitionSession {
 
   constructor(private readonly events: RecognitionEvents) {}
 
-  async start(options: { apiEndpoint: string; projectId: string }, request: GoogleRequest) {
+  async start(connection: Promise<GoogleTransport>, request: GoogleRequest) {
     try {
-      const { default: speech } = await import("@google-cloud/speech");
-      if (this.closed) return;
-      const client = new speech.v2.SpeechClient(options);
-      this.client = client;
-      await client.initialize();
+      const { client } = await connection;
       if (this.closed) return;
       // The v2 bidi RPC takes a recognizer on the first message and audio on subsequent messages.
       const stream = client._streamingRecognize({
@@ -130,6 +168,5 @@ class GoogleSession implements RecognitionSession {
     this.closed = true;
     clearTimeout(this.cutoff);
     this.stream?.cancel();
-    void this.client?.close().catch(() => {});
   }
 }

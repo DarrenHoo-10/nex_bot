@@ -35,6 +35,9 @@ targetTemplates:
       - path: ../Shared/RoleAvatarOptions.swift
       - path: ../Shared/Theme.swift
       - path: ../Shared/Glass.swift
+      - path: ../Shared/DictationButton.swift
+      - path: ../Shared/DictationMicrophone.swift
+      - path: ../Shared/DictationOverlay.swift
       - path: ../Shared/ChatMarkdownBlocks.swift
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift

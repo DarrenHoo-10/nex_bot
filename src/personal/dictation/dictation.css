@@ -1,9 +1,9 @@
 .dictation-control {
-  position: relative;
   display: inline-flex;
   align-items: center;
   flex: none;
 }
+
 .dictation-control .dictation-key {
   display: inline-grid;
   place-items: center;
@@ -15,34 +15,76 @@
   border-radius: 50%;
   color: var(--muted-foreground, currentColor);
   background: transparent;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
+
 .dictation-control .dictation-key:hover,
 .dictation-control .dictation-key[aria-pressed="true"] {
   color: var(--brand, currentColor);
   background: var(--brand-soft, transparent);
 }
-.dictation-control .dictation-preview {
+
+.dictation-key[aria-busy="true"] svg { animation: dictation-wait 1s linear infinite; }
+@keyframes dictation-wait { to { transform: rotate(1turn); } }
+
+.dictation-overlay {
+  --wave-green: #07c160;
+  --wave-light: #74eda7;
+  --hint: #fff;
+  position: fixed;
+  inset: 0;
+  z-index: 10010;
+  background: rgb(0 0 0 / 52%);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  touch-action: none;
+  user-select: none;
+}
+
+.dictation-overlay[data-cancelling] {
+  --wave-green: #f04e51;
+  --wave-light: #ff9b94;
+  --hint: #ffb5b0;
+}
+
+.dictation-feedback {
   position: absolute;
-  z-index: 3;
-  right: 0;
-  bottom: calc(100% + 6px);
+  top: 62%;
+  inset-inline: 0;
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  transform: translateY(-50%);
+  text-align: center;
+}
+
+.dictation-wave {
   display: flex;
   align-items: center;
-  gap: 4px;
-  width: max-content;
-  max-width: min(62vw, 22rem);
-  padding: 4px 4px 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  color: var(--card-foreground, CanvasText);
-  background: var(--card, Canvas);
-  box-shadow: var(--shadow-float);
-  font-size: 13px;
-  line-height: 1.4;
+  gap: 6px;
+  height: 54px;
 }
-.dictation-preview [role="status"] {
-  min-width: 0;
-  max-height: 6em;
-  overflow: auto;
-  overflow-wrap: anywhere;
+
+.dictation-wave i {
+  width: 7px;
+  height: 54px;
+  border-radius: 99px;
+  background: linear-gradient(to top, var(--wave-green), var(--wave-light));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--wave-green) 25%, transparent);
+  transition: height 85ms linear;
+}
+
+.dictation-hint, .dictation-actions button {
+  color: var(--hint);
+  font: 500 16px/1.5 system-ui, sans-serif;
+  text-shadow: 0 1px 4px #0006;
+}
+
+.dictation-actions { display: flex; gap: 16px; }
+.dictation-actions button { background: transparent; border: 0; text-decoration: underline; }
+@media (prefers-reduced-motion: reduce) {
+  .dictation-wave i { transition: none; }
+  .dictation-key[aria-busy="true"] svg { animation: none; }
 }

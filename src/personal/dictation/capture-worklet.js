@@ -3,7 +3,8 @@ class DictationCapture extends AudioWorkletProcessor {
   constructor(options) {
     super();
     this.rate = options.processorOptions.targetRate;
-    this.samples = new Int16Array(this.rate / 10);
+    // Deliver actual input to the meter after 20 ms, then batch the stream in 100 ms packets.
+    this.samples = new Int16Array(this.rate / 50);
     this.used = 0;
     this.phase = 0;
     this.sum = 0;
