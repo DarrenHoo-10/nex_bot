@@ -337,19 +337,13 @@ final class LocalDeviceController {
 
     private func masterKey() throws -> Data {
         let account = "executor-key:" + profile
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: KeychainCredentialStore.service, kSecAttrAccount as String: account]
-        var read = query; read[kSecReturnData as String] = true; read[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(read as CFDictionary, &result)
-        if status == errSecSuccess, let data = result as? Data, data.count == 32 { return data }
-        guard status == errSecItemNotFound || status == errSecSuccess else { throw keychainError(status) }
+        if let data = try KeychainCredentialStore.readGenericPassword(service: KeychainCredentialStore.service, account: account), data.count == 32 {
+            return data
+        }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, 32, &bytes) == errSecSuccess else { throw keychainError(errSecAllocate) }
         let key = Data(bytes)
-        SecItemDelete(query as CFDictionary)
-        var add = query; add[kSecValueData as String] = key; add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let added = SecItemAdd(add as CFDictionary, nil)
-        guard added == errSecSuccess else { throw keychainError(added) }
+        try KeychainCredentialStore.writeGenericPassword(key, service: KeychainCredentialStore.service, account: account)
         return key
     }
 
