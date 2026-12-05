@@ -1,77 +1,188 @@
-import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { CliSessionKey } from "../../../../shared/cli-agents";
 import { shanghaiDate, type CliTimeline } from "../../../../shared/cli-timeline";
-import { fetchTimeline, cliErrorText } from "../api";
+import { cliErrorText, fetchTimeline } from "../api";
 import type { CliStream } from "../stream";
-import { HoursChart } from "./HoursChart";
 import { DaysChart } from "./DaysChart";
-import { RangePicker, recent, singleDay, type Range } from "./RangePicker";
-import { toggleAll } from "./timeline-model";
+import { HoursChart, type TipApi } from "./HoursChart";
+import { setMeasureFamily } from "./measure";
+import { RangePicker } from "./RangePicker";
+import { HOUR_PX, buildScale, rangeWindow, sortRows, toggleAll, type TimelineRange, type TimelineScale } from "./timeline-model";
 import "./timeline.css";
 
-export function TimelinePane({stream,onSelect,onBack,onModelSettings}: {onModelSettings?(): void; stream: CliStream; onSelect(k: CliSessionKey): void; onBack(): void}) {
-  const [range,setRange] = useState<Range>(()=>recent());
-  const [data,setData] = useState<CliTimeline>(), [error,setError] = useState("");
-  const [expanded,setExpanded] = useState(new Set<string>());
-  const [refresh,reload] = useState(0);
-  const [clock,setClock] = useState(Date.now);
-  const drag = useRef<{x:number;y:number;left:number;top:number;dragged:boolean} | null>(null);
-  const suppressClick = useRef(false);
-  useEffect(()=>{
+const GAP = 16;
+// Opening a session from a bar unmounts the pane; coming back finds the same range, rows and moment.
+const memory: { range: TimelineRange; expanded: Set<string>; view?: { key: string; time: number; top: number } } = {
+  range: { kind: "last24" }, expanded: new Set(),
+};
+
+export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
+  stream: CliStream; onSelect(key: CliSessionKey): void; onBack(): void; onModelSettings?(): void;
+}) {
+  const [range, setRange] = useState<TimelineRange>(memory.range);
+  const [clock, setClock] = useState(() => Date.now());
+  const win = useMemo(() => rangeWindow(range, clock), [range, clock]);
+  const rangeKey = JSON.stringify(range);
+  const [result, setResult] = useState<{ key: string; data: CliTimeline }>();
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [expanded, setExpanded] = useState(memory.expanded);
+  const [width, setWidth] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [tip, setTip] = useState<{ x: number; y: number; below: boolean; text: string }>();
+  const section = useRef<HTMLElement>(null), scroller = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  const placed = useRef(""), shown = useRef<{ key: string; scale: TimelineScale } | undefined>(undefined);
+
+  const tipApi = useMemo<TipApi>(() => ({
+    show(target, text) {
+      // Positioned inside the pane: a glass ancestor's backdrop filter would offset a fixed element.
+      const host = section.current?.getBoundingClientRect();
+      if (!host) return;
+      const r = target.getBoundingClientRect(), below = r.top - host.top < Math.max(150, host.height * 0.35);
+      const edge = Math.min(176, host.width / 2), center = r.left - host.left + Math.min(r.width, 360) / 2;
+      setTip({ x: Math.max(edge, Math.min(host.width - edge, center)), y: (below ? r.bottom : r.top) - host.top, below, text });
+    },
+    hide() { setTip(undefined); },
+  }), []);
+
+  useEffect(() => { memory.range = range; }, [range]);
+  useEffect(() => { memory.expanded = expanded; }, [expanded]);
+  useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = stream.on(evt=>{
+    const off = stream.on(evt => {
       if (evt.type === "message" && (evt.message.type === "list.delta" || evt.message.type === "list") && !timer)
-        timer = setTimeout(()=>{ timer=undefined; reload(n=>n+1); },5000);
+        timer = setTimeout(() => { timer = undefined; setRefresh(n => n + 1); }, 5000);
     });
-    return ()=>{off(); clearTimeout(timer);};
-  },[stream]);
-  useEffect(()=>{
-    if (!range.live) return;
-    const tick = setInterval(()=>setClock(Date.now()),60000);
-    return ()=>clearInterval(tick);
-  },[range.live]);
-  const to = range.live ? Math.max(range.to,clock) : range.to;
-  const from = to-(range.to-range.from);
-  useEffect(()=>{
+    return () => { off(); clearTimeout(timer); };
+  }, [stream]);
+  useEffect(() => {
+    if (!win.live) return;
+    const tick = setInterval(() => setClock(Date.now()), 60_000);
+    return () => clearInterval(tick);
+  }, [win.live]);
+  useEffect(() => {
     const abort = new AbortController();
-    setError("");
-    fetchTimeline(from,to,abort.signal).then(next=>{if (!abort.signal.aborted) setData(next);})
-      .catch(e=>{if (!abort.signal.aborted) setError(cliErrorText(e,"时间线读取失败"));});
-    return ()=>abort.abort();
-  },[from,to,refresh]);
-  function choose(r:Range) { setData(undefined); setRange(r); }
-  function move(direction:number) {
-    const delta = (to-from)*direction;
-    choose({ from:from+delta,to:to+delta,label:shanghaiDate(from+delta)+" – "+shanghaiDate(to+delta-1) });
-  }
-  const keys = data?.sessions.map(r=>r.key) ?? [];
-  return <section className="session-timeline">
-    <header><button className="timeline-back" onClick={onBack} aria-label="返回会话目录">‹</button><h2>时间线</h2>
-      <div className="timeline-navigation"><button aria-label="上一时段" onClick={()=>move(-1)}>‹</button><button onClick={()=>choose(recent())}>现在</button>
-      <button aria-label="下一时段" disabled={to>=Date.now()-60000} onClick={()=>move(1)}>›</button></div>
-      <RangePicker range={range} onChange={choose}/>
-      {data?.summaryModel !== undefined && <button onClick={onModelSettings}>{data.summaryModel ? "摘要 · "+data.summaryModel : "设置摘要模型"}</button>}
-      {data?.level === "hours" && keys.length > 0 && <button onClick={()=>setExpanded(toggleAll(keys,expanded))}>{keys.every(k=>expanded.has(k))?"全部收起":"全部展开"}</button>}
+    fetchTimeline(win.from, win.to, abort.signal)
+      .then(data => { if (!abort.signal.aborted) { setResult({ key: rangeKey, data }); setError(""); } })
+      .catch(e => { if (!abort.signal.aborted) setError(cliErrorText(e, "时间线读取失败")); });
+    return () => abort.abort();
+  }, [win.from, win.to, rangeKey, refresh]);
+  useLayoutEffect(() => {
+    const el = section.current;
+    if (!el) return;
+    setMeasureFamily(getComputedStyle(el).fontFamily);
+    setWidth(el.clientWidth);
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  // Without vertical overflow a mouse wheel moves the time line sideways.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (!el.classList.contains("is-hours") || e.ctrlKey || e.shiftKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+      if (el.scrollHeight > el.clientHeight + 1) return;
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, []);
+
+  const data = result?.data, stale = !!result && result.key !== rangeKey;
+  const nameWidth = width > 0 && width < 640 ? 132 : 216;
+  const today = shanghaiDate(clock);
+  const hourRows = useMemo(() => data?.level === "hours" ? sortRows(data.sessions) : [], [data]);
+  const dayRows = useMemo(() => data?.level === "days" ? sortRows(data.sessions) : [], [data]);
+  const keys = useMemo(() => hourRows.map(r => r.key), [hourRows]);
+  const count = data ? data.sessions.length : 0;
+  const scale = useMemo(() => data?.level === "hours"
+    ? buildScale(data.sessions.flatMap(r => r.turns), win.from, win.to, win.live ? data.now : undefined) : undefined,
+  [data, win.from, win.to, win.live]);
+  const nowLeft = (el: HTMLElement) => scale && data ? Math.max(0, scale.x(data.now) - 0.85 * (el.clientWidth - nameWidth - GAP)) : 0;
+
+  // A new range opens at its start, with "now" in view when it is live, or where it was left.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    // Hidden (a phone shows the list first): position once the pane has a size.
+    if (!el || !el.clientWidth || !data || stale || placed.current === rangeKey) return;
+    placed.current = rangeKey;
+    const view = memory.view?.key === rangeKey ? memory.view : undefined;
+    el.scrollTop = view?.top ?? 0;
+    el.scrollLeft = scale && view ? Math.max(0, scale.x(view.time)) : win.live ? nowLeft(el) : 0;
+  });
+  // A refresh may move the scale's start (the live window slides); keep the same moment at the left edge.
+  useLayoutEffect(() => {
+    const el = scroller.current, previous = shown.current;
+    if (scale && !stale) shown.current = { key: rangeKey, scale };
+    if (!el || !scale || stale || !previous || previous.scale === scale || previous.key !== rangeKey) return;
+    el.scrollLeft = Math.max(0, scale.x(previous.scale.time(el.scrollLeft)));
+  }, [scale, stale, rangeKey]);
+  const remember = () => {
+    const el = scroller.current, current = shown.current;
+    if (el && current?.key === rangeKey && placed.current === rangeKey) memory.view = { key: rangeKey, time: current.scale.time(el.scrollLeft), top: el.scrollTop };
+  };
+
+  const selectRef = useRef(onSelect);
+  selectRef.current = onSelect;
+  const select = useCallback((key: CliSessionKey) => selectRef.current(key), []);
+  const choose = useCallback((next: TimelineRange) => { tipApi.hide(); setClock(Date.now()); setRange(next); }, [tipApi]);
+  const openDay = useCallback((day: string) => choose({ kind: "days", start: day, end: day }), [choose]);
+  const toggle = useCallback((key: string) => setExpanded(old => {
+    const next = new Set(old);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  }), []);
+  const toggleRows = useCallback(() => setExpanded(old => toggleAll(keys, old)), [keys]);
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== "mouse" || e.button !== 0 || (e.target as Element).closest("button, a, input, [role='button']")) return;
+    drag.current = { x: e.clientX, y: e.clientY, left: e.currentTarget.scrollLeft, top: e.currentTarget.scrollTop };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+  };
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d) return;
+    e.currentTarget.scrollLeft = d.left - (e.clientX - d.x);
+    e.currentTarget.scrollTop = d.top - (e.clientY - d.y);
+  };
+  const endDrag = () => { if (drag.current) { drag.current = null; setDragging(false); } };
+  const hours = data?.level === "hours";
+
+  return <section className="session-timeline" ref={section} aria-label="会话时间线" aria-busy={!data || stale}
+    style={{ "--tl-name-w": nameWidth + "px", "--tl-gap": GAP + "px" } as CSSProperties}>
+    <header className="tl-head">
+      <button type="button" className="tl-icon tl-back" aria-label="返回会话目录" onClick={onBack}><ArrowLeft size={16} /></button>
+      <div className="tl-title"><h2>时间线</h2>{data && !stale && <small>{count} 个会话</small>}</div>
+      <div className="tl-tools">
+        {hours && scale && count > 0 && <div className="tl-seg" role="group" aria-label="移动时间线">
+          <button type="button" aria-label="往前 6 小时" onClick={() => scroller.current?.scrollBy({ left: -6 * HOUR_PX, behavior: "smooth" })}><ChevronLeft size={15} /></button>
+          {win.live && <button type="button" onClick={() => { const el = scroller.current; if (el) el.scrollTo({ left: nowLeft(el), behavior: "smooth" }); }}>现在</button>}
+          <button type="button" aria-label="往后 6 小时" onClick={() => scroller.current?.scrollBy({ left: 6 * HOUR_PX, behavior: "smooth" })}><ChevronRight size={15} /></button>
+        </div>}
+        <RangePicker range={range} label={win.label} now={clock} onChange={choose} />
+        {data?.summaryModel !== undefined && <button type="button" className="tl-summary-pill" data-on={data.summaryModel ? "1" : "0"} onClick={onModelSettings}
+          title={data.summaryModel ? "会话摘要模型：" + data.summaryModel : "在模型设置里选择会话摘要模型"}>
+          <Sparkles size={13} aria-hidden /><span>会话摘要</span>{data.summaryModel && <em>{data.summaryModel}</em>}
+        </button>}
+      </div>
     </header>
-    {error && <p role="alert">{error} <button onClick={()=>reload(n=>n+1)}>重试</button></p>}
-    {!error && !data && <p role="status">正在读取…</p>}
-    {data && !keys.length && <p>所选时段没有活动</p>}
-    {data && !!keys.length && <div className="timeline-scroll" onPointerDown={e=>{
-      suppressClick.current=false;
-      if(e.pointerType!=="mouse" || e.button!==0) return;
-      drag.current={x:e.clientX,y:e.clientY,left:e.currentTarget.scrollLeft,top:e.currentTarget.scrollTop,dragged:false};
-    }} onPointerMove={e=>{
-      const d=drag.current;
-      if(!d || !e.buttons) return;
-      const dx=e.clientX-d.x,dy=e.clientY-d.y;
-      if(!d.dragged && Math.hypot(dx,dy)<5) return;
-      d.dragged=true; e.currentTarget.setPointerCapture(e.pointerId);
-      e.currentTarget.scrollTo(d.left-dx,d.top-dy);
-    }} onPointerUp={()=>{suppressClick.current=!!drag.current?.dragged;drag.current=null;}} onPointerCancel={()=>{drag.current=null;}}
-    onClickCapture={e=>{if(suppressClick.current){e.stopPropagation();suppressClick.current=false;}}}>
-      {data.level==="hours"?<HoursChart rows={data.sessions} range={{...range,from,to}} now={range.live ? to : data.now} expanded={expanded}
-        select={onSelect} toggle={k=>setExpanded(old=>{const next=new Set(old);if(next.has(k)) next.delete(k);else next.add(k);return next;})}/>
-        :<DaysChart rows={data.sessions} days={data.days} open={day=>choose(singleDay(day))}/>}
-    </div>}
+    {error && data && <div className="tl-banner" role="alert">{error}<button type="button" onClick={() => setRefresh(n => n + 1)}>重试</button></div>}
+    <div ref={scroller} tabIndex={0} aria-label="时间线图表"
+      className={"tl-scroll" + (hours ? " is-hours" : " is-days") + (dragging ? " is-dragging" : "") + (stale ? " is-stale" : "")}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag}
+      onScroll={() => { if (tip) tipApi.hide(); remember(); }}>
+      {!data ? <div className={"tl-state" + (error ? " is-error" : "")} role={error ? "alert" : "status"}>
+        {error ? <>{error}<button type="button" onClick={() => setRefresh(n => n + 1)}>重试</button></> : "正在读取…"}
+      </div>
+        : !count ? <div className="tl-state">这段时间没有会话活动</div>
+          : data.level === "hours" && scale ? <HoursChart rows={hourRows} scale={scale} now={data.now} today={today} expanded={expanded}
+            compact={nameWidth < 216} toggle={toggle} toggleAll={toggleRows} select={select} tip={tipApi} />
+            : data.level === "days" ? <DaysChart rows={dayRows} days={data.days} today={today} openDay={openDay} select={select} tip={tipApi} /> : null}
+    </div>
+    {tip && <div className={"tl-tip" + (tip.below ? " is-below" : "")} style={{ left: tip.x, top: tip.y }} role="tooltip">{tip.text}</div>}
   </section>;
 }

@@ -340,9 +340,9 @@
 @media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span{animation:none;opacity:.75}}
 
 /* Session list: a new-session button on top, what is running pinned above the projects, projects as headings. */
-.na-stage .cli-app :is(.na-new-session,.na-timeline-entry){display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
-.na-stage .cli-app :is(.na-new-session,.na-timeline-entry) svg{color:var(--na-accent)}
-.na-stage .cli-app :is(.na-new-session,.na-timeline-entry):hover{background:color-mix(in srgb,var(--na-soft) 45%,var(--na-paper));border-color:color-mix(in srgb,var(--na-accent) 35%,var(--na-line))}
+.na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
+.na-stage .cli-app .na-new-session svg{color:var(--na-accent)}
+.na-stage .cli-app .na-new-session:hover{background:color-mix(in srgb,var(--na-soft) 45%,var(--na-paper));border-color:color-mix(in srgb,var(--na-accent) 35%,var(--na-line))}
 .na-stage .cli-app .na-active{display:grid;gap:0;margin:0 0 4px;padding:2px 0 8px;border-bottom:1px solid var(--na-line)}
 .na-section-head{display:flex;align-items:center;justify-content:space-between;padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em}
 .na-section-head small{font-weight:500}
