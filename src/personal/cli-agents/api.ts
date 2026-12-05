@@ -53,6 +53,10 @@ import type {
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
 
+export function fetchSummarySettings(signal: AbortSignal) {
+  return call<{available:boolean}>("/summary-settings",undefined,"GET",signal);
+}
+
 export function fetchSessionSummary(key: string, signal: AbortSignal) {
   return call<{summary?:import("../../../shared/cli-timeline").SavedSessionSummary}>("/session-summary?key="+encodeURIComponent(key),undefined,"GET",signal);
 }
