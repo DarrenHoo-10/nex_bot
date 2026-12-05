@@ -735,11 +735,11 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 69, checksum: hash(schema), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=70")) this.transaction(() => {
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=74")) this.transaction(() => {
       this.db.exec(todoInboxSchema);
-      this.insert("schema_migrations", { version: 70, checksum: hash(todoInboxSchema), applied_at: now() });
+      this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
     });
-    for (const [version, schema] of [[71, cliSpanSchema], [72, cliTurnSchema], [73, cliSummarySchema], [74, cliSummaryRetrySchema], [75, cliSummaryFailureKindsSchema]] as const) {
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema]] as const) {
       if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
         this.db.exec(schema);
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });

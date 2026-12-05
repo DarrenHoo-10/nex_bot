@@ -52,14 +52,14 @@ function fixture() {
     restart:async () => { await summaries.close(); store.close(); store = new CoreStore(dir,key,"fixture"); summaries = service(); }};
 }
 
-it("migrates version 74 retry history into backoff only and reopens without reapplying the migration",async () => {
+it("migrates version 78 retry history into backoff only and reopens without reapplying the migration",async () => {
   const f = fixture();
   f.session("s");
   const saved = f.store.encrypt(JSON.stringify(sample)), due = Date.now()+1_200_000;
   f.store.transaction(() => {
     f.store.run("ALTER TABLE cli_agent_summaries DROP COLUMN parse_failures");
     f.store.run("ALTER TABLE cli_agent_summaries RENAME COLUMN transient_failures TO failures");
-    f.store.run("DELETE FROM schema_migrations WHERE version=75");
+    f.store.run("DELETE FROM schema_migrations WHERE version=79");
     f.store.run(`INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at,failures,failed_batch,retry_at)
       VALUES('s',?,11,'1','small',12,2,'["2"]',?)`,saved,due);
   });
@@ -68,7 +68,7 @@ it("migrates version 74 retry history into backoff only and reopens without reap
     expect(f.store.get("SELECT * FROM cli_agent_summaries WHERE session_key='s'")).toMatchObject({
       summary_json:saved,covered_until:11,covered_turn_id:"1",parse_failures:0,transient_failures:2,failed_batch:'["2"]',retry_at:due,
     });
-    expect(f.store.get("SELECT checksum FROM schema_migrations WHERE version=75")?.checksum).toBe(hash(cliSummaryFailureKindsSchema));
+    expect(f.store.get("SELECT checksum FROM schema_migrations WHERE version=79")?.checksum).toBe(hash(cliSummaryFailureKindsSchema));
   }
 });
 

@@ -146,7 +146,7 @@ describe("durable unified todos", () => {
     const f = await fixture();
     const item = f.module().save(f.input());
     f.app.store.run("UPDATE todos SET due_date='' WHERE id=?", item.id);
-    f.app.store.db.exec("DROP TABLE user_preferences; ALTER TABLE todos DROP COLUMN undated; DELETE FROM schema_migrations WHERE version=70");
+    f.app.store.db.exec("DROP TABLE user_preferences; ALTER TABLE todos DROP COLUMN undated; DELETE FROM schema_migrations WHERE version=74");
     await f.restart();
     expect(f.app.store.get("SELECT due_date,undated,version FROM todos WHERE id=?", item.id))
       .toEqual({ due_date: "", undated: 0, version: item.version });

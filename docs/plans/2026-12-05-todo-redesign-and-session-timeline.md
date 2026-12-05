@@ -28,29 +28,29 @@
 
 | 期 | 层 | 文件 | 改动 |
 | --- | --- | --- | --- |
-| 一 | 存储 | `store.ts`、`todo-schema.ts` | 迁移 70：`todos.undated` 列、`user_preferences` 表 |
+| 一 | 存储 | `store.ts`、`todo-schema.ts` | 迁移 74：`todos.undated` 列、`user_preferences` 表 |
 | 一 | 领域 | `todos.ts` | 无日期规则、计数摘要、每日面板 |
 | 一 | 工具 | `tool-fields.ts`、`tool-catalog.ts` | `todo.save` 的 `date` 可以传 `null` |
 | 一 | 接口 | `index.ts`、`agents.ts` | `state.todoSummary`、`POST /api/todos/daily-panel`、消息上的待办卡片字段 |
 | 一 | Web | `src/personal/todo/*`、`ContactSidebar.tsx`、`AgentDesktop.tsx`、`pickers.tsx` | 见 2.7 |
 | 一 | Apple | `TodosView.swift`、`ContactsList.swift`、`ContactsView.swift`、`InspectorView.swift`、`AgentDetailView.swift`、NexClientKit | 见 2.8 |
-| 二 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 71：`cli_agent_spans`；迁移 72：`cli_agent_turns` |
+| 二 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 75：`cli_agent_spans`；迁移 76：`cli_agent_turns` |
 | 二 | Core | `cli-agents/hub.ts`、新增 `cli-agents/timeline.ts` | 记录状态变化、接收轮次记录、拼装时间线 |
 | 二 | 设备 | 新增 `cli-agents-node/turn-ledger.ts`；`bridge.ts` | 从对话记录生成轮次记录，发 `cli.turns` |
 | 二 | 协议 | `shared/cli-agents.ts` | `cli.turns` 消息、能力协商 |
 | 二 | 接口 | `cli-agents/routes.ts` | `GET /api/cli-agents/timeline` |
 | 二 | Web | 新增 `src/personal/cli-agents/timeline/*`；`SessionList.tsx`、`CliAgentsWorkspace.tsx` | 见 3.6 |
 | 二 | Apple | 新增 `Shared/AgentTimelineView.swift`；NexClientKit | 见 3.7 |
-| 三 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 73 建摘要设置和会话摘要表，74 保存失败批次与重试时间，75 分开记录解析失败与临时失败 |
+| 三 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 77 建摘要设置和会话摘要表，78 保存失败批次与重试时间，79 分开记录解析失败与临时失败 |
 | 三 | Core | 新增 `cli-agents/session-summary.ts`；`index.ts`、`routes.ts`、`assistant-model.ts` | 增量生成会话摘要、模型设置接口、成本控制 |
 | 三 | Web | 新增 `SummarySettings.tsx`；`panels.tsx`、`SessionInfoCard.tsx`、时间线 | 设置 → 模型、会话详情、时间线展开行 |
 | 三 | Apple | 新增 `Shared/SummaryModelSection.swift`；`SettingsModelPane.swift`、`SettingsModelView.swift`、`AgentWorkbenchInspector.swift`、时间线 | 同 Web |
 
 ## 2. 待办改版（第一期）
 
-### 2.1 迁移 70
+### 2.1 迁移 74
 
-在 `store.ts` 迁移 69 之后追加，写法同迁移 69（`store.ts:730-737`）。合并时如果主线已经占了 70，就顺延。
+在 `store.ts` 主线最后一个迁移之后追加，写法同迁移 69。合并时主线已占用 70–73（文件注释、企业微信、消息删除、调用记录分层保留），本方案的迁移因此顺延为 74–79。
 
 ```sql
 -- 收件箱标记。用加列而不是改 due_date 可空：due_date 是 NOT NULL，改成可空要重建表，
@@ -204,7 +204,7 @@ CI 跑的核心路径包括 `server/personal-os`、`src/personal`、`shared`，�
 | 轮次记录 | 设备读对话记录生成 | 设备读得到记录的会话（含用户自己终端和桌面应用里的会话） | 计划步骤、提交和推送、最后回复摘录 |
 | 会话摘要 | Core 用单独配置的小模型生成 | 有轮次记录的会话 | 目标、进展、正在做什么、下一步 |
 
-### 3.2 活动时段（迁移 71）
+### 3.2 活动时段（迁移 75）
 
 ```sql
 CREATE TABLE cli_agent_spans (
@@ -226,7 +226,7 @@ CREATE INDEX cli_agent_spans_open ON cli_agent_spans(session_key) WHERE ended_at
   - Core 启动时，把残留的未结束时段收尾到所属会话的 `last_activity_at`。
 - **保留与隐私**：在现有的每小时清理（`hub.ts:310-322`）里删掉 8 天前的时段。这张表不含文字，也不加同步触发器，与现有 CLI 表一致（`schema.ts:3-5`）。
 
-### 3.3 轮次记录（迁移 72 + 设备端）
+### 3.3 轮次记录（迁移 76 + 设备端）
 
 #### 设备端 `cli-agents-node/turn-ledger.ts`
 
@@ -267,7 +267,7 @@ CREATE INDEX cli_agent_spans_open ON cli_agent_spans(session_key) WHERE ended_at
 - **时钟校正**：Core 用 `deviceNow` 和自己的时钟算出差值，校正记录里的时间。
 - **能力协商**：设备在握手时声明 `turnLedger: 1`；Core 只在自己支持时回应。所以必须先部署 Core，设备才会开始发送。
 
-#### Core 端（迁移 72）
+#### Core 端（迁移 76）
 
 ```sql
 CREATE TABLE cli_agent_turns (
@@ -294,7 +294,7 @@ CREATE INDEX cli_agent_turns_time ON cli_agent_turns(started_at);
 
 翻译功能已经有一套独立的模型设置，摘要模型逐项照搬：
 
-- **存储**：迁移 73 新建 `cli_summary_settings`，结构同 `cli_translation_settings`（迁移 57，`store.ts:607-617`）。
+- **存储**：迁移 77 新建 `cli_summary_settings`，结构同 `cli_translation_settings`（迁移 57，`store.ts:607-617`）。
   - 单行表。
   - `connection_id` 引用 `model_connections`，另有 `model` 和 `version` 两列。
 - **校验**：照 `translation.ts:236-265` 的写法。
@@ -306,9 +306,9 @@ CREATE INDEX cli_agent_turns_time ON cli_agent_turns(started_at);
 - **Apple**：在 `SettingsModelPane.swift:40`（Mac）和 `SettingsModelView.swift:127`（iOS）旁边加 `SummaryModelSection.swift`，照 `TranslationModelSection.swift` 写。
 - **开关**：选了模型就开启，选「不使用」就关闭（已确认 #5）。
 
-#### 存储（迁移 73–75）
+#### 存储（迁移 77–79）
 
-迁移 73 新建两张表，并在 `cli_agent_sessions.summary_attempt_at` 记录最近尝试时间。迁移 74 允许在首份摘要生成前保存批次和重试进度。迁移 75 将旧版无法区分原因的失败次数归入临时失败，解析失败从零计数；原有摘要、游标和重试时间保留。最终表结构如下。
+迁移 77 新建两张表，并在 `cli_agent_sessions.summary_attempt_at` 记录最近尝试时间。迁移 78 允许在首份摘要生成前保存批次和重试进度。迁移 79 将旧版无法区分原因的失败次数归入临时失败，解析失败从零计数；原有摘要、游标和重试时间保留。最终表结构如下。
 
 ```sql
 CREATE TABLE cli_summary_settings (
@@ -477,9 +477,9 @@ interface SessionSummary {
 
 | 期 | 内容 | 先决条件 |
 | --- | --- | --- |
-| 一 | 待办改版：迁移 70、Core、Web、Apple | 无 |
-| 二 | 时间线（不调用模型）：迁移 71、72，活动时段，设备轮次记录，Web 和 Apple 页面 | 先部署 Core，设备端随客户端发布 |
-| 三 | 会话摘要：迁移 73–75、摘要模型设置（Web 和 Apple）、增量生成、三处显示 | 第二期上线 |
+| 一 | 待办改版：迁移 74、Core、Web、Apple | 无 |
+| 二 | 时间线（不调用模型）：迁移 75、76，活动时段，设备轮次记录，Web 和 Apple 页面 | 先部署 Core，设备端随客户端发布 |
+| 三 | 会话摘要：迁移 77–79、摘要模型设置（Web 和 Apple）、增量生成、三处显示 | 第二期上线 |
 
 每期按 `AGENTS.md` 走：
 
@@ -496,5 +496,5 @@ interface SessionSummary {
 - **设备读对话记录的开销**：只读增量偏移，按会话去抖，第一次只读最近 7 天，单条记录上限 4 KiB。
 - **Claude 没有显式轮次**：靠用户消息切分。要用样例覆盖排队消息、上下文压缩记录和中断。
 - **时钟偏差**：活动时段用 Core 时钟，轮次记录用 `deviceNow` 校正。两者拼在一起时，以轮次记录为准画「运行」段。
-- **迁移编号**：主线可能先占用 70 到 72。合并时顺延，以前也这样处理过（`store.ts:583, 713-714`）。
+- **迁移编号**：合并时主线已占用 70–73，本方案的迁移顺延为 74–79。
 - **旧客户端**：日期规则不改变旧行为。旧设备不发轮次记录，时间线只画活动时段。
