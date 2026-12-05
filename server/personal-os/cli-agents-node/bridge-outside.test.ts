@@ -306,7 +306,7 @@ class FakeDaemon {
   }
 }
 
-function codexRollout(id: string, originator = "codex-tui", cliVersion = "0.99.0"): void {
+function codexRollout(id: string, originator = "codex-tui", cliVersion = "0.99.0"): string {
   const day = new Date(Date.now() - 3_600_000);
   const folder = path.join(codexHome, "sessions", String(day.getUTCFullYear()), String(day.getUTCMonth() + 1).padStart(2, "0"), String(day.getUTCDate()).padStart(2, "0"));
   mkdirSync(folder, { recursive: true });
@@ -320,6 +320,7 @@ function codexRollout(id: string, originator = "codex-tui", cliVersion = "0.99.0
     ].join("\n") + "\n",
   );
   utimesSync(file, day, day);
+  return file;
 }
 
 describe("Codex shared daemon", () => {
@@ -368,6 +369,38 @@ describe("Codex shared daemon", () => {
     expect(reply).toMatchObject({ ok: true, result: { outcome: "ok" } });
     expect(daemon.received.at(-1)).toEqual({ id: "srv-1", result: { decision: "accept" } });
     expect(await t.call("answer", { id: request.id, decision: "allow" })).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
+  it("asks a request_user_input_async question as a card and answers it the way the Codex app does", async () => {
+    const file = codexRollout(XID(1));
+    const asked = { questions: [{ title: "发到哪一端？", options: ["Android", "全部"] }] };
+    appendFileSync(file, JSON.stringify({
+      timestamp: new Date(Date.now() - 60_000).toISOString(),
+      type: "response_item",
+      payload: { type: "function_call", name: "request_user_input_async", arguments: JSON.stringify(asked), call_id: "call_q1" },
+    }) + "\n");
+    const daemon = new FakeDaemon();
+    daemon.loaded = [XID(1)];
+    const t = setup({ codexDaemon: { connect: async () => daemon.peer, detect: async () => true, listEveryMs: 0, retryMs: 60_000 } });
+    await t.start();
+    await until(() => t.messages.some((m) => m.type === "cli.request"));
+    const request = t.messages.find((m) => m.type === "cli.request") as Extract<DeviceCliMessage, { type: "cli.request" }>;
+    expect(request).toMatchObject({
+      ref: `codex:${XID(1)}`,
+      kind: "question",
+      tool: "request_user_input_async",
+      questions: [{ question: "发到哪一端？", options: [{ label: "Android" }, { label: "全部" }] }],
+    });
+    await until(() => t.bridge.sessions().some((row) => row.nativeId === XID(1) && row.sendVia === "daemon"));
+    const reply = await t.call("answer", { id: request.id, decision: "allow", answers: { "发到哪一端？": "Android" } });
+    expect(reply).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    const start = daemon.received.find((m) => m.method === "turn/start")?.params as Rec;
+    const text = String((start.input as Rec[])[0]?.text);
+    expect(text.startsWith("<send_user_message_question_reply>\n")).toBe(true);
+    expect(JSON.parse(text.split("\n")[1]!)).toEqual([
+      { questionItemId: JSON.stringify(["request_user_input_async", "call_q1", 0]), question: "发到哪一端？", answer: "Android" },
+    ]);
+    expect(await t.call("answer", { id: request.id, decision: "allow", answers: { "发到哪一端？": "全部" } })).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 
   it("takes the send route away when the daemon goes", async () => {

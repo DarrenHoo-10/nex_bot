@@ -62,6 +62,7 @@ import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type Ha
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
+import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
@@ -303,6 +304,10 @@ export class CliAgentBridge {
   private readonly codexDaemons: CodexDaemons;
   private readonly codexDesktopQueue: Pick<CodexDesktopQueue, "refresh" | "supports" | "send"> | undefined;
   private readonly screens: ScreenPrompts;
+  /** Codex `request_user_input_async` questions read from the session files */
+  private readonly codexQuestions: CodexQuestions;
+  /** the lastActivityAt each Codex session file was last read for questions at */
+  private readonly codexQuestionReads = new Map<string, number>();
   private screenTimer: NodeJS.Timeout | null = null;
   private readonly git: DeviceGit;
   private readonly streamObserver: StreamObserver;
@@ -386,6 +391,11 @@ export class CliAgentBridge {
       ...options.codexDaemon,
     });
     this.codexDesktopQueue = options.codexDesktopQueue ?? (options.codexHomes ? undefined : new CodexDesktopQueue({ platform: this.platform, env: options.env, homedir: options.homedir }));
+    this.codexQuestions = new CodexQuestions({
+      emit: (message) => this.sendJson(message),
+      linked: () => this.link_ !== null && !this.detached,
+      log: (message) => this.log("warn", message),
+    });
     this.screens = new ScreenPrompts({
       terminals: () => this.screenTerminals(),
       reported: (ref) => (this.hooks?.pendingFor(ref) ?? 0) > 0 || (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
@@ -549,6 +559,7 @@ export class CliAgentBridge {
     // prompts that came while the link was down are announced now.
     void this.ensureHooks().then((hooks) => hooks?.relink());
     this.screens.relink();
+    this.codexQuestions.relink();
     this.armScreens();
   }
 
@@ -594,6 +605,8 @@ export class CliAgentBridge {
     if (this.screenTimer) clearInterval(this.screenTimer);
     this.screenTimer = null;
     this.screens.clear();
+    this.codexQuestions.clear();
+    this.codexQuestionReads.clear();
     for (const reader of this.codexTails.values()) reader.close();
     this.codexTails.clear();
     const hooks = this.hooks;
@@ -891,6 +904,25 @@ export class CliAgentBridge {
     this.tryClaims();
     this.track(this.startWaitingWatches());
     this.observeTurns(diff);
+    this.observeCodexQuestions(diff);
+  }
+
+  /** Reads the end of a Codex session file again when the session changed, for questions waiting on the person. */
+  private observeCodexQuestions(diff: SessionsDiff): void {
+    for (const ref of diff.removes) {
+      this.codexQuestionReads.delete(ref);
+      this.codexQuestions.drop(ref as CliSessionRef);
+    }
+    const now = Date.now();
+    for (const row of diff.upserts) {
+      if (row.engine !== "codex" || now - row.lastActivityAt > CODEX_QUESTION_MAX_AGE_MS) continue;
+      const ref = cliRef(row.engine, row.nativeId);
+      if (this.codexQuestionReads.get(ref) === row.lastActivityAt) continue;
+      const file = this.discovery.transcriptFor(ref);
+      if (!file) continue;
+      this.codexQuestionReads.set(ref, row.lastActivityAt);
+      this.track(this.codexQuestions.check(ref, file));
+    }
   }
 
   // -- internals: turn ends ---------------------------------------------------------------------
@@ -1541,7 +1573,7 @@ export class CliAgentBridge {
       case "interrupt":
         return this.exclusive((args as CliOpArgs["interrupt"]).ref, () => this.opInterrupt(args as CliOpArgs["interrupt"]));
       case "answer":
-        return this.opAnswer(args as CliOpArgs["answer"]);
+        return this.opAnswer(args as CliOpArgs["answer"], budget);
       case "git":
         return this.opGit(args as CliOpArgs["git"]);
       case "search":
@@ -2461,10 +2493,11 @@ export class CliAgentBridge {
   }
 
   /** Core relays the answer to a pending request; delegates to the owning harness driver, screen prompt, or hook server. */
-  private async opAnswer(args: CliOpArgs["answer"]): Promise<{ outcome: string }> {
+  private async opAnswer(args: CliOpArgs["answer"], budget: number): Promise<{ outcome: string }> {
     for (const driver of this.drivers.values()) {
       if (driver.hasRequest?.(args.id) && driver.answerRequest) return driver.answerRequest(args);
     }
+    if (this.codexQuestions.owns(args.id)) return this.answerCodexQuestion(args, Date.now() + budget);
     if (this.screens.owns(args.id)) {
       try {
         return { outcome: await this.screens.answer(args) };
@@ -2481,6 +2514,35 @@ export class CliAgentBridge {
       if (error instanceof HookError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
       throw error;
     }
+  }
+
+  /** Sends the answer to a Codex question the way the Codex app does: as the person's next message, into the running
+   * turn when there is one. Dismissing the card sends nothing. */
+  private async answerCodexQuestion(args: CliOpArgs["answer"], deadline: number): Promise<{ outcome: string }> {
+    let reply: { ref: CliSessionRef; text: string } | null;
+    try {
+      reply = this.codexQuestions.reply(args.id, args.decision, args.answers);
+    } catch (error) {
+      if (error instanceof CodexQuestionError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
+      throw error;
+    }
+    if (!reply) return { outcome: "ok" };
+    const { ref, text } = reply;
+    await this.exclusive(ref, async () => {
+      const state = this.discovery.get(ref)?.state;
+      if (state === "running" || state === "waiting") {
+        try {
+          await this.opSteer({ ref, text }, deadline);
+          return;
+        } catch (error) {
+          // the turn ended meanwhile, or the session takes no guidance: the answer goes as the next message
+          if (!(error instanceof OpFailure) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+        }
+      }
+      await this.opSend({ ref, text }, deadline);
+    });
+    this.codexQuestions.settle(args.id);
+    return { outcome: "ok" };
   }
 
   // -- internals: streams ---------------------------------------------------------------------

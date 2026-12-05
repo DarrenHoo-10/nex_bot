@@ -405,6 +405,20 @@ describe("codex: response_item fallback", () => {
     expect(bad.items[0]).toMatchObject({ status: "error", output: "nope" });
   });
 
+  it("shows a request_user_input_async call by its questions and the Codex app's reply by its answers", () => {
+    const c = plain();
+    const args = { questions: [{ title: "出现报错的是哪一端？", options: ["Windows 客户端", "Android 客户端"] }, { title: "还有别的提示吗？" }] };
+    const call = codex(line("response_item", { type: "function_call", name: "request_user_input_async", arguments: JSON.stringify(args), call_id: "call_q" }), c);
+    expect(call.items[0]).toMatchObject({ kind: "tool", name: "request_user_input_async", input: "出现报错的是哪一端？\n还有别的提示吗？" });
+    const reply = "<send_user_message_question_reply>\n" +
+      JSON.stringify([
+        { questionItemId: JSON.stringify(["request_user_input_async", "call_q", 0]), question: "出现报错的是哪一端？", answer: "Android 客户端" },
+        { questionItemId: JSON.stringify(["request_user_input_async", "call_q", 1]), question: "还有别的提示吗？", answer: "没有" },
+      ]) + "\n</send_user_message_question_reply>\n";
+    const answered = codex(line("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: reply }] }), plain());
+    expect(answered.items).toEqual([expect.objectContaining({ kind: "user", text: "Android 客户端\n没有" })]);
+  });
+
   it("maps custom_tool_call and custom_tool_call_output", () => {
     const c = plain();
     const call = codex(line("response_item", { type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch", call_id: "call_3", status: "completed" }), c);
