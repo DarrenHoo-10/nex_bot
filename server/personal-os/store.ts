@@ -22,7 +22,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
+import { cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -739,7 +739,7 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(todoInboxSchema);
       this.insert("schema_migrations", { version: 70, checksum: hash(todoInboxSchema), applied_at: now() });
     });
-    for (const [version, schema] of [[71, cliSpanSchema], [72, cliTurnSchema], [73, cliSummarySchema]] as const) {
+    for (const [version, schema] of [[71, cliSpanSchema], [72, cliTurnSchema], [73, cliSummarySchema], [74, cliSummaryRetrySchema]] as const) {
       if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
         this.db.exec(schema);
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });

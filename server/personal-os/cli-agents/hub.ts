@@ -139,7 +139,7 @@ export class TrackedOpError extends Error {
 }
 
 /** A session delta can include a replacement for the entire device list. */
-export type ListDelta = { upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] };
+export type ListDelta = { summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] };
 
 /** One browser socket as the hub sees it. `data` gets a complete binary frame
  * addressed with the browser sid and calls `done` once it has left the socket. */
@@ -307,7 +307,7 @@ export class CliAgentHub {
     readonly changed: () => void,
     tuning: Partial<CliHubTuning> = {},
   ) {
-    this.summaries = new SessionSummaries(store, () => this.emitList({ upserts: [], removes: [] }));
+    this.summaries = new SessionSummaries(store, settingsChanged => this.emitList({ upserts: [], removes: [], summarySettingsChanged: settingsChanged === true }));
     this.tuning = { graceMs: 1000, streamBufferMax: CORE_STREAM_BUFFER_MAX, streamOpenMs: 15_000, requestSweepMs: 30_000, ...tuning };
     // A restart loses every in-flight answer; the device may or may not have acted.
     store.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", now());
@@ -1740,6 +1740,12 @@ export class CliAgentHub {
   onSummary(listener: (summary: { waiting: number; running: number }) => void): () => void {
     this.summaryListeners.add(listener);
     return () => { this.summaryListeners.delete(listener); };
+  }
+
+  summaryConnectionChanged(connectionId?: unknown) {
+    const selected = this.store.get("SELECT connection_id FROM cli_summary_settings WHERE id=1")?.connection_id;
+    if (selected && (connectionId === undefined || selected === connectionId))
+      this.emitList({upserts:[], removes:[], summarySettingsChanged:true});
   }
 
   private emitList(delta: ListDelta) {

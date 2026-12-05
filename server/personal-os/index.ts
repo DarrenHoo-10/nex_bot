@@ -1257,15 +1257,15 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/models/visibility") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有修改模型配置的权限" }); return; }
-        const result = store.saveModelVisibility(data); changed(); json(response, 200, result); return;
+        const result = store.saveModelVisibility(data); cliHub.summaryConnectionChanged(data.connectionId); changed(); json(response, 200, result); return;
       }
       if (url.pathname.startsWith("/api/connections/")) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有修改模型配置的权限" }); return; }
         // Changing a provider under a running model request would mix keys or endpoints within one task.
         if (url.pathname !== "/api/connections/model" && runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
-        if (url.pathname === "/api/connections/save") { const connectionId = store.saveConnection(data); changed(); json(response, 200, { id: connectionId }); return; }
+        if (url.pathname === "/api/connections/save") { const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return; }
         if (url.pathname === "/api/connections/default") { store.setDefaultConnection(data); changed(); json(response, 200, { ok: true }); return; }
-        if (url.pathname === "/api/connections/remove") { store.removeConnection(data); changed(); json(response, 200, { ok: true }); return; }
+        if (url.pathname === "/api/connections/remove") { store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return; }
         if (url.pathname === "/api/connections/model") { const options = store.saveModelOptions(data); changed(); json(response, 200, options); return; }
       }
       if (url.pathname === "/api/models/list") {
@@ -1280,7 +1280,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         json(response, 200, result); return;
       }
-      if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;

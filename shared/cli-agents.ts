@@ -1228,7 +1228,7 @@ export type ClientMessage =
 
 export type ServerMessage =
   | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[] }
-  | { type: "list.delta"; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
+  | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
   | { type: "items"; key: CliSessionKey; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
@@ -2370,6 +2370,7 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
       case "list.delta":
         return pick({
           type: "list.delta" as const,
+          summarySettingsChanged: optBool(o, "summarySettingsChanged"),
           upserts: arr(o.upserts, CLI_LIMITS.listSessions).map(sessionView),
           removes: arr(o.removes, CLI_LIMITS.listSessions).map(key),
           devices: present(o, "devices") ? arr(o.devices, CLI_LIMITS.devices).map(deviceView) : undefined,

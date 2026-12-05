@@ -26,6 +26,19 @@ CREATE INDEX assistant_usage_summary_day ON assistant_usage(created_at) WHERE pu
 ALTER TABLE cli_agent_sessions ADD COLUMN summary_attempt_at INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX cli_agent_turns_ended ON cli_agent_turns(session_key,ended_at,turn_id) WHERE ended_at IS NOT NULL;
 `;
+// Progress can exist before a session has produced a valid summary.
+export const cliSummaryRetrySchema = `
+ALTER TABLE cli_agent_summaries RENAME TO cli_agent_summaries_v73;
+CREATE TABLE cli_agent_summaries (
+  session_key TEXT PRIMARY KEY REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  summary_json TEXT, covered_until INTEGER NOT NULL DEFAULT 0, covered_turn_id TEXT NOT NULL DEFAULT '',
+  model TEXT, generated_at INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0, failed_batch TEXT, retry_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at)
+  SELECT session_key,summary_json,covered_until,covered_turn_id,model,generated_at FROM cli_agent_summaries_v73;
+DROP TABLE cli_agent_summaries_v73;
+`;
 export const cliTurnSchema = `
 CREATE TABLE cli_agent_turns (
   session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,

@@ -12,7 +12,9 @@ type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[
 
 export function parseSessionSummary(raw: string): SessionSummary | undefined {
   try {
-    const value = JSON.parse(raw);
+    const input = raw.trim();
+    const opening = /^```(?:json)?/i.exec(input);
+    const value = JSON.parse(opening && input.endsWith("```") ? input.slice(opening[0].length,-3) : input);
     const valid = (s: unknown, max: number, optional = false) =>
       typeof s === "string" && (optional || !!s.trim()) && [...s].length <= max;
     if (value && Object.keys(value).sort().join(",") === "done,goal,next,now" &&
@@ -28,8 +30,18 @@ export class SessionSummaries {
   private timer?: NodeJS.Timeout;
   private stop = new AbortController();
 
-  constructor(private store: CoreStore, private changed: () => void,
-    private complete: Complete = assistantCompletion, private clock = Date.now) {}
+  constructor(private store: CoreStore, private changed: (settingsChanged?: boolean) => void,
+    private complete: Complete = assistantCompletion, private clock = Date.now) {
+    if (this.settings().available) this.restoreRetries();
+  }
+
+  private restoreRetries() {
+    for (const row of this.store.all(`SELECT session_key,max(retry_at,summary_attempt_at+?) AS due
+      FROM cli_agent_summaries JOIN cli_agent_sessions ON key=session_key WHERE retry_at>0`,INTERVAL)) {
+      this.pending.set(String(row.session_key),Number(row.due));
+    }
+    this.schedule();
+  }
 
   settings() {
     const row = this.store.get("SELECT * FROM cli_summary_settings WHERE id=1");
@@ -50,11 +62,12 @@ export class SessionSummaries {
     if (!saved.changes) return {status:409, body:{error:"摘要设置已在其他设备修改，请重试"}};
     if (!selection) this.pending.clear();
     if (selection && !previous.available) {
+      this.restoreRetries();
       for (const {key} of this.store.all(`SELECT key FROM cli_agent_sessions WHERE last_activity_at>=?
         AND EXISTS (SELECT 1 FROM cli_agent_turns WHERE session_key=key AND ended_at IS NOT NULL)
         ORDER BY last_activity_at DESC,key LIMIT 20`,this.clock()-DAY_MS)) this.enqueue(String(key));
     }
-    this.changed();
+    this.changed(true);
     return {status:200, body:this.settings()};
   }
 
@@ -63,17 +76,22 @@ export class SessionSummaries {
     const row = this.store.get("SELECT * FROM cli_agent_summaries WHERE session_key=?",key);
     // Also recovers any queued updates interrupted by Core restarting.
     if (this.store.get(`SELECT 1 FROM cli_agent_turns WHERE session_key=? AND ended_at IS NOT NULL
-      AND (ended_at,turn_id)>(?,?) LIMIT 1`,key,row?.covered_until ?? 0,row?.covered_turn_id ?? "")) this.enqueue(key);
-    if (!row) return {};
+      AND (ended_at,turn_id)>(?,?) LIMIT 1`,key,row?.covered_until ?? 0,row?.covered_turn_id ?? "")) this.enqueue(key,settings);
+    if (!row?.summary_json) return {};
     const saved = parseSessionSummary(this.store.decrypt(String(row.summary_json)));
     return saved ? {summary:{...saved,generatedAt:Number(row.generated_at)}} : {};
   }
 
-  enqueue(key: string, earliest = 0) {
-    if (this.stop.signal.aborted || !this.settings().available) return;
-    const attempt = this.store.get("SELECT summary_attempt_at FROM cli_agent_sessions WHERE key=?",key);
-    if (!attempt) return;
-    this.pending.set(key,Math.max(earliest,this.pending.get(key) ?? 0,Number(attempt.summary_attempt_at)+INTERVAL));
+  enqueue(key: string, settings = this.settings()) {
+    if (this.stop.signal.aborted || !settings.available) return;
+    const state = this.store.get(`SELECT summary_attempt_at,retry_at FROM cli_agent_sessions
+      LEFT JOIN cli_agent_summaries ON session_key=key WHERE key=?`,key);
+    if (!state || Number(state.retry_at) > this.clock()) return;
+    this.scheduleAt(key,Number(state.summary_attempt_at)+INTERVAL);
+  }
+
+  private scheduleAt(key: string, due: number) {
+    this.pending.set(key,due);
     this.schedule();
   }
 
@@ -88,9 +106,10 @@ export class SessionSummaries {
         if (this.running.size >= 2) break;
         if (due > this.clock() || this.running.has(key)) continue;
         this.pending.delete(key);
-        this.running.set(key,this.generate(key).catch(error => {
-          if (error instanceof BudgetSpent) this.enqueue(key,dayStart(shanghaiDate(this.clock()))+DAY_MS);
-        }).finally(() => { this.running.delete(key); this.schedule(); }));
+        const job = this.generate(key)
+          .catch(() => { /* A subsequent read can recover interrupted database work. */ })
+          .finally(() => { this.running.delete(key); this.schedule(); });
+        this.running.set(key,job);
       }
       this.schedule();
     },Math.max(0,first-this.clock()));
@@ -104,8 +123,12 @@ export class SessionSummaries {
     const bot = this.store.get("SELECT id FROM bots WHERE status='active' ORDER BY created_at,id LIMIT 1");
     if (!session || !bot) return;
     const prior = this.store.get("SELECT * FROM cli_agent_summaries WHERE session_key=?",key);
-    const rows = this.store.all(`SELECT ended_at,turn_id,digest_json FROM cli_agent_turns WHERE session_key=? AND ended_at IS NOT NULL
-      AND (ended_at,turn_id)>(?,?) ORDER BY ended_at,turn_id LIMIT 5`,key,prior?.covered_until ?? 0,prior?.covered_turn_id ?? "");
+    const readBatch = (ids: string | null) => this.store.all(`SELECT ended_at,turn_id,digest_json FROM cli_agent_turns
+      WHERE session_key=? AND ended_at IS NOT NULL AND (ended_at,turn_id)>(?,?)
+      AND (? IS NULL OR turn_id IN (SELECT value FROM json_each(?))) ORDER BY ended_at,turn_id LIMIT 5`,
+      key,prior?.covered_until ?? 0,prior?.covered_turn_id ?? "",ids,ids);
+    let rows = readBatch(prior?.failed_batch ? String(prior.failed_batch) : null);
+    if (!rows.length && prior?.failed_batch) rows = readBatch(null);
     if (!rows.length) return;
     const turns = rows.map(row => {
       const t: TurnDigest = JSON.parse(this.store.decrypt(String(row.digest_json)));
@@ -113,23 +136,54 @@ export class SessionSummaries {
         git:clipTokens(t.events.map(e => e.label).join("；"),75),reply:clipTokens(t.reply,145)};
     });
     const content = JSON.stringify({title:clipTokens(String(session.title),60),branch:clipTokens(String(session.git_branch ?? ""),30),
-      previous:prior ? JSON.parse(this.store.decrypt(String(prior.summary_json))) : null,turns});
+      previous:prior?.summary_json ? JSON.parse(this.store.decrypt(String(prior.summary_json))) : null,turns});
     this.store.run("UPDATE cli_agent_sessions SET summary_attempt_at=? WHERE key=?",this.clock(),key);
     const signal = AbortSignal.any([this.stop.signal,AbortSignal.timeout(30_000)]);
-    const raw = await this.complete(this.store,{...settings.selection,botId:String(bot.id),purpose:"cli-session-summary",
-      instruction,content,maxOutput:400,signal});
-    if (signal.aborted) return;
-    const current = this.settings(), summary = parseSessionSummary(raw);
-    if (!summary || current.version !== settings.version || !current.available) return;
+    let summary: SessionSummary | undefined;
+    let budgetSpent = false;
+    try {
+      const raw = await this.complete(this.store,{...settings.selection,botId:String(bot.id),purpose:"cli-session-summary",
+        instruction,content,maxOutput:400,signal});
+      if (!signal.aborted) summary = parseSessionSummary(raw);
+    } catch (error) {
+      budgetSpent = error instanceof BudgetSpent;
+    }
+    if (this.stop.signal.aborted) return;
+    const current = this.settings();
+    if (current.version !== settings.version || !current.available) return;
     if (!this.store.get("SELECT 1 FROM cli_agent_sessions WHERE key=? AND first_seen_at=?",key,session.first_seen_at)) return;
     const last = rows[rows.length-1];
+    if (budgetSpent) {
+      const midnight = dayStart(shanghaiDate(this.clock())) + DAY_MS;
+      this.store.run(`INSERT INTO cli_agent_summaries(session_key,retry_at) VALUES(?,?)
+        ON CONFLICT(session_key) DO UPDATE SET retry_at=excluded.retry_at`,key,midnight);
+      this.scheduleAt(key,midnight);
+      return;
+    }
+    if (!summary) {
+      const batch = JSON.stringify(rows.map(row => row.turn_id));
+      const failures = (prior?.failed_batch === batch ? Number(prior.failures) : 0) + 1;
+      if (failures < 3) {
+        const due = this.clock() + Math.min(INTERVAL * 2 ** failures, 6 * 3_600_000);
+        this.store.run(`INSERT INTO cli_agent_summaries(session_key,failures,failed_batch,retry_at) VALUES(?,?,?,?)
+          ON CONFLICT(session_key) DO UPDATE SET failures=excluded.failures,failed_batch=excluded.failed_batch,retry_at=excluded.retry_at`,
+          key,failures,batch,due);
+        this.scheduleAt(key,due);
+      } else {
+        this.store.run(`UPDATE cli_agent_summaries SET covered_until=?,covered_turn_id=?,failures=0,failed_batch=NULL,retry_at=0
+          WHERE session_key=?`,last.ended_at,last.turn_id,key);
+        this.enqueue(key,current);
+      }
+      return;
+    }
     this.store.run(`INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at)
       VALUES(?,?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET summary_json=excluded.summary_json,covered_until=excluded.covered_until,
-      covered_turn_id=excluded.covered_turn_id,model=excluded.model,generated_at=excluded.generated_at
+      covered_turn_id=excluded.covered_turn_id,model=excluded.model,generated_at=excluded.generated_at,
+      failures=0,failed_batch=NULL,retry_at=0
       WHERE (excluded.covered_until,excluded.covered_turn_id)>(cli_agent_summaries.covered_until,cli_agent_summaries.covered_turn_id)`,
       key,this.store.encrypt(JSON.stringify(summary)),last.ended_at,last.turn_id,settings.selection.model,this.clock());
     this.changed();
-    if (rows.length === 5) this.enqueue(key);
+    if (rows.length === 5 || prior?.failed_batch) this.enqueue(key,current);
   }
 
   async close() {

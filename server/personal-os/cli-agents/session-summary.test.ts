@@ -24,7 +24,8 @@ function fixture() {
   const connectionId = store.saveConnection({name:"Fixture",provider:"openai",endpoint:"https://fixture.invalid/v1",
     apiKey:"synthetic",defaultModel:"small"});
   const bot = store.createBot("Bot"), selection = {connectionId,model:"small"};
-  let reply = JSON.stringify(sample), inFlight = 0, peak = 0;
+  let reply: string | Error = JSON.stringify(sample);
+  let inFlight = 0, peak = 0;
   const requests: {title:string; previous:unknown; turns:unknown[]}[] = [];
   const service = () => new SessionSummaries(store,() => {},async (_,args) => {
     requests.push(JSON.parse(args.content));
@@ -32,6 +33,7 @@ function fixture() {
     peak = Math.max(peak,++inFlight);
     await new Promise(resolve => setTimeout(resolve,5));
     inFlight--;
+    if (reply instanceof Error) throw reply;
     return reply;
   });
   let summaries = service();
@@ -45,7 +47,7 @@ function fixture() {
     store.run("INSERT INTO cli_agent_turns VALUES(?,?,?,?,?,?,?)",id,String(n),ended-10,ended,"end",store.encrypt(JSON.stringify(digest)),ended);
   }
   return {get store(){return store;},get summaries(){return summaries;},session,turn,selection,bot,requests,
-    peak:()=>peak, invalid:()=>{reply='{"goal":"无效"}';}, enable:()=>summaries.saveSettings({selection,version:0}),
+    respond:(value:string | Error)=>{reply=value;}, peak:()=>peak, invalid:()=>{reply='{"goal":"无效"}';}, enable:()=>summaries.saveSettings({selection,version:0}),
     restart:async () => { await summaries.close(); store.close(); store = new CoreStore(dir,key,"fixture"); summaries = service(); }};
 }
 
@@ -55,6 +57,18 @@ it("requires the exact object and counts Unicode code points",() => {
     {...sample,done:["字".repeat(31)]},{...sample,extra:true},{...sample,now:null}])
     expect(parseSessionSummary(JSON.stringify(value))).toBeUndefined();
   expect(parseSessionSummary("prose "+JSON.stringify(sample))).toBeUndefined();
+});
+
+it("accepts one outer fence and keeps strict validation inside it",() => {
+  const json = JSON.stringify(sample);
+  for (const tag of ["json",""]) {
+    const wrapped = "  ```"+tag+"\r\n"+json+"\r\n```  ";
+    expect(parseSessionSummary(wrapped)).toEqual(sample);
+    expect(parseSessionSummary("说明 "+wrapped)).toBeUndefined();
+    expect(parseSessionSummary(wrapped+" 说明")).toBeUndefined();
+    expect(parseSessionSummary(wrapped.replace(json,JSON.stringify({...sample,extra:true})))).toBeUndefined();
+    expect(parseSessionSummary(wrapped.replace(json,"```json\n"+json+"\n```"))).toBeUndefined();
+  }
 });
 
 it("rejects stale settings and stops serving summaries when the model becomes unavailable",() => {
@@ -87,6 +101,15 @@ it("enqueues once when a turn closes, including a first report that is already c
   expect(f.requests[0].turns).toHaveLength(2);
 });
 
+it("uses the timeline settings snapshot when queuing missing summaries",() => {
+  const f = fixture();
+  f.enable(); f.session("s"); f.turn("s",1);
+  const snapshot = f.summaries.settings();
+  const settings = vi.spyOn(f.summaries,"settings");
+  f.summaries.detail("s",snapshot);
+  expect(settings).not.toHaveBeenCalled();
+});
+
 it("coalesces ended turns, checkpoints ties across restart and keeps the last valid encrypted result",async () => {
   const f = fixture(), start = Date.now();
   f.enable(); f.session("s");
@@ -116,6 +139,67 @@ it("coalesces ended turns, checkpoints ties across restart and keeps the last va
   expect(f.summaries.detail("s")).toEqual({});
   f.store.run("DELETE FROM cli_agent_sessions WHERE key='s'");
   expect(f.store.all("SELECT * FROM cli_agent_summaries")).toEqual([]);
+});
+
+it("backs off across restarts, skips only the failed batch, and preserves the previous summary",async () => {
+  const f = fixture(), minute = 60_000;
+  f.session("s"); f.turn("s",1); f.enable();
+  await vi.advanceTimersByTimeAsync(20);
+  const state = () => f.store.get("SELECT * FROM cli_agent_summaries WHERE session_key='s'")!;
+  const saved = state().summary_json;
+  f.invalid(); f.turn("s",2); f.summaries.enqueue("s");
+  await vi.advanceTimersByTimeAsync(10*minute);
+  expect(state()).toMatchObject({failures:1,covered_turn_id:"1"});
+  f.turn("s",3);
+  await f.restart();
+  for (const [failures,delay] of [[1,20],[2,40]]) {
+    const due = Number(state().retry_at);
+    expect(due-Date.now()).toBeGreaterThan((delay-1)*minute);
+    expect(due-Date.now()).toBeLessThanOrEqual(delay*minute);
+    f.summaries.detail("s"); f.summaries.enqueue("s");
+    await vi.advanceTimersByTimeAsync(due-Date.now()-1);
+    expect(f.requests).toHaveLength(failures+1);
+    expect(state().failures).toBe(failures);
+    await vi.advanceTimersByTimeAsync(10);
+  }
+  expect(state()).toMatchObject({failures:0,covered_turn_id:"2",summary_json:saved});
+  expect(f.requests.slice(1).map(r=>r.turns)).toEqual(Array(3).fill(f.requests[1].turns));
+  f.respond(JSON.stringify(sample));
+  await vi.advanceTimersByTimeAsync(10*minute);
+  expect(f.requests.at(-1)?.turns).toMatchObject([{prompt:"提问3"}]);
+  expect(state()).toMatchObject({failures:0,covered_turn_id:"3"});
+});
+
+it("counts provider errors and timeouts before the first summary and clears failures on success",async () => {
+  const f = fixture();
+  f.session("s"); f.turn("s",1); f.respond(new Error("provider unavailable")); f.enable();
+  await vi.advanceTimersByTimeAsync(20);
+  expect(f.summaries.detail("s")).toEqual({});
+  expect(f.store.get("SELECT failures FROM cli_agent_summaries")?.failures).toBe(1);
+  f.respond(new DOMException("timeout","TimeoutError"));
+  await vi.advanceTimersByTimeAsync(20*60_000+10);
+  expect(f.store.get("SELECT failures FROM cli_agent_summaries")?.failures).toBe(2);
+  f.respond(JSON.stringify(sample));
+  await vi.advanceTimersByTimeAsync(40*60_000+10);
+  expect(f.store.get("SELECT failures,retry_at,covered_turn_id FROM cli_agent_summaries"))
+    .toEqual({failures:0,retry_at:0,covered_turn_id:"1"});
+});
+
+it("defers an exhausted daily budget to Shanghai midnight without charging the batch a failure",async () => {
+  const f = fixture();
+  f.session("s"); f.turn("s",1); f.invalid(); f.enable();
+  await vi.advanceTimersByTimeAsync(20);
+  f.respond(new BudgetSpent());
+  await vi.advanceTimersByTimeAsync(20*60_000+10);
+  const midnight = Date.parse("2026-12-05T16:00:00Z");
+  expect(f.store.get("SELECT failures,retry_at,covered_turn_id FROM cli_agent_summaries"))
+    .toEqual({failures:1,retry_at:midnight,covered_turn_id:""});
+  await f.restart(); f.summaries.detail("s"); f.summaries.enqueue("s");
+  f.respond(JSON.stringify(sample));
+  await vi.advanceTimersByTimeAsync(midnight-Date.now()-1);
+  expect(f.requests).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(f.summaries.detail("s").summary).toMatchObject(sample);
 });
 
 it("starts with the newest 20 active sessions, queues older sessions on demand and caps concurrency",async () => {
