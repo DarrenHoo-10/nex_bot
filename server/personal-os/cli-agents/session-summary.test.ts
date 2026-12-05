@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { CoreStore } from "../store.ts";
+import { cliSummaryFailureKindsSchema } from "./schema.ts";
+import { CoreStore, hash } from "../store.ts";
 import { BudgetSpent, checkSummaryBudget, memoryUsage } from "../assistant-model.ts";
 import { saveTurns } from "./timeline.ts";
 import { DAY_MS, type TurnDigest } from "../../../shared/cli-timeline.ts";
@@ -50,6 +51,26 @@ function fixture() {
     respond:(value:string | Error)=>{reply=value;}, peak:()=>peak, invalid:()=>{reply='{"goal":"无效"}';}, enable:()=>summaries.saveSettings({selection,version:0}),
     restart:async () => { await summaries.close(); store.close(); store = new CoreStore(dir,key,"fixture"); summaries = service(); }};
 }
+
+it("migrates version 74 retry history into backoff only and reopens without reapplying the migration",async () => {
+  const f = fixture();
+  f.session("s");
+  const saved = f.store.encrypt(JSON.stringify(sample)), due = Date.now()+1_200_000;
+  f.store.transaction(() => {
+    f.store.run("ALTER TABLE cli_agent_summaries DROP COLUMN parse_failures");
+    f.store.run("ALTER TABLE cli_agent_summaries RENAME COLUMN transient_failures TO failures");
+    f.store.run("DELETE FROM schema_migrations WHERE version=75");
+    f.store.run(`INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at,failures,failed_batch,retry_at)
+      VALUES('s',?,11,'1','small',12,2,'["2"]',?)`,saved,due);
+  });
+  for (let opening=0; opening<2; opening++) {
+    await f.restart();
+    expect(f.store.get("SELECT * FROM cli_agent_summaries WHERE session_key='s'")).toMatchObject({
+      summary_json:saved,covered_until:11,covered_turn_id:"1",parse_failures:0,transient_failures:2,failed_batch:'["2"]',retry_at:due,
+    });
+    expect(f.store.get("SELECT checksum FROM schema_migrations WHERE version=75")?.checksum).toBe(hash(cliSummaryFailureKindsSchema));
+  }
+});
 
 it("requires the exact object and counts Unicode code points",() => {
   expect(parseSessionSummary(JSON.stringify({...sample,goal:"🙂".repeat(40)}))?.goal).toHaveLength(80);
@@ -149,7 +170,7 @@ it("backs off across restarts, skips only the failed batch, and preserves the pr
   const saved = state().summary_json;
   f.invalid(); f.turn("s",2); f.summaries.enqueue("s");
   await vi.advanceTimersByTimeAsync(10*minute);
-  expect(state()).toMatchObject({failures:1,covered_turn_id:"1"});
+  expect(state()).toMatchObject({parse_failures:1,transient_failures:0,covered_turn_id:"1"});
   f.turn("s",3);
   await f.restart();
   for (const [failures,delay] of [[1,20],[2,40]]) {
@@ -159,45 +180,67 @@ it("backs off across restarts, skips only the failed batch, and preserves the pr
     f.summaries.detail("s"); f.summaries.enqueue("s");
     await vi.advanceTimersByTimeAsync(due-Date.now()-1);
     expect(f.requests).toHaveLength(failures+1);
-    expect(state().failures).toBe(failures);
+    expect(state().parse_failures).toBe(failures);
     await vi.advanceTimersByTimeAsync(10);
   }
-  expect(state()).toMatchObject({failures:0,covered_turn_id:"2",summary_json:saved});
+  expect(state()).toMatchObject({parse_failures:0,transient_failures:0,covered_turn_id:"2",summary_json:saved});
   expect(f.requests.slice(1).map(r=>r.turns)).toEqual(Array(3).fill(f.requests[1].turns));
   f.respond(JSON.stringify(sample));
   await vi.advanceTimersByTimeAsync(10*minute);
   expect(f.requests.at(-1)?.turns).toMatchObject([{prompt:"提问3"}]);
-  expect(state()).toMatchObject({failures:0,covered_turn_id:"3"});
+  expect(state()).toMatchObject({parse_failures:0,transient_failures:0,covered_turn_id:"3"});
 });
 
-it("counts provider errors and timeouts before the first summary and clears failures on success",async () => {
-  const f = fixture();
-  f.session("s"); f.turn("s",1); f.respond(new Error("provider unavailable")); f.enable();
+it("retains the batch through a provider outage, caps backoff and resumes on recovery",async () => {
+  const f = fixture(), minute = 60_000;
+  const state = () => f.store.get("SELECT * FROM cli_agent_summaries WHERE session_key='s'")!;
+  const wake = async () => { await vi.advanceTimersByTimeAsync(Number(state().retry_at)-Date.now()+10); };
+  f.session("s"); f.turn("s",1); f.invalid(); f.enable();
   await vi.advanceTimersByTimeAsync(20);
-  expect(f.summaries.detail("s")).toEqual({});
-  expect(f.store.get("SELECT failures FROM cli_agent_summaries")?.failures).toBe(1);
-  f.respond(new DOMException("timeout","TimeoutError"));
-  await vi.advanceTimersByTimeAsync(20*60_000+10);
-  expect(f.store.get("SELECT failures FROM cli_agent_summaries")?.failures).toBe(2);
+  expect(state()).toMatchObject({parse_failures:1,transient_failures:0});
+  f.turn("s",2);
+  f.respond(new Error("provider unavailable"));
+  let attempts = 0;
+  for (const delay of [20,40,80,160,320,360,360]) {
+    await wake();
+    attempts++;
+    expect(state()).toMatchObject({parse_failures:1,transient_failures:attempts,covered_until:0,covered_turn_id:""});
+    expect(Number(state().retry_at)-Date.now()).toBeGreaterThan(delay*minute-20);
+    expect(Number(state().retry_at)-Date.now()).toBeLessThanOrEqual(delay*minute);
+    expect(f.requests.at(-1)?.turns).toMatchObject([{prompt:"提问1"}]);
+    if (attempts === 3) await f.restart();
+    f.respond(new DOMException("timeout","TimeoutError"));
+  }
+
+  f.invalid();
+  await wake();
+  expect(state()).toMatchObject({parse_failures:2,transient_failures:0});
+  f.respond(new Error("connection lost"));
+  await wake();
+  expect(state()).toMatchObject({parse_failures:2,transient_failures:1});
   f.respond(JSON.stringify(sample));
-  await vi.advanceTimersByTimeAsync(40*60_000+10);
-  expect(f.store.get("SELECT failures,retry_at,covered_turn_id FROM cli_agent_summaries"))
-    .toEqual({failures:0,retry_at:0,covered_turn_id:"1"});
+  await wake();
+  expect(state()).toMatchObject({parse_failures:0,transient_failures:0,retry_at:0,covered_turn_id:"1"});
+  expect(f.summaries.detail("s").summary).toMatchObject(sample);
+  await vi.advanceTimersByTimeAsync(10*minute);
+  expect(state().covered_turn_id).toBe("2");
 });
 
 it("defers an exhausted daily budget to Shanghai midnight without charging the batch a failure",async () => {
   const f = fixture();
   f.session("s"); f.turn("s",1); f.invalid(); f.enable();
   await vi.advanceTimersByTimeAsync(20);
+  f.respond(new Error("connection lost"));
+  await vi.advanceTimersByTimeAsync(20*60_000+10);
   f.respond(new BudgetSpent());
   await vi.advanceTimersByTimeAsync(20*60_000+10);
   const midnight = Date.parse("2026-12-05T16:00:00Z");
-  expect(f.store.get("SELECT failures,retry_at,covered_turn_id FROM cli_agent_summaries"))
-    .toEqual({failures:1,retry_at:midnight,covered_turn_id:""});
+  expect(f.store.get("SELECT parse_failures,transient_failures,retry_at,covered_turn_id FROM cli_agent_summaries"))
+    .toEqual({parse_failures:1,transient_failures:1,retry_at:midnight,covered_turn_id:""});
   await f.restart(); f.summaries.detail("s"); f.summaries.enqueue("s");
   f.respond(JSON.stringify(sample));
   await vi.advanceTimersByTimeAsync(midnight-Date.now()-1);
-  expect(f.requests).toHaveLength(2);
+  expect(f.requests).toHaveLength(3);
   await vi.advanceTimersByTimeAsync(10);
   expect(f.summaries.detail("s").summary).toMatchObject(sample);
 });

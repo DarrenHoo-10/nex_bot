@@ -41,7 +41,7 @@
 | 二 | 接口 | `cli-agents/routes.ts` | `GET /api/cli-agents/timeline` |
 | 二 | Web | 新增 `src/personal/cli-agents/timeline/*`；`SessionList.tsx`、`CliAgentsWorkspace.tsx` | 见 3.6 |
 | 二 | Apple | 新增 `Shared/AgentTimelineView.swift`；NexClientKit | 见 3.7 |
-| 三 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 73：`cli_summary_settings`（摘要模型）、`cli_agent_summaries`（会话摘要） |
+| 三 | 存储 | `cli-agents/schema.ts`、`store.ts` | 迁移 73 建摘要设置和会话摘要表，74 保存失败批次与重试时间，75 分开记录解析失败与临时失败 |
 | 三 | Core | 新增 `cli-agents/session-summary.ts`；`index.ts`、`routes.ts`、`assistant-model.ts` | 增量生成会话摘要、模型设置接口、成本控制 |
 | 三 | Web | 新增 `SummarySettings.tsx`；`panels.tsx`、`SessionInfoCard.tsx`、时间线 | 设置 → 模型、会话详情、时间线展开行 |
 | 三 | Apple | 新增 `Shared/SummaryModelSection.swift`；`SettingsModelPane.swift`、`SettingsModelView.swift`、`AgentWorkbenchInspector.swift`、时间线 | 同 Web |
@@ -306,7 +306,9 @@ CREATE INDEX cli_agent_turns_time ON cli_agent_turns(started_at);
 - **Apple**：在 `SettingsModelPane.swift:40`（Mac）和 `SettingsModelView.swift:127`（iOS）旁边加 `SummaryModelSection.swift`，照 `TranslationModelSection.swift` 写。
 - **开关**：选了模型就开启，选「不使用」就关闭（已确认 #5）。
 
-#### 存储（迁移 73）
+#### 存储（迁移 73–75）
+
+迁移 73 新建两张表，并在 `cli_agent_sessions.summary_attempt_at` 记录最近尝试时间。迁移 74 允许在首份摘要生成前保存批次和重试进度。迁移 75 将旧版无法区分原因的失败次数归入临时失败，解析失败从零计数；原有摘要、游标和重试时间保留。最终表结构如下。
 
 ```sql
 CREATE TABLE cli_summary_settings (
@@ -317,9 +319,14 @@ CREATE TABLE cli_summary_settings (
 ) STRICT;
 CREATE TABLE cli_agent_summaries (
  session_key TEXT PRIMARY KEY REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
- summary_json TEXT NOT NULL,        -- store.encrypt
- covered_until INTEGER NOT NULL,    -- 已经写进摘要的最后一轮的结束时间
- model TEXT NOT NULL, generated_at INTEGER NOT NULL
+ summary_json TEXT,                 -- 加密的最近一份有效摘要，首次成功前为 NULL
+ covered_until INTEGER NOT NULL DEFAULT 0,
+ covered_turn_id TEXT NOT NULL DEFAULT '',  -- 与结束时间组成已处理游标（含已跳过批次）
+ model TEXT, generated_at INTEGER,  -- 最近一次成功生成时写入
+ transient_failures INTEGER NOT NULL DEFAULT 0,
+ failed_batch TEXT,                 -- 固定重试批次的轮次 ID 列表，JSON 编码
+ retry_at INTEGER NOT NULL DEFAULT 0,
+ parse_failures INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 ```
 
@@ -345,6 +352,10 @@ interface SessionSummary {
   - 每一轮带用户提问、计划步骤、提交和推送、回复摘录。
   - 总量控制在约 3k token，不读完整对话。
 - **输出**：一份完整的新摘要，覆盖旧的，同时把 `covered_until` 往后挪。
+- **失败重试**：重试固定批次。生成成功后清零两类计数，再处理后续轮次。
+  - **解析失败**：已收到内容，但 JSON 结构或长度不合格。同一批次首次等待 20 分钟，第二次等待 40 分钟，第三次保留旧摘要、推进游标并跳过该批。收到内容即结束连续临时失败的计数。
+  - **临时失败**：网络错误、服务商错误、超时及其他调用异常仅增加连续临时失败次数。等待 `10 分钟 × 2^连续临时失败次数`，最长 6 小时，保留游标和本批累计的解析失败次数。
+  - **额度用完**：延到上海时间次日零点重试，两类失败计数均保持原值。
 - **正在进行的会话**：「正在做什么」随每一轮结束更新，两轮之间不调用模型。
 - **第一次选好模型时**：给最近 24 小时有活动的会话各生成一次，最多 20 个，从最近活动的开始。
 - **按需补**：打开时间线或会话详情时，还没有摘要的会话会排进队列，受同样的上限约束。
@@ -468,7 +479,7 @@ interface SessionSummary {
 | --- | --- | --- |
 | 一 | 待办改版：迁移 70、Core、Web、Apple | 无 |
 | 二 | 时间线（不调用模型）：迁移 71、72，活动时段，设备轮次记录，Web 和 Apple 页面 | 先部署 Core，设备端随客户端发布 |
-| 三 | 会话摘要：迁移 73、摘要模型设置（Web 和 Apple）、增量生成、三处显示 | 第二期上线 |
+| 三 | 会话摘要：迁移 73–75、摘要模型设置（Web 和 Apple）、增量生成、三处显示 | 第二期上线 |
 
 每期按 `AGENTS.md` 走：
 

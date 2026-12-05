@@ -139,12 +139,11 @@ export class SessionSummaries {
       previous:prior?.summary_json ? JSON.parse(this.store.decrypt(String(prior.summary_json))) : null,turns});
     this.store.run("UPDATE cli_agent_sessions SET summary_attempt_at=? WHERE key=?",this.clock(),key);
     const signal = AbortSignal.any([this.stop.signal,AbortSignal.timeout(30_000)]);
-    let summary: SessionSummary | undefined;
+    let response: string | undefined;
     let budgetSpent = false;
     try {
-      const raw = await this.complete(this.store,{...settings.selection,botId:String(bot.id),purpose:"cli-session-summary",
+      response = await this.complete(this.store,{...settings.selection,botId:String(bot.id),purpose:"cli-session-summary",
         instruction,content,maxOutput:400,signal});
-      if (!signal.aborted) summary = parseSessionSummary(raw);
     } catch (error) {
       budgetSpent = error instanceof BudgetSpent;
     }
@@ -160,26 +159,33 @@ export class SessionSummaries {
       this.scheduleAt(key,midnight);
       return;
     }
+    const completedText = signal.aborted ? undefined : response;
+    const summary = completedText === undefined ? undefined : parseSessionSummary(completedText);
     if (!summary) {
       const batch = JSON.stringify(rows.map(row => row.turn_id));
-      const failures = (prior?.failed_batch === batch ? Number(prior.failures) : 0) + 1;
-      if (failures < 3) {
-        const due = this.clock() + Math.min(INTERVAL * 2 ** failures, 6 * 3_600_000);
-        this.store.run(`INSERT INTO cli_agent_summaries(session_key,failures,failed_batch,retry_at) VALUES(?,?,?,?)
-          ON CONFLICT(session_key) DO UPDATE SET failures=excluded.failures,failed_batch=excluded.failed_batch,retry_at=excluded.retry_at`,
-          key,failures,batch,due);
-        this.scheduleAt(key,due);
-      } else {
-        this.store.run(`UPDATE cli_agent_summaries SET covered_until=?,covered_turn_id=?,failures=0,failed_batch=NULL,retry_at=0
+      const previous = prior?.failed_batch === batch ? prior : undefined;
+      const invalidOutput = completedText !== undefined;
+      const parseFailures = Number(previous?.parse_failures ?? 0) + (invalidOutput ? 1 : 0);
+      if (invalidOutput && parseFailures >= 3) {
+        this.store.run(`UPDATE cli_agent_summaries SET covered_until=?,covered_turn_id=?,parse_failures=0,transient_failures=0,failed_batch=NULL,retry_at=0
           WHERE session_key=?`,last.ended_at,last.turn_id,key);
         this.enqueue(key,current);
+        return;
       }
+      const transientFailures = invalidOutput ? 0 : Number(previous?.transient_failures ?? 0) + 1;
+      const exponent = invalidOutput ? parseFailures : transientFailures;
+      const due = this.clock() + Math.min(INTERVAL * 2 ** exponent, 6 * 3_600_000);
+      this.store.run(`INSERT INTO cli_agent_summaries(session_key,parse_failures,transient_failures,failed_batch,retry_at)
+        VALUES(?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET parse_failures=excluded.parse_failures,
+        transient_failures=excluded.transient_failures,failed_batch=excluded.failed_batch,retry_at=excluded.retry_at`,
+        key,parseFailures,transientFailures,batch,due);
+      this.scheduleAt(key,due);
       return;
     }
     this.store.run(`INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at)
       VALUES(?,?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET summary_json=excluded.summary_json,covered_until=excluded.covered_until,
       covered_turn_id=excluded.covered_turn_id,model=excluded.model,generated_at=excluded.generated_at,
-      failures=0,failed_batch=NULL,retry_at=0
+      parse_failures=0,transient_failures=0,failed_batch=NULL,retry_at=0
       WHERE (excluded.covered_until,excluded.covered_turn_id)>(cli_agent_summaries.covered_until,cli_agent_summaries.covered_turn_id)`,
       key,this.store.encrypt(JSON.stringify(summary)),last.ended_at,last.turn_id,settings.selection.model,this.clock());
     this.changed();

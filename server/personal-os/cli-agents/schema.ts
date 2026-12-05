@@ -39,6 +39,11 @@ INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_t
   SELECT session_key,summary_json,covered_until,covered_turn_id,model,generated_at FROM cli_agent_summaries_v73;
 DROP TABLE cli_agent_summaries_v73;
 `;
+// v74 combined parse and transport failures. Carry that history into backoff only.
+export const cliSummaryFailureKindsSchema = `
+ALTER TABLE cli_agent_summaries RENAME COLUMN failures TO transient_failures;
+ALTER TABLE cli_agent_summaries ADD COLUMN parse_failures INTEGER NOT NULL DEFAULT 0;
+`;
 export const cliTurnSchema = `
 CREATE TABLE cli_agent_turns (
   session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
