@@ -9,7 +9,7 @@ import { RangePicker, recent, singleDay, type Range } from "./RangePicker";
 import { toggleAll } from "./timeline-model";
 import "./timeline.css";
 
-export function TimelinePane({stream,onSelect,onBack}: {stream: CliStream; onSelect(k: CliSessionKey): void; onBack(): void}) {
+export function TimelinePane({stream,onSelect,onBack,onModelSettings}: {onModelSettings?(): void; stream: CliStream; onSelect(k: CliSessionKey): void; onBack(): void}) {
   const [range,setRange] = useState<Range>(()=>recent());
   const [data,setData] = useState<CliTimeline>(), [error,setError] = useState("");
   const [expanded,setExpanded] = useState(new Set<string>());
@@ -50,6 +50,7 @@ export function TimelinePane({stream,onSelect,onBack}: {stream: CliStream; onSel
       <div className="timeline-navigation"><button aria-label="上一时段" onClick={()=>move(-1)}>‹</button><button onClick={()=>choose(recent())}>现在</button>
       <button aria-label="下一时段" disabled={to>=Date.now()-60000} onClick={()=>move(1)}>›</button></div>
       <RangePicker range={range} onChange={choose}/>
+      {data?.summaryModel !== undefined && <button onClick={onModelSettings}>{data.summaryModel ? "摘要 · "+data.summaryModel : "设置摘要模型"}</button>}
       {data?.level === "hours" && keys.length > 0 && <button onClick={()=>setExpanded(toggleAll(keys,expanded))}>{keys.every(k=>expanded.has(k))?"全部收起":"全部展开"}</button>}
     </header>
     {error && <p role="alert">{error} <button onClick={()=>reload(n=>n+1)}>重试</button></p>}

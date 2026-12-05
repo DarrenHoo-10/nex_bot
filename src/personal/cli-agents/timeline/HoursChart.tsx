@@ -1,3 +1,4 @@
+import { summaryLines, SummaryText } from "../SessionSummary";
 import { useMemo } from "react";
 import { HOUR_MS, type HourRow, type TimelineSegment } from "../../../../shared/cli-timeline";
 import { buildScale, candidates, cardWidth, cardContent, scaleTicks } from "./timeline-model";
@@ -30,8 +31,10 @@ export function HoursChart({rows, range, now, expanded, toggle, select}: {
       const maxLines = Math.max(0,...row.turns.map(t=>details(t).length));
       const height = open ? 62+Math.min(8,maxLines)*20 : 50;
       return <div className="timeline-row" key={row.key}>
-        <button className="timeline-name" aria-expanded={open} onClick={()=>toggle(row.key)}><span aria-hidden>{open?"▾":"▸"}</span> {row.title}</button>
-        <div className="timeline-track" style={{height}}>
+        <button className="timeline-name" title={row.summary && summaryLines(row.summary).join("\n")} aria-expanded={open} onClick={()=>toggle(row.key)}><span aria-hidden>{open?"▾":"▸"}</span> {row.title}</button>
+        <div className="timeline-session-track">
+          {open && row.summary && <div className="timeline-sticky-summary"><SummaryText summary={row.summary}/></div>}
+          <div className="timeline-track" style={{height}}>
           {scale.parts.filter(p=>p.gap).map(p=><div key={p.s} className="timeline-gap" style={{left:p.x,width:p.width}}/>)}
           {nowX !== null && <i className="timeline-now-line" style={{left:nowX}} />}
           {row.turns.map((t,i) => {
@@ -49,7 +52,7 @@ export function HoursChart({rows, range, now, expanded, toggle, select}: {
               {showList && <ul>{details(t).map((v,n)=><li key={n}>{v}</li>)}</ul>}
             </button>;
           })}
-        </div></div>;
+        </div></div></div>;
     })}
   </div>;
 }

@@ -4,7 +4,9 @@ import type {CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
 import {sessionActivity,type ActivityEntry} from "./session-activity";
 import {useReview} from "./WorkbenchReview";
-import { fetchGit, type CliGitInfo } from "./api";
+import type { SavedSessionSummary } from "../../../shared/cli-timeline";
+import { SummaryText } from "./SessionSummary";
+import { fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 
 interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
@@ -18,6 +20,22 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
 export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd];
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
+  const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
+  useEffect(() => {
+    if (!open) { setSaved(undefined); return; }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      try {
+        const {summary} = await fetchSessionSummary(session.key,controller.signal);
+        if (!controller.signal.aborted) setSaved({key:session.key,summary});
+      } catch { if (!controller.signal.aborted) setSaved(undefined); }
+      if (!controller.signal.aborted) timer = setTimeout(load,30_000);
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  },[open,session.key]);
+  const summary = open && saved?.key === session.key && saved.summary;
   const [reading,setReading]=useState(false);
   const activity=useMemo(()=>sessionActivity(items,session.state,session.online),[items,session.state,session.online]);
   useEffect(()=>{
@@ -57,6 +75,7 @@ export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:Cli
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
   return <aside className="na-info" aria-label="工作区信息">
+    {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
       <header><GitBranch size={15}/><strong>Git 工作区</strong><small>{AGENT_LABEL[session.engine]}</small>
         {open && <button disabled={reading} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>

@@ -132,6 +132,7 @@ export interface CliAgentsWorkspaceProps {
   collapsed: boolean;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
+  onModelSettings?(): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
@@ -143,7 +144,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -457,7 +458,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
               ) : selection === "timeline" ? (
-                <TimelinePane stream={stream} onSelect={select} onBack={() => setMobileView("list")} />
+                <TimelinePane stream={stream} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : launching ? (
                 <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
                   onRetry={() => launcher.retry(launching.id)}

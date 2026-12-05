@@ -20,6 +20,9 @@
 .timeline-grid .timeline-axis { position:sticky; top:0; z-index:3; height:36px; background:var(--paper); font-size:12px; }
 .timeline-grid .timeline-corner { z-index:4; }
 .timeline-track { position:relative; overflow:hidden; }
+.timeline-scroll { container-type:inline-size; }
+.timeline-sticky-summary { position:sticky; left:var(--name); width:max-content; max-width:min(100%,calc(100cqw - var(--name))); box-sizing:border-box; padding:8px 12px; }
+.session-summary-text { font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
 .timeline-tick,.timeline-gap-label { position:absolute; top:9px; font-size:11px; white-space:nowrap; }
 .timeline-gap-label { text-align:center; }
 .timeline-gap { position:absolute; inset-block:0; background:repeating-linear-gradient(120deg,transparent,transparent 4px,#8295a21c 4px,#8295a21c 6px); }
