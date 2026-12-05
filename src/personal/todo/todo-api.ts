@@ -18,7 +18,10 @@ export function todoListRevision(state?: State) {
 
 interface MoveResult { moved: number; failed: number; unattempted: number }
 export function moveResultText({ moved, failed, unattempted }: MoveResult) {
-  return `已改到今天 ${moved} 项，失败 ${failed} 项` + (unattempted ? `，未尝试 ${unattempted} 项` : "");
+  let text = `已改到今天 ${moved} 项`;
+  if (failed) text += `，${failed} 项未能修改`;
+  if (unattempted) text += `，${unattempted} 项需重试`;
+  return text;
 }
 
 export function newTodo(title: string, owner: string, date: string | null) {

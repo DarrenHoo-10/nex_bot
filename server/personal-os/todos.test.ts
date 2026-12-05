@@ -169,25 +169,61 @@ describe("durable unified todos", () => {
       const item = todos.save(f.input({ date: "2026-12-01" }));
       todos.action({ ...item, action }, f.app.store.session);
     }
-    expect(todos.summary(before)).toEqual({ date: "2026-12-05", rev: 9, overdue: 0, dueToday: 2, review: 1,
+    expect(todos.summary(before)).toEqual({ date: "2026-12-05", rev: expect.any(Number), overdue: 0, dueToday: 2, review: 1,
       total: 3, attention: true, dailyPanel: true, dailyPanelEnabled: true });
     expect(todos.summary(after)).toMatchObject({ date: "2026-12-06", overdue: 1, dueToday: 1, review: 1, total: 3 });
   });
 
-  it("advances the list revision on each todo write, including a soft delete, independently of the state cursor", async () => {
+  it("changes the list fingerprint on create, edit and soft delete, independently of the state cursor", async () => {
     const f = await fixture(), todos = f.module();
-    expect(todos.summary().rev).toBe(0);
+    const empty = todos.summary().rev;
     const item = todos.save(f.input());
-    expect(todos.summary().rev).toBe(1);
+    const created = todos.summary().rev;
     const updated = todos.save({ ...item, title: "修改标题" });
-    expect(todos.summary().rev).toBe(2);
+    const edited = todos.summary().rev;
     todos.action({ ...updated, action: "delete" }, f.app.store.session);
-    expect(todos.summary().rev).toBe(3);
+    const deleted = todos.summary().rev;
+    const revisions = [empty, created, edited, deleted];
+    expect(revisions.every(Number.isSafeInteger)).toBe(true);
+    expect(new Set(revisions).size).toBe(4);
     const cursor = () => Number(f.app.store.get("SELECT MAX(seq) AS cursor FROM sync_events")?.cursor);
     const priorCursor = cursor();
     todos.setDailyPanel("disable");
     expect(cursor()).toBeGreaterThan(priorCursor);
-    expect(todos.summary().rev).toBe(3);
+    expect(todos.summary().rev).toBe(deleted);
+  });
+
+  it("tracks linked task state, events, result and forgetting independently of the todo version", async () => {
+    const f = await fixture(), todos = f.module(), store = f.app.store;
+    const item = todos.save(f.input());
+    const task = store.accept(store.createConversation(f.bot), "待办任务", randomUUID());
+    const unlinked = todos.summary().rev;
+    store.run("UPDATE tasks SET status='running' WHERE id=?", task);
+    expect(todos.summary().rev).toBe(unlinked);
+
+    store.run("UPDATE todos SET task_id=? WHERE id=?", task, item.id);
+    const linked = todos.summary().rev;
+    expect(linked).not.toBe(unlinked);
+    store.run("UPDATE tasks SET status='awaiting_approval' WHERE id=?", task);
+    const awaiting = todos.summary().rev;
+    expect(awaiting).not.toBe(linked);
+    store.insert("todo_events", { todo_id: item.id, label: "等待你回答", created_at: Date.now() });
+    const event = todos.summary().rev;
+    expect(event).not.toBe(awaiting);
+    store.run("UPDATE tasks SET result_summary=? WHERE id=?", "等待批准后继续", task);
+    const result = todos.summary().rev;
+    expect(result).not.toBe(event);
+    store.run("UPDATE tasks SET version=version+1 WHERE id=?", task);
+    const versioned = todos.summary().rev;
+    expect(versioned).not.toBe(result);
+    store.insert("memory_forgotten_tasks", { task_id: task });
+    expect(todos.summary().rev).not.toBe(versioned);
+    expect(todos.get(item.id)).toMatchObject({ version: item.version, taskStatus: "awaiting_approval", result: "", log: expect.arrayContaining(["等待你回答"]) });
+
+    todos.action({ ...item, action: "delete" }, store.session);
+    const deleted = todos.summary().rev;
+    store.run("UPDATE tasks SET status='paused' WHERE id=?", task);
+    expect(todos.summary().rev).toBe(deleted);
   });
 
   it("shares daily display and preference across sessions and Core restart", async () => {

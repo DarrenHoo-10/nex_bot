@@ -1128,7 +1128,7 @@ describe("Web todo surfaces", () => {
     const view = container.querySelector(daily ? ".daily-todo-panel" : ".todo-app")!;
     fixture.api.mockResolvedValueOnce({}).mockRejectedValueOnce(Object.assign(new Error("保存失败"), { status: 503 }));
     await click(button(view, "全部改到今天"));
-    const reports = [...view.querySelectorAll('[role="status"]')].filter(row => row.textContent === "已改到今天 1 项，失败 1 项");
+    const reports = [...view.querySelectorAll('[role="status"]')].filter(row => row.textContent === "已改到今天 1 项，1 项未能修改");
     expect(reports).toHaveLength(1);
   });
 

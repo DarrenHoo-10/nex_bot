@@ -39,12 +39,11 @@ public struct TodoMoveResult: Sendable, Equatable {
     public internal(set) var moved = 0
     public internal(set) var failed = 0
     public internal(set) var unattempted = 0
-    public internal(set) var lastError: String?
 
     public var message: String {
-        var text = "已改到今天 \(moved) 项，失败 \(failed) 项"
-        if unattempted > 0 { text += "，未处理 \(unattempted) 项" }
-        if let lastError { text += "。\(lastError)" }
+        var text = "已改到今天 \(moved) 项"
+        if failed > 0 { text += "，\(failed) 项未能修改" }
+        if unattempted > 0 { text += "，\(unattempted) 项需重试" }
         return text
     }
 }
@@ -86,6 +85,11 @@ public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     }
 
     public var runningAI: Bool { status == "running" && taskId != nil }
+    public func rescheduled(to date: String) -> Self {
+        var item = self
+        item.date = date
+        return item
+    }
     public func matches(_ filter: String) -> Bool { filter == "all" || (filter == "running" ? ["running", "review"].contains(status) : status == filter) }
 }
 /// The list model retains Core's string date. Only saves translate the inbox to JSON null.

@@ -756,12 +756,11 @@ extension WorkspaceStore {
         let editable = items.filter { !$0.runningAI }
         return try await mutateTodos {
             var result = TodoMoveResult()
-            for var item in editable {
+            for item in editable {
                 try Task.checkCancellation()
                 guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
-                item.date = today
                 do {
-                    _ = try await client.saveTodo(item)
+                    _ = try await client.saveTodo(item.rescheduled(to: today))
                     result.moved += 1
                 } catch {
                     let failure = CoreError.wrap(error)
@@ -769,7 +768,6 @@ extension WorkspaceStore {
                         throw error
                     }
                     result.failed += 1
-                    result.lastError = failure.message
                     if failure.status == 409 {
                         result.unattempted = editable.count - result.moved - result.failed
                         break

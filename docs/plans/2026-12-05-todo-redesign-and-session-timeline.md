@@ -98,7 +98,7 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 ```ts
 {
   date: "2026-12-05",   // Asia/Shanghai 的今天，客户端统一用它判断"今天"和"已过期"
-  rev: 42,              // 全部待办（含已完成、软删除）的 version 之和；空表为 0
+  rev: 1874598320491,   // 待办、事件和关联任务的数字指纹，仅用于比较是否相等
   overdue: 2,           // 未完成、不是待验收、有日期且早于今天
   dueToday: 3,          // 未完成、不是待验收、日期是今天（含 due_date='' 且 undated=0 的旧数据）
   review: 1,            // 待验收
@@ -111,7 +111,7 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 
 - **放进状态**：加在 `stateBody`（`index.ts:404-456`）里，挨着 `cliAgents`（`:449`）。
 - **只给主人**：`/api/todos` 和状态摘要都只对主人开放。状态路由把已鉴权的 `session` 传给 `stateBody`，仅在 `session.user_id === store.owner` 时加入 `todoSummary`。
-- **数字什么时候更新**：每条待办新建时版本为 1，修改、完成或软删除时递增。Web 和 Apple 用账号、`rev` 和摘要日期判断列表是否需要重读。旧 Core 缺少 `rev` 时回退到工作区游标。没有 `todoSummary` 的 Core 沿用有日期的待办界面，隐藏收件箱和「无日期」。
+- `rev` 的输入包括当前账号所有待办（含软删除）的版本之和、这些待办的最大事件 ID，以及未删除待办关联的任务。任务按 ID 排序，每项包含 ID、状态、版本、结果摘要长度（NULL 取 -1）和是否已遗忘。对这三组数据的 JSON 计算 SHA-1，取前 13 位十六进制转为整数。Web 和 Apple 按账号、摘要日期和指纹是否相等判断是否重读。旧 Core 缺少 `rev` 时回退到工作区游标。没有 `todoSummary` 的 Core 隐藏收件箱和「无日期」。
 - **跨过午夜**：Web 和 Apple 在上海零点后 3 秒刷新状态。若 Core 日期仍未推进，每隔 30 秒重试，最多重试 3 次。
 - **时区统一**：Web 的待办页现在用本地时间算「今天」（`TodoWorkspace.tsx:50-54`、`calendar-model.ts:1-2`），改为用 `todoSummary.date`。
 

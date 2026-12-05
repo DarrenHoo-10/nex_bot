@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { TodoItem } from "../../../shared/personal-todos";
 import { api } from "../api";
-import { newTodo, TodoCache } from "./todo-api";
+import { moveResultText, newTodo, TodoCache } from "./todo-api";
 
 vi.mock("../api", () => ({ api: vi.fn() }));
 const request = vi.mocked(api);
@@ -26,7 +26,9 @@ describe("shared workspace todo cache", () => {
       .mockResolvedValueOnce(Response.json({ error: "待办已变化，请刷新" }, { status: 409 }))
       .mockResolvedValueOnce(Response.json({ items: persisted }));
     try {
-      expect(await cache.moveToToday(rows, today)).toEqual({ moved: 2, failed: 2, unattempted: 1 });
+      const result = await cache.moveToToday(rows, today);
+      expect(result).toEqual({ moved: 2, failed: 2, unattempted: 1 });
+      expect(moveResultText(result!)).toBe("已改到今天 2 项，2 项未能修改，1 项需重试");
       expect(request.mock.calls).toEqual([
         ["todos/save", { ...rows[0], date: today }],
         ["todos/save", { ...rows[2], date: today }],
@@ -36,6 +38,9 @@ describe("shared workspace todo cache", () => {
       ]);
       expect(cache.snapshot()).toMatchObject({ items: persisted, error: "", busy: false });
     } finally { fetch.mockRestore(); }
+  });
+  it("only reports the moved count when every save succeeds", () => {
+    expect(moveResultText({ moved: 3, failed: 0, unattempted: 0 })).toBe("已改到今天 3 项");
   });
   it("discards an older GET that resolves after the mutation refresh", async () => {
     const cache = new TodoCache();

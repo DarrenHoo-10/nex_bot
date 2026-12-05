@@ -89,6 +89,14 @@ final class TodosTests: XCTestCase {
         XCTAssertNil(workspace.currentTodoItems)
     }
 
+    func testBulkMoveMessageOnlyIncludesApplicableCounts() {
+        var result = TodoMoveResult()
+        result.moved = 3
+        XCTAssertEqual(result.message, "已改到今天 3 项")
+        result.failed = 1
+        XCTAssertEqual(result.message, "已改到今天 3 项，1 项未能修改")
+    }
+
     @MainActor func testBulkMoveSkipsLockedRowsAndReloadsOnConflict() async throws {
         let core = StubCore()
         let store = WorkspaceStore(client: core.client())
@@ -129,8 +137,7 @@ final class TodosTests: XCTestCase {
         XCTAssertEqual(result.moved, 1)
         XCTAssertEqual(result.failed, 2)
         XCTAssertEqual(result.unattempted, 1)
-        XCTAssertEqual(result.lastError, "待办已变化")
-        XCTAssertTrue(result.message.contains("已改到今天 1 项，失败 2 项"))
+        XCTAssertEqual(result.message, "已改到今天 1 项，2 项未能修改，1 项需重试")
         let writes = core.recorded("/api/todos/save")
         XCTAssertEqual(writes.compactMap { $0.json["id"] as? String }, [denied.id, first.id, stale.id])
         XCTAssertEqual(writes.compactMap { $0.json["version"] as? Int }, [0, 4, 7])

@@ -713,7 +713,7 @@ struct TodosView: View {
             }
             .buttonStyle(.plain)
             if pinnedOverdue(item) {
-                Button("改到今天") { Task { await moveToToday([item]) } }
+                Button("改到今天") { Task { await savePatched(item.rescheduled(to: todayKey), message: "已改到今天") } }
                     .font(.caption).disabled(busy || item.runningAI)
             }
         }
@@ -894,13 +894,13 @@ struct TodosView: View {
         }
     }
 
-    private func savePatched(_ patched: TodoItem) async {
+    private func savePatched(_ patched: TodoItem, message: String = "已保存待办") async {
         guard !busy else { return }
         busy = true; errorText = ""
         defer { busy = false }
         do {
             try await workspace.saveTodo(patched)
-            showToast("已保存待办")
+            showToast(message)
         } catch {
             errorText = CoreError.wrap(error).message
         }

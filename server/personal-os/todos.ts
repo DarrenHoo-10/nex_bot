@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   CoreStore,
   canonical,
@@ -103,19 +104,35 @@ export class TodoModule {
   }
   summary(at = new Date()): TodoSummary {
     const date = todayForTodos(at);
+    const scope = [this.store.workspace, this.store.owner];
     const counts = this.store.get(`
-      SELECT COALESCE(sum(version),0) rev,
+      SELECT COALESCE(sum(version),0) todoVersions,
              count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date!='' AND due_date<?) overdue,
              count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date IN ('',?)) dueToday,
              count(*) FILTER (WHERE deleted_at IS NULL AND status='review') review,
              (SELECT value_json FROM user_preferences WHERE key='todo.dailyPanel') preference
       FROM todos WHERE workspace_id=? AND owner_user_id=?
-    `, date, date, this.store.workspace, this.store.owner)!;
+    `, date, date, ...scope)!;
+    const events = this.store.get(`
+      SELECT COALESCE(max(id),0) lastEvent FROM todo_events WHERE todo_id IN
+        (SELECT id FROM todos WHERE workspace_id=? AND owner_user_id=?)
+    `, ...scope)!;
+    const tasks = this.store.all(`
+      SELECT t.id, t.status, t.version, COALESCE(length(t.result_summary),-1) resultLength,
+             f.task_id IS NOT NULL forgotten
+      FROM tasks t LEFT JOIN memory_forgotten_tasks f ON f.task_id=t.id
+      WHERE t.id IN (SELECT task_id FROM todos WHERE workspace_id=? AND owner_user_id=?
+                     AND deleted_at IS NULL AND task_id IS NOT NULL)
+      ORDER BY t.id
+    `, ...scope).map(t => [t.id, t.status, t.version, t.resultLength, t.forgotten]);
+    const fingerprint = JSON.stringify([counts.todoVersions, events.lastEvent, tasks]);
+    // Thirteen hex digits fit exactly in the JSON number consumed by both clients.
+    const rev = Number.parseInt(createHash("sha1").update(fingerprint).digest("hex").slice(0, 13), 16);
     const overdue = Number(counts.overdue), dueToday = Number(counts.dueToday), review = Number(counts.review);
     const total = overdue + dueToday + review;
     const preference = JSON.parse(String(counts.preference ?? "{}")) as { enabled?: boolean; shownOn?: string };
     const dailyPanelEnabled = preference.enabled !== false;
-    return { date, rev: Number(counts.rev), overdue, dueToday, review, total, attention: overdue + review > 0,
+    return { date, rev, overdue, dueToday, review, total, attention: overdue + review > 0,
       dailyPanelEnabled, dailyPanel: dailyPanelEnabled && total > 0 && preference.shownOn !== date };
   }
   setDailyPanel(action: unknown) {
