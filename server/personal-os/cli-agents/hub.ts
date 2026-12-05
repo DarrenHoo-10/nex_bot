@@ -229,6 +229,9 @@ function privateImageItem(item: CliItem): CliItem {
   return item;
 }
 
+import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { saveTurns } from "./timeline.ts";
+
 export class CliAgentHub {
   readonly tuning: CliHubTuning;
   private readonly caps = new Map<string, CliAgentsCapability>();
@@ -306,6 +309,8 @@ export class CliAgentHub {
     this.tuning = { graceMs: 1000, streamBufferMax: CORE_STREAM_BUFFER_MAX, streamOpenMs: 15_000, requestSweepMs: 30_000, ...tuning };
     // A restart loses every in-flight answer; the device may or may not have acted.
     store.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", now());
+    store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,min(?,(SELECT last_activity_at
+      FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
     this.prune();
     this.pruneTimer = setInterval(() => this.prune(), 3_600_000);
     this.pruneTimer.unref();
@@ -314,6 +319,9 @@ export class CliAgentHub {
   }
 
   private prune() {
+    const cutoff = now() - 8 * DAY_MS;
+    this.store.run("DELETE FROM cli_agent_spans WHERE ended_at<?", cutoff);
+    this.store.run("DELETE FROM cli_agent_turns WHERE coalesce(ended_at,updated_at)<?", cutoff);
     // A start or continue stays while Core still lists its session: it is what lets that session use `nex secret`.
     this.store.run(
       "DELETE FROM cli_agent_ops WHERE created_at<? AND NOT (op IN ('start','continue') AND status='succeeded' AND session_key IN (SELECT key FROM cli_agent_sessions))",
@@ -364,7 +372,7 @@ export class CliAgentHub {
       .all("SELECT id FROM cli_agent_ops WHERE device_id=? AND status='unknown' ORDER BY created_at DESC LIMIT 50", deviceId)
       .map((row) => String(row.id));
     try {
-      this.link.sendCli(deviceId, reconcileOps.length ? { type: "cli.resync", reconcileOps } : { type: "cli.resync" });
+      this.link.sendCli(deviceId, { type: "cli.resync", ...(reconcileOps.length ? { reconcileOps } : {}), ...(cap.turnLedger ? { turnLedger: 1 } : {}) });
     } catch { /* the link dropped again; the offline path cleans up */ }
     for (const key of this.watchers.keys()) {
       const parsed = parseCliKey(key);
@@ -379,6 +387,8 @@ export class CliAgentHub {
 
   deviceOffline(deviceId: string) {
     if (this.closed) return;
+    this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
+      session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
     this.seqs.delete(deviceId);
     for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
@@ -439,6 +449,15 @@ export class CliAgentHub {
   private dispatch(deviceId: string, message: DeviceCliMessage) {
     switch (message.type) {
       case "cli.sessions": this.onSessions(deviceId, message); break;
+      case "cli.turns":
+        if (this.caps.get(deviceId)?.turnLedger) {
+          const key = cliKey(deviceId, message.ref);
+          if (saveTurns(this.store, key, message.turns, message.deviceNow, now())) {
+            const view = this.viewOf(key);
+            if (view) this.emitList({ upserts: [view], removes: [] });
+          }
+        }
+        break;
       case "cli.items": this.onItems(deviceId, message); break;
       case "cli.reply": this.onReply(deviceId, message); break;
       case "cli.turn": this.onTurn(deviceId, message); break;
@@ -707,6 +726,11 @@ export class CliAgentHub {
         } else if (telemetryChanged) {
           upserts.push(key);
         }
+        const at = now();
+        if (previous && previous.state !== values.state) this.store.run(
+          "UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE session_key=? AND ended_at IS NULL", at, key);
+        if (values.state === "running" || values.state === "waiting") this.store.run(
+          "INSERT OR IGNORE INTO cli_agent_spans(session_key,state,started_at) VALUES(?,?,?)", key, values.state, at);
       }
       if (message.full) {
         for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) this.liveNexbotSessions.delete(key);

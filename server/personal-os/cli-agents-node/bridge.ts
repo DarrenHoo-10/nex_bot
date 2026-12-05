@@ -66,6 +66,7 @@ import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
+import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
   HerdrCore,
@@ -258,6 +259,7 @@ export class CliAgentBridge {
   private readonly store: CliLocalStore;
   private readonly agy: AgyRuntime;
   private readonly zcode: ZcodeRuntime;
+  private ledger?: TurnLedger;
   private readonly discovery: SessionDiscovery;
   private readonly streams: TermStreams;
   private readonly watches = new Map<string, Watch>();
@@ -496,6 +498,7 @@ export class CliAgentBridge {
     const available = this.binaryPath() !== null || this.options.hc !== undefined;
     return {
       version: 1,
+      turnLedger: 1,
       engines: this.engines.map((entry) => entry.engine),
       forkEngines: this.engines.map((entry) => entry.engine).filter((engine) => harnessFor(engine)?.features.fork === true),
       features: [...CLI_FEATURES],
@@ -518,6 +521,8 @@ export class CliAgentBridge {
   /** The herdr-core session follows the Core and workspace this device belongs to. Call before `link()`. */
   setScope(origin: string, workspaceId: string): void {
     if (this.scope.origin === origin && this.scope.workspaceId === workspaceId) return;
+    this.ledger?.close();
+    this.ledger = undefined;
     this.scope = { origin, workspaceId };
     if (this.hc && this.hcScope) {
       const next = this.scopeFor();
@@ -530,6 +535,8 @@ export class CliAgentBridge {
   /** Core accepted the device: report every session and start watching terminals. */
   link(link: BridgeLink): void {
     if (this.detached) return;
+    this.ledger?.close();
+    this.ledger = undefined;
     this.link_ = link;
     this.seq = 0;
     this.resync();
@@ -546,6 +553,8 @@ export class CliAgentBridge {
 
   /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning and herdr-core carry on. */
   unlink(): void {
+    this.ledger?.close();
+    this.ledger = undefined;
     this.link_ = null;
     this.streams.closeAll("link_lost");
     this.closeWatches();
@@ -572,6 +581,8 @@ export class CliAgentBridge {
     this.link_ = null;
     this.streams.closeAll("detached");
     this.closeWatches();
+    this.ledger?.close();
+    this.ledger = undefined;
     this.discovery.stop();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
@@ -615,6 +626,11 @@ export class CliAgentBridge {
     }
     switch (message.type) {
       case "cli.resync":
+        if (message.turnLedger && !this.ledger) {
+          const scope = createHash("sha256").update(JSON.stringify(this.scope)).digest("hex");
+          this.ledger = new TurnLedger(path.join(this.options.dir, "turn-ledger", scope), (ref, turns) =>
+            this.sendJson({ type: "cli.turns", ref, turns, deviceNow: Date.now() }));
+        }
         this.resync();
         if (message.reconcileOps?.length) this.reconcileOps(message.reconcileOps);
         return;
@@ -863,6 +879,13 @@ export class CliAgentBridge {
         return telemetry ? { ...row, telemetry } : row;
       });
       this.sendJson({ type: "cli.sessions", full: diff.full, upserts, removes: diff.removes, seq: ++this.seq });
+    }
+    if (this.ledger) for (const row of diff.upserts) {
+      const ref = cliRef(row.engine, row.nativeId);
+      const file = this.discovery.transcriptFor(ref);
+      const app = file ? null : this.discovery.appChatFor(ref) ?? this.discovery.zcodeChatFor(ref);
+      if (file || app) this.ledger.offer({ ref, activity: row.lastActivityAt, engine: row.engine,
+        ...(file ? { file } : {}), ...(app ? { app } : {}) });
     }
     this.tryClaims();
     this.track(this.startWaitingWatches());

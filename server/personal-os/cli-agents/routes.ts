@@ -42,6 +42,8 @@ import {
   type TokenDanceClient,
 } from "./tokendance-client.ts";
 
+import { readTimeline, timelineRange } from "./timeline.ts";
+
 export interface CliRouteRequest {
   method: string;
   pathname: string;
@@ -145,6 +147,11 @@ export class CliAgentRoutes {
           case "/api/cli-agents/models": return await this.models(request);
           case "/api/cli-agents/dirs": return await this.dirs(request);
           case "/api/cli-agents/branches": return await this.branches(request);
+          case "/api/cli-agents/timeline": {
+            const range = timelineRange(request.search);
+            if (!range) return { status: 400, body: { error: "时间范围无效" } };
+            return { status: 200, body: readTimeline(this.hub, range.from, range.to) };
+          }
           case "/api/cli-agents/stats/overview": return await this.statsOverview(request);
           case "/api/cli-agents/stats/models": return await this.statsModels(request);
           case "/api/cli-agents/stats/skills": return await this.statsSkills(request);
@@ -936,6 +943,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/skills",
   "/api/cli-agents/dirs",
   "/api/cli-agents/branches",
+  "/api/cli-agents/timeline",
   "/api/cli-agents/stats/overview",
   "/api/cli-agents/stats/models",
   "/api/cli-agents/stats/skills",

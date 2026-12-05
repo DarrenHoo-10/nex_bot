@@ -691,7 +691,10 @@ export function isCliBranchName(value: unknown): value is string {
 /** What the page shows when the computer's executor lacks a feature. */
 export const CLI_OUTDATED_TEXT = "电脑端版本过旧，升级后可用";
 
+import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
+
 export interface CliAgentsCapability {
+  turnLedger?: 1;
   version: 1;
   engines: CliEngine[];
   terminal: { name: "herdr-core"; version: string; ready: boolean; error?: string };
@@ -1185,6 +1188,7 @@ export interface CliQueueView {
 // Device -> Core (DCP)
 
 export type DeviceCliMessage =
+  | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
@@ -1205,7 +1209,7 @@ export type CoreCliMessage =
   | { type: "cli.term.resize"; sid: number; cols: number; rows: number }
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
-  | { type: "cli.resync"; reconcileOps?: string[] }
+  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
   | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
@@ -1574,7 +1578,7 @@ function capability(value: unknown): CliAgentsCapability {
     }
   }
   const agyNeedsUpdate = optBool(o, "agyNeedsUpdate");
-  return { version: 1, engines, terminal, ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
+  return { version: 1, engines, terminal, ...(o.turnLedger === 1 ? { turnLedger: 1 } : {}), ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
 }
 
 function deviceView(value: unknown): CliDeviceView {
@@ -2122,10 +2126,36 @@ function plainJson(value: unknown, depth: number): unknown {
 // ---------------------------------------------------------------------------
 // Parsers: messages
 
+function turnDigest(value: unknown): TurnDigest {
+  if (new TextEncoder().encode(JSON.stringify(value)).length > TURN_BYTES) fail();
+  const o = rec(value), plan = rec(o.plan);
+  const time = (v: unknown) => int(v, 0, Number.MAX_SAFE_INTEGER);
+  const outcome = oneOf(o.outcome, ["open", "end", "error", "interrupted"] as const);
+  const startedAt = time(o.startedAt), endedAt = o.endedAt === null ? null : time(o.endedAt);
+  if ((outcome === "open") !== (endedAt === null) || (endedAt !== null && endedAt < startedAt)) fail();
+  return {
+    turnId: str(o.turnId, 256, 1), startedAt, endedAt, outcome,
+    prompt: str(o.prompt, 400), reply: str(o.reply, 800),
+    plan: { done: arr(plan.done, 128).map(v => str(v, 512)), doing: plan.doing === null ? null : str(plan.doing, 512),
+      completed: int(plan.completed, 0, COUNTER_MAX), total: int(plan.total, 0, COUNTER_MAX) },
+    events: arr(o.events, 64).map(v => {
+      const e = rec(v);
+      return { ts: time(e.ts), kind: oneOf(e.kind, ["commit", "push"] as const), label: str(e.label, 256) };
+    }),
+    tools: arr(o.tools, 5).map(v => {
+      const [name, count] = arr(v, 2);
+      return [str(name, 128, 1), int(count, 1, COUNTER_MAX)];
+    }),
+  };
+}
+
 export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
   return guard((): DeviceCliMessage => {
     const o = rec(value);
     switch (o.type) {
+      case "cli.turns":
+        return { type: "cli.turns", ref: ref(o.ref), deviceNow: int(o.deviceNow, 1, Number.MAX_SAFE_INTEGER),
+          turns: arr(o.turns, 32).map(turnDigest) };
       case "cli.sessions":
         return {
           type: "cli.sessions",
@@ -2249,6 +2279,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
       case "cli.resync":
         return pick({
           type: "cli.resync" as const,
+          turnLedger: o.turnLedger === 1 ? 1 as const : undefined,
           reconcileOps: present(o, "reconcileOps")
             ? arr(o.reconcileOps, 50).map((entry) => str(entry, CLI_LIMITS.opId, 1))
             : undefined,

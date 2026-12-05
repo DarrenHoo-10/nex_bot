@@ -1,6 +1,8 @@
 // Agent mode hub: capability gating, session list, item cache, operations,
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
+import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -1071,6 +1073,45 @@ describe("summary", () => {
     cleanups.push(() => hub.close());
     return { hub, changes: () => changes, sent };
   }
+
+  it("records state transitions, closes spans offline and resumes the same state after reconnect", () => {
+    const { hub } = standalone();
+    const cap = { version: 1 as const, engines: ["claude" as const], terminal: { name: "herdr-core" as const, version: "1", ready: true } };
+    hub.deviceOnline("dev1", cap);
+    const send = (state: string, seq: number) => hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq, removes: [], upserts: [wire("a", {state})] });
+    send("running", 1);
+    send("running", 2);
+    send("waiting", 3);
+    hub.deviceOffline("dev1");
+    expect(hub.store.all("SELECT state FROM cli_agent_spans WHERE ended_at IS NOT NULL ORDER BY id").map(s => s.state)).toEqual(["running","waiting"]);
+    hub.deviceOnline("dev1", cap);
+    send("waiting", 1);
+    expect(hub.store.get("SELECT count(*) AS n FROM cli_agent_spans WHERE ended_at IS NULL")?.n).toBe(1);
+    hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq: 2, upserts: [], removes: [] });
+    expect(hub.store.all("SELECT * FROM cli_agent_spans")).toHaveLength(0);
+  });
+
+  it("corrects device time, keeps excerpts encrypted and aggregates Shanghai days without excerpts", () => {
+    const { hub } = standalone(), at = Date.now(), deviceNow = at - 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+    try {
+      hub.deviceOnline("dev1", { version: 1, engines: ["claude"], terminal: { name: "herdr-core", version: "1", ready: true }, turnLedger: 1 });
+      hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq: 1, upserts: [wire("a")], removes: [] });
+      const turn = { turnId: "t1", startedAt: deviceNow-200, endedAt: deviceNow-100, prompt: "private excerpt", reply: "",
+        outcome: "end", plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
+      const send = (t: typeof turn) => hub.fromDevice("dev1", { type: "cli.turns", ref: "claude:a", deviceNow, turns: [t] });
+      send(turn); send(turn); send({ ...turn, turnId: "old", startedAt: 1 });
+      const rows = hub.store.all("SELECT * FROM cli_agent_turns");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].digest_json).not.toContain(turn.prompt);
+      expect(rows[0].started_at).toBe(at-200);
+      expect(readTimeline(hub, at-1000, at)).toMatchObject({ level: "hours", sessions: [{ turns: [{ prompt: turn.prompt }] }] });
+      const days = readTimeline(hub, at-3*DAY_MS, at);
+      expect(days).toMatchObject({ level: "days", sessions: [{ days: [{ activeMs: 100 }] }] });
+      expect(JSON.stringify(days)).not.toContain(turn.prompt);
+      expect(timelineRange(new URLSearchParams({ from: "1", to: String(8*DAY_MS) }))).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
 
   it("wakes clients only when the waiting or running count moves", () => {
     const { hub, changes } = standalone();
