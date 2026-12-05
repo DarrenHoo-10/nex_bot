@@ -37,6 +37,7 @@ struct CliChip: View {
 struct AgentSessionsView: View {
     let model: CliAgentsModel
     let workspace: WorkspaceStore
+    let openModelSettings: () -> Void
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
@@ -45,7 +46,8 @@ struct AgentSessionsView: View {
     #if os(macOS)
     @Binding var timelineOpen: Bool
     @Binding var composing: AgentNewTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+        self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
         self._timelineOpen = timelineOpen
@@ -57,7 +59,8 @@ struct AgentSessionsView: View {
     @State private var composing: AgentNewTarget?
     @State private var timelineOpen = false
     @State private var pushed: CliSessionKey?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+        self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
         self.openAssistant = openAssistant
@@ -136,7 +139,7 @@ struct AgentSessionsView: View {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
                 } else if timelineOpen {
-                    AgentTimelineView(model: model, client: workspace.client) { key in
+                    AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
                         timelineOpen = false
                         model.select(key)
                     }
@@ -182,7 +185,7 @@ struct AgentSessionsView: View {
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .navigationDestination(isPresented: $timelineOpen) {
-            AgentTimelineView(model: model, client: workspace.client) { key in
+            AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
                 model.select(key)
                 timelineOpen = false
                 DispatchQueue.main.async { pushed = key }

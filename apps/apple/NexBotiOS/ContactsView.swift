@@ -80,7 +80,7 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             header
             if nav.agentMode {
-                AgentSessionsView(model: agents, workspace: workspace) { id in
+                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
                     nav.agentMode = false
                     workspace.select(id)
                     preferences.selectedAgentID = id

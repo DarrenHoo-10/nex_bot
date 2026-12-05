@@ -1,17 +1,28 @@
 import Foundation
 
+public struct CliSessionSummary: Decodable, Sendable {
+    public let goal: String
+    public let done: [String]
+    public let now: String
+    public let next: String
+    public let generatedAt: Int
+    public var lines: [String] { [goal] + done.map { "• " + $0 } + ["当前：" + now] + (next.isEmpty ? [] : ["下一步：" + next]) }
+}
+
 public struct CliTimeline: Decodable, Sendable {
     public enum Level: String, Decodable, Sendable { case hours, days }
     public let level: Level
     public let now: Int
+    public let summaryModel: String?
     public let days: [String]?
     private let rows: LossyList<Row>
     public var sessions: [Row] { rows.values }
-    private enum CodingKeys: String, CodingKey { case level, now, days, rows = "sessions" }
+    private enum CodingKeys: String, CodingKey { case level, now, summaryModel, days, rows = "sessions" }
 
     public struct Row: Decodable, Sendable, Identifiable {
         public var id: String { key }
         public let key: CliSessionKey
+        public let summary: CliSessionSummary?
         public let title: String
         public let state: CliSessionState
         public let online: Bool?
@@ -20,9 +31,10 @@ public struct CliTimeline: Decodable, Sendable {
         public let days: [Day]?
         public let turns: [Turn]?
 
-        private enum CodingKeys: String, CodingKey { case key, title, state, online, hasLedger, waitingFor, days, turns }
+        private enum CodingKeys: String, CodingKey { case key, title, summary, state, online, hasLedger, waitingFor, days, turns }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            summary = try? c.decode(CliSessionSummary.self, forKey: .summary)
             key = try c.decode(String.self, forKey: .key)
             title = try c.decode(String.self, forKey: .title)
             state = (try? c.decode(CliSessionState.self, forKey: .state)) ?? .idle

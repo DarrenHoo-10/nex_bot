@@ -31,6 +31,18 @@ final class TimelineScaleTests: XCTestCase {
         }
     }
 
+    func testSavedSummaryAndNameHint() throws {
+        for level in ["hours","days"] {
+            let json = #"{"level":"LEVEL","summaryModel":"small","now":20,"sessions":[{"key":"a","title":"A","state":"idle","summary":{"goal":"目标","done":["完成"],"now":"确认","next":"","generatedAt":17}},{"key":"b","title":"B","state":"idle"}]}"#.replacingOccurrences(of:"LEVEL",with:level)
+            let data = try JSONDecoder().decode(CliTimeline.self,from:Data(json.utf8))
+            let summary = try XCTUnwrap(data.sessions.first?.summary)
+            XCTAssertEqual(summary.lines,["目标","• 完成","当前：确认"])
+            XCTAssertEqual(summary.generatedAt,17)
+            XCTAssertEqual(data.summaryModel,"small")
+            XCTAssertNil(data.sessions.last?.summary)
+        }
+    }
+
     func testHoursAndDaysDecoding() throws {
         let hours = #"{"level":"hours","now":20,"sessions":[{"key":"d:codex:a","title":"A","state":"idle","hasLedger":true,"online":true,"turns":[{"id":"t","s":1,"e":10,"kind":"run","outcome":"end","plan":{"done":["一","二"],"doing":null},"prompt":"提问。其他","events":[]}]}]}"#
         let chart = try JSONDecoder().decode(CliTimeline.self,from:Data(hours.utf8))

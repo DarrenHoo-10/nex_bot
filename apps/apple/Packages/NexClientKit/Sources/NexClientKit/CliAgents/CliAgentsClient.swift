@@ -50,11 +50,11 @@ public struct CliTranslationSettings: Decodable, Sendable {
 }
 
 extension CoreClient {
-    public func cliTranslationSettings() async throws -> CliTranslationSettings {
-        try await get(Self.cliBase + "/translation-settings")
+    public func cliTranslationSettings(summary: Bool = false) async throws -> CliTranslationSettings {
+        try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
     }
 
-    public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
+    public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int, summary: Bool = false) async throws -> CliTranslationSettings {
         struct Body: Encodable {
             let selection: CliTranslationSelection?
             let version: Int
@@ -66,7 +66,17 @@ extension CoreClient {
                 try values.encode(version, forKey: .version)
             }
         }
-        return try await post(Self.cliBase + "/translation-settings", body: Body(selection: selection, version: version))
+        let body = Body(selection: selection, version: version)
+        if summary {
+            return try await send(request(Self.cliBase + "/summary-settings", query: [], body: JSONEncoder().encode(body), method: "PUT"), as: CliTranslationSettings.self)
+        }
+        return try await post(Self.cliBase + "/translation-settings", body: body)
+    }
+
+    public func sessionSummary(key: CliSessionKey) async throws -> CliSessionSummary? {
+        struct Response: Decodable, Sendable { let summary: CliSessionSummary? }
+        let response: Response = try await get(Self.cliBase + "/session-summary", query: [("key", key)])
+        return response.summary
     }
 
     static let cliBase = "/api/cli-agents"

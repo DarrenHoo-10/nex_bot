@@ -38,6 +38,7 @@ private struct TimelineWindow: Equatable {
 struct AgentTimelineView: View {
     let model: CliAgentsModel
     let client: CoreClient
+    let openModelSettings: () -> Void
     let select: (CliSessionKey) -> Void
     @State private var window = TimelineWindow.recent(1)
     private struct Query: Equatable { var window: TimelineWindow; var refresh: Int }
@@ -70,6 +71,10 @@ struct AgentTimelineView: View {
                 rangeMenu
                 expandAll
             }.padding(10)
+            if let snapshot {
+                Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
+                    .font(.caption).padding(.horizontal,10).padding(.bottom,6)
+            }
             Divider()
             if !error.isEmpty {
                 HStack { Text(error); Button("重试") { unsupported = false; refresh += 1 } }.padding()
@@ -198,7 +203,7 @@ struct AgentTimelineView: View {
                     .modifier(FixedAxis(offset:offset)).zIndex(2)
                     LazyVStack(alignment:.leading,spacing:0) {
                         ForEach(chart.rows) { row in
-                            TimelineRowView(chart:chart,row:row,nameWidth:name,open:expanded.contains(row.id),offset:offset,
+                            TimelineRowView(chart:chart,row:row,nameWidth:name,visibleWidth:max(1,available.size.width-name),open:expanded.contains(row.id),offset:offset,
                                 toggle:{ activate { if !expanded.insert(row.id).inserted { expanded.remove(row.id) } } },
                                 openDay:{ day in activate { openDay(day) } }, select:{ key in activate { select(key) } })
                         }
@@ -240,11 +245,27 @@ struct AgentTimelineView: View {
 private struct FixedName: ViewModifier {
     let offset: TimelineOffset
     let width: CGFloat
-    let height: CGFloat
+    let height: CGFloat?
     func body(content: Content) -> some View {
         content.lineLimit(1).padding(.horizontal,8)
-            .frame(width:width,height:height,alignment:.leading).background(Theme.nexAgentSurface)
+            .frame(width:width,height:height,alignment:.leading).frame(maxHeight:height == nil ? .infinity : height).background(Theme.nexAgentSurface)
             .offset(x:offset.x).zIndex(1)
+    }
+}
+private struct FixedSummary: ViewModifier {
+    let offset: TimelineOffset
+    func body(content: Content) -> some View { content.offset(x:offset.x) }
+}
+private struct SummaryHint: ViewModifier {
+    let summary: CliSessionSummary?
+    @ViewBuilder func body(content: Content) -> some View {
+        if let summary {
+            #if os(macOS)
+            content.help(summary.lines.joined(separator:"\n"))
+            #else
+            content.contextMenu { ForEach(Array(summary.lines.enumerated()), id:\.offset) { entry in Text(entry.element) } }
+            #endif
+        } else { content }
     }
 }
 private struct FixedAxis: ViewModifier {
@@ -256,6 +277,7 @@ private struct FixedAxis: ViewModifier {
 private struct TimelineChartData {
     static let dayWidth: CGFloat = 88
     let window: TimelineWindow
+    let summaryModel: String?
     let level: CliTimeline.Level
     let days: [String]
     let rows: [Row]
@@ -269,6 +291,7 @@ private struct TimelineChartData {
         let id: String
         let title: String
         let days: Set<String>
+        let summary: CliSessionSummary?
         let turns: [Bar]
         let lines: Int
     }
@@ -288,6 +311,7 @@ private struct TimelineChartData {
                                   from:window.from,to:window.to,now:now)
         self.scale = scale
         self.window = window
+        summaryModel = data.summaryModel
         level = data.level
         days = data.days ?? []
         width = data.level == .hours ? scale.width : CGFloat(days.count)*Self.dayWidth
@@ -303,7 +327,7 @@ private struct TimelineChartData {
                            duration:min(available,max(2,scale.x(turn.e)-x)),available:available,
                            candidates:turn.candidates,details:turn.details)
             }
-            return Row(id:row.key,title:row.title,days:Set((row.days ?? []).map(\.date)),turns:bars,
+            return Row(id:row.key,title:row.title,days:Set((row.days ?? []).map(\.date)),summary:row.summary,turns:bars,
                        lines:bars.map { $0.details.count }.max() ?? 0)
         }
     }
@@ -313,6 +337,7 @@ private struct TimelineRowView: View {
     let chart: TimelineChartData
     let row: TimelineChartData.Row
     let nameWidth: CGFloat
+    let visibleWidth: CGFloat
     let open: Bool
     let offset: TimelineOffset
     let toggle: () -> Void
@@ -333,14 +358,24 @@ private struct TimelineRowView: View {
                         }.frame(width:TimelineChartData.dayWidth,height:height)
                     }
                 }}.offset(x:nameWidth)
-            } else { track.offset(x:nameWidth) }
+            } else {
+                VStack(alignment:.leading,spacing:0) {
+                    if open, let summary = row.summary {
+                        Text(summary.lines.joined(separator:"\n")).font(.caption)
+                            .padding(6).frame(width:min(visibleWidth,chart.width),alignment:.leading)
+                            .modifier(FixedSummary(offset:offset))
+                    }
+                    track
+                }.offset(x:nameWidth)
+            }
             Group {
                 if chart.level == .hours {
                     Button(action:toggle) { Label(row.title,systemImage:open ? "chevron.down" : "chevron.right") }
                 } else { Text(row.title) }
-            }.font(.caption).modifier(FixedName(offset:offset,width:nameWidth,height:height))
+            }.font(.caption).modifier(FixedName(offset:offset,width:nameWidth,height:nil))
+                .modifier(SummaryHint(summary:row.summary))
         }
-        .frame(width:nameWidth+chart.width,height:height,alignment:.leading)
+        .frame(width:nameWidth+chart.width,alignment:.leading)
         .overlay(alignment:.bottom) { Divider() }
     }
     private var track: some View {
