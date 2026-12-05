@@ -5,7 +5,7 @@ import { duration, md, summaryTip, weekday } from "./timeline-model";
 
 /** Days level: one column per day and a block where the session did anything. Picking a day opens it by the hour. */
 export const DaysChart = memo(function DaysChart({ rows, days, today, openDay, select, tip }: {
-  rows: DayRow[]; days: string[]; today: string; openDay(day: string): void; select(key: DayRow["key"]): void; tip: TipApi;
+  rows: (DayRow & { depth: number })[]; days: string[]; today: string; openDay(day: string): void; select(key: DayRow["key"]): void; tip: TipApi;
 }) {
   const columns = { "--tl-days": days.length } as CSSProperties;
   return <div className="tl-gantt is-days" style={{ "--tl-chart-w": `minmax(${days.length * 92}px, 1fr)` } as CSSProperties}>
@@ -17,8 +17,8 @@ export const DaysChart = memo(function DaysChart({ rows, days, today, openDay, s
       </div>
     </div>
     <div className="tl-body">
-      {rows.map(row => <div className="tl-row" key={row.key}>
-        <div className="tl-name">
+      {rows.map(row => <div className={"tl-row" + (row.depth ? " is-child" : "")} key={row.key}>
+        <div className="tl-name" style={row.depth ? { "--tl-depth": row.depth } as CSSProperties : undefined}>
           <button type="button" className="tl-name-btn" onClick={() => select(row.key)}
             {...(row.summary || row.title.length > 12 ? hoverTip(tip, () => summaryTip(row.title, row.summary)) : {})}>
             <span className="tl-name-text">{row.title}</span></button>

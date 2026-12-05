@@ -112,6 +112,12 @@
 .tl-chev { flex: none; color: var(--tl-muted); transition: transform .15s ease; }
 .tl-row.is-open .tl-chev { transform: rotate(90deg); }
 .tl-gantt.is-days .tl-name-btn { padding-left: 20px; }
+/* A worker or fork sits under its lead, indented behind a guide line as in the session list. */
+.tl-row.is-child .tl-name-btn { padding-left: calc(16px + var(--tl-depth, 1) * 14px); }
+.tl-gantt.is-days .tl-row.is-child .tl-name-btn { padding-left: calc(20px + var(--tl-depth, 1) * 14px); }
+.tl-row.is-child .tl-name::before { content: ""; position: absolute; top: 0; bottom: 0; left: calc(9px + var(--tl-depth, 1) * 14px); border-left: 1px solid var(--tl-border); pointer-events: none; }
+.tl-row.is-child .tl-name-btn { font-weight: 400; color: var(--tl-ink-2); }
+.tl-row.is-child .tl-summary { padding-left: calc(34px + var(--tl-depth, 1) * 14px); }
 .tl-axis .tl-name { z-index: 7; flex-direction: row; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--tl-muted); }
 .tl-axis .tl-name > span { padding-left: 20px; }
 .tl-all { margin-right: 4px; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent; font-size: 11.5px; font-weight: 500; color: var(--tl-muted); }
@@ -125,7 +131,7 @@
 .tl-summary-goal { font-weight: 500; color: var(--tl-ink-2); }
 .tl-summary-goal svg { display: inline; margin-right: 4px; vertical-align: -1px; color: var(--tl-accent); }
 
-/* Collapsed rows: a thin line through the session's life, a bar per turn. */
+/* Collapsed rows: a thin line through the session's life, a bar per stretch of work (turns under a quarter hour apart). */
 .tl-track { position: relative; min-width: 0; }
 .tl-base { position: absolute; top: 50%; height: 1px; background: var(--tl-border); pointer-events: none; }
 .tl-bar { position: absolute; top: 10px; bottom: 10px; min-width: 4px; box-sizing: border-box; display: flex; align-items: center; justify-content: flex-start; padding: 0 8px; overflow: clip; border: 0; border-radius: 6px; background: var(--tl-bar); color: var(--tl-bar-ink); font-size: 12px; font-weight: 500; text-align: left; }
@@ -136,18 +142,26 @@
 .tl-bar.k-wait { background: repeating-linear-gradient(135deg, var(--tl-warn-bg) 0 7px, color-mix(in srgb, var(--tl-warn) 17%, var(--tl-card)) 7px 9px); color: var(--tl-warn-ink); box-shadow: inset 0 0 0 1px var(--tl-warn-line); }
 .tl-bar.k-waited { background: color-mix(in srgb, var(--tl-warn) 6%, var(--tl-card)); color: var(--tl-muted); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tl-warn) 18%, var(--tl-card)); }
 /* While a bar runs under the pinned names, its label stays at the visible edge (overflow: clip keeps .tl-scroll the sticky container). */
-.tl-bar-text { position: sticky; left: calc(var(--tl-name-w) + var(--tl-gap) + 8px); flex: none; white-space: nowrap; }
+.tl-bar-text { position: sticky; z-index: 1; left: calc(var(--tl-name-w) + var(--tl-gap) + 8px); flex: none; white-space: nowrap; }
+/* A wait inside a stretch of work keeps its stripes where it happened. */
+.tl-bar-wait, .tl-strip-wait { position: absolute; top: 0; bottom: 0; pointer-events: none; }
+.tl-bar-wait.k-wait { background: repeating-linear-gradient(135deg, var(--tl-warn-bg) 0 7px, color-mix(in srgb, var(--tl-warn) 22%, var(--tl-card)) 7px 9px); box-shadow: inset 0 0 0 1px var(--tl-warn-line); border-radius: 0 6px 6px 0; }
+.tl-bar-wait.k-waited { background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--tl-warn) 16%, transparent) 7px 9px); }
+.tl-bar.k-live .tl-bar-wait.k-waited { background: repeating-linear-gradient(135deg, transparent 0 7px, rgba(255, 255, 255, .22) 7px 9px); }
+.tl-strip-wait.k-wait { background: repeating-linear-gradient(135deg, var(--tl-warn) 0 5px, color-mix(in srgb, var(--tl-warn) 55%, var(--tl-card)) 5px 7px); }
+.tl-strip-wait.k-waited { background: color-mix(in srgb, var(--tl-warn) 32%, var(--tl-card)); }
 
-/* Expanded rows: one card per turn. The strip spans the turn; the body may run past a short turn up to the next card.
+/* Expanded rows: one card per stretch of work. The strip spans the turn; the body may run past a short turn up to the next card.
    Heights match layoutCards() in timeline-model.ts: 52px plus 18px a line. */
 .tl-card { position: absolute; top: 10px; z-index: 3; border-radius: 10px; cursor: pointer; outline: none; }
-.tl-card-strip { position: absolute; top: 0; left: 0; height: 6px; border-radius: 3px; background: var(--tl-strip); }
+.tl-card-strip { position: absolute; top: 0; left: 0; height: 6px; overflow: hidden; border-radius: 3px; background: var(--tl-strip); }
 .tl-card.k-live .tl-card-strip { background: var(--tl-solid); }
 .tl-card.k-wait .tl-card-strip, .tl-day.k-wait { background: repeating-linear-gradient(135deg, var(--tl-warn) 0 5px, color-mix(in srgb, var(--tl-warn) 55%, var(--tl-card)) 5px 7px); }
 .tl-card.k-waited .tl-card-strip { background: color-mix(in srgb, var(--tl-warn) 32%, var(--tl-card)); }
 .tl-card-body { box-sizing: border-box; margin-top: 12px; padding: 8px 10px; border: 1px solid var(--tl-border); border-radius: 10px; background: var(--tl-card); transition: border-color .12s ease, box-shadow .12s ease; }
 .tl-card:hover .tl-card-body, .tl-card:focus-visible .tl-card-body { border-color: color-mix(in srgb, var(--tl-accent) 40%, var(--tl-border)); box-shadow: var(--na-shadow-card, 0 6px 20px rgba(0, 0, 0, .06)); }
 .tl-card.k-wait .tl-card-body { background: var(--tl-warn-bg); border-color: var(--tl-warn-line); }
+.tl-card.has-wait .tl-card-body { border-color: var(--tl-warn-line); }
 .tl-card-head { display: flex; align-items: baseline; gap: 8px; height: 18px; margin-bottom: 4px; }
 .tl-card-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 12.5px; font-weight: 600; line-height: 18px; color: var(--tl-ink); }
 .tl-card.k-wait .tl-card-title { color: var(--tl-warn-ink); }
@@ -157,6 +171,8 @@
 .tl-card-list li::before { content: ""; position: absolute; left: 2px; top: 7px; width: 4px; height: 4px; border-radius: 50%; background: var(--tl-muted); opacity: .55; }
 .tl-card-list li.is-now { font-weight: 500; color: var(--tl-accent); }
 .tl-card-list li.is-now::before { content: none; }
+.tl-card-list li.is-wait { font-weight: 500; color: var(--tl-warn-ink); }
+.tl-card-list li.is-wait::before { opacity: 1; background: var(--tl-warn); }
 .tl-pulse { position: absolute; left: 0; top: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--tl-solid); animation: tl-pulse 1.6s ease-out infinite; }
 @keyframes tl-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tl-solid) 45%, transparent); } 100% { box-shadow: 0 0 0 6px transparent; } }
 

@@ -4,8 +4,8 @@ import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
-import { summarizeUserMessage, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, sessionTitle, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -155,8 +155,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   const isWorker=(s:CliSessionView)=>meta(s.key)?.kind==="worker" || !!workerBinding(s.key);
   const label=(s:CliSessionView)=>{
     const own=meta(s.key);
-    const custom=own&&"title" in own&&own.title?summarizeUserMessage(own.title):"";
-    return custom || workerBinding(s.key)?.worker.title || sessionTitle(s);
+    return listTitle(s,own&&"title" in own?own.title:undefined,workerBinding(s.key)?.worker.title);
   };
   const deviceOf=(deviceId:string)=>groups.find(group=>group.device.id===deviceId)?.device;
   // Native archive state from `sessionManage`-capable devices is authoritative; legacy hidden/workbench flags remain as fallback.

@@ -27,6 +27,7 @@ export const measure: Measure = (text, kind = "bar") => {
     const size = kind === "time" ? 6.4 : kind === "title" ? 13 : 12;
     width = [...text].reduce((n, ch) => n + (/[⺀-￿]/.test(ch) ? size : size * 0.58), 0);
   }
+  if (cache.size > 4000) cache.clear();
   cache.set(key, width);
   return width;
 };

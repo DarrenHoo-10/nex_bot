@@ -18,13 +18,14 @@ import { LaunchPane } from "./LaunchPane";
 import { isLaunchKey, launchRow, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { pendingCounts, pendingViews } from "./requests";
-import { groupSessions, recentCwds, sessionTitle } from "./session-model";
+import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
 import { useWorkbenchTree } from "./use-workbench";
 import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { useCliRequests } from "./use-requests";
 import { TimelinePane } from "./timeline/TimelinePane";
+import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
 import { Composer } from "./Composer";
 import { useSideChats } from "./use-side-chats";
@@ -194,6 +195,12 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     }
     return map;
   }, [tree]);
+  /** The session list's names and nesting for the timeline, as one map that stays the same while they do. */
+  const timelineNameList = useMemo(() => JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
+    const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
+    return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
+  })), [sessions, listMeta, teams.index]);
+  const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
   const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number } }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
@@ -459,7 +466,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
               ) : selection === "timeline" ? (
-                <TimelinePane stream={stream} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
+                <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : launching ? (
                 <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
                   onRetry={() => launcher.retry(launching.id)}

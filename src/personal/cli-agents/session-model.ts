@@ -260,6 +260,10 @@ export function foldHistory(rows: readonly CliSessionView[], parents: ReadonlyMa
 export function sessionTitle(session: Pick<CliSessionView, "title" | "engine" | "cwd">): string {
   return summarizeUserMessage(session.title).trim() || `${ENGINE_LABEL[session.engine]} 会话`;
 }
+/** The name the session list shows: a rename, then a NexAgent worker's task, then the session's own title. */
+export function listTitle(session: Pick<CliSessionView, "title" | "engine" | "cwd">, rename?: string | null, workerTitle?: string): string {
+  return (rename ? summarizeUserMessage(rename) : "") || workerTitle || sessionTitle(session);
+}
 
 export interface AgentGroup { engine: CliEngine; label: string; sessions: CliSessionView[] }
 export interface DeviceGroup { device: CliDeviceView; agents: AgentGroup[]; count: number }

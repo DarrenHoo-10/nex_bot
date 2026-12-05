@@ -8,7 +8,7 @@ import { DaysChart } from "./DaysChart";
 import { HoursChart, type TipApi } from "./HoursChart";
 import { setMeasureFamily } from "./measure";
 import { RangePicker } from "./RangePicker";
-import { HOUR_PX, buildScale, rangeWindow, sortRows, toggleAll, type TimelineRange, type TimelineScale } from "./timeline-model";
+import { HOUR_PX, arrangeRows, buildScale, rangeWindow, toggleAll, type RowName, type TimelineRange, type TimelineScale } from "./timeline-model";
 import "./timeline.css";
 
 const GAP = 16;
@@ -17,8 +17,9 @@ const memory: { range: TimelineRange; expanded: Set<string>; view?: { key: strin
   range: { kind: "last24" }, expanded: new Set(),
 };
 
-export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
-  stream: CliStream; onSelect(key: CliSessionKey): void; onBack(): void; onModelSettings?(): void;
+/** `names` carries the session list's titles and nesting, so a worker reads as it does there and sits under its lead. */
+export function TimelinePane({ stream, names, onSelect, onBack, onModelSettings }: {
+  stream: CliStream; names?: ReadonlyMap<CliSessionKey, RowName>; onSelect(key: CliSessionKey): void; onBack(): void; onModelSettings?(): void;
 }) {
   const [range, setRange] = useState<TimelineRange>(memory.range);
   const [clock, setClock] = useState(() => Date.now());
@@ -31,6 +32,9 @@ export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
   const [width, setWidth] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [tip, setTip] = useState<{ x: number; y: number; below: boolean; text: string }>();
+  // How far the chart is scrolled, in steps of 8px, so bars partly under the names re-word themselves.
+  const [viewLeft, setViewLeft] = useState(0);
+  const frame = useRef(0);
   const section = useRef<HTMLElement>(null), scroller = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const placed = useRef(""), shown = useRef<{ key: string; scale: TimelineScale } | undefined>(undefined);
@@ -48,6 +52,7 @@ export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
   }), []);
 
   useEffect(() => { memory.range = range; }, [range]);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
   useEffect(() => { memory.expanded = expanded; }, [expanded]);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -95,8 +100,8 @@ export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
   const data = result?.data, stale = !!result && result.key !== rangeKey;
   const nameWidth = width > 0 && width < 640 ? 132 : 216;
   const today = shanghaiDate(clock);
-  const hourRows = useMemo(() => data?.level === "hours" ? sortRows(data.sessions) : [], [data]);
-  const dayRows = useMemo(() => data?.level === "days" ? sortRows(data.sessions) : [], [data]);
+  const hourRows = useMemo(() => data?.level === "hours" ? arrangeRows(data.sessions, key => names?.get(key)) : [], [data, names]);
+  const dayRows = useMemo(() => data?.level === "days" ? arrangeRows(data.sessions, key => names?.get(key)) : [], [data, names]);
   const keys = useMemo(() => hourRows.map(r => r.key), [hourRows]);
   const count = data ? data.sessions.length : 0;
   const scale = useMemo(() => data?.level === "hours"
@@ -174,13 +179,21 @@ export function TimelinePane({ stream, onSelect, onBack, onModelSettings }: {
     <div ref={scroller} tabIndex={0} aria-label="时间线图表"
       className={"tl-scroll" + (hours ? " is-hours" : " is-days") + (dragging ? " is-dragging" : "") + (stale ? " is-stale" : "")}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag}
-      onScroll={() => { if (tip) tipApi.hide(); remember(); }}>
+      onScroll={() => {
+        if (tip) tipApi.hide();
+        remember();
+        if (!frame.current) frame.current = requestAnimationFrame(() => {
+          frame.current = 0;
+          const left = Math.round((scroller.current?.scrollLeft ?? 0) / 8) * 8;
+          setViewLeft(old => old === left ? old : left);
+        });
+      }}>
       {!data ? <div className={"tl-state" + (error ? " is-error" : "")} role={error ? "alert" : "status"}>
         {error ? <>{error}<button type="button" onClick={() => setRefresh(n => n + 1)}>重试</button></> : "正在读取…"}
       </div>
         : !count ? <div className="tl-state">这段时间没有会话活动</div>
           : data.level === "hours" && scale ? <HoursChart rows={hourRows} scale={scale} now={data.now} today={today} expanded={expanded}
-            compact={nameWidth < 216} toggle={toggle} toggleAll={toggleRows} select={select} tip={tipApi} />
+            compact={nameWidth < 216} viewLeft={viewLeft} toggle={toggle} toggleAll={toggleRows} select={select} tip={tipApi} />
             : data.level === "days" ? <DaysChart rows={dayRows} days={data.days} today={today} openDay={openDay} select={select} tip={tipApi} /> : null}
     </div>
     {tip && <div className={"tl-tip" + (tip.below ? " is-below" : "")} style={{ left: tip.x, top: tip.y }} role="tooltip">{tip.text}</div>}

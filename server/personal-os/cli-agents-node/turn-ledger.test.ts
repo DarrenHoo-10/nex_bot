@@ -136,3 +136,21 @@ it("resumes a Codex turn from serialised state and bounds the actual encoded pay
   expect(turn).toMatchObject({ turnId:"one", prompt:"question", outcome:"end" });
   expect(Buffer.byteLength(JSON.stringify(boundedDigest(turn)))).toBeLessThanOrEqual(4096);
 });
+
+it("stores a request in the user's words, without the wrappers teams and harnesses put around it", () => {
+  const state = emptyLedger();
+  let offset = 0;
+  const add = (content: string) => consumeRecord(state, "claude", {
+    timestamp: new Date(1700000000000 + offset).toISOString(), type: "user", uuid: "u" + offset, message: { content },
+  }, offset++);
+  add('<!-- nexagent-team:{"kind":"followup","heading":"主会话 → Claude · 审查","subtitle":"跟进要求 · 审查"} -->\n'
+    + "[NexAgent team] From lead · message · 跟进要求 · 审查\n\n请复审第 3 条。");
+  expect(add("next")[0]).toMatchObject({ prompt: "跟进 · 请复审第 3 条。" });
+
+  const codex = emptyLedger();
+  const record = (payload: unknown, second: number) =>
+    consumeRecord(codex, "codex", { type: "event_msg", payload, timestamp: `2026-11-20T12:00:0${second}Z` }, second);
+  record({ type: "task_started", turn_id: "c" }, 0);
+  record({ type: "user_message", message: "# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\n把按钮改成蓝色\n" }, 1);
+  expect(record({ type: "task_complete", turn_id: "c" }, 2)[0]).toMatchObject({ turnId: "c", prompt: "把按钮改成蓝色" });
+});

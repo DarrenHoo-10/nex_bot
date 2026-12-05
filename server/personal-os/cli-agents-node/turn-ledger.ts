@@ -3,6 +3,7 @@ import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile, type F
 import path from "node:path";
 import { isInterruptRecord, truncateUtf8, type CliEngine, type CliItem, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timeline.ts";
+import { requestText } from "../../../shared/cli-turn-text.ts";
 import { harnessFor } from "./harness.ts";
 import type { LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
@@ -73,7 +74,7 @@ function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, c
         finish(state, completed, state.lastTs, "end");
         start(state, item.id, item.ts, offset ?? item.ts);
       }
-      if (state.open && !state.open.prompt) state.open.prompt = clip(item.text, 200);
+      if (state.open && !state.open.prompt) state.open.prompt = clip(requestText(item.text), 200);
     } else if (item.kind === "assistant" && state.open && item.replyPhase !== "commentary") {
       state.open.reply = [...item.text].slice(-400).join("");
     }
@@ -159,7 +160,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
   const items = adapter?.mapRecord(row, ctx).items ?? [];
   const payload = object(row.payload);
   if (engine === "codex" && state.open && row.type === "event_msg") {
-    if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(payload.message,200);
+    if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(requestText(string(payload.message)),200);
     const final = payload.type === "task_complete" ? payload.last_agent_message : payload.type === "agent_message" ? payload.message : undefined;
     if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(final.slice(-800)).slice(-400).join("");
   }
