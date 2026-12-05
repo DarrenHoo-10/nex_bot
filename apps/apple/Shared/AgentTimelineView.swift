@@ -71,7 +71,7 @@ struct AgentTimelineView: View {
                 rangeMenu
                 expandAll
             }.padding(10)
-            if let snapshot {
+            if let snapshot, snapshot.supportsSummaries {
                 Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
                     .font(.caption).padding(.horizontal,10).padding(.bottom,6)
             }
@@ -277,6 +277,7 @@ private struct FixedAxis: ViewModifier {
 private struct TimelineChartData {
     static let dayWidth: CGFloat = 88
     let window: TimelineWindow
+    let supportsSummaries: Bool
     let summaryModel: String?
     let level: CliTimeline.Level
     let days: [String]
@@ -311,6 +312,7 @@ private struct TimelineChartData {
                                   from:window.from,to:window.to,now:now)
         self.scale = scale
         self.window = window
+        supportsSummaries = data.supportsSummaries
         summaryModel = data.summaryModel
         level = data.level
         days = data.days ?? []

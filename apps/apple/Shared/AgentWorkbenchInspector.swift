@@ -87,6 +87,7 @@ private struct AgentGitInfoPane: View {
     let session: CliSession
     var onOpenTerminal: (() -> Void)? = nil
     @State private var summary: CliSessionSummary?
+    private struct SummaryQuery: Equatable { let key: String; let revision: Int }
     @State private var summaryKey: String?
     @State private var git: CliGitInfo?
     @State private var loading = false
@@ -238,12 +239,25 @@ private struct AgentGitInfoPane: View {
             .padding(12)
         }
         .task(id: session.key) { await load() }
-        .task(id: session.key) {
+        .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
+            var enabled = false
             while !Task.isCancelled {
-                let value = try? await model.currentClient.sessionSummary(key: session.key)
-                guard !Task.isCancelled else { return }
-                summary = value
-                summaryKey = session.key
+                do {
+                    if !enabled {
+                        let settings = try await model.currentClient.cliTranslationSettings(summary: true)
+                        guard !Task.isCancelled else { return }
+                        enabled = settings.available
+                        if !enabled { summary = nil; return }
+                    }
+                    let value = try await model.currentClient.sessionSummary(key: session.key)
+                    guard !Task.isCancelled else { return }
+                    summary = value
+                    summaryKey = session.key
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    summary = nil
+                    if (error as? CoreError)?.status == 404 { return }
+                }
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }

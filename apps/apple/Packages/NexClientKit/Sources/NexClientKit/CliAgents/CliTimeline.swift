@@ -13,11 +13,22 @@ public struct CliTimeline: Decodable, Sendable {
     public enum Level: String, Decodable, Sendable { case hours, days }
     public let level: Level
     public let now: Int
+    public let supportsSummaries: Bool
     public let summaryModel: String?
     public let days: [String]?
     private let rows: LossyList<Row>
     public var sessions: [Row] { rows.values }
     private enum CodingKeys: String, CodingKey { case level, now, summaryModel, days, rows = "sessions" }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        level = try values.decode(Level.self, forKey: .level)
+        now = try values.decode(Int.self, forKey: .now)
+        supportsSummaries = values.contains(.summaryModel)
+        summaryModel = try values.decodeIfPresent(String.self, forKey: .summaryModel)
+        days = try values.decodeIfPresent([String].self, forKey: .days)
+        rows = try values.decode(LossyList<Row>.self, forKey: .rows)
+    }
 
     public struct Row: Decodable, Sendable, Identifiable {
         public var id: String { key }

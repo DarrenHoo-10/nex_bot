@@ -43,6 +43,16 @@ final class TimelineScaleTests: XCTestCase {
         }
     }
 
+    func testSummaryEntryRequiresCoreSupportEvenWhenNoModelIsSelected() throws {
+        let old = #"{"level":"hours","now":1,"sessions":[]}"#
+        let disabled = #"{"level":"hours","now":1,"sessions":[],"summaryModel":null}"#
+        for (json,supported) in [(old,false),(disabled,true)] {
+            let data = try JSONDecoder().decode(CliTimeline.self,from:Data(json.utf8))
+            XCTAssertEqual(data.supportsSummaries,supported)
+            XCTAssertNil(data.summaryModel)
+        }
+    }
+
     func testHoursAndDaysDecoding() throws {
         let hours = #"{"level":"hours","now":20,"sessions":[{"key":"d:codex:a","title":"A","state":"idle","hasLedger":true,"online":true,"turns":[{"id":"t","s":1,"e":10,"kind":"run","outcome":"end","plan":{"done":["一","二"],"doing":null},"prompt":"提问。其他","events":[]}]}]}"#
         let chart = try JSONDecoder().decode(CliTimeline.self,from:Data(hours.utf8))

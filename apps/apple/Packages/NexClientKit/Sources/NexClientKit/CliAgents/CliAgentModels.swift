@@ -743,7 +743,7 @@ public enum CliServerMessage: Sendable {
     case workbench([CliWorkbenchSession])
     case team(runs: [CliTeamRunView]?, run: CliTeamRunView?)
     case list(devices: [CliDevice], sessions: [CliSession])
-    case listDelta(upserts: [CliSession], removes: [CliSessionKey], devices: [CliDevice]?)
+    case listDelta(upserts: [CliSession], removes: [CliSessionKey], devices: [CliDevice]?, summarySettingsChanged: Bool)
     case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?)
     case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?)
     case cachedItems(key: CliSessionKey, items: [CliItem], more: Bool, snapshot: [String])
@@ -758,7 +758,7 @@ public enum CliServerMessage: Sendable {
 
     private struct Envelope: Decodable { let type: String }
     private struct ListBody: Decodable { let devices: LossyList<CliDevice>; let sessions: LossyList<CliSession> }
-    private struct DeltaBody: Decodable { let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>? }
+    private struct DeltaBody: Decodable { let summarySettingsChanged: Bool?; let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>? }
     private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let reset: Bool?; let more: Bool?; let continues: Bool?; let snapshot: [String]? }
     private struct OpenedBody: Decodable { let req: String; let sid: UInt32; let cols: Int; let rows: Int; let observe: Bool }
     private struct SizeBody: Decodable { let sid: UInt32; let cols: Int; let rows: Int }
@@ -785,7 +785,11 @@ public enum CliServerMessage: Sendable {
             guard let b = body(TeamBody.self), b.runs != nil || b.run != nil else { return nil }
             return .team(runs: b.runs?.values, run: b.run)
         case "list": return body(ListBody.self).map { .list(devices: $0.devices.values, sessions: $0.sessions.values) }
-        case "list.delta": return body(DeltaBody.self).map { .listDelta(upserts: $0.upserts.values, removes: $0.removes, devices: $0.devices?.values) }
+        case "list.delta": return body(DeltaBody.self).map { delta in
+            let legacySignal = delta.upserts.values.isEmpty && delta.removes.isEmpty && delta.devices == nil
+            return .listDelta(upserts:delta.upserts.values, removes:delta.removes, devices:delta.devices?.values,
+                              summarySettingsChanged:delta.summarySettingsChanged ?? legacySignal)
+        }
         case "items": return body(ItemsBody.self).map {
             if let snapshot = $0.snapshot { return .cachedItems(key: $0.key, items: $0.items.values, more: $0.more == true, snapshot: snapshot) }
             if $0.continues == true { return .itemFragment(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more) }
