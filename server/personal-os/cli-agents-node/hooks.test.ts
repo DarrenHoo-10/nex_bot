@@ -433,6 +433,11 @@ describe("the plugin files", () => {
     const hooks = read("hooks", "hooks.json").hooks;
     expect(Object.keys(hooks).sort()).toEqual(["PermissionRequest", "PostToolUse", "PreToolUse", "Stop"]);
     expect(hooks.PreToolUse[0]).toMatchObject({ matcher: "AskUserQuestion", hooks: [{ type: "command", timeout: 1800 }] });
+    for (const manifest of [hooks, JSON.parse(windowsHooksJson()).hooks]) {
+      for (const tool of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) {
+        expect(manifest.PreToolUse.some(({ matcher }: { matcher: string }) => new RegExp(matcher).test(tool))).toBe(false);
+      }
+    }
     expect(hooks.PermissionRequest[0]).toMatchObject({ matcher: "*" });
     expect(hooks.PermissionRequest[0].hooks[0]).toMatchObject({ type: "command", timeout: 1800 });
     for (const [event, mode] of [["PreToolUse", "question"], ["PermissionRequest", "permission"], ["PostToolUse", "post"], ["Stop", "stop"]] as const) {
