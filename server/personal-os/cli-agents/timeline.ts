@@ -56,6 +56,16 @@ function hourLane(sorted: TimelineSegment[]): TimelineSegment[] {
   return lane;
 }
 
+function coveredIntervals(turns: TimelineSegment[]) {
+  const covered: { s: number; e: number }[] = [];
+  for (const {s,e} of turns) {
+    const previous = covered.at(-1);
+    if (previous && previous.e >= s) previous.e = Math.max(previous.e,e);
+    else covered.push({s,e});
+  }
+  return covered;
+}
+
 export function readTimeline(hub: CliAgentHub, from: number, to: number, now = Date.now()): CliTimeline {
   const { store } = hub;
   const hours = to - from <= 26 * HOUR_MS;
@@ -89,15 +99,26 @@ export function readTimeline(hub: CliAgentHub, from: number, to: number, now = D
       }
       segments.push(seg);
     }
-    const useTurnRuns = segments.length > 0;
-    const hasLedger = useTurnRuns || (hours && !!store.get("SELECT 1 FROM cli_agent_turns WHERE session_key=? LIMIT 1",key));
+    const covered = coveredIntervals(segments);
+    let coverIndex = 0;
+    const hasLedger = covered.length > 0 || (hours && !!store.get("SELECT 1 FROM cli_agent_turns WHERE session_key=? LIMIT 1",key));
     for (const span of spans) {
       const wait = span.state === "waiting";
-      if (!wait && useTurnRuns) continue;
       const s = Math.max(from, Number(span.started_at)), e = Math.min(to, Number(span.ended_at ?? now));
       if (s >= e) continue;
       const segment: TimelineSegment = { id: "span-" + span.id, s, e, kind: wait ? "wait" : "run", outcome: span.ended_at === null ? "open" : "end" };
-      if (hours && wait && hasLedger) {
+      if (!wait) {
+        // Both sources arrive in start order. Keep each uncovered piece of the Core span.
+        while (coverIndex < covered.length && covered[coverIndex].e <= s) coverIndex++;
+        let start = s;
+        for (let i = coverIndex; i < covered.length && covered[i].s < e; i++) {
+          if (start < covered[i].s) segments.push({ ...segment, id: segment.id+"@"+start, s:start, e:covered[i].s, outcome:"end" });
+          start = Math.max(start,covered[i].e);
+        }
+        if (start < e) segments.push({ ...segment, s:start });
+        continue;
+      }
+      if (hours && hasLedger) {
         const request = store.get(`SELECT summary_json FROM cli_agent_requests WHERE session_key=? AND created_at BETWEEN ? AND ?
           ORDER BY created_at DESC LIMIT 1`, key, span.started_at, span.ended_at ?? now);
         if (request) segment.prompt = JSON.parse(store.decrypt(String(request.summary_json))).summary;

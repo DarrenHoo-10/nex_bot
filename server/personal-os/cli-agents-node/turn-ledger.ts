@@ -23,6 +23,7 @@ export interface LedgerState {
   lastTs: number;
   steps: PlanStep[];
   initialSteps?: PlanStep[];
+  openPosition?: number;
   calls: PendingCall[];
   counts: [string, number][];
 }
@@ -44,7 +45,8 @@ export function boundedDigest(input: TurnDigest): TurnDigest {
   }
   return d;
 }
-function start(state: LedgerState, id: string, ts: number) {
+function start(state: LedgerState, id: string, ts: number, position: number) {
+  state.openPosition = position;
   state.open = { turnId: truncateUtf8(id, 250), startedAt: ts, endedAt: null, outcome: "open", prompt: "", reply: "",
     plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
   state.initialSteps = state.steps;
@@ -58,18 +60,18 @@ function finish(state: LedgerState, completed: TurnDigest[], ts: number, outcome
   state.open = null;
 }
 
-function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, completed: TurnDigest[]) {
+function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, completed: TurnDigest[], offset?: number) {
   for (const item of items) {
     if (item.kind === "turn") {
       if (item.phase === "started") {
         finish(state, completed, state.lastTs, "end");
-        start(state, item.id.replace(/:started$/, ""), item.ts);
+        start(state, item.id.replace(/:started$/, ""), item.ts, offset ?? item.ts);
       } else finish(state, completed, item.ts, item.phase === "aborted" ? "interrupted" : "end");
     } else if (item.kind === "user" && !item.queued) {
       if (isInterruptRecord(item.text)) { finish(state, completed, item.ts, "interrupted"); continue; }
       if (engine !== "codex" || !state.open) {
         finish(state, completed, state.lastTs, "end");
-        start(state, item.id, item.ts);
+        start(state, item.id, item.ts, offset ?? item.ts);
       }
       if (state.open && !state.open.prompt) state.open.prompt = clip(item.text, 200);
     } else if (item.kind === "assistant" && state.open && item.replyPhase !== "commentary") {
@@ -114,8 +116,15 @@ function call(state: LedgerState, id: string, name: string, args: RecordValue) {
   } else if (/^(bash|exec_command|shell_command|shell|run_command)$/i.test(name)) {
     const command = args.cmd ?? args.command ?? args.CommandLine;
     const cmd = Array.isArray(command) ? command.map(string).join(" ") : string(command);
+    // A downstream process can mask git's exit code. Only attribute standalone git results.
+    let piped = false;
+    const withoutRedirects = cmd.replace(/"(?:\\.|[^"\\])*"|'[^']*'|\\.|(?:\d*(?:>>?|<)|&>>?)\s*(?:&\d+|"[^"]*"|'[^']*'|[^\s;&|]+)|\|/g, token => {
+      if (token === "|") piped = true;
+      return /^(?:\d*[<>]|&>)/.test(token) ? " " : token;
+    });
+    if (piped) return;
     const commands = /(?:^|&&|;|\n)\s*git\s+(?:(?:-C|-c)\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*(commit|push)\b([^;&|\n]*)/g;
-    for (const op of cmd.matchAll(commands)) {
+    for (const op of withoutRedirects.matchAll(commands)) {
       const branch = op[2].trim().split(/\s+/).filter(v => v && !v.startsWith("-")).slice(1).pop();
       state.calls.push({ id, kind: op[1] as "commit" | "push", label: branch ? "推送 " + clip(branch, 80) : "推送" });
     }
@@ -154,7 +163,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
     const final = payload.type === "task_complete" ? payload.last_agent_message : payload.type === "agent_message" ? payload.message : undefined;
     if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(final.slice(-800)).slice(-400).join("");
   }
-  consumeItems(state, items, engine, completed);
+  consumeItems(state, items, engine, completed, offset);
   if (engine === "codex" && row.type === "response_item") {
     if (payload.type === "function_call") call(state, string(payload.call_id), string(payload.name), object(parse(string(payload.arguments))));
     if (payload.type === "function_call_output") {
@@ -217,13 +226,24 @@ async function recentOffset(file: FileHandle, end: number, cutoff: number) {
   }
   return 0;
 }
-interface Checkpoint { identity: string; offset: number; state: LedgerState }
+// Files use byte offsets, database pages use item timestamps. Retain the plan baseline so
+// replaying a turn does not report previously completed steps as newly completed.
+type ReplayPoint = [position: number, endedAt: number, initialSteps?: PlanStep[]];
+interface Checkpoint { identity: string; offset: number; state: LedgerState; recent?: ReplayPoint[] }
+const REPLAY_MS = 6 * 3_600_000;
+function rememberEnds(recent: ReplayPoint[], closed: TurnDigest[], position: number | undefined, steps: PlanStep[] | undefined, since: number) {
+  if (position === undefined) return;
+  for (const turn of closed) if (turn.endedAt !== null && turn.endedAt >= since) {
+    recent.push(steps?.length ? [position, turn.endedAt, steps] : [position, turn.endedAt]);
+  }
+}
 type Source = { ref: CliSessionRef; engine: CliEngine; activity: number; file?: string; app?: { db: Pick<CodexAppDb, "marker" | "page">; chat: { threadId: string } } };
 type Send = (ref: CliSessionRef, turns: TurnDigest[]) => boolean;
 export class TurnLedger {
   private queue = new Map<CliSessionRef, Source>();
   private seen = new Map<CliSessionRef, number>();
   private timer?: NodeJS.Timeout;
+  private initialized = new Set<CliSessionRef>();
   private busy = false;
   private nextCleanup = 0;
   private closed = false;
@@ -269,34 +289,58 @@ export class TurnLedger {
     let saved: Checkpoint | undefined;
     try { saved = JSON.parse(await readFile(checkpoint, "utf8")); } catch { /* new session */ }
     const cutoff = Date.now() - 7 * DAY_MS;
+    const first = !this.initialized.has(src.ref);
+    const since = Date.now() - REPLAY_MS;
     if (!src.file) {
-      if (src.app) await this.readApp(src.ref, src.engine, src.app, checkpoint, saved, cutoff);
+      if (src.app) await this.readApp(src.ref, src.engine, src.app, checkpoint, saved, cutoff, first, since);
       return;
     }
     const file = await open(src.file, "r");
     try {
       const stat = await file.stat();
       const identity = [src.file, stat.ino, stat.birthtimeMs].join(":");
-      const cursor = saved?.identity === identity && saved.offset <= stat.size ? saved :
-        { identity, offset: await recentOffset(file, stat.size, cutoff), state: emptyLedger() };
-      if (cursor.offset >= stat.size || this.closed) return;
+      if (saved?.identity !== identity || saved.offset > stat.size) saved = undefined;
+      const resumeAt = saved?.offset ?? 0;
+      const recent = saved?.recent?.filter(([,end]) => end >= since);
+      const rewind = first ? recent?.[0] : undefined;
+      const legacy = first && saved && !recent;
+      const cursor = saved && !legacy && !rewind ? { ...saved, recent: recent ?? [] } : {
+        identity, offset: rewind?.[0] ?? await recentOffset(file, stat.size, cutoff),
+        state: { ...emptyLedger(), steps: rewind?.[2] ?? [] }, recent: [] as ReplayPoint[],
+      };
+      if (this.closed) return;
+      if (cursor.offset >= stat.size) {
+        if (first && cursor.state.open && !this.send(src.ref,[boundedDigest(cursor.state.open)])) return;
+        this.initialized.add(src.ref);
+        return;
+      }
       const block = Buffer.alloc(BLOCK);
-      let fragment = Buffer.alloc(0), skipped = 0;
+      const maxLine = 16 * 1024 * 1024;
+      let fragments: Buffer[] = [], pendingBytes = 0;
       let batch: TurnDigest[] = [];
       for (let position = cursor.offset; position < stat.size;) {
         if (this.closed) return;
         const { bytesRead } = await file.read(block, 0, Math.min(BLOCK, stat.size-position), position);
         if (!bytesRead) break;
         position += bytesRead;
-        const buf = Buffer.concat([fragment, block.subarray(0,bytesRead)]);
+        const buf = block.subarray(0,bytesRead);
         let start = 0;
         for (let end = buf.indexOf(10); end >= 0; end = buf.indexOf(10,start)) {
-          if (!skipped) {
-            const record = parse(buf.toString("utf8",start,end));
-            if (timestamp(object(record)) >= cutoff) batch.push(...consumeRecord(cursor.state, src.engine, record, cursor.offset));
+          const lineBytes = pendingBytes + end-start;
+          if (lineBytes <= maxLine) {
+            const tail = buf.subarray(start,end);
+            const line = pendingBytes ? Buffer.concat([...fragments, tail],lineBytes) : tail;
+            const record = parse(line.toString("utf8"));
+            if (timestamp(object(record)) >= cutoff) {
+              const { openPosition, initialSteps } = cursor.state;
+              const closed = consumeRecord(cursor.state,src.engine,record,cursor.offset);
+              rememberEnds(cursor.recent,closed,openPosition,initialSteps,since);
+              batch.push(...closed.filter(t => cursor.offset >= resumeAt || (t.endedAt ?? 0) >= since));
+            }
           }
-          cursor.offset += skipped + end-start+1;
-          skipped = 0;
+          cursor.offset += lineBytes+1;
+          fragments = [];
+          pendingBytes = 0;
           start = end+1;
           if (batch.length >= 24) {
             if (!this.send(src.ref,batch)) return;
@@ -304,20 +348,28 @@ export class TurnLedger {
             batch = [];
           }
         }
-        fragment = buf.subarray(start);
-        if (fragment.length > 16 * 1024 * 1024) { skipped += fragment.length; fragment = Buffer.alloc(0); }
+        pendingBytes += buf.length-start;
+        if (pendingBytes > maxLine) fragments = [];
+        else if (start < buf.length) fragments.push(Buffer.from(buf.subarray(start)));
       }
       if (cursor.state.open) batch.push(boundedDigest(cursor.state.open));
-      if (!this.closed && (!batch.length || this.send(src.ref,batch))) await this.save(checkpoint,cursor);
+      if (!this.closed && (!batch.length || this.send(src.ref,batch))) {
+        await this.save(checkpoint,cursor);
+        this.initialized.add(src.ref);
+      }
     } finally { await file.close(); }
   }
-  private async readApp(ref: CliSessionRef, engine: CliEngine, app: NonNullable<Source["app"]>, checkpoint: string, saved: Checkpoint | undefined, cutoff: number) {
+  private async readApp(ref: CliSessionRef, engine: CliEngine, app: NonNullable<Source["app"]>, checkpoint: string, saved: Checkpoint | undefined, cutoff: number, first: boolean, since: number) {
     const marker = await app.db.marker(app.chat.threadId);
-    if (!marker || saved?.identity === marker) return;
+    const retained = saved?.recent?.filter(([,end]) => end >= since);
+    const rewind = first ? retained?.[0] : undefined;
+    const legacy = first && saved && !retained;
+    if (!marker || (saved?.identity === marker && !rewind && !legacy && !(first && saved.state.open))) return;
     const pages: (string | undefined)[] = [];
     let before: string | undefined;
     // Replay the last open turn as its items may have changed in place.
-    const anchor = saved?.state.open?.startedAt ?? saved?.offset ?? cutoff;
+    const anchor = legacy ? cutoff : rewind?.[0] ?? saved?.state.open?.startedAt ?? saved?.offset ?? cutoff;
+    const recent = retained?.filter(([position]) => position < anchor) ?? [];
     while (!this.closed) {
       const page = await app.db.page(app.chat.threadId, { before, limit: 128 });
       if (!page.items.length) break;
@@ -326,7 +378,7 @@ export class TurnLedger {
       before = page.items[0].id;
     }
     const state = emptyLedger();
-    state.steps = (saved?.state.open ? saved.state.initialSteps : saved?.state.steps) ?? [];
+    state.steps = rewind || legacy ? rewind?.[2] ?? [] : (saved?.state.open ? saved.state.initialSteps : saved?.state.steps) ?? [];
     let latest = anchor;
     for (const boundary of pages.reverse()) {
       if (this.closed) return;
@@ -335,7 +387,11 @@ export class TurnLedger {
       const batch: TurnDigest[] = [];
       for (const item of page.items) {
         if (item.ts < Math.max(cutoff,anchor)) continue;
-        consumeItems(state,[item],engine,batch);
+        const { openPosition, initialSteps } = state;
+        const closed: TurnDigest[] = [];
+        consumeItems(state,[item],engine,closed);
+        rememberEnds(recent,closed,openPosition,initialSteps,since);
+        batch.push(...closed.filter(t => !first || !saved || item.ts > saved.offset || (t.endedAt ?? 0) >= since));
         if (item.kind === "tool") {
           const raw = rawTools.get(item.id);
           const args = typeof raw?.input === "string" ? parse(raw.input) : raw?.input;
@@ -348,7 +404,10 @@ export class TurnLedger {
       if (batch.length && (this.closed || !this.send(ref,batch))) return;
       await new Promise<void>(resolve => setImmediate(resolve));
     }
-    if (!this.closed && (!state.open || this.send(ref,[boundedDigest(state.open)]))) await this.save(checkpoint,{ identity: marker, offset: latest, state });
+    if (!this.closed && (!state.open || this.send(ref,[boundedDigest(state.open)]))) {
+      await this.save(checkpoint,{ identity: marker, offset: latest, state, recent });
+      this.initialized.add(ref);
+    }
   }
   private async save(file: string, cursor: Checkpoint) {
     const staging = file + "." + randomUUID();

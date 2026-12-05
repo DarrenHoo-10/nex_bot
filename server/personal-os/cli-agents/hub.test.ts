@@ -1136,6 +1136,13 @@ describe("summary", () => {
       const days = readTimeline(hub, at-3*DAY_MS, at);
       expect(days).toMatchObject({ level: "days", sessions: [{ days: [{ activeMs: 100 }] }] });
       expect(JSON.stringify(days)).not.toContain(turn.prompt);
+      hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","running",at-250,at-50);
+      const partial = readTimeline(hub,at-300,at);
+      if (partial.level !== "hours") throw new Error("expected hours");
+      const [leading,run,wait,resumed,trailing] = partial.sessions[0].turns;
+      expect([leading.s, leading.e, leading.prompt]).toEqual([at-250,at-200,undefined]);
+      expect([run.prompt,wait.kind,resumed.prompt]).toEqual([turn.prompt,"wait",turn.prompt]);
+      expect([trailing.s,trailing.e,trailing.prompt]).toEqual([at-100,at-50,undefined]);
       expect(timelineRange(new URLSearchParams({ from: "1", to: String(8*DAY_MS) }))).toBeNull();
     } finally { clock.mockRestore(); }
   });
