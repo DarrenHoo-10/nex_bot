@@ -554,7 +554,8 @@ export class AgyRuntime {
     clearTimeout(session.idle);
     if (!session.acp || this.disposed) return;
     session.idle = setTimeout(() => {
-      if (session.active) return;
+      // a turn still running when the timer fires: look again after another idle period
+      if (session.active) return this.armIdle(session);
       void this.retire(session).then(() => {
         if (!session.isWorker && !session.active && !session.acp && session.count === 0 && !this.native.get(session.id)?.row.transcript) {
           this.sessions.delete(session.id);

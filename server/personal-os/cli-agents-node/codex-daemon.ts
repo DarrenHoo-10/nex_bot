@@ -177,6 +177,19 @@ export interface ProxyConnectorOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   spawnFn?: typeof spawn;
+  /** Ends a cmd.exe-wrapped child together with the Codex it started (default: `taskkill /T /F`). */
+  killTreeFn?: (pid: number) => void;
+}
+
+/** `child.kill()` on a cmd.exe wrapper ends only cmd.exe; the Codex under it would keep running. */
+function taskkillTree(pid: number): void {
+  try {
+    const killer = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    killer.once("error", () => {});
+    killer.unref();
+  } catch {
+    // the child may already be gone
+  }
 }
 
 /** A peer that speaks to the daemon through `codex app-server proxy`, with CODEX_HOME set to `home`. */
@@ -209,6 +222,10 @@ async function connectCodexProcess(
     verbatim = true;
   }
   const child: ChildProcess = (options.spawnFn ?? spawn)(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: verbatim });
+  const stop = (): void => {
+    if (verbatim && child.pid && child.exitCode === null) (options.killTreeFn ?? taskkillTree)(child.pid);
+    else child.kill();
+  };
   return new Promise<DaemonPeer>((resolve, reject) => {
     const lines: Array<(line: string) => void> = [];
     const closers: Array<() => void> = [];
@@ -236,7 +253,7 @@ async function connectCodexProcess(
         for (const listener of lines) listener(line);
         at = buffer.indexOf("\n");
       }
-      if (buffer.length > LINE_MAX) child.kill();
+      if (buffer.length > LINE_MAX) stop();
     });
     child.once("spawn", () =>
       resolve({
@@ -246,10 +263,10 @@ async function connectCodexProcess(
           return true;
         },
         close: () => {
-          if (mode === "proxy") child.kill();
+          if (mode === "proxy") stop();
           else {
             child.stdin?.end();
-            const kill = setTimeout(() => child.kill(), 1500);
+            const kill = setTimeout(stop, 1500);
             kill.unref();
             child.once("close", () => clearTimeout(kill));
           }

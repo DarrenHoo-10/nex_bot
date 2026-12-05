@@ -1419,6 +1419,7 @@ export async function createPersonalApp(options: AppOptions) {
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
   const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
+  const cliImageSweep = setInterval(() => { if (!closing) void cliImages.sweepUnpublished().catch(() => undefined); }, 60 * 60_000); cliImageSweep.unref();
   const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
   vault.purge();
   runtime.startRecovered();
@@ -1442,7 +1443,7 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

@@ -20,7 +20,10 @@ export class ClientUpdater {
   state(): ClientUpdateSnapshot;
   set(status: string, extra?: Partial<ClientUpdateSnapshot>): void;
   check(origin: string): Promise<ClientUpdateSnapshot>;
+  pruneDownloads(): string[];
 }
+
+export function compareVersions(a: string, b: string): -1 | 0 | 1;
 
 export interface InstallerLauncherProcess {
   once(event: "error", listener: (error: Error) => void): unknown;

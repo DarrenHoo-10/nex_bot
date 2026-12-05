@@ -10,7 +10,7 @@
 // (never double-counting tokens, requests, or costs).
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -30,6 +30,21 @@ const MAX_TPS = 600;
 const LIVE_THROTTLE_MS = 400;
 const EXTERNAL_STALL_MS = 3_000;
 const MAX_SESSION_SAMPLES = 200;
+/** A per-harness metrics file is rotated to `<file>.1` past this size (one old generation kept). */
+export const METRICS_ROTATE_BYTES = 10 * 1024 * 1024;
+/** Session buckets untouched this long are dropped from memory. */
+const BUCKET_TTL_MS = 24 * 3_600_000;
+
+/** Moves `file` to `file.1` once it is larger than `maxBytes`. Never throws. */
+export async function rotateMetricsFile(file: string, maxBytes = METRICS_ROTATE_BYTES): Promise<boolean> {
+  try {
+    if ((await stat(file)).size <= maxBytes) return false;
+    await rename(file, `${file}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com";
 const DEFAULT_OPENAI_UPSTREAM = "https://api.openai.com/v1";
@@ -60,6 +75,7 @@ interface SessionMetricsBucket {
   activeStream?: symbol;
   expiry?: NodeJS.Timeout;
   lastPushAt: number;
+  touchedAt: number;
 }
 
 interface ExternalStreamState {
@@ -782,18 +798,31 @@ export class StreamObserver {
     const files = [...this.createdSettingsFiles];
     this.createdSettingsFiles.clear();
     await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    this.buckets.clear();
     if (srv) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   }
 
   private getOrCreateBucket(ref: CliSessionRef): SessionMetricsBucket {
+    const now = Date.now();
     let bucket = this.buckets.get(ref);
     if (!bucket) {
-      bucket = { samples: [], lastPushAt: 0 };
+      this.pruneBuckets(now);
+      bucket = { samples: [], lastPushAt: 0, touchedAt: now };
       this.buckets.set(ref, bucket);
     }
+    bucket.touchedAt = now;
     return bucket;
+  }
+
+  /** Drops buckets of sessions that have not streamed for a day; the map otherwise grows per session forever. */
+  private pruneBuckets(now: number): void {
+    for (const [ref, bucket] of this.buckets) {
+      if (bucket.activeStream !== undefined || now - bucket.touchedAt <= BUCKET_TTL_MS) continue;
+      clearTimeout(bucket.expiry);
+      this.buckets.delete(ref);
+    }
   }
 
   private updateLive(ref: CliSessionRef, streamId: symbol, liveTps: number | undefined, ttftMs: number | undefined): void {
@@ -1061,7 +1090,9 @@ export class StreamObserver {
     };
     try {
       await mkdir(this.metricsDir, { recursive: true });
-      await appendFile(path.join(this.metricsDir, fileName), `${JSON.stringify(record)}\n`, "utf8");
+      const file = path.join(this.metricsDir, fileName);
+      await rotateMetricsFile(file);
+      await appendFile(file, `${JSON.stringify(record)}\n`, "utf8");
     } catch {
       // Never disrupt active sessions if local metrics disk write fails.
     }

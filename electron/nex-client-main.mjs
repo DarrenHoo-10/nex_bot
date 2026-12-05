@@ -213,6 +213,7 @@ else {
     const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.basename(process.execPath)}`);
     if (process.platform === "win32" && app.isPackaged && existsSync(uninstaller)) {
       updater = new ClientUpdater({ version: app.getVersion(), directory: path.join(app.getPath("userData"), "updates"), changed: (state) => { if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state); } });
+      updater.pruneDownloads();
       setInterval(() => { const target = origin ?? saved?.origin; if (target) void updater.check(target); }, 6 * 60 * 60_000).unref();
     }
     const bundledUi = path.join(resourceRoot, "client-ui");

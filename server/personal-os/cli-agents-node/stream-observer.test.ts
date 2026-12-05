@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliRef, type CliSessionTelemetry } from "../../../shared/cli-agents.ts";
-import { StreamObserver, readClaudeSettingsEnv } from "./stream-observer.ts";
+import { StreamObserver, readClaudeSettingsEnv, rotateMetricsFile } from "./stream-observer.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -175,5 +175,29 @@ describe("StreamObserver", () => {
     expect(finalSnap?.medianTps).toBeGreaterThan(0);
     expect(finalSnap?.sampleCount).toBe(1);
     expect(seen.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("rotateMetricsFile", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  it("rotates a file past the limit and keeps a single old generation", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-metrics-")); roots.push(dir);
+    const file = path.join(dir, "claude.jsonl");
+    writeFileSync(file, "old\n");
+    writeFileSync(`${file}.1`, "older\n");
+    expect(await rotateMetricsFile(file, 3)).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual(["claude.jsonl.1"]);
+    expect(readFileSync(`${file}.1`, "utf8")).toBe("old\n");
+  });
+
+  it("leaves small or missing files alone", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-metrics-")); roots.push(dir);
+    const file = path.join(dir, "codex.jsonl");
+    expect(await rotateMetricsFile(file, 3)).toBe(false);
+    writeFileSync(file, "ab");
+    expect(await rotateMetricsFile(file, 3)).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe("ab");
   });
 });

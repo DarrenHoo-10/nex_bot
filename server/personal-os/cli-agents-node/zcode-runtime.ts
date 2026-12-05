@@ -699,7 +699,8 @@ export class ZcodeRuntime {
     clearTimeout(session.idle);
     if (this.disposed) return;
     session.idle = setTimeout(() => {
-      if (session.active) return;
+      // a turn still running when the timer fires: look again after another idle period
+      if (session.active) return this.armSessionIdle(session);
       void this.releaseSession(session).catch(() => {});
     }, IDLE_MS);
     session.idle.unref();

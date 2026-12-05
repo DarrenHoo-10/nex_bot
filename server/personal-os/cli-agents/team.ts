@@ -505,14 +505,23 @@ export class CliAgentTeamScheduler {
     return refs;
   }
 
+  /** Runs whose worker terminals the device must keep; once a run leaves this set its idle workers are retired. */
+  private activeTeamRunsForDevice(deviceId: string): string[] {
+    return this.store
+      .all("SELECT id FROM cli_team_runs WHERE device_id=? AND status IN ('active','paused') ORDER BY created_at DESC LIMIT 200", deviceId)
+      .map((row) => String(row.id));
+  }
+
   deviceConfig(deviceId?: string): CliTeamDeviceConfig {
     const current = this.settings();
     const activeLeadRefs = deviceId ? this.activeLeadRefsForDevice(deviceId) : undefined;
+    const activeTeamRuns = deviceId ? this.activeTeamRunsForDevice(deviceId) : undefined;
     return {
       dispatchMode: current.dispatchMode,
       allowNexInAsk: current.allowNexInAsk,
       networkProxy: current.networkProxy,
       ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
+      ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
     };
   }
 

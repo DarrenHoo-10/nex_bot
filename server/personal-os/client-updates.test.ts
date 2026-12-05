@@ -1,10 +1,10 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runInstallerAfterExit } from "../../electron/nex-client-update.mjs";
+import { ClientUpdater, compareVersions, runInstallerAfterExit } from "../../electron/nex-client-update.mjs";
 import { ClientUpdateSource, manifestKey, newerVersion, OssReleaseMirror, parseManifest } from "./client-updates.ts";
 import { createPersonalApp } from "./index.ts";
 
@@ -245,5 +245,45 @@ describe("windows client installer handoff", () => {
       launch: () => hangingChild,
     })).rejects.toThrow("启动更新程序超时");
     expect(hangingChild.kill).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("windows client update downloads", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  it("compares dotted versions numerically", () => {
+    expect(compareVersions("0.9.79", "0.9.8")).toBe(1);
+    expect(compareVersions("0.9.8", "0.9.79")).toBe(-1);
+    expect(compareVersions("0.9.79", "0.9.79")).toBe(0);
+  });
+
+  it("keeps only the newest installer above the running version", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "nex-client-downloads-")); roots.push(root);
+    const dir = path.join(root, "updates");
+    mkdirSync(dir);
+    for (const name of [
+      "NexBot-0.9.70-x64-Client-Setup.exe",
+      "NexBot-0.9.79-x64-Client-Setup.exe",
+      "NexBot-0.9.80-x64-Client-Setup.exe",
+      "NexBot-0.9.81-x64-Client-Setup.exe",
+      "NexBot-0.9.81-x64-Client-Setup.exe.part",
+      "stray.tmp",
+    ]) writeFileSync(path.join(dir, name), "x");
+    mkdirSync(path.join(dir, "folder"));
+    const updater = new ClientUpdater({ version: "0.9.79", directory: dir });
+    expect(updater.pruneDownloads().sort()).toEqual([
+      "NexBot-0.9.70-x64-Client-Setup.exe",
+      "NexBot-0.9.79-x64-Client-Setup.exe",
+      "NexBot-0.9.80-x64-Client-Setup.exe",
+      "NexBot-0.9.81-x64-Client-Setup.exe.part",
+      "stray.tmp",
+    ]);
+    expect(readdirSync(dir).sort()).toEqual(["NexBot-0.9.81-x64-Client-Setup.exe", "folder"]);
+  });
+
+  it("tolerates a missing downloads folder", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "nex-client-downloads-")); roots.push(root);
+    expect(new ClientUpdater({ version: "0.9.79", directory: path.join(root, "missing") }).pruneDownloads()).toEqual([]);
   });
 });

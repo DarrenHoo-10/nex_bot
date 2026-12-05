@@ -184,6 +184,15 @@ export class FakeHc extends EventEmitter implements HcLike {
 
   // -- test controls ---------------------------------------------------------------
 
+  /** Plays the process kill a bridge does: the live terminal running `pid` ends as killed. */
+  readonly killed: number[] = [];
+  killPid(pid: number): boolean {
+    this.killed.push(pid);
+    const terminal = [...this.terminals.values()].find((t) => t.pid === pid && t.state === "live");
+    if (terminal) this.exit(terminal.address, 1);
+    return Boolean(terminal);
+  }
+
   /** The program exits; its streams close with `exited`. */
   exit(address: string, exitCode = 0, screen = ""): void {
     const terminal = this.terminals.get(address);

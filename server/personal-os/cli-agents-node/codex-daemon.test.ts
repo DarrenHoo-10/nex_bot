@@ -519,6 +519,22 @@ describe("the proxy connector", () => {
     await expect(unsafe("C:\\h")).rejects.toMatchObject({ code: "cli_missing" });
   });
 
+  it("ends the whole cmd.exe tree when a Windows shim peer closes", async () => {
+    const { child } = fakeChild();
+    child.pid = 4242;
+    child.exitCode = null;
+    const spawnFn = vi.fn(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+    const killTreeFn = vi.fn();
+    const connect = proxyConnector({ codexPath: async () => "C:\\npm\\codex.cmd", env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" }, platform: "win32", spawnFn: spawnFn as never, killTreeFn });
+    const peer = await connect("C:\\Users\\u\\.codex");
+    peer.close();
+    expect(killTreeFn).toHaveBeenCalledWith(4242);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
   it("fails as cli_missing when Codex is not installed", async () => {
     const connect = proxyConnector({ codexPath: async () => null });
     await expect(connect("/h")).rejects.toMatchObject({ code: "cli_missing" });

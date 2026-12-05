@@ -5,8 +5,11 @@
 //
 // Lifecycle: DeviceNode builds it, calls `prepare()` before the hello,
 // `link()` once Core bound the device, `unlink()` when the socket drops and
-// `detach()` on close. herdr-core and its terminals are never stopped here; a
-// closed or paused device just stops watching them.
+// `detach()` on close. Closing or pausing the device never stops herdr-core or
+// its terminals; it just stops watching them. While linked, a terminal whose
+// session sat idle for long (or whose collaboration ended) is hibernated: its
+// CLI exits and the next message resumes the session (see sweepIdleSessions).
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -63,6 +66,8 @@ import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
+import { sweepIdleHerdrCores } from "./hc-sweep.ts";
+import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
@@ -198,7 +203,23 @@ export interface CliAgentBridgeOptions {
   drivers?: readonly HarnessDriver[];
   /** Wall-clock budget of one `search`. Default 8 s (the op itself has 10). */
   searchBudgetMs?: number;
+  /** Idle terminal hibernation; false turns it off. Defaults: 2 h idle, at most 20 live terminals,
+   * never one used in the last 10 min, checked every 5 min. */
+  hibernate?: false | { idleMs?: number; maxLive?: number; minIdleMs?: number; sweepMs?: number };
+  /** Stop other scopes' herdr-core servers that have no live terminal once herdr-core is ready.
+   * Default: on with the real herdr-core, off when `hc` is injected. */
+  sweepHerdrCores?: boolean;
+  /** Daily disk cleanup: week-old attachment copies in the temp folder and finished `.nexbot-worktrees`
+   * trees (clean, merged, unused for two weeks). Default: on with the real herdr-core, off when `hc` is injected. */
+  housekeeping?: boolean;
+  /** Test seam: ends a terminal's process tree (default: taskkill /T on Windows, SIGTERM elsewhere). */
+  endProcess?: (pid: number) => Promise<boolean>;
 }
+
+const HIBERNATE_IDLE_MS = 2 * 3_600_000;
+const HIBERNATE_MAX_LIVE = 20;
+const HIBERNATE_MIN_IDLE_MS = 10 * 60_000;
+const HIBERNATE_SWEEP_MS = 5 * 60_000;
 
 class OpFailure extends Error {
   constructor(readonly code: CliErrorCode, message?: string) {
@@ -219,6 +240,10 @@ interface TerminalInfo {
   codexStoppedAt?: number;
   /** herdr-core has listed it at least once, so a later absence means it ended */
   seen: boolean;
+  /** The collaboration run a worker terminal was launched for (kept in its label across client restarts). */
+  teamRun?: string;
+  /** Last send, steer, interrupt, answer or terminal view from a user, for idle hibernation. */
+  usedAt?: number;
 }
 
 interface PendingClaim {
@@ -239,6 +264,9 @@ interface Watch {
 
 const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
+const TEAM_RUN_LABEL = "nexbot.team-run";
+/** Ops that mean someone is using the session now; background reads and scans do not count. */
+const USER_OPS: ReadonlySet<CliOp> = new Set<CliOp>(["continue", "send", "steer", "interrupt", "answer", "attach"]);
 /** herdr-core events after which the list of terminals may differ; status, title and size do not matter here */
 const TERMINAL_CHANGES = new Set(["created", "lost", "restarted", "finished", "removed"]);
 const REGISTER_GRACE_MS = 5000;
@@ -294,6 +322,13 @@ export class CliAgentBridge {
   private hooksStarting: Promise<HookServer | null> | null = null;
   private pluginDir: string | null | undefined;
   private teamConfig: CliTeamDeviceConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
+  private readonly activeLeadRefs = new Set<CliSessionRef>();
+  /** Runs Core still holds open on this device; null until a Core that reports them says so. */
+  private activeTeamRuns: Set<string> | null = null;
+  private hibernateTimer: NodeJS.Timeout | null = null;
+  private housekeepingTimer: NodeJS.Timeout | null = null;
+  private sweepingIdle = false;
+  private herdrCoresSwept = false;
   private teamBin: TeamBinPaths | null = null;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
@@ -561,6 +596,8 @@ export class CliAgentBridge {
     this.screens.relink();
     this.codexQuestions.relink();
     this.armScreens();
+    this.armHibernation();
+    this.armHousekeeping();
   }
 
   /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning and herdr-core carry on. */
@@ -604,6 +641,10 @@ export class CliAgentBridge {
     this.fallbackTimers.clear();
     if (this.screenTimer) clearInterval(this.screenTimer);
     this.screenTimer = null;
+    if (this.hibernateTimer) clearInterval(this.hibernateTimer);
+    this.hibernateTimer = null;
+    if (this.housekeepingTimer) clearInterval(this.housekeepingTimer);
+    this.housekeepingTimer = null;
     this.screens.clear();
     this.codexQuestions.clear();
     this.codexQuestionReads.clear();
@@ -665,6 +706,11 @@ export class CliAgentBridge {
         return;
       case "cli.team.config":
         this.teamConfig = message.config;
+        if (message.config.activeLeadRefs !== undefined) {
+          this.activeLeadRefs.clear();
+          for (const ref of message.config.activeLeadRefs) this.activeLeadRefs.add(ref);
+        }
+        if (message.config.activeTeamRuns !== undefined) this.activeTeamRuns = new Set(message.config.activeTeamRuns);
         return;
       case "cli.team.result":
         this.onTeamResult(message);
@@ -1201,6 +1247,7 @@ export class CliAgentBridge {
       try {
         await this.requireHc();
         await this.refreshTerminals();
+        this.sweepOtherHerdrCores();
       } catch (error) {
         this.log("warn", `herdr-core is not ready: ${error instanceof Error ? error.message : String(error)}`);
         this.warming = null;
@@ -1270,6 +1317,8 @@ export class CliAgentBridge {
       const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true,
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: known?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
+        ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
+        ...(known?.usedAt ? { usedAt: known.usedAt } : {}),
       };
       this.terminals.set(terminal.address, info);
       if (!this.store.terminal(terminal.address)) {
@@ -1553,6 +1602,7 @@ export class CliAgentBridge {
 
   private async perform(message: Extract<CoreCliMessage, { type: "cli.op" }>, budget: number): Promise<unknown> {
     const args = message.args as CliOpArgs[CliOp];
+    if (USER_OPS.has(message.op)) this.touch((args as { ref?: unknown }).ref);
     switch (message.op) {
       case "read":
         return this.opRead(args as CliOpArgs["read"]);
@@ -1652,18 +1702,144 @@ export class CliAgentBridge {
       const hc = this.getHc();
       if (hc) {
         const term = await hc.get(address).catch(() => null);
-        if (term?.state === "live" && term.pid) {
-          try { process.kill(term.pid); } catch { /* already exited */ }
-          const until = Date.now() + 1500;
-          while (Date.now() < until) {
-            try { process.kill(term.pid, 0); } catch { break; }
-            await new Promise((resolve) => setTimeout(resolve, 50));
-          }
-        }
+        if (term?.state === "live" && term.pid) await (this.options.endProcess ?? endProcessTree)(term.pid);
       }
       this.terminals.delete(address);
       this.store.endTerminal(address);
     }
+  }
+
+  // -- internals: disk housekeeping -------------------------------------------------------
+
+  /** Runs the disk cleanup once soon after the first link and then daily. */
+  private armHousekeeping(): void {
+    if (this.housekeepingTimer || this.detached) return;
+    if (!(this.options.housekeeping ?? this.options.hc === undefined)) return;
+    const run = () => this.track(this.runHousekeeping());
+    const first = setTimeout(run, 60_000);
+    first.unref?.();
+    this.housekeepingTimer = setInterval(run, 24 * 60 * 60_000);
+    this.housekeepingTimer.unref?.();
+  }
+
+  private async runHousekeeping(): Promise<void> {
+    if (this.detached) return;
+    const attachments = await cleanTempAttachments();
+    const rows = this.discovery.snapshot().map((row) => ({ cwd: row.cwd, state: row.state, lastActivityAt: row.lastActivityAt, ...(row.archived ? { archived: true } : {}) }));
+    const trees = await pruneWorktrees({ rows, platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) });
+    if (attachments.length || trees.removed.length) {
+      this.log("info", `housekeeping removed ${attachments.length} attachment copies and ${trees.removed.length} worktrees`);
+    }
+  }
+
+  // -- internals: idle hibernation --------------------------------------------------------
+
+  /** Someone is using this session now: its terminal is not idle. */
+  private touch(ref: unknown): void {
+    if (typeof ref !== "string") return;
+    const address = this.addressFor(ref);
+    const info = address ? this.terminals.get(address) : undefined;
+    if (info) info.usedAt = Date.now();
+  }
+
+  private armHibernation(): void {
+    if (this.hibernateTimer || this.detached || this.options.hibernate === false) return;
+    const every = Math.max(1000, this.options.hibernate?.sweepMs ?? HIBERNATE_SWEEP_MS);
+    this.hibernateTimer = setInterval(() => this.track(this.sweepIdleSessions()), every);
+    this.hibernateTimer.unref?.();
+  }
+
+  /** Ends the CLI of NexBot terminals nobody needs: idle for `idleMs`, a worker whose collaboration
+   * Core reports closed (after `minIdleMs`), or the longest-idle ones above `maxLive`. Each UI resumes
+   * a stopped session with `continue` before it sends, so the next message brings it back. Never touched:
+   * a turn that runs or waits for an answer, a terminal someone watches, an op in flight, the lead of an
+   * open collaboration, and a worker of an open one. */
+  async sweepIdleSessions(now = Date.now()): Promise<string[]> {
+    const config = this.options.hibernate;
+    if (config === false || this.detached || this.sweepingIdle) return [];
+    const idleMs = config?.idleMs ?? HIBERNATE_IDLE_MS;
+    const minIdleMs = config?.minIdleMs ?? HIBERNATE_MIN_IDLE_MS;
+    const maxLive = config?.maxLive ?? HIBERNATE_MAX_LIVE;
+    const hc = this.getHc();
+    if (!hc || hc.state().status !== "ready") return [];
+    this.sweepingIdle = true;
+    const ended: string[] = [];
+    try {
+      const viewed = new Set(this.streams.addresses());
+      const live = [...this.terminals.values()].filter((info) => info.seen);
+      const candidates: Array<{ ref: CliSessionRef; address: string; idleFor: number; due: boolean }> = [];
+      for (const info of live) {
+        if (!info.nativeId || viewed.has(info.address)) continue;
+        let ref: CliSessionRef;
+        try {
+          ref = cliRef(info.engine, info.nativeId);
+        } catch {
+          continue;
+        }
+        const row = this.discovery.get(ref);
+        if (!row || row.state !== "idle" || this.busyRefs.has(ref) || this.activeLeadRefs.has(ref)) continue;
+        let threshold = idleMs;
+        if (info.teamRun) {
+          // an older Core does not say which runs are open: keep its workers
+          if (!this.activeTeamRuns || this.activeTeamRuns.has(info.teamRun)) continue;
+          threshold = minIdleMs;
+        }
+        const idleFor = now - Math.max(info.usedAt ?? info.registeredAt, row.lastActivityAt || 0);
+        if (idleFor < minIdleMs) continue;
+        candidates.push({ ref, address: info.address, idleFor, due: idleFor >= threshold });
+      }
+      const victims = candidates.filter((candidate) => candidate.due);
+      const excess = live.length - victims.length - maxLive;
+      if (excess > 0) {
+        victims.push(...candidates.filter((candidate) => !candidate.due).sort((a, b) => b.idleFor - a.idleFor).slice(0, excess));
+      }
+      for (const victim of victims) {
+        if (this.detached) break;
+        try {
+          if (await this.hibernate(victim.ref, victim.address)) ended.push(victim.ref);
+        } catch (error) {
+          if (!(error instanceof OpFailure && error.code === "busy")) this.log("warn", `hibernating ${victim.ref} failed: ${String(error)}`);
+        }
+      }
+    } finally {
+      this.sweepingIdle = false;
+    }
+    return ended;
+  }
+
+  /** Ends one idle terminal's CLI and its children; the transcript stays for `continue`. */
+  private hibernate(ref: CliSessionRef, address: string): Promise<boolean> {
+    return this.exclusive(ref, async () => {
+      // the last look: nothing may have started on it since the sweep picked it
+      if (!this.terminals.has(address) || this.discovery.get(ref)?.state !== "idle" || this.streams.addresses().includes(address)) return false;
+      const hc = this.getHc();
+      const term = hc ? await hc.get(address).catch(() => null) : null;
+      if (term?.state !== "live" || !term.pid) return false;
+      if (!(await (this.options.endProcess ?? endProcessTree)(term.pid))) {
+        this.log("warn", `idle session ${ref} did not exit`);
+        return false;
+      }
+      this.log("info", `hibernated idle session ${ref}`);
+      this.terminalEnded(address, undefined);
+      return true;
+    });
+  }
+
+  /** Once per bridge: other scopes' herdr-core servers without live terminals are stopped. */
+  private sweepOtherHerdrCores(): void {
+    if (this.herdrCoresSwept || this.detached || !this.hcScope) return;
+    if (this.options.sweepHerdrCores === false || (this.options.sweepHerdrCores === undefined && this.options.hc)) return;
+    this.herdrCoresSwept = true;
+    this.track(sweepIdleHerdrCores({
+      platform: this.platform,
+      dataDir: this.options.dir,
+      tmpdir: os.tmpdir(),
+      own: this.hcScope.socket,
+      log: (level, message) => this.log(level, message),
+    }).catch((error) => {
+      this.log("debug", `sweeping idle herdr-core servers failed: ${String(error)}`);
+      return 0;
+    }));
   }
 
   private async opArchive({ ref, archived }: CliOpArgs["archive"]): Promise<CliOpResult["archive"]> {
@@ -1881,8 +2057,10 @@ export class CliAgentBridge {
   }
 
   private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string): TerminalInfo {
-    const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd, registeredAt: Date.now(), seen: false,
+    const now = Date.now();
+    const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now,
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
+      ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
     };
     this.terminals.set(terminal.address, info);
     this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd });
@@ -2033,6 +2211,8 @@ export class CliAgentBridge {
       { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) },
     );
     if (newCodex) plan.labels[FIRST_CODEX_INPUT] = "1";
+    // a worker's terminal is retired once Core reports its collaboration closed
+    if (args.team) plan.labels[TEAM_RUN_LABEL] = args.team.runId;
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
     const proxyEnv = await this.applyNetwork(args.engine, plan, { writeClaudeSettings: false });
@@ -2553,8 +2733,46 @@ export class CliAgentBridge {
       this.sendJson({ type: "cli.term.error", sid: message.sid, code: "not_found" });
       return;
     }
+    if (!message.observe) this.touch(message.ref);
     await this.streams.open({ sid: message.sid, ref: message.ref, address, cols: message.cols, rows: message.rows, observe: message.observe });
   }
+}
+
+/** Ends a terminal's program and everything it started (MCP servers, tool processes) and waits for it
+ * to go. Windows: `taskkill /T`, since the children would outlive a plain kill. Elsewhere SIGTERM, then
+ * SIGKILL after 3 s. Signals use this computer's own platform, not the bridge's configured one. */
+async function endProcessTree(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+  if (process.platform === "win32") {
+    await new Promise<void>((resolve) => {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolve());
+    });
+  } else {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      return !alive();
+    }
+  }
+  const until = Date.now() + 3000;
+  while (alive() && Date.now() < until) await sleep(50);
+  if (alive() && process.platform !== "win32") {
+    try { process.kill(pid, "SIGKILL"); } catch { /* gone meanwhile */ }
+    await sleep(200);
+  }
+  if (alive() && process.platform === "win32") {
+    try { process.kill(pid); } catch { /* gone meanwhile */ }
+    await sleep(200);
+  }
+  return !alive();
 }
 
 /** Harnesses without modelPicker refuse model or effort flags instead of silently dropping them. */

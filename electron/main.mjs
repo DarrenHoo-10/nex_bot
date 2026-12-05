@@ -90,6 +90,7 @@ import { cloudPageSenderAllowed, createCloudMove, mintOwnerCode, moveBlocked, mo
 import { createOrgLibrary } from "./org-library.mjs";
 import { createCompanyBackups } from "./company-backups.mjs";
 import { createCompanyBackupSchedule } from "./company-backup-schedule.mjs";
+import { rotateLogIfLarge } from "./log-rotate.mjs";
 
 const { desktopCapabilities, nativeDesktopActions } = capabilitiesModule;
 const nativeActions = nativeDesktopActions(process.platform);
@@ -585,6 +586,7 @@ function slog(line) {
   try {
     if (!logStream) {
       fs.mkdirSync(LOG_DIR, { recursive: true });
+      rotateLogIfLarge(path.join(LOG_DIR, "server.log"));
       logStream = fs.createWriteStream(path.join(LOG_DIR, "server.log"), { flags: "a" });
     }
     logStream.write(`[${new Date().toISOString()}] ${line}\n`);
