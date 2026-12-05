@@ -53,6 +53,10 @@ import type {
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
 
+export function fetchTimeline(from: number, to: number, signal: AbortSignal) {
+  return call<import("../../../shared/cli-timeline").CliTimeline>(`/timeline?from=${from}&to=${to}`, undefined, "GET", signal);
+}
+
 export class CliApiError extends Error {
   /** `detail` is the wording Core sent in the response, which may be the device's own message. */
   constructor(message: string, readonly code?: CliErrorCode, readonly status = 0, readonly detail?: string) {

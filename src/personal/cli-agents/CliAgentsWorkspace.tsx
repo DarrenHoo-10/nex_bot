@@ -24,6 +24,7 @@ import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { useCliRequests } from "./use-requests";
+import { TimelinePane } from "./timeline/TimelinePane";
 import { SessionList } from "./SessionList";
 import { Composer } from "./Composer";
 import { useSideChats } from "./use-side-chats";
@@ -33,7 +34,8 @@ import { CLOSE_UNAUTHORIZED, CliStream, type StreamStatus } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 
-function readSelected(): CliSessionKey | null {
+type Selection = CliSessionKey | "timeline" | null;
+function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
     if (fromQuery) return fromQuery;
@@ -41,7 +43,7 @@ function readSelected(): CliSessionKey | null {
   } catch { return null; }
 }
 
-function writeSelected(key: CliSessionKey | null): void {
+function writeSelected(key: Selection): void {
   try {
     if (key) localStorage.setItem(SELECTED_KEY, key);
     else localStorage.removeItem(SELECTED_KEY);
@@ -221,7 +223,8 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setReloadToken(token => token + 1);
     return {};
   }, [reload]);
-  const [selectedKey, setSelectedKey] = useState<CliSessionKey | null>(readSelected);
+  const [selection, setSelectedKey] = useState<Selection>(readSelected);
+  const selectedKey = selection === "timeline" ? null : selection;
   const launcher = useLaunches(sessions, () => { setReloadToken(token => token + 1); void reload(); });
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
@@ -235,8 +238,8 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   }, []);
 
   useEffect(() => {
-    if (!isLaunchKey(selectedKey)) writeSelected(selectedKey);
-  }, [selectedKey]);
+    if (!isLaunchKey(selection)) writeSelected(selection);
+  }, [selection]);
 
   const replaceSelection = useCallback((previous: CliSessionKey, next: CliSessionKey) => {
     setSelectedKey((current) => current === previous ? next : current);
@@ -376,6 +379,8 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
         back={listBack}
         groups={groups}
         selectedKey={selectedKey}
+        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); },
+          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: selection === "timeline" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
@@ -451,6 +456,8 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
+              ) : selection === "timeline" ? (
+                <TimelinePane stream={stream} onSelect={select} onBack={() => setMobileView("list")} />
               ) : launching ? (
                 <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
                   onRetry={() => launcher.retry(launching.id)}
