@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.79 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.79-preview.1/NexBot-0.9.79-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.78 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.79-preview.1/nexbot-0.2.78-debug.apk) | 可覆盖安装 0.2.77 |
-| Mac（Apple 芯片）· 0.2.72 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.79-preview.1/NexBot-0.2.72-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.72 | [加入 TestFlight](https://testflight.apple.com/join/HZTgGRER) | 通过 TestFlight 安装和更新，外部测试的可用版本以 Apple 邀请页为准 |
-| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.79-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
+| Windows x64 · 0.9.80 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.80-preview.1/NexBot-0.9.80-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.79 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.80-preview.1/nexbot-0.2.79-debug.apk) | 可覆盖安装 0.2.78 |
+| Mac（Apple 芯片）· 0.2.73 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.80-preview.1/NexBot-0.2.73-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.73 | [加入 TestFlight](https://testflight.apple.com/join/HZTgGRER) | 通过 TestFlight 安装和更新，外部测试的可用版本以 Apple 邀请页为准 |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.80-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-待办新增收件箱、过期分组和每日面板，侧栏显示待办数量。NexAgent 新增会话时间线；在模型设置里选好会话摘要模型后，会为每个会话生成摘要。Windows 安装包尚无发布者签名。[0.9.79 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.79-preview.1)
+NexAgent 时间线把相近的轮次合成一段，显示清理过的请求，会话名和嵌套与侧栏一致；Codex 与 Antigravity 的选择题可在卡片里作答；新建会话可给常用工作树命名；空闲会话会自动休眠并清理本机残留。今日待办面板在手机上重新排版。Windows 安装包尚无发布者签名。[0.9.80 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.80-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -87,7 +87,7 @@ Android 当前为测试版，尚未上架应用商店。
 
 先安装 Apple 的 TestFlight，然后在 iPhone 上打开 NexBot 的邀请链接。内部测试用户可以通过原有邀请更新，外部测试在 Apple 完成该构建的审核后开放。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.79-preview.1/NexBot-0.2.72-ios-unsigned.ipa)
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.80-preview.1/NexBot-0.2.73-ios-unsigned.ipa)
 
 ## 第一次使用
 
