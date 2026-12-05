@@ -45,6 +45,7 @@ targetTemplates:
       - path: ../Shared/JobViews.swift
       - path: ../Shared/ConversationActionButtonStyle.swift
       - path: ../Shared/WorkspaceSurface.swift
+      - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
       - path: ../Shared/AgentSessionDetail.swift
       - path: ../Shared/SecretViews.swift

@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isInterruptRecord, truncateUtf8, type CliEngine, type CliItem, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timeline.ts";
 import { harnessFor } from "./harness.ts";
+import type { LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -13,7 +14,7 @@ const clip = (v: unknown, count: number) => [...string(v)].slice(0, count).join(
 function parse(s: string): unknown { try { return JSON.parse(s); } catch { return null; } }
 function timestamp(row: RecordValue) {
   const value = row.timestamp ?? row.created_at;
-  return typeof value === "number" ? value : Date.parse(string(value));
+  return typeof value === "number" ? Math.trunc(value < 1e11 ? value * 1000 : value) : Date.parse(string(value));
 }
 interface PlanStep { key: string; text: string; status: string }
 interface PendingCall { id: string; kind: "commit" | "push" | "create"; label: string }
@@ -21,6 +22,7 @@ export interface LedgerState {
   open: TurnDigest | null;
   lastTs: number;
   steps: PlanStep[];
+  initialSteps?: PlanStep[];
   calls: PendingCall[];
   counts: [string, number][];
 }
@@ -45,6 +47,7 @@ export function boundedDigest(input: TurnDigest): TurnDigest {
 function start(state: LedgerState, id: string, ts: number) {
   state.open = { turnId: truncateUtf8(id, 250), startedAt: ts, endedAt: null, outcome: "open", prompt: "", reply: "",
     plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
+  state.initialSteps = state.steps;
   state.lastTs = ts;
   state.calls = [];
   state.counts = [];
@@ -108,10 +111,11 @@ function call(state: LedgerState, id: string, name: string, args: RecordValue) {
     if (text) updateSteps(state, [...state.steps.filter(s => s.key !== key), { key, text, status: string(args.status || old?.status) }].slice(-128));
   } else if (name === "TaskCreate") {
     state.calls.push({ id, kind: "create", label: clip(args.subject, 200) });
-  } else if (/^(Bash|exec_command|shell_command|shell)$/.test(name)) {
-    const cmd = string(args.cmd ?? args.command);
-    const op = /(?:^|&&|;|\n)\s*git\s+(commit|push)\b([^;&|\n]*)/.exec(cmd);
-    if (op) {
+  } else if (/^(bash|exec_command|shell_command|shell|run_command)$/i.test(name)) {
+    const command = args.cmd ?? args.command ?? args.CommandLine;
+    const cmd = Array.isArray(command) ? command.map(string).join(" ") : string(command);
+    const commands = /(?:^|&&|;|\n)\s*git\s+(?:(?:-C|-c)\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*(commit|push)\b([^;&|\n]*)/g;
+    for (const op of cmd.matchAll(commands)) {
       const branch = op[2].trim().split(/\s+/).filter(v => v && !v.startsWith("-")).slice(1).pop();
       state.calls.push({ id, kind: op[1] as "commit" | "push", label: branch ? "推送 " + clip(branch, 80) : "推送" });
     }
@@ -119,10 +123,13 @@ function call(state: LedgerState, id: string, name: string, args: RecordValue) {
   state.calls = state.calls.slice(-128);
 }
 function result(state: LedgerState, id: string, output: string, ok: boolean, ts: number) {
-  const pending = state.calls.find(c => c.id === id);
-  if (!pending || !state.open) return;
-  state.calls = state.calls.filter(c => c !== pending);
-  if (!ok) return;
+  const matches = state.calls.filter(c => c.id === id);
+  state.calls = state.calls.filter(c => c.id !== id);
+  if (!ok || !state.open) return;
+  for (const pending of matches) recordSuccess(state,pending,output,ts);
+}
+function recordSuccess(state: LedgerState, pending: PendingCall, output: string, ts: number) {
+  if (!state.open) return;
   if (pending.kind === "create") {
     const key = /(?:task\s*)?#(\d+)/i.exec(output)?.[1];
     if (key) updateSteps(state, [...state.steps, { key, text: pending.label, status: "pending" }].slice(-128));
@@ -140,16 +147,46 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
   const completed: TurnDigest[] = [];
   const adapter = harnessFor(engine)?.transcript;
   const ctx = { segment: "ledger", offset, fallbackTs: ts, codexV2: row.type === "event_msg" };
-  consumeItems(state, adapter?.mapRecord(row, ctx).items ?? [], engine, completed);
+  const items = adapter?.mapRecord(row, ctx).items ?? [];
   const payload = object(row.payload);
+  if (engine === "codex" && state.open && row.type === "event_msg") {
+    if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(payload.message,200);
+    const final = payload.type === "task_complete" ? payload.last_agent_message : payload.type === "agent_message" ? payload.message : undefined;
+    if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(final.slice(-800)).slice(-400).join("");
+  }
+  consumeItems(state, items, engine, completed);
   if (engine === "codex" && row.type === "response_item") {
     if (payload.type === "function_call") call(state, string(payload.call_id), string(payload.name), object(parse(string(payload.arguments))));
     if (payload.type === "function_call_output") {
       const out = string(payload.output);
-      result(state, string(payload.call_id), out, /(?:exited with code 0\b|"exit_code"\s*:\s*0\b)/i.test(out), ts);
+      const data = object(out ? parse(out) : payload.output);
+      const code = object(data.metadata).exit_code ?? data.exit_code;
+      const ok = data.success !== false && (code !== undefined ? code === 0 : data.success === true || /^Process exited with code 0\b/im.test(out));
+      result(state, string(payload.call_id), string(data.output ?? data.content) || out, ok, ts);
+    }
+  }
+  if (payload.type === "item_completed") {
+    const raw = object(payload.item);
+    for (const item of items) if (item.kind === "tool") {
+      call(state, item.id, item.name, object(raw.arguments ?? raw.input ?? raw.params ?? {command:raw.command}));
+      result(state, item.id, string(raw.aggregated_output ?? raw.aggregatedOutput ?? raw.output), item.status === "ok", ts);
+    }
+  }
+  if (engine === "agy" && Array.isArray(row.tool_calls)) {
+    for (const [index,tool] of row.tool_calls.map(object).entries()) {
+      const id = "agy:" + row.step_index + ":" + index;
+      call(state,id,string(tool.name),object(tool.args));
+      result(state,id,string(tool.output),row.status !== "ERROR" && row.status !== "RUNNING",ts);
     }
   }
   const message = object(row.message);
+  if (state.open && items.some(item => item.kind === "assistant" && item.replyPhase !== "commentary")) {
+    // Item previews may clip the front of a long reply; the digest keeps its actual ending.
+    const raw = engine === "claude" ? message.content : engine === "agy" ? row.content
+      : payload.type === "item_completed" ? object(payload.item).text : payload.content;
+    const text = Array.isArray(raw) ? raw.map(object).map(block => string(block.text)).filter(Boolean).join("\n") : string(raw);
+    if (text) state.open.reply = Array.from(text.slice(-800)).slice(-400).join("");
+  }
   if (Array.isArray(message.content)) for (const entry of message.content.map(object)) {
     if (entry.type === "tool_use") call(state, string(entry.id), string(entry.name), object(entry.input));
     if (entry.type === "tool_result") {
@@ -188,8 +225,9 @@ export class TurnLedger {
   private seen = new Map<CliSessionRef, number>();
   private timer?: NodeJS.Timeout;
   private busy = false;
+  private nextCleanup = 0;
   private closed = false;
-  constructor(private dir: string, private send: Send) {}
+  constructor(private dir: string, private send: Send, private debounceMs = 5000) {}
   offer(src: Source) {
     if (this.closed || src.activity < Date.now() - 7 * DAY_MS || this.seen.get(src.ref) === src.activity) return;
     this.seen.set(src.ref, src.activity);
@@ -203,7 +241,7 @@ export class TurnLedger {
   }
   private schedule() {
     if (this.busy || this.closed || this.timer || !this.queue.size) return;
-    this.timer = setTimeout(() => { this.timer = undefined; void this.drain(); }, 5000);
+    this.timer = setTimeout(() => { this.timer = undefined; void this.drain(); }, this.debounceMs);
     this.timer.unref();
   }
   private async drain() {
@@ -218,6 +256,15 @@ export class TurnLedger {
   }
   private async read(src: Source) {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    if (Date.now() >= this.nextCleanup) {
+      this.nextCleanup = Date.now() + 3_600_000;
+      for (const name of await readdir(this.dir)) {
+        if (this.closed) return;
+        if (!/^[0-9a-f]{64}\.json(?:\.[0-9a-f-]{36})?$/.test(name)) continue;
+        const file = path.join(this.dir,name);
+        try { if ((await stat(file)).mtimeMs < Date.now()-8*DAY_MS) await unlink(file); } catch { /* another connection already removed it */ }
+      }
+    }
     const checkpoint = path.join(this.dir, createHash("sha256").update(src.ref).digest("hex") + ".json");
     let saved: Checkpoint | undefined;
     try { saved = JSON.parse(await readFile(checkpoint, "utf8")); } catch { /* new session */ }
@@ -267,28 +314,39 @@ export class TurnLedger {
   private async readApp(ref: CliSessionRef, engine: CliEngine, app: NonNullable<Source["app"]>, checkpoint: string, saved: Checkpoint | undefined, cutoff: number) {
     const marker = await app.db.marker(app.chat.threadId);
     if (!marker || saved?.identity === marker) return;
-    const pages: CliItem[][] = [];
+    const pages: (string | undefined)[] = [];
     let before: string | undefined;
     // Replay the last open turn as its items may have changed in place.
     const anchor = saved?.state.open?.startedAt ?? saved?.offset ?? cutoff;
     while (!this.closed) {
       const page = await app.db.page(app.chat.threadId, { before, limit: 128 });
       if (!page.items.length) break;
-      pages.unshift(page.items);
+      pages.push(before);
       if (!page.more || page.items[0].ts < Math.max(cutoff,anchor) || page.items[0].id === before) break;
       before = page.items[0].id;
     }
     const state = emptyLedger();
+    state.steps = (saved?.state.open ? saved.state.initialSteps : saved?.state.steps) ?? [];
     let latest = anchor;
-    for (const page of pages) {
+    for (const boundary of pages.reverse()) {
+      if (this.closed) return;
+      const rawTools: LedgerToolInputs = new Map();
+      const page = await app.db.page(app.chat.threadId, { before: boundary, limit: 128, rawTools });
       const batch: TurnDigest[] = [];
-      for (const item of page) {
+      for (const item of page.items) {
         if (item.ts < Math.max(cutoff,anchor)) continue;
         consumeItems(state,[item],engine,batch);
+        if (item.kind === "tool") {
+          const raw = rawTools.get(item.id);
+          const args = typeof raw?.input === "string" ? parse(raw.input) : raw?.input;
+          call(state, item.id, item.name, object(args));
+          result(state,item.id,string(raw?.output) || item.output || "",item.status === "ok",item.ts);
+        }
         latest = Math.max(latest,item.ts);
         if (batch.length >= 24 && (this.closed || !this.send(ref,batch.splice(0)))) return;
       }
       if (batch.length && (this.closed || !this.send(ref,batch))) return;
+      await new Promise<void>(resolve => setImmediate(resolve));
     }
     if (!this.closed && (!state.open || this.send(ref,[boundedDigest(state.open)]))) await this.save(checkpoint,{ identity: marker, offset: latest, state });
   }

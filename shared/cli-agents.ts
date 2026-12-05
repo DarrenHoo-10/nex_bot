@@ -16,6 +16,7 @@ import {
   type CliTeamRunView,
   type CliTeamStartMeta,
 } from "./cli-team.ts";
+import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
@@ -690,8 +691,6 @@ export function isCliBranchName(value: unknown): value is string {
 
 /** What the page shows when the computer's executor lacks a feature. */
 export const CLI_OUTDATED_TEXT = "电脑端版本过旧，升级后可用";
-
-import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 
 export interface CliAgentsCapability {
   turnLedger?: 1;
@@ -2155,7 +2154,7 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
     switch (o.type) {
       case "cli.turns":
         return { type: "cli.turns", ref: ref(o.ref), deviceNow: int(o.deviceNow, 1, Number.MAX_SAFE_INTEGER),
-          turns: arr(o.turns, 32).map(turnDigest) };
+          turns: arr(o.turns, 32).flatMap(value => { const digest = guard(() => turnDigest(value)); return digest ? [digest] : []; }) };
       case "cli.sessions":
         return {
           type: "cli.sessions",

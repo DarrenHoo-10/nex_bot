@@ -1,4 +1,6 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { saveTurns } from "./timeline.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
 // user's devices. Devices push session rows and transcript items over the DCP
@@ -228,9 +230,6 @@ function privateImageItem(item: CliItem): CliItem {
   };
   return item;
 }
-
-import { DAY_MS } from "../../../shared/cli-timeline.ts";
-import { saveTurns } from "./timeline.ts";
 
 export class CliAgentHub {
   readonly tuning: CliHubTuning;

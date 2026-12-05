@@ -1,0 +1,28 @@
+import XCTest
+@testable import NexClientKit
+
+final class TimelineScaleTests: XCTestCase {
+    func testCombinedActivityAndCardBoundaries() {
+        let h = TimelineScale.hour
+        let ranges = [h...2*h, (5*h/2)...3*h, (20*h)...(21*h)]
+        let scale = TimelineScale(activity:ranges,from:0,to:24*h,now:nil)
+        XCTAssertEqual(scale.parts.map(\.start), [h,3*h,20*h])
+        XCTAssertEqual(scale.parts.map(\.end), [3*h,20*h,21*h])
+        XCTAssertEqual(scale.parts[1].width,44)
+        XCTAssertEqual(scale.ticks.first(where: { $0.ts == 20*h })?.label,"01-02 04:00")
+        XCTAssertEqual(scale.cardWidth(start:h,next:nil),scale.x(3*h)-2)
+        XCTAssertEqual(scale.cardWidth(start:h,next:2*h),scale.x(2*h)-2)
+        XCTAssertEqual(scale.cardWidth(start:20*h,next:nil),scale.width-scale.x(20*h)-2)
+    }
+
+    func testHoursAndDaysDecoding() throws {
+        let hours = #"{"level":"hours","now":20,"sessions":[{"key":"d:codex:a","title":"A","state":"idle","hasLedger":true,"online":true,"turns":[{"id":"t","s":1,"e":10,"kind":"run","outcome":"end","plan":{"done":["一","二"],"doing":null},"prompt":"提问。其他","events":[]}]}]}"#
+        let chart = try JSONDecoder().decode(CliTimeline.self,from:Data(hours.utf8))
+        let turn = try XCTUnwrap(chart.sessions.first?.turns?.first)
+        XCTAssertEqual(turn.candidates,["一、二","一 等 2 项","一","二","提问。"])
+        let days = #"{"level":"days","now":20,"days":["2026-12-05"],"sessions":[{"key":"d:codex:a","title":"A","state":"idle","days":[{"date":"2026-12-05","turns":2,"activeMs":2500}]}]}"#
+        let chartDays = try JSONDecoder().decode(CliTimeline.self,from:Data(days.utf8))
+        XCTAssertEqual(chartDays.sessions.first?.days?.first?.activeMs,2500)
+        XCTAssertNil(chartDays.sessions.first?.turns)
+    }
+}

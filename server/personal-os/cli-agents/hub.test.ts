@@ -2,6 +2,7 @@
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { CliAgentRoutes } from "./routes.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -1091,6 +1092,27 @@ describe("summary", () => {
     expect(hub.store.all("SELECT * FROM cli_agent_spans")).toHaveLength(0);
   });
 
+  it("closes interrupted spans on restart, prunes expired history and restricts timeline reads", async () => {
+    const { hub } = standalone(), at = Date.now();
+    hub.deviceOnline("dev1", { version:1, engines:["claude"], terminal:{name:"herdr-core",version:"1",ready:true} });
+    hub.fromDevice("dev1",{ type:"cli.sessions",seq:1,full:true,upserts:[wire("a",{state:"running",lastActivityAt:at-3000})],removes:[] });
+    hub.store.run("UPDATE cli_agent_spans SET started_at=?",at-5000);
+    const old = at-9*DAY_MS;
+    hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","running",old,old+100);
+    hub.store.run("INSERT INTO cli_agent_turns VALUES(?,?,?,?,?,?,?)","dev1:claude:a","old",old,old+100,"end",hub.store.encrypt("{}"),old);
+    hub.close();
+    const restarted = new CliAgentHub(hub.store,hub.link,()=>{});
+    try {
+      expect(hub.store.all("SELECT ended_at FROM cli_agent_spans")).toEqual([{ended_at:at-3000}]);
+      expect(hub.store.all("SELECT * FROM cli_agent_turns")).toHaveLength(0);
+      const routes = new CliAgentRoutes(restarted,hub.store);
+      const request = { method:"GET",pathname:"/api/cli-agents/timeline",owner:false,sessionId:"fixture",search:new URLSearchParams({from:"1",to:"2"}) };
+      expect((await routes.handle(request))?.status).toBe(403);
+      expect((await routes.handle({...request,owner:true}))?.status).toBe(200);
+      expect((await routes.handle({...request,owner:true,search:new URLSearchParams()}))?.status).toBe(400);
+    } finally { restarted.close(); }
+  });
+
   it("corrects device time, keeps excerpts encrypted and aggregates Shanghai days without excerpts", () => {
     const { hub } = standalone(), at = Date.now(), deviceNow = at - 60_000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(at);
@@ -1106,6 +1128,11 @@ describe("summary", () => {
       expect(rows[0].digest_json).not.toContain(turn.prompt);
       expect(rows[0].started_at).toBe(at-200);
       expect(readTimeline(hub, at-1000, at)).toMatchObject({ level: "hours", sessions: [{ turns: [{ prompt: turn.prompt }] }] });
+      hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","waiting",at-180,at-150);
+      hub.store.insert("cli_agent_requests",{id:"fixture",session_key:"dev1:claude:a",kind:"permission",tool:"Bash",summary_json:hub.store.encrypt(JSON.stringify({summary:"确认请求"})),
+        status:"pending",created_at:at-175,expires_at:at+1000});
+      const hours = readTimeline(hub, at-1000,at);
+      expect(hours).toMatchObject({sessions:[{turns:[{kind:"run",e:at-180},{kind:"wait",prompt:"确认请求"},{kind:"run",s:at-150}]}]});
       const days = readTimeline(hub, at-3*DAY_MS, at);
       expect(days).toMatchObject({ level: "days", sessions: [{ days: [{ activeMs: 100 }] }] });
       expect(JSON.stringify(days)).not.toContain(turn.prompt);

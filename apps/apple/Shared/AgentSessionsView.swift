@@ -43,16 +43,19 @@ struct AgentSessionsView: View {
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var errorText = ""
     #if os(macOS)
+    @Binding var timelineOpen: Bool
     @Binding var composing: AgentNewTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openAssistant: @escaping (String) -> Void) {
         self.model = model
         self.workspace = workspace
+        self._timelineOpen = timelineOpen
         self._composing = composing
         self.openAssistant = openAssistant
     }
     #else
     /// the new-session page, while it is open
     @State private var composing: AgentNewTarget?
+    @State private var timelineOpen = false
     @State private var pushed: CliSessionKey?
     init(model: CliAgentsModel, workspace: WorkspaceStore, openAssistant: @escaping (String) -> Void) {
         self.model = model
@@ -119,7 +122,8 @@ struct AgentSessionsView: View {
             selected: composing == nil ? model.selectedKey : nil,
             onSelect: { key in composing = nil; onSelect(key) },
             onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
-            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) }
+            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
+            onTimeline: { timelineOpen = true }
         )
     }
     #endif
@@ -131,6 +135,11 @@ struct AgentSessionsView: View {
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
+                } else if timelineOpen {
+                    AgentTimelineView(model: model, client: workspace.client) { key in
+                        timelineOpen = false
+                        model.select(key)
+                    }
                 } else if let launch = model.selectedLaunch {
                     AgentLaunchDetail(model: model, launch: launch).id(launch.id)
                 } else if let key = model.selectedKey, model.selected != nil {
@@ -172,6 +181,13 @@ struct AgentSessionsView: View {
             list { key in model.select(key); pushed = key }
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
+        .navigationDestination(isPresented: $timelineOpen) {
+            AgentTimelineView(model: model, client: workspace.client) { key in
+                model.select(key)
+                timelineOpen = false
+                DispatchQueue.main.async { pushed = key }
+            }
+        }
         .navigationDestination(item: $pushed) { key in
             Group {
                 if let launch = model.launches.first(where: { $0.key == key }) {
@@ -222,6 +238,7 @@ struct AgentSessionList: View {
     let onSelect: (CliSessionKey) -> Void
     let onCreate: () -> Void
     let onNew: (String, String?) -> Void
+    var onTimeline: (() -> Void)? = nil
 
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
@@ -622,6 +639,18 @@ struct AgentSessionList: View {
         ScrollView {
             let _ = nexAgentSkinRaw
             LazyVStack(alignment: .leading, spacing: 10) {
+                if let onTimeline {
+                    Button(action: onTimeline) {
+                        HStack {
+                            Label("时间线", systemImage: "calendar.day.timeline.left")
+                            Spacer()
+                            Text("\(model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count) 个等你处理")
+                                .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        .padding(.horizontal, 8).frame(height: 34)
+                    }
+                    .buttonStyle(.plain)
+                }
                 if !archivedMode {
                     Button(action: onCreate) {
                         Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))

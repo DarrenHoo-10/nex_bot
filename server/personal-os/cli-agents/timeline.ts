@@ -33,6 +33,29 @@ export function saveTurns(store: CoreStore, key: string, turns: TurnDigest[], de
   });
 }
 
+// Waits interrupt a run. Preserve its continuation in the same lane after the request is resolved.
+function hourLane(sorted: TimelineSegment[]): TimelineSegment[] {
+  const boundaries = [...new Set(sorted.flatMap(t => [t.s,t.e]))].sort((a,b) => a-b);
+  const runs: TimelineSegment[] = [], waits: TimelineSegment[] = [], lane: TimelineSegment[] = [];
+  let index = 0, previous: TimelineSegment | undefined;
+  for (let i = 0; i+1 < boundaries.length; i++) {
+    const s = boundaries[i], e = boundaries[i+1];
+    while (index < sorted.length && sorted[index].s <= s) {
+      const t = sorted[index++];
+      (t.kind === "wait" ? waits : runs).push(t);
+    }
+    for (const stack of [waits,runs]) while (stack.length && stack[stack.length-1].e <= s) stack.pop();
+    const visible = waits.at(-1) ?? runs.at(-1);
+    if (visible) {
+      const outcome = visible.outcome === "open" && e < visible.e ? "end" : visible.outcome;
+      if (previous === visible) Object.assign(lane[lane.length-1],{e,outcome});
+      else lane.push({ ...visible, id: visible.s === s ? visible.id : visible.id+"@"+s, s, e, outcome });
+    }
+    previous = visible;
+  }
+  return lane;
+}
+
 export function readTimeline(hub: CliAgentHub, from: number, to: number, now = Date.now()): CliTimeline {
   const { store } = hub;
   const hours = to - from <= 26 * HOUR_MS;
@@ -66,10 +89,11 @@ export function readTimeline(hub: CliAgentHub, from: number, to: number, now = D
       }
       segments.push(seg);
     }
-    const hasLedger = segments.length > 0;
+    const useTurnRuns = segments.length > 0;
+    const hasLedger = useTurnRuns || (hours && !!store.get("SELECT 1 FROM cli_agent_turns WHERE session_key=? LIMIT 1",key));
     for (const span of spans) {
       const wait = span.state === "waiting";
-      if (!wait && hasLedger) continue;
+      if (!wait && useTurnRuns) continue;
       const s = Math.max(from, Number(span.started_at)), e = Math.min(to, Number(span.ended_at ?? now));
       if (s >= e) continue;
       const segment: TimelineSegment = { id: "span-" + span.id, s, e, kind: wait ? "wait" : "run", outcome: span.ended_at === null ? "open" : "end" };
@@ -82,7 +106,7 @@ export function readTimeline(hub: CliAgentHub, from: number, to: number, now = D
     }
     if (!segments.length) continue;
     segments.sort((a,b) => a.s - b.s || b.e - a.e);
-    if (hours) hourRows.push({ ...base, online: session.online, waitingFor: session.waitingFor, hasLedger, turns: segments });
+    if (hours) hourRows.push({ ...base, online: session.online, waitingFor: session.waitingFor, hasLedger, turns: hourLane(segments) });
     else {
       const stats: DayRow["days"] = [];
       for (const date of days) {

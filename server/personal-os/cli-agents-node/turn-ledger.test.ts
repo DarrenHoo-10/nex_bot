@@ -1,5 +1,8 @@
-import { expect, it } from "vitest";
-import { boundedDigest, consumeRecord, emptyLedger } from "./turn-ledger.ts";
+import { mkdtemp, readFile, appendFile, writeFile, readdir, rm } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { expect, it, vi } from "vitest";
+import { TurnLedger, boundedDigest, consumeRecord, emptyLedger } from "./turn-ledger.ts";
 
 it("splits real Claude prompts, ignores queued metadata and associates successful command results", () => {
   const state = emptyLedger();
@@ -20,6 +23,39 @@ it("splits real Claude prompts, ignores queued metadata and associates successfu
   tool("p2","TodoWrite",{ todos: [{ content: "one", status: "completed" }] });
   expect(add("user","[Request interrupted by user]")[0]).toMatchObject({ prompt:"second", outcome:"interrupted", plan:{done:[]} });
   expect(state.open).toBeNull();
+});
+
+it("checkpoints complete UTF-8 lines and resumes a partially written transcript after restart", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cli-ledger-test-")), file = path.join(dir,"transcript");
+  const cursors = path.join(dir,"cursors"), ts = Date.now();
+  const line = (uuid: string,type: string,text: string,at = ts) => JSON.stringify({
+    type,uuid,timestamp:new Date(at).toISOString(),message:{content:text}
+  });
+  const calls: string[] = [];
+  const start = (activity: number) => {
+    const ledger = new TurnLedger(cursors, (_ref,turns) => { calls.push(...turns.map(t => t.turnId+" "+t.outcome)); return true; },1);
+    ledger.offer({ ref:"claude:a", engine:"claude", file, activity });
+    return ledger;
+  };
+  let ledger: TurnLedger | undefined;
+  try {
+    const complete = [line("ancient","user","old",ts-9*86400000),line("a","user","问题")].join("\n")+"\n";
+    const partial = line("b","user","下一轮");
+    await writeFile(file,complete+partial.slice(0,-1));
+    ledger = start(ts);
+    await vi.waitFor(async () => {
+      const name = (await readdir(cursors)).find(n => n.endsWith(".json"));
+      expect(JSON.parse(await readFile(path.join(cursors,name!), "utf8")).offset).toBe(Buffer.byteLength(complete));
+    });
+    ledger.close();
+    await appendFile(file,partial.slice(-1)+"\n");
+    ledger = start(ts+1);
+    await vi.waitFor(async () => {
+      const name = (await readdir(cursors)).find(n => n.endsWith(".json"));
+      expect(JSON.parse(await readFile(path.join(cursors,name!), "utf8")).offset).toBe(Buffer.byteLength(complete+partial+"\n"));
+      expect(calls).toEqual(["a open","a end","b open"]);
+    });
+  } finally { ledger?.close(); await rm(dir,{ recursive:true,force:true }); }
 });
 
 it("resumes a Codex turn from serialised state and bounds the actual encoded payload", () => {
