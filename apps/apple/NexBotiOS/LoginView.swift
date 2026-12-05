@@ -99,11 +99,13 @@ struct LoginView: View {
                             Button("改用其他账号登录") { Task { await model.switchAccount() } }.buttonStyle(PillButtonStyle(danger: true))
                         }
                     }
-                    HStack(spacing: 6) {
-                        Text("没有账号？").foregroundStyle(Theme.muted)
-                        Link("去注册", destination: URL(string: "https://user.nexorai.com.cn/register/nexbot")!).foregroundStyle(Theme.brand)
+                    if !IOSAppUpdater.isStoreChannel {
+                        HStack(spacing: 6) {
+                            Text("没有账号？").foregroundStyle(Theme.muted)
+                            Link("去注册", destination: URL(string: "https://user.nexorai.com.cn/register/nexbot")!).foregroundStyle(Theme.brand)
+                        }
+                        .font(.footnote).frame(maxWidth: .infinity).padding(.top, 4)
                     }
-                    .font(.footnote).frame(maxWidth: .infinity).padding(.top, 4)
                 }
                 .padding(24)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))

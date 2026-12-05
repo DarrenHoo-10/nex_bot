@@ -46,7 +46,7 @@ import NexClientKit
                 case "actions": agentUI.alwaysShowActions.toggle()
                 case "share":
                     if let t = workspace.exportTranscript(botID: id) { agentUI.copyToPasteboard(t); log("share copied \(t.count) chars") }
-                case "previewfile": agentUI.previewFile(arg, botID: id, workspace: workspace, ui: ui)
+                case "previewfile": agentUI.previewFile(arg, botID: id)
                 case "previewstep":
                     if let step = conv.messages.reversed().flatMap(\.toolSteps).first { agentUI.previewStep(step, botID: id, workspace: workspace, ui: ui) }
                 case "togglepin": preferences.togglePin(id)

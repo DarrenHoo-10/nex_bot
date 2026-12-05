@@ -23,6 +23,7 @@ public struct Bot: RowBacked {
     public var unreadCount: Int { row.int("unread_count") ?? 0 }
     /// Number of non-deleted topic conversations belonging to this agent.
     public var topicCount: Int { row.int("topic_count") ?? 0 }
+    public var startsNewTopic: Bool { row.string("chat_mode") == "topics" }
     /// Unread non-user messages inside this agent's non-deleted topics.
     public var topicUnreadCount: Int { row.int("topic_unread_count") ?? 0 }
     public var lastMessage: String? { row.string("last_message") }
@@ -136,6 +137,7 @@ public struct WorkspaceState: Codable, Sendable {
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
+    public var wecom: WecomState?
     public var feishu: FeishuState?
     public var memories: [Memory]
     public var journal: [JournalEntry]
@@ -160,12 +162,13 @@ public struct WorkspaceState: Codable, Sendable {
     /// `imageModelSelection`: the models offered for image generation (always a list; OpenAI-compatible connections only).
     public var imageModelSelection: ModelVisibility = ModelVisibility(models: [])
 
-    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, jobs: [Job] = []) {
+    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = []) {
         self.sync = sync; self.bots = bots; self.approvals = approvals; self.tasks = tasks; self.conversations = conversations
         self.routines = routines; self.occurrences = occurrences; self.devices = devices; self.delegations = delegations; self.onlineDevices = onlineDevices
         self.connectors = connectors; self.memories = memories; self.journal = journal; self.usage = usage; self.config = config; self.node = node
         self.memoryEngine = memoryEngine; self.memoryPlugin = memoryPlugin; self.directory = directory; self.hostDeviceID = hostDeviceID
         self.address = address; self.dataDir = dataDir; self.runtime = runtime; self.lanEnabled = lanEnabled; self.modelVisibility = modelVisibility; self.feishu = feishu
+        self.wecom = wecom
         self.jobs = jobs
     }
     public init(from decoder: Decoder) throws {
@@ -187,6 +190,7 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
         config = object("config").map(ModelConfig.init); node = object("node").map(NodeState.init)

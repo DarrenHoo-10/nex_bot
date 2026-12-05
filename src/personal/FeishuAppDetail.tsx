@@ -2,7 +2,7 @@ import { userErrorText } from "../lib/http-errors";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, MessagesSquare, UsersRound } from "lucide-react";
 import { FeishuAvatar, FeishuProfileStatus, FeishuStatus } from "./FeishuCard";
-import { api, type FeishuAppView, type State, type FeishuGroupView } from "./api";
+import { api, type FeishuAppView, type FeishuJevConfigView, type State, type FeishuGroupView } from "./api";
 
 type Option<T extends string> = [T, string, string];
 export const feishuTriggers: Option<FeishuGroupView["trigger"]>[] = [
@@ -10,7 +10,12 @@ export const feishuTriggers: Option<FeishuGroupView["trigger"]>[] = [
   ["topic", "话题内免 @", "它参与过的话题里不用 @"],
   ["ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"],
   ["never", "全部回复", "回复群里每条消息"],
-  ["jev", "智能插话（Jev）", "结合前 5 条上下文判断是否需要回复"],
+  ["jev", "智能插话（Jev）", "结合群聊上下文选择回应方式"],
+];
+const interactionStyles: Option<NonNullable<FeishuJevConfigView["interactionStyle"]>>[] = [
+  ["quiet", "安静", "以文字答疑为主，偶尔回应点名"],
+  ["natural", "自然", "合适时点赞或发表情包"],
+  ["lively", "活跃", "更常参与群里的轻松互动"],
 ];
 export const feishuReplyModes: Option<"inline" | "thread">[] = [
   ["inline", "直接回复", "直接引用回复，不开话题"],
@@ -132,6 +137,8 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
     replyInThread: !!group.replyInThread,
     context: group.context,
     aliases: initialAliases,
+    interactionStyle: initialJev?.interactionStyle ?? "natural",
+    observeSocial: initialJev?.observeSocial ?? false,
     directThreshold: initialJev?.directThreshold ?? 0.35,
     banterEnabled: initialJev?.banterEnabled ?? true,
     banterThreshold: initialJev?.banterThreshold ?? 0.81,
@@ -144,6 +151,8 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
   });
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const jevDirty = draft.aliases !== initialAliases
+    || draft.interactionStyle !== (initialJev?.interactionStyle ?? "natural")
+    || draft.observeSocial !== (initialJev?.observeSocial ?? false)
     || draft.directThreshold !== (initialJev?.directThreshold ?? 0.35)
     || draft.banterEnabled !== (initialJev?.banterEnabled ?? true)
     || draft.banterThreshold !== (initialJev?.banterThreshold ?? 0.81)
@@ -168,6 +177,8 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
       if (draft.trigger === "jev" || jevDirty) {
         payload.jevConfig = {
           aliases: parseListInput(draft.aliases),
+          interactionStyle: draft.interactionStyle,
+          observeSocial: draft.observeSocial,
           directThreshold: draft.directThreshold,
           banterEnabled: draft.banterEnabled,
           banterThreshold: draft.banterThreshold,
@@ -192,6 +203,8 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
     <GroupSettingSelect title="回复时机" options={feishuTriggers} value={draft.trigger} disabled={busy}
       onChange={trigger => setDraft({ ...draft, trigger })}/>
     {draft.trigger === "jev" && <>
+      <GroupSettingSelect title="互动风格" options={interactionStyles} value={draft.interactionStyle} disabled={busy}
+        onChange={interactionStyle => setDraft({ ...draft, interactionStyle })}/>
       {group.jevKeyConfigured === false && <p className="connector-feedback is-error">未配置 TYPESAFE_API_KEY，当前仅 @ 与回复触发。</p>}
       <div className="feishu-setting-context">
         <label htmlFor={`aliases-${group.chatId}`}>群内别名</label>
@@ -213,6 +226,8 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
             onChange={e => setDraft({ ...draft, shortAckMaxLen: Math.max(0, Number(e.target.value) || 0) })}/></label>
         </div>
         <div className="feishu-jev-toggles">
+          <label><input type="checkbox" checked={draft.observeSocial} disabled={busy}
+            onChange={e => setDraft({ ...draft, observeSocial: e.target.checked })}/> 仅记录点赞和表情包建议</label>
           <label><input type="checkbox" checked={draft.banterEnabled} disabled={busy}
             onChange={e => setDraft({ ...draft, banterEnabled: e.target.checked })}/> 允许插科打诨</label>
           <label><input type="checkbox" checked={draft.ignoreMentionOthers} disabled={busy}

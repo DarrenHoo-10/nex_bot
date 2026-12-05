@@ -121,6 +121,8 @@ export class MemoryLedger {
         // retries that same native id; never starts another billable extraction.
         if (bank.bot_id && this.store.get("SELECT status FROM bots WHERE id=?",bank.bot_id)?.status !== "active") continue;
         if (!state) {
+          if (!this.store.get(`SELECT 1 FROM memory_transfers t JOIN memory_source_registry s ON s.id=t.source_id
+            WHERE t.id=? AND t.provider_operation_id=? AND t.status!='cancelled' AND s.status='active'`,transfer.id,transfer.provider_operation_id)) continue;
           this.store.run("UPDATE memory_transfers SET status='running',attempts=attempts+1 WHERE id=?", transfer.id);
           try { await client.retain(String(bank.provider_bank_id), String(transfer.provider_operation_id), payload); state = "pending"; }
           catch (error) { this.store.run("UPDATE memory_transfers SET status='unknown',error_code=?,next_attempt_at=? WHERE id=? AND provider_operation_id=?", error instanceof HindsightError ? error.code : "delivery_unknown", now() + 5000, transfer.id, transfer.provider_operation_id); throw error; }

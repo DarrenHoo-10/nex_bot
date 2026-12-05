@@ -55,7 +55,7 @@ export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, 
   const [known, setKnown] = useState<Record<string, boolean>>({});
   const [crumbFade, setCrumbFade] = useState({ left: false, right: false });
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null), input = useRef<HTMLInputElement>(null), crumbBar = useRef<HTMLElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 440, "start", false, compact);
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 440, "start", false, compact ? "sheet" : "anchored");
   const dirs = useMemo(() => source(deviceId), [source, deviceId]);
 
   // opening starts where the choice is (or at the top with recent folders); touch devices wait for a tap on search

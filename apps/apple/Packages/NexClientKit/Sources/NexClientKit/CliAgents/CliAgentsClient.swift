@@ -575,11 +575,6 @@ extension CoreClient {
 
     /// `ws(s)://host/api/cli-agents/stream` with the bearer in the `Authorization` header.
     public func cliStreamRequest() -> URLRequest? {
-        guard let token, var components = URLComponents(string: origin.string + Self.cliBase + "/stream") else { return nil }
-        components.scheme = origin.isHTTPS ? "wss" : "ws"
-        guard let url = components.url else { return nil }
-        var r = URLRequest(url: url)
-        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        return r
+        authorizedWebSocketRequest(Self.cliBase + "/stream")
     }
 }

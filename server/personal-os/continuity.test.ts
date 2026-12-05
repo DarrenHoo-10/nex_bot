@@ -28,6 +28,30 @@ async function wait(check:()=>boolean,app:Awaited<ReturnType<typeof fixture>>['a
 }
 afterEach(async()=>{for(const {app,fake,root} of fixtures.splice(0)){await app.close();await fake.close();if(path.dirname(root)!==os.tmpdir()||!path.basename(root).startsWith('nex-continuity-'))throw new Error('Unsafe cleanup');rmSync(root,{recursive:true,force:true});}});
 describe('Continuous personal assistant and memory',()=>{
+  it('commits chat deletion before the model runs, retries a failed review, and only retires the linked memory',async()=>{
+    const {app,bot}=await fixture();
+    const memory=app.runtime.memory.personal;
+    memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:80000});
+    const old=app.agents.publish(bot,'user','message','旧事项','delete-review-old')!;
+    const other=app.agents.publish(bot,'user','message','另一事项','delete-review-other')!;
+    const retired=memory.put(bot,'fact','旧事项','旧事项',[{id:old,hash:hash('旧事项')}]);
+    const kept=memory.put(bot,'fact','另一事项','另一事项',[{id:other,hash:hash('另一事项')}]);
+    vi.spyOn(memory,'process').mockResolvedValue(undefined);
+    const judge=vi.spyOn(memory,'call').mockRejectedValueOnce(new Error('模型暂不可用')).mockResolvedValue({action:'retire'});
+    const reply=await fetch(app.origin+'/api/agents/messages/delete',{method:'POST',
+      headers:{Authorization:'Bearer synthetic-token','Content-Type':'application/json'},body:JSON.stringify({botId:bot,messageIds:[old]})});
+    expect(reply.status).toBe(202);
+    const {jobId}=await reply.json() as {jobId:string};
+    expect(judge).not.toHaveBeenCalled();
+    expect(app.agents.messages(bot).map(row=>row.id)).toEqual([other]);
+    await memory.flush();
+    expect(app.store.get('SELECT attempts,completed_at FROM message_deletion_jobs WHERE id=?',jobId)).toMatchObject({attempts:1,completed_at:null});
+    app.store.run('UPDATE message_deletion_jobs SET next_attempt=0 WHERE id=?',jobId);
+    await memory.flush(); await memory.flush();
+    expect(app.store.get('SELECT status FROM assistant_memories WHERE id=?',retired)?.status).toBe('retired');
+    expect(app.store.get('SELECT status FROM assistant_memories WHERE id=?',kept)?.status).toBe('active');
+    expect(app.store.get('SELECT completed_at FROM message_deletion_jobs WHERE id=?',jobId)?.completed_at).toEqual(expect.any(Number));
+  });
   it('keeps inventory, images and long results through tool continuations and the next user turn while they fit',async()=>{
     const {app,fake,bot}=await fixture();
     // The standard for "fits" is the working budget; a large explicit one keeps everything complete.

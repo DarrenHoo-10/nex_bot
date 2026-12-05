@@ -88,8 +88,9 @@ public enum StaticHTML {
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
         :root{color-scheme:\(dark ? "dark" : "light")}*{box-sizing:border-box}
-        html,body{margin:0;padding:0;background:transparent}
-        body{font:\(size)px -apple-system,sans-serif;line-height:1.6;color:\(dark ? "#e7e7e7" : "#202825");overflow-wrap:anywhere}
+        html{margin:0;padding:0;background:transparent;overflow:hidden}
+        body{display:flow-root;margin:0;padding:0;background:transparent;overflow-x:hidden;font:\(size)px -apple-system,sans-serif;line-height:1.6;color:\(dark ? "#e7e7e7" : "#202825");overflow-wrap:anywhere}
+        body>:first-child{margin-top:0}body>:last-child{margin-bottom:0}
         p{margin:0 0 .7em}p:last-child{margin-bottom:0}pre{white-space:pre;overflow-x:auto;padding:10px;background:#8881;border-radius:8px}
         code,kbd{font-family:ui-monospace,monospace;background:#8881}table{border-collapse:collapse;display:block;max-width:100%;overflow-x:auto}
         th,td{border:1px solid #8885;padding:8px 12px;min-width:64px}th{background:#8881}

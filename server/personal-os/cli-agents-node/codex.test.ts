@@ -310,4 +310,25 @@ describe("CodexScanner window and segments", () => {
     rollout(ID(2), [meta(ID(2))]);
     expect((await scan(scanner)).map((r) => r.nativeId)).toEqual([ID(2)]);
   });
+
+  it("scans back past large trailing lines to recover token_count context usage", async () => {
+    rollout(ID(9), [
+      meta(ID(9)),
+      { type: "turn_context", timestamp: "2026-11-15T10:00:01.000Z", payload: { model: "gpt-5.4" } },
+      {
+        type: "event_msg",
+        timestamp: "2026-11-15T10:00:02.000Z",
+        payload: {
+          type: "token_count",
+          info: { last_token_usage: { total_tokens: 91_200 }, model_context_window: 272_000 },
+        },
+      },
+      { type: "response_item", timestamp: "2026-11-15T10:00:03.000Z", payload: { type: "function_call_output", output: "y".repeat(150_000) } },
+      event("task_complete"),
+    ]);
+    const rows = await scan(new CodexScanner(home, writerOf("no")));
+    const row = rows.find((r) => r.nativeId === ID(9));
+    expect(row?.model).toBe("gpt-5.4");
+    expect(row?.context).toEqual({ used: 91_200, window: 272_000 });
+  });
 });

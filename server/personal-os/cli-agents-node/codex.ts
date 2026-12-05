@@ -16,6 +16,8 @@ const DAY_MS = 86_400_000;
 const HEAD_BYTES = 256 * 1024;
 const FIRST_LINE_MAX = 4 * 1024 * 1024;
 const TAIL_BYTES = 64 * 1024;
+const CONTEXT_SCAN_STEP = 256 * 1024;
+const MAX_CONTEXT_LOOKBACK = 4 * 1024 * 1024;
 const RUNNING_WINDOW_MS = 60_000;
 
 /** `~/.codex` plus `CODEX_HOME`, without duplicates. */
@@ -235,6 +237,46 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
       } else if (rec.type === "turn_context") {
         const model = text(payload?.model);
         if (model) info.model = model;
+      }
+    }
+    // Walk further back (up to 4 MiB) if a large trailing tool output pushed token_count / turn_context past 64 KB.
+    if (from > 0 && (!info.context || !info.model || info.open === undefined)) {
+      const firstNl = buf.indexOf(0x0a);
+      let carry: Buffer = firstNl >= 0 ? buf.subarray(0, firstNl) : buf;
+      let cursor = from;
+      const stopAt = Math.max(0, size - MAX_CONTEXT_LOOKBACK);
+      while (cursor > stopAt && (!info.context || !info.model || info.open === undefined)) {
+        const nextFrom = Math.max(stopAt, cursor - CONTEXT_SCAN_STEP);
+        const chunk = await readRange(handle, nextFrom, cursor - nextFrom);
+        const combined = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+        const nl = nextFrom > 0 ? combined.indexOf(0x0a) : -1;
+        if (nextFrom > 0 && nl < 0) {
+          carry = combined;
+          cursor = nextFrom;
+          continue;
+        }
+        const parseSlice = nextFrom > 0 ? combined.subarray(nl + 1) : combined;
+        carry = nextFrom > 0 ? combined.subarray(0, nl) : Buffer.alloc(0);
+        const recs = jsonLines(parseSlice.toString("utf8").split("\n"));
+        for (let i = recs.length - 1; i >= 0; i -= 1) {
+          const rec = recs[i];
+          const payload = asRec(rec.payload);
+          if (rec.type === "event_msg") {
+            const kind = payload?.type;
+            if (typeof kind === "string") {
+              if (info.open === undefined && (TURN_START.has(kind) || TURN_END.has(kind))) {
+                info.open = TURN_START.has(kind);
+                info.aborted = kind === "turn_aborted";
+              }
+              if (!info.context && kind === "token_count") info.context = codexContext(payload);
+            }
+          } else if (!info.model && rec.type === "turn_context") {
+            const model = text(payload?.model);
+            if (model) info.model = model;
+          }
+          if (info.context && info.model && info.open !== undefined) break;
+        }
+        cursor = nextFrom;
       }
     }
   } catch {

@@ -141,6 +141,9 @@ struct NexBotMacApp: App {
                     .disabled(model.workspace == nil)
             }
             CommandGroup(after: .toolbar) {
+                Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(model.workspace == nil)
                 Button("停止当前任务") { Task { await currentConversation?.stop() } }
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(currentConversation?.canStop != true)

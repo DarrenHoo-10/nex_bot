@@ -139,8 +139,8 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     }
   }, [session.state, workspaceTelemetry]);
   const telemetry = useMemo(
-    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry)),
-    [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry],
+    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session, now)),
+    [compact, workspaceTelemetry, turnMetrics, session, now],
   );
   const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
   // handled cards show their outcome for a moment, then leave the space above the box

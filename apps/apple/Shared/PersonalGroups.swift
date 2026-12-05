@@ -44,7 +44,7 @@ struct NativeGroupDelivery: Decodable, Identifiable, Sendable {
 
 struct NativeGroupHistory: Decodable, Sendable {
     let group: NativeGroup
-    let messages: [NativeGroupMessage]
+    var messages: [NativeGroupMessage]
     let deliveries: [NativeGroupDelivery]
     let manualOnly, hasMore: Bool
 }

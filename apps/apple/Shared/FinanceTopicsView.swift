@@ -123,10 +123,12 @@ struct FinanceTopicsView: View {
     @State private var topics: [FinanceTopic] = []
     @State private var selected: String?
     @State private var messages: [AgentMessage] = []
+    @State private var messageSelection: Set<String>?
     @State private var hasOlder = false
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @State private var drafts: [String: String] = [:]
     @State private var pending: TopicInput?
+    @State private var dictating = false
     @State private var sending = false
     @State private var errorText: String?
     @State private var generation = 0
@@ -154,10 +156,11 @@ struct FinanceTopicsView: View {
             ?? selected.flatMap { id in workspace.conversation(for: botID).topics.first { $0.id == id } }
     }
     private var draft: Binding<String> {
-        Binding(get: { drafts[selected ?? "new"] ?? "" }, set: { drafts[selected ?? "new"] = $0 })
+        let key = selected ?? "new"
+        return Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })
     }
     private var canSend: Bool {
-        !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var body: some View {
@@ -271,7 +274,11 @@ struct FinanceTopicsView: View {
                         .padding(.horizontal, 16).padding(.bottom, 4)
                 }
 
-                if onClose == nil || current != nil {
+                if messageSelection != nil {
+                    ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection) { ids in
+                        messages.removeAll { ids.contains($0.id) }
+                    }
+                } else if onClose == nil || current != nil {
                     composerDock
                 }
             }
@@ -292,6 +299,7 @@ struct FinanceTopicsView: View {
         })
         .task(id: workspace.sync) { await reload() }
         .task(id: selected) { workspace.watchTopic(botID: botID, conversationID: selected); await loadSelected() }
+        .onChange(of: selected) { messageSelection = nil }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
         .onChange(of: workspace.connection) { _, value in
@@ -433,6 +441,7 @@ struct FinanceTopicsView: View {
         }
         ForEach(messages) { message in
             topicMessageRow(message, topicID: topic.id)
+                .chatSelectable(message.id, selection: $messageSelection)
                 .id(message.id)
         }
         ForEach(workspace.approvals.filter { approval in taskRows.contains { $0.id == approval.taskID } }) { approval in
@@ -614,6 +623,9 @@ struct FinanceTopicsView: View {
                     if canSend { Task { await send() } }
                     #endif
                 }
+                DictationButton(client: workspace.client, draft: draft, active: $dictating,
+                                disabled: sending || pending != nil || workspace.connection != .connected) { errorText = $0 }
+                    .id([botID, selected ?? "", editingMessageID ?? ""])
                 if let current, current.activeTask != nil {
                     Button { Task { await stop(current.id) } } label: {
                         Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
@@ -721,7 +733,7 @@ struct FinanceTopicsView: View {
     }
 
     private func send() async {
-        guard !sending, workspace.connection == .connected else { return }
+        guard !dictating, !sending, workspace.connection == .connected else { return }
         let input = pending ?? TopicInput(botID: botID, text: draft.wrappedValue, conversationID: selected, editingMessageID: editingMessageID)
         pending = input; sending = true; errorText = nil
         defer { sending = false }

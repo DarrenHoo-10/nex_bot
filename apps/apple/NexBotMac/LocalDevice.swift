@@ -360,7 +360,10 @@ final class LocalDeviceController {
         let source = ProcessInfo.processInfo.environment
         // Minimal on purpose: no secrets from the app's own environment. The host asks the user's login shell (SHELL)
         // for the environment Agent sessions run in.
-        let environment = ["PATH", "HOME", "TMPDIR", "SHELL", "USER", "LOGNAME", "LANG"].reduce(into: [String: String]()) { if let v = source[$1] { $0[$1] = v } }
+        var environment = ["PATH", "HOME", "TMPDIR", "SHELL", "USER", "LOGNAME", "LANG"].reduce(into: [String: String]()) { if let v = source[$1] { $0[$1] = v } }
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            environment["CUA_DRIVER_HOST_BUNDLE_ID"] = bundleID
+        }
         let next = try ExecutorHost(node: bundle.node, script: bundle.script, directory: bundle.directory, data: directory, environment: environment,
                                     onLine: { [weak self] line in self?.receive(line) },
                                     onExit: { [weak self] host, code in self?.hostExited(host, code: code) })

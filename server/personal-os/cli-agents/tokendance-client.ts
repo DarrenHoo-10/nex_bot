@@ -8,6 +8,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import type { CoreStore } from "../store.ts";
+import { quotaDeviceGroups, type ReportedQuotaDevice } from "./quota-snapshots.ts";
 import type {
   CliStatsActivityItem,
   CliStatsActivityResponse,
@@ -16,7 +17,6 @@ import type {
   CliStatsMetric,
   CliStatsModelsResponse,
   CliStatsOverviewResponse,
-  CliStatsQuotaDeviceGroup,
   CliStatsQuotasResponse,
   CliStatsRanking,
   CliStatsSkillItem,
@@ -599,29 +599,12 @@ export class TokenDanceClient {
       return { configured: false, devices: [] };
     }
     const installationId = this.resolveInstallationId(params, coreDevices);
-    const qs = installationId ? `?installationId=${encodeURIComponent(installationId)}` : "";
+    if (params.deviceId && params.deviceId !== "all" && !installationId) return { configured: true, devices: [] };
     try {
-      const res = await this.requestJson<RawQuotasResponse>("GET", `/api/internal/nex/quotas${qs}`, identity, undefined, true);
-      const byInstallation = new Map<string, CoreDeviceEntry>();
-      for (const dev of coreDevices) {
-        if (dev.tokendanceInstallationId) {
-          byInstallation.set(dev.tokendanceInstallationId, dev);
-        }
-      }
-      const now = Date.now();
-      const devices: CliStatsQuotaDeviceGroup[] = (res.devices ?? []).map((group) => {
-        const coreDev = byInstallation.get(group.installationId);
-        const rawAgents = group.quotas ?? group.agents ?? [];
-        return {
-          installationId: group.installationId,
-          deviceId: coreDev?.id,
-          deviceName: coreDev?.name ?? group.deviceName ?? undefined,
-          osType: group.osType || coreDev?.platform || "unknown",
-          online: coreDev?.online,
-          agents: rawAgents.map((agent) => quotaSnapshot(agent, now)),
-        };
-      });
-      return { configured: true, devices };
+      // Other devices belonging to this owner may have a newer reading for the selected account.
+      const res = await this.requestJson<{ devices?: ReportedQuotaDevice[] }>("GET", "/api/internal/nex/quotas", identity, undefined, true);
+      const selected = installationId === "all" ? undefined : installationId;
+      return { configured: true, devices: quotaDeviceGroups(res.devices ?? [], coreDevices, selected, Date.now(), identity.nexUserId) };
     } catch (error) {
       return {
         configured: true,
@@ -844,65 +827,6 @@ interface RawSkillsResponse {
   range?: RawTimeRange;
   skills?: RawSkillItem[];
   items?: RawSkillItem[];
-}
-
-interface RawQuotaAgent {
-  harnessId: string;
-  observedAt: string | number;
-  planName?: string | null;
-  plan?: string | null;
-  status: string;
-  windows?: Array<{
-    windowKey?: string;
-    label?: string;
-    provider?: string;
-    usedPercent: number;
-    windowMinutes: number;
-    resetsAt?: number;
-    burnRatePerHour?: number | null;
-    projectedExhaustAt?: number | null;
-    pace?: "idle" | "ok" | "tight" | "exhaust";
-  }>;
-}
-
-interface RawQuotasResponse {
-  devices?: Array<{
-    installationId: string;
-    deviceName?: string | null;
-    osType?: string;
-    quotas?: RawQuotaAgent[];
-    agents?: RawQuotaAgent[];
-  }>;
-}
-
-function quotaEpochMs(value: number | undefined): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? (value > 1e12 ? value : value * 1000) : undefined;
-}
-
-function quotaSnapshot(agent: RawQuotaAgent, now: number): CliStatsQuotaDeviceGroup["agents"][number] {
-  const observed = typeof agent.observedAt === "number" ? quotaEpochMs(agent.observedAt) : Date.parse(agent.observedAt);
-  const sampledAt = new Date(observed ?? NaN);
-  const age = now - sampledAt.getTime();
-  const reported = agent.windows ?? [];
-  const windows = age >= 3 * 24 * 60 * 60_000 ? [] : reported.filter(window => (quotaEpochMs(window.resetsAt) ?? Infinity) > now);
-  const expired = reported.length > 0 && windows.length === 0;
-  const stale = windows.length > 0 && (!Number.isFinite(age) || age >= 30 * 60_000 || age < -5 * 60_000);
-  return {
-    harnessId: agent.harnessId,
-    observedAt: Number.isFinite(age) ? sampledAt.toISOString() : "",
-    plan: agent.planName ?? agent.plan ?? undefined,
-    status: expired ? "expired" : stale ? "stale" : agent.status,
-    windows: windows.map(w => ({
-      label: w.label || w.windowKey || (w.windowMinutes === 300 ? "five_hour" : w.windowMinutes === 10080 ? "weekly" : `${w.windowMinutes}m`),
-      provider: w.provider,
-      usedPercent: w.usedPercent,
-      windowMinutes: w.windowMinutes,
-      resetsAt: w.resetsAt,
-      burnRatePerHour: stale ? null : w.burnRatePerHour ?? null,
-      projectedExhaustAt: stale ? null : w.projectedExhaustAt ?? null,
-      pace: stale ? "idle" : w.pace ?? "idle",
-    })),
-  };
 }
 
 function beijingDateRangeDays(days: number): { from: string; to: string } {

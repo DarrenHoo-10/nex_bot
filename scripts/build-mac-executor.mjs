@@ -79,12 +79,13 @@ cpSync(herdrCore, path.join(next, "client-executor/herdr-core"), { recursive: tr
 chmodSync(path.join(next, "client-executor/herdr-core/herdr-core"), 0o755);
 // Bundled TokenDance headless collector sidecar (macOS desktop only; yields cleanly if standalone TokenDance runs).
 const tdCollector = await prepareTokenDanceCollector({ root, platform: "darwin", arch });
+const tdDestDir = path.join(next, "client-executor/tokendance-collector");
+rmSync(tdDestDir, { recursive: true, force: true });
 if (tdCollector.staged && tdCollector.binaryPath) {
-  const tdDestDir = path.join(next, "client-executor/tokendance-collector");
-  rmSync(tdDestDir, { recursive: true, force: true });
   mkdirSync(tdDestDir, { recursive: true });
   const tdDest = path.join(tdDestDir, "tokendance-collector");
   copyFileSync(tdCollector.binaryPath, tdDest);
+  copyFileSync(tdCollector.versionFile, path.join(tdDestDir, ".version"));
   chmodSync(tdDest, 0o755);
 }
 // pdf.js is only imported from legacy/build/pdf.mjs (with its worker); drop the browser bundles, viewer, types and source maps.

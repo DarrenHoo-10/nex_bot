@@ -1,0 +1,169 @@
+/* Floating in-session fuzzy find bar (PC Ctrl+F / Cmd+F) and match highlights. */
+
+.session-find-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.session-find {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 36px;
+  max-width: calc(100% - 28px);
+  padding: 4px 5px 4px 10px;
+  border-radius: 10px;
+  background: var(--na-paper, var(--card, #ffffff));
+  color: var(--na-ink, var(--foreground, #20362b));
+  border: 1px solid var(--na-line, var(--border, #d2e1d6));
+  box-shadow: 0 10px 28px rgba(17, 32, 27, 0.14), 0 2px 6px rgba(17, 32, 27, 0.06);
+}
+
+[data-dark="1"] .session-find {
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.session-find:focus-within {
+  border-color: var(--na-accent, var(--primary, #176643));
+  box-shadow: 0 10px 28px rgba(17, 32, 27, 0.14), 0 0 0 2px color-mix(in srgb, var(--na-accent, var(--primary, #176643)) 18%, transparent);
+}
+
+.session-find-icon {
+  color: var(--na-muted, var(--muted-foreground, #52685a));
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+
+.session-find input {
+  width: 196px;
+  min-width: 96px;
+  flex: 1 1 160px;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  color: inherit;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.session-find input:focus {
+  border: 0;
+  outline: none;
+  box-shadow: none;
+}
+
+.session-find-count {
+  min-width: 36px;
+  padding: 0 5px;
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--na-muted, var(--muted-foreground, #52685a));
+  white-space: nowrap;
+}
+
+.session-find-count[data-empty="1"] {
+  color: var(--destructive, #b3402a);
+}
+
+.session-find .session-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground, #52685a));
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.session-find .session-find-btn:hover:enabled {
+  background: var(--na-hover, var(--secondary, #e4efe8));
+  color: var(--na-ink, var(--foreground, #20362b));
+}
+
+.session-find .session-find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.session-find .session-find-older {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--na-line, var(--border, #d2e1d6));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground, #52685a));
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.session-find .session-find-older:hover:enabled {
+  background: var(--na-hover, var(--secondary, #e4efe8));
+  color: var(--na-ink, var(--foreground, #20362b));
+}
+
+.session-find .session-find-older:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.session-find-spin {
+  animation: session-find-rotate 0.8s linear infinite;
+}
+
+@keyframes session-find-rotate {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Inline text highlights via CSS Custom Highlight API (zero DOM mutation) */
+::highlight(session-find) {
+  background-color: rgba(245, 196, 66, 0.36);
+  color: inherit;
+}
+
+::highlight(session-find-active) {
+  background-color: rgba(245, 158, 11, 0.68);
+  color: inherit;
+}
+
+/* Subtle container highlight for matched & active messages (fallback + clear spatial cue) */
+[data-find-hit="1"] {
+  border-radius: 10px;
+}
+
+[data-find-active="1"] {
+  border-radius: 12px;
+  outline: 2px solid color-mix(in srgb, var(--na-accent, var(--primary, #176643)) 55%, transparent);
+  outline-offset: 4px;
+  scroll-margin-block: 64px;
+}
+
+.cli-msg.is-user[data-find-active="1"] {
+  outline: none;
+}
+
+.cli-msg.is-user[data-find-active="1"] .cli-bubble {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #f59e0b 75%, var(--na-accent, #176643));
+}

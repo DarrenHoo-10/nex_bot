@@ -43,7 +43,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
 
-import { CliAgentsWorkspace } from "./CliAgentsWorkspace";
+import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -89,7 +89,7 @@ async function pickEffort(label: string) {
   await click(button ?? null);
 }
 
-async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: { sidebarList: boolean; onSwitchMode: () => void }) {
+async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter">) {
   fixture.fetchSnapshot.mockResolvedValue(rows);
   fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: rows.workbench ?? [], queues: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
@@ -154,17 +154,19 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
 describe("session list", () => {
   it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
     const onSwitchMode = vi.fn();
-    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode });
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
     const brand = () => container.querySelector(".na-workspace-status button");
     expect(brand()?.textContent).toBe("NexAgent");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     await click(brand());
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
 
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector(".na-workspace-status")).toBeNull();
+    expect(app.querySelector(".na-directory-footer")).toBeNull();
     const header = container.querySelector("[data-testid=cli-new-session] .cli-pane-head")!;
     const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-new-session] textarea")!;
     await act(async () => {
@@ -173,6 +175,7 @@ describe("session list", () => {
     });
     await click(header.querySelector('button[aria-label="打开会话目录"]'));
     expect(app.getAttribute("data-mobile")).toBe("list");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     expect(brand()?.textContent).toBe("NexAgent");
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cli-side .na-new-session")?.textContent).toBe("新建会话");
@@ -850,6 +853,51 @@ describe("session pane", () => {
     expect(text()).toContain("你好");
     expect(text()).toContain("已经修好");
   });
+
+  it("opens PC fuzzy find with Ctrl+F, matches across messages, steps with Enter, and closes with Escape", async () => {
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        { kind: "user", id: "u1", ts: 1, text: "检查 StreamObserver 与 quota_cache.json" },
+        { kind: "assistant", id: "a1", ts: 2, text: "已完成配额数据手动刷新" },
+        { kind: "user", id: "u2", ts: 3, text: "再确认一次 quota cache" },
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    await flush();
+    await flush();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    const input = container.querySelector<HTMLInputElement>('[data-testid="session-find-bar"] input')!;
+    expect(input).not.toBeNull();
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "quotacache");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("2/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u2");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u1");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "配额刷新");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/1");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("a1");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="session-find-bar"]')).toBeNull();
+  });
 });
 
 it("opens attachable sessions directly in chat without subscribing to terminal output", async () => {
@@ -1133,6 +1181,26 @@ describe("new session", () => {
       requestId: expect.any(String),
     }));
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
+  });
+
+  it("starts in the selected checkout without switching branches or creating another worktree", async () => {
+    const linked = "/work/已有 工作树";
+    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature", dirty: true, branches: ["main", "feature"],
+      worktrees: [{ path: ALPHA, branch: "feature" }, { path: linked }] });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:reuse" });
+    await mount({ devices: [device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } })], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    const select = page.querySelector<HTMLSelectElement>(".na-options-menu select")!;
+    await act(async () => {
+      select.value = linked;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(page.querySelector("input[aria-label=新分支名称]")).toBeNull();
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", linked, {});
   });
 
   it("prefills the branch picker with main (master next, then the current branch) and switches in place", async () => {

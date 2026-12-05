@@ -16,10 +16,12 @@
 @import "./atmosphere.css" layer(legacy);
 @import "./glass.css" layer(legacy);
 @import "./connectors.css" layer(legacy);
+@import "./connector-catalog.css" layer(components);
 @import "./provider-settings.css" layer(legacy);
 @import "./components/model-picker.css" layer(legacy);
 @import "./components/model-menu.css" layer(legacy);
 @import "./components/html-preview.css" layer(legacy);
+@import "./components/chat-file-reader.css" layer(components);
 @import "./components/q-avatar.css" layer(legacy);
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
@@ -811,6 +813,14 @@
     border-radius: 24px;
     box-shadow: 0 4px 20px rgba(20, 42, 86, 0.07), inset 0 1px 0 var(--surface-highlight);
     transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .rk-workspace .conversation-input:has(> .na-pets) {
+    position: relative;
+    overflow: visible;
+    margin-top: 29px;
+  }
+  .rk-workspace[data-motion="off"] .conversation-input .na-pets[data-running] :is(.na-pet, .na-pet-plus) {
+    animation: none;
   }
   .rk-workspace .composer.conversation-input:focus-within {
     border-color: var(--brand);
@@ -1726,78 +1736,6 @@
   }
 
   /* Tab 4: Connectors Catalog, Feishu, GitHub, Gmail & MCP */
-  .rk-workspace .connector-catalog-heading {
-    padding: 0 0 18px;
-    margin-bottom: 18px;
-    border-bottom: 1px solid var(--border);
-  }
-  .rk-workspace .connector-catalog-heading h1 {
-    font-size: 20px;
-    font-weight: 660;
-    letter-spacing: -0.02em;
-  }
-  .rk-workspace .connector-catalog-heading > button {
-    border-radius: var(--radius-md);
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 550;
-  }
-  .rk-workspace .connector-catalog-heading > button.primary {
-    background: var(--brand);
-    color: #ffffff;
-  }
-  .rk-workspace .connector-catalog-heading > button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
-  }
-  .rk-workspace .connector-search {
-    height: 40px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    background: var(--background);
-    padding: 0 13px;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-  }
-  .rk-workspace .connector-search:focus-within {
-    outline: none;
-    background: var(--card);
-    border-color: var(--brand);
-    box-shadow: 0 0 0 3px var(--brand-soft);
-  }
-  .rk-workspace .connector-search input {
-    padding: 0;
-    height: 100%;
-    font-size: 13px;
-  }
-  .rk-workspace .connector-catalog-rows {
-    margin-top: 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--background);
-    overflow: hidden;
-  }
-  .rk-workspace .connector-catalog-rows > :not(:first-child) {
-    border-top: 1px solid var(--border);
-  }
-  .rk-workspace .connector-catalog-row {
-    grid-template-columns: 44px minmax(0, 1fr) auto;
-    gap: 14px;
-    padding: 14px 16px;
-    margin: 0;
-    border-radius: 0;
-    transition: background-color 0.12s ease;
-  }
-  .rk-workspace .connector-catalog-row:hover {
-    background: color-mix(in srgb, var(--card) 70%, transparent);
-  }
-  .rk-workspace .connector-catalog-item {
-    margin: 0;
-    padding-right: 16px;
-    border-radius: 0;
-    transition: background-color 0.12s ease;
-  }
-  .rk-workspace .connector-catalog-item:hover {
-    background: color-mix(in srgb, var(--card) 70%, transparent);
-  }
   .rk-workspace .connectors-page .connector-icon {
     width: 44px;
     height: 44px;
@@ -1808,27 +1746,6 @@
   .rk-workspace .connectors-page .connector-icon img {
     width: 30px;
     height: 30px;
-  }
-  .rk-workspace .connector-catalog-copy > strong {
-    font-size: 14.5px;
-    font-weight: 600;
-  }
-  .rk-workspace .connector-catalog-copy > span {
-    margin-top: 2px;
-    font-size: 12.5px;
-  }
-  .rk-workspace .connector-catalog-state {
-    padding: 3px 9px;
-    border-radius: 9999px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-  .rk-workspace .connector-catalog-state.is-added {
-    border-color: color-mix(in srgb, var(--success) 30%, transparent);
-    background: color-mix(in srgb, var(--success) 10%, var(--card));
-    color: var(--success-ink);
   }
   .rk-workspace .connector-navigation {
     margin-bottom: 20px;
@@ -3046,6 +2963,14 @@
   .na-stage .cli-app .cli-main > header.na-workspace-status {
     border-bottom: 0;
   }
+  .na-directory-footer {
+    flex: none;
+    padding: 4px max(12px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    background: var(--na-nav);
+  }
+  .na-directory-footer .workspace-account-name {
+    min-height: 46px;
+  }
 
   /* NexAgent Sidebar & Session List */
   .na-stage .cli-app .na-new-session {
@@ -3432,16 +3357,11 @@
   .cli-app .na-notes-chip:hover {
     background: var(--secondary, var(--na-inset));
   }
-  .na-notes-chip-close {
-    display: inline-grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    margin-left: 2px;
-    border-radius: 999px;
-    background: var(--foreground, #111827);
-    color: var(--card, #ffffff);
-  }
+  .na-stage .cli-app .na-notes-chip { padding: 0 3px 0 0; gap: 0; }
+  .na-notes-chip button { display: inline-flex; align-items: center; justify-content: center; color: inherit; background: transparent; border: 0; cursor: pointer; }
+  .na-notes-chip .na-notes-chip-toggle { gap: 6px; padding: 0 6px 0 10px; height: 100%; }
+  .na-notes-chip .na-notes-chip-close { width: 24px; height: 24px; padding: 0; border-radius: 50%; }
+  .na-notes-chip .na-notes-chip-close:hover { background: var(--secondary); }
 
   .na-message-box .na-compose-pop[data-panel="notes"] {
     left: 12px;
@@ -4594,7 +4514,7 @@
      10c. Composer Pixel Companions, Live Telemetry Pills & Liquid Test Tube
      ========================================================================== */
 
-  .na-stage .cli-app .na-pets {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
     position: absolute;
     top: -23px;
     right: 20px;
@@ -4605,7 +4525,7 @@
     pointer-events: none;
     user-select: none;
   }
-  .na-stage .cli-app .na-pet {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet {
     position: relative;
     display: inline-flex;
     align-items: flex-end;
@@ -4621,20 +4541,20 @@
     animation: na-pet-bob 3.6s ease-in-out infinite;
     transition: transform 0.16s ease;
   }
-  .na-stage .cli-app .na-pet:hover {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet:hover {
     transform: translateY(-3px) scale(1.06);
   }
-  .na-stage .cli-app .na-pet-1 { animation-delay: 0s; margin-right: 1px; }
-  .na-stage .cli-app .na-pet-2 { animation-delay: 0.45s; }
-  .na-stage .cli-app .na-pet-3 { animation-delay: 0.9s; }
-  .na-stage .cli-app .na-pet-4 { animation-delay: 1.35s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-1 { animation-delay: 0s; margin-right: 1px; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-2 { animation-delay: 0.45s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-3 { animation-delay: 0.9s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-4 { animation-delay: 1.35s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet {
     animation: na-pet-hop 1.05s cubic-bezier(0.35, 0.1, 0.35, 1) infinite;
   }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-2 { animation-delay: 0.16s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-3 { animation-delay: 0.32s; }
-  .na-stage .cli-app .na-pets[data-running="1"] .na-pet-4 { animation-delay: 0.48s; }
-  .na-stage .cli-app .na-pet-plus {
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-2 { animation-delay: 0.16s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-3 { animation-delay: 0.32s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running="1"] .na-pet-4 { animation-delay: 0.48s; }
+  :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus {
     position: absolute;
     top: -15px;
     left: 50%;
@@ -4787,12 +4707,16 @@
 
   /* Context + Liquid Test Tube + Quota Popover */
   .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
-    left: auto;
-    right: 8px;
-    bottom: calc(100% + 12px);
-    width: auto;
-    min-width: 248px;
-    max-width: min(444px, calc(100vw - 24px));
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    min-width: 0;
+    width: 448px;
+    max-width: calc(100vw - 24px);
+    max-height: none;
+    height: max-content;
+    overflow: visible;
+    transform-origin: top left;
     padding: 14px;
     border-radius: 18px;
     border: 1px solid var(--na-line-strong);
@@ -4803,7 +4727,7 @@
   }
   .na-stage .cli-app .na-context-detail.na-ctx-card {
     display: grid;
-    grid-template-columns: 112px minmax(226px, 276px);
+    grid-template-columns: 112px minmax(0, 1fr);
     gap: 16px;
     padding: 0;
     align-items: stretch;
@@ -4982,6 +4906,7 @@
   /* Right Details Column */
   .na-stage .cli-app .na-ctx-main {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     min-width: 0;
     align-content: start;
@@ -5045,9 +4970,8 @@
     font-weight: 580;
     font-variant-numeric: tabular-nums;
     text-align: right;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   /* Provider Quota Switcher & Progress Bars */
@@ -5060,6 +4984,7 @@
   }
   .na-stage .cli-app .na-ctx-quota-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -5095,6 +5020,8 @@
   }
   .na-stage .cli-app .na-ctx-provider-tabs {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     align-items: center;
     padding: 2px;
     border-radius: 999px;
@@ -5121,7 +5048,7 @@
   }
   .na-stage .cli-app .na-ctx-qbar-row {
     display: grid;
-    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-columns: fit-content(40%) minmax(20px, 1fr) auto;
     align-items: center;
     gap: 8px;
     font-size: 11.5px;
@@ -5129,7 +5056,7 @@
   }
   .na-stage .cli-app .na-ctx-qbar-label {
     color: var(--na-muted);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .na-stage .cli-app .na-ctx-qbar-track {
     height: 6px;
@@ -5156,11 +5083,25 @@
     white-space: nowrap;
   }
 
+  @media (min-width: 620px) and (max-height: 500px) {
+    .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"]:has(.na-ctx-rows):has(.na-ctx-quota-box) {
+      width: 700px;
+    }
+    .na-stage .cli-app .na-ctx-main:has(.na-ctx-rows):has(.na-ctx-quota-box) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 16px;
+      align-items: start;
+    }
+    .na-stage .cli-app .na-ctx-main > :is(.na-ctx-top, .na-ctx-bar, small) {
+      grid-column: 1 / -1;
+    }
+  }
+
   @media (max-width: 600px) {
     .na-stage .cli-app .na-tel-pills {
       display: none;
     }
-    .na-stage .cli-app .na-pets {
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets {
       transform: scale(0.84);
       transform-origin: right bottom;
       right: 14px;
@@ -5169,15 +5110,25 @@
   }
   @media (max-width: 460px) {
     .na-stage .cli-app .na-context-detail.na-ctx-card {
-      grid-template-columns: minmax(0, 1fr);
+      grid-template-columns: 96px minmax(0, 1fr);
+      gap: 10px;
     }
     .na-stage .cli-app .na-tube-col {
-      display: none;
+      align-self: start;
+      padding-inline: 6px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      row-gap: 3px;
+    }
+    .na-stage .cli-app .na-ctx-qbar-track {
+      grid-column: 1 / -1;
+      grid-row: 2;
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .na-stage .cli-app .na-pet,
-    .na-stage .cli-app .na-pet-plus,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet,
+    :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus,
     .na-stage .cli-app .na-tube-meniscus,
     .na-stage .cli-app .na-tube-bubble,
     .na-stage .cli-app .na-tel-pill.is-burst::after {
@@ -6076,7 +6027,7 @@
     gap: 6px;
     min-width: 0;
   }
-  .na-options-menu button.na-branch-trigger {
+  .na-options-menu :is(button, select).na-branch-trigger {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -6096,10 +6047,10 @@
     transform: none;
     transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
-  .na-options-menu button.na-branch-trigger:hover {
+  .na-options-menu :is(button, select).na-branch-trigger:hover {
     background: color-mix(in srgb, var(--na-hover, rgba(15, 42, 33, 0.06)) 120%, var(--na-inset, #eef4f1));
   }
-  .na-options-menu button.na-branch-trigger:focus-visible,
+  .na-options-menu :is(button, select).na-branch-trigger:focus-visible,
   .na-options-menu .na-branch-picker[data-open] button.na-branch-trigger {
     border-color: var(--na-accent, #0e7a5f);
     background: var(--na-paper, #ffffff);

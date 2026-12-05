@@ -11,6 +11,19 @@ import {
 } from "./message-media";
 
 describe("parseMessageMedia", () => {
+  it("keeps uploaded filenames literal in file-only and mixed user messages", () => {
+    const file = "[**12月归档**.zip](/api/attachments/archive-1)";
+    const archive = { name: "**12月归档**.zip", url: "/api/attachments/archive-1" };
+    expect(parseMessageMedia(file, false, true)).toEqual({ text: "", images: [], files: [archive] });
+    const body = "正文里的链接：[说明](/api/attachments/manual)";
+    const mixed = parseMessageMedia([body, "", file, "[图.png](/api/attachments/img)", "[清单.pdf](/api/attachments/pdf)"].join("\n"), false, true);
+    expect(mixed.text).toBe(body);
+    expect(mixed.images.map(image => image.id)).toEqual(["img"]);
+    expect(mixed.files).toEqual([archive, { name: "清单.pdf", url: "/api/attachments/pdf" }]);
+    const example = "```md\n" + file;
+    expect(parseMessageMedia(example, false, true)).toEqual({ text: example, images: [], files: [] });
+  });
+
   it("extracts NexAgent image references only for its transcript and never keeps the delivery ticket", () => {
     const path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000";
     const code = `\`![示例](${path})\``;

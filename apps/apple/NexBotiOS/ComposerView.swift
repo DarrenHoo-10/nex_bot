@@ -25,6 +25,7 @@ struct ComposerView: View {
     @Binding var quote: QuoteDraft?
     @Binding var menu: ComposerMenu?
     @Environment(Navigation.self) private var nav
+    @State private var dictating = false
     @State private var stopping = false
     @State private var showMentionsDismissed = false
     @State private var showFiles = false
@@ -41,7 +42,7 @@ struct ComposerView: View {
     @State private var revokingRule = false
 
     private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
+    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
     private var bot: Bot? { workspace.bot(botID) }
     /// The assistant's own model; empty while it follows the default.
     private var chatModel: String { bot?.selectedModel ?? "" }
@@ -93,6 +94,9 @@ struct ComposerView: View {
                 .accessibilityLabel("添加文件或指令")
                 Spacer(minLength: 4)
                 ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                DictationButton(client: workspace.client, draft: $conversation.draft, active: $dictating,
+                                disabled: workspace.connection != .connected || conversation.isSending) { actionError = $0 }
+                    .id([botID, conversation.replyJob?.id ?? ""])
                 // While the agent works and nothing is typed, the send key stops it (web composer).
                 if showStop {
                     Button { Task { await stopAll() } } label: {
@@ -120,6 +124,7 @@ struct ComposerView: View {
             }
             .padding(.leading, 6).padding(.trailing, 5).padding(.vertical, 5)
             .glass(RoundedRectangle(cornerRadius: 25, style: .continuous), strong: true)
+            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(.easeOut(duration: 0.12), value: menu)

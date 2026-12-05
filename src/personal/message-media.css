@@ -1,3 +1,17 @@
+.rk-workspace .message-files { display: flex; flex-wrap: wrap; gap: 6px; }
+.rk-workspace .markdown + .message-files { margin-top: 8px; }
+.rk-workspace .message-file-card {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: min(100%, 20rem);
+  box-sizing: border-box; padding: 7px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--card); color: var(--card-foreground); font-size: 13px; line-height: 1.5; text-decoration: none;
+}
+.rk-workspace a.message-file-card:hover { background: var(--secondary); color: var(--secondary-foreground); }
+.rk-workspace a.message-file-card:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.rk-workspace .message-file-card svg { flex: none; }
+.rk-workspace .message-file-name { display: flex; min-width: 0; white-space: pre; }
+.rk-workspace .message-file-name > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rk-workspace .message-file-name > :last-child { flex: none; }
+
 /* Image thumbnails above a chat message. The native action menu opens on a
    right-click (pointer) or a long press (touch), so no download link needs to
    live inside the message body. */

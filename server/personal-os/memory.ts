@@ -3,6 +3,7 @@ import { MemoryLedger } from "./memory-ledger.ts";
 import { policyTools } from "./policy.ts";
 import { MemoryPrivacy, type ForgetPlan } from "./memory-privacy.ts";
 import { AssistantMemory } from './assistant-memory.ts';
+import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
 import { CoreMemory } from './core-memory.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
@@ -23,6 +24,7 @@ export class MemoryModule {
     const replayed: ForgetPlan[] = [];
     this.privacy.replay((plan) => { fence(plan); replayed.push(plan); });
     this.ledger = new MemoryLedger(store, undefined, changed);
+    this.personal.reviewDeletionSources = (job,signal) => reviewDeletionSources(this,job,signal);
     for (const plan of replayed) for (const bank of plan.banks) if (store.get("SELECT id FROM memory_bank_bindings WHERE id=?", bank)) this.ledger.invalidate(bank);
     for (const rule of store.all("SELECT plan_json FROM memory_forget_rules WHERE status='cleaning'")) for (const bank of (JSON.parse(String(rule.plan_json)) as ForgetPlan).banks) if (store.get("SELECT state FROM memory_bank_bindings WHERE id=?", bank)?.state === "ready") this.ledger.invalidate(bank);
   }
@@ -116,7 +118,7 @@ export class MemoryModule {
     const bot = this.store.get("SELECT bot_id FROM tasks WHERE id=?", taskId)?.bot_id;
     if (!bot) return;
     const notes = new Set([...documents, ...this.list(String(bot)).slice(0, 15).map((doc) => String(doc.id))]);
-    const history = this.store.all("SELECT id,task_id FROM agent_messages WHERE bot_id=? AND (task_id IS NULL OR task_id!=?) ORDER BY seq DESC", bot, taskId);
+    const history = this.store.all("SELECT id,task_id FROM visible_agent_messages WHERE bot_id=? AND (task_id IS NULL OR task_id!=?) ORDER BY seq DESC", bot, taskId);
     for(const message of history)this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)',taskId,message.id);
     const rawMessages = new Set(history.map((message) => String(message.id)));
     const refs = new Set(references);
@@ -126,10 +128,14 @@ export class MemoryModule {
     if (parent) this.store.run("INSERT OR IGNORE INTO memory_task_sources SELECT ?,source_id FROM memory_task_sources WHERE task_id=?", taskId, parent.parent_task_id);
   }
   expand(botId: string, ref: string) {
-    if(ref.startsWith('message:')) return {ref,sourceClass:'original',content:this.personal.source(botId,ref.slice(8)).content};
+    if(ref.startsWith('message:')) {
+      if (!this.store.get("SELECT id FROM visible_agent_messages WHERE bot_id=? AND id=?",botId,ref.slice(8))) throw new Error('消息已删除');
+      return {ref,sourceClass:'original',content:this.personal.source(botId,ref.slice(8)).content};
+    }
     if(ref.startsWith('episode:')) return {ref,sourceClass:'synthesized',content:this.personal.source(botId,ref).content};
     const source = this.store.get("SELECT s.* FROM memory_source_registry s JOIN memory_bank_bindings b ON b.id=s.bank_id WHERE s.id=? AND s.status='active'", ref);
     if (!source) throw new Error("来源已撤回或不可见");
+    if (source.source_kind === 'message' && !this.store.get("SELECT id FROM visible_agent_messages WHERE id=?",source.original_id)) throw new Error("消息已删除");
     const payload = this.ledger.source(source); if (!payload) throw new Error("来源已变化");
     return { ref, sourceClass: source.source_class, content: payload.content, contentHash: source.content_hash };
   }

@@ -207,6 +207,11 @@ export interface CliStatsActivityResponse {
 
 export type CliStatsQuotaPace = "idle" | "ok" | "tight" | "exhaust";
 
+export function isFreshQuotaSample(observed: number, now: number): boolean {
+  const age = now - observed;
+  return age >= -5 * 60_000 && age < 30 * 60_000;
+}
+
 export interface CliStatsQuotaWindow {
   label: string;
   provider?: string;
@@ -216,14 +221,26 @@ export interface CliStatsQuotaWindow {
   burnRatePerHour?: number | null;
   projectedExhaustAt?: number | null;
   pace: CliStatsQuotaPace;
+  /** Used share compared with elapsed share of a fresh, already-started window. */
+  cyclePace?: "ahead" | "behind";
+}
+
+export interface CliStatsQuotaSource {
+  installationId: string;
+  deviceId?: string;
+  deviceName?: string;
 }
 
 export interface CliStatsQuotaAgent {
+  /** Owner-scoped display identifier for an authenticated allowance, stable across source devices and resets. */
+  accountId?: string;
   harnessId: string;
   observedAt: string;
   plan?: string;
   status: string;
   windows: CliStatsQuotaWindow[];
+  /** Verified reports for one account, newest source first. */
+  sources?: CliStatsQuotaSource[];
 }
 
 export interface CliStatsQuotaDeviceGroup {
@@ -239,6 +256,53 @@ export interface CliStatsQuotasResponse {
   configured: boolean;
   error?: string;
   devices: CliStatsQuotaDeviceGroup[];
+}
+
+export function quotaHarnessId(id: string): string {
+  switch (id.toLowerCase()) {
+    case "agy": case "antigravity-cli": return "antigravity";
+    case "claude": return "claude-code";
+    case "codex-cli": return "codex";
+    case "z-code": return "zcode";
+    default: return id.toLowerCase();
+  }
+}
+
+export interface CliStatsQuotaAccount {
+  id: string;
+  agent: CliStatsQuotaAgent;
+  sources: CliStatsQuotaSource[];
+}
+
+interface CliStatsQuotaHarness {
+  harnessId: string;
+  accounts: CliStatsQuotaAccount[];
+  latestUnread?: CliStatsQuotaAgent;
+}
+
+export function quotaHarnessAccounts(devices: CliStatsQuotaDeviceGroup[]): CliStatsQuotaHarness[] {
+  const groups = new Map<string, CliStatsQuotaHarness>();
+  for (const { installationId, deviceId, deviceName, agents } of devices) {
+    for (const agent of agents) {
+      const harnessId = quotaHarnessId(agent.harnessId);
+      const group: CliStatsQuotaHarness = groups.get(harnessId) ?? { harnessId, accounts: [] };
+      groups.set(harnessId, group);
+      if (!agent.accountId && !agent.windows.length && !["unlimited", "no_quota"].includes(agent.status)) {
+        if (!group.latestUnread || (Date.parse(agent.observedAt) || 0) > (Date.parse(group.latestUnread.observedAt) || 0)) {
+          group.latestUnread = agent.status === "ok" || agent.status === "ready" ? { ...agent, status: "unavailable" } : agent;
+        }
+        continue;
+      }
+      const provider = harnessId === "zcode" ? agent.windows[0]?.provider : undefined;
+      const id = agent.accountId ?? JSON.stringify([installationId, harnessId, provider]);
+      const sources = agent.sources?.length ? agent.sources : [{ installationId, deviceId, deviceName }];
+      group.accounts.push({ id, agent, sources });
+    }
+  }
+  for (const { accounts } of groups.values()) {
+    accounts.sort((a, b) => Number(!!b.agent.accountId) - Number(!!a.agent.accountId) || a.id.localeCompare(b.id));
+  }
+  return [...groups.values()].sort((a, b) => a.harnessId.localeCompare(b.harnessId));
 }
 
 export interface CollectorBootstrapPayload {

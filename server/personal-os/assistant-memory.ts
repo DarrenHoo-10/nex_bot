@@ -39,6 +39,7 @@ export class AssistantMemory {
   readonly requests=new Map<AbortController,{botId:string;job:Promise<unknown>}>();
   closing = false;
   authorize?: () => Promise<boolean>;
+  reviewDeletionSources?: (job: Row, signal: AbortSignal) => Promise<boolean>;
   /** Hybrid recall over memories, episode archives and documents; also owns the embedding/rerank configuration. */
   readonly retrieval: Retrieval;
   /** Topic entries: merging new facts, the core memory index and the one-time migration. */
@@ -121,7 +122,7 @@ export class AssistantMemory {
   importDates(botId:string,from:number,to:number){
     if(!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from<0||to<from)throw new Error('日期范围无效');
     const settings=this.settings(botId);
-    const range=this.store.get("SELECT MIN(seq) first,MAX(seq) last FROM agent_messages WHERE bot_id=? AND created_at BETWEEN ? AND ? AND seq<=? AND role IN ('user','assistant','peer')",botId,from,to,settings.cursor_seq);
+    const range=this.store.get("SELECT MIN(seq) first,MAX(seq) last FROM visible_agent_messages WHERE bot_id=? AND created_at BETWEEN ? AND ? AND seq<=? AND role IN ('user','assistant','peer')",botId,from,to,settings.cursor_seq);
     if(range?.first==null||range.last==null)throw new Error('该时间段没有可导入的历史');
     this.importHistory(botId,Number(range.first),Number(range.last));
   }
@@ -218,7 +219,10 @@ export class AssistantMemory {
     return this.pending;
   }
   async pump() {
-    if (this.closing || !this.globalSettings().enabled || this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL") || (this.authorize && !await this.authorize())) return;
+    if (this.closing || (!this.globalSettings().enabled && !this.store.get('SELECT id FROM message_deletion_jobs WHERE completed_at IS NULL AND next_attempt<=? LIMIT 1',now()))) return;
+    if ((this.authorize && !await this.authorize()) || this.closing) return;
+    await this.reviewDeletion();
+    if (this.closing || !this.globalSettings().enabled || this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL")) return;
     for (const candidate of this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' AND s.next_attempt<=? ORDER BY COALESCE(s.last_success,0)", now())) {
       const settings = this.settings(String(candidate.bot_id));
       const botId = String(settings.bot_id);
@@ -229,6 +233,80 @@ export class AssistantMemory {
       finally { this.controller = undefined; this.activeBot = undefined; }
       break; // One bank per tick; round-robin by last_success.
     }
+  }
+  /** One affected knowledge entry per tick. Commit its decision and the cursor together so a restart can resume. */
+  private async reviewDeletion() {
+    const job = this.store.get("SELECT * FROM message_deletion_jobs WHERE completed_at IS NULL AND next_attempt<=? ORDER BY next_attempt,created_at LIMIT 1", now());
+    if (!job) return;
+    // Native group tasks cannot write personal knowledge. Their transcripts stay within the group.
+    if (job.group_id || this.store.get("SELECT id FROM bots WHERE id=? AND status='deleted'",job.bot_id)) {
+      this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?',now(),job.id);
+      return;
+    }
+    // The turn can still produce a memory.write receipt after its chat bubble has disappeared.
+    const unfinished = this.store.get(`SELECT 1 FROM agent_messages m WHERE m.id IN (SELECT value FROM json_each(?))
+      AND (EXISTS(SELECT 1 FROM tasks t WHERE t.id=m.task_id AND t.ended_at IS NULL)
+      OR EXISTS(SELECT 1 FROM agent_topic_inputs i WHERE i.message_id=m.id AND i.status='pending')) LIMIT 1`,job.message_ids);
+    if (unfinished) {
+      this.store.run('UPDATE message_deletion_jobs SET next_attempt=? WHERE id=?',now()+30_000,job.id);
+      return;
+    }
+    const memory = this.store.get(`SELECT m.rowid position,m.* FROM assistant_memories m
+      JOIN bots b ON b.id=m.bot_id AND b.status!='deleted'
+      WHERE m.status='active' AND m.rowid>? AND EXISTS(
+        SELECT 1 FROM json_each(m.refs_json) r WHERE json_extract(r.value,'$.id') IN (SELECT value FROM json_each(?)))
+      ORDER BY m.rowid LIMIT 1`, job.cursor, job.message_ids);
+    const botId = String(memory?.bot_id ?? job.bot_id), controller = new AbortController();
+    this.controller = controller; this.activeBot = botId;
+    try {
+      if (!memory) {
+        if (job.bot_id && await this.reviewDeletionSources?.(job, controller.signal)) return;
+        this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?', now(), job.id);
+        return;
+      }
+      if (!this.enabled(botId)) {
+        this.store.run('UPDATE message_deletion_jobs SET next_attempt=? WHERE id=?', now()+60_000, job.id);
+        return;
+      }
+      const settings = this.settings(botId);
+      const deletedIds = new Set(JSON.parse(String(job.message_ids)) as string[]);
+      const refs = sourceRefs(memory).sort((a,b) => Number(deletedIds.has(b.id))-Number(deletedIds.has(a.id)));
+      const excerpt = Math.max(80, Math.min(1000, Math.floor(this.window(settings) / Math.min(refs.length || 1,24))));
+      const evidence = refs.slice(0,24).map(ref => {
+        const original = ref.id.startsWith('episode:') ? undefined : this.store.get('SELECT deleted_at FROM agent_messages WHERE id=?',ref.id);
+        let content = '';
+        try { content = String(this.sourceAny(ref.id).content); } catch { /* removed evidence */ }
+        return { ref, deleted: !!original?.deleted_at || !content || hash(content) !== ref.hash, content: secret.test(content) ? '' : content.slice(0,excerpt) };
+      });
+      const decision = await this.call(settings, 'message-deletion',
+        '用户删除了聊天记录。复核引用这些消息的知识条目。如果仍应保留原有知识，返回 {"action":"keep"}。如果应撤回，返回 {"action":"retire"}。如果剩余来源仅支持部分内容，返回 {"action":"revise","content":"修订正文","title":"修订标题","sources":["仍有效的来源id"]}。仅依据所给资料。',
+        { title: secret.test(String(memory.title)) ? '[敏感信息]' : memory.title,
+          content: secret.test(String(memory.content)) ? '[敏感信息]' : String(memory.content).slice(0,this.window(settings)),
+          totalSources: refs.length, evidence: evidence.map(({ref,deleted,content}) => ({ id:ref.id, deleted, content })) }, controller.signal);
+      this.store.transaction(() => {
+        this.check(settings, controller.signal);
+        if (!this.store.get('SELECT id FROM message_deletion_jobs WHERE id=? AND cursor=? AND completed_at IS NULL',job.id,job.cursor)) return;
+        if (!this.store.get("SELECT id FROM assistant_memories WHERE id=? AND status='active' AND version=?", memory.id,memory.version)) return;
+        if (decision.action === 'retire') this.retire([String(memory.id)]);
+        else if (decision.action === 'revise') {
+          const sources = decision.sources;
+          if (!Array.isArray(sources) || !sources.length) throw new Error('修订缺少来源');
+          const refs = sources.map(source => {
+            const entry = evidence.find(item => item.ref.id === source && !item.deleted);
+            if (!entry || this.store.get('SELECT id FROM agent_messages WHERE id=? AND deleted_at IS NOT NULL', entry.ref.id)) throw new Error('修订来源已变化');
+            return entry.ref;
+          });
+          const title = text(decision.title,160), body = text(decision.content,12000);
+          if (secret.test(body) || secret.test(title)) throw new Error('修订内容包含敏感信息');
+          this.put(botId,String(memory.kind),title,body,refs,memory,false,this.access.isUser(String(memory.id)));
+        } else if (decision.action !== 'keep') throw new Error('删除复核结果无效');
+        if (decision.action !== 'keep' && memory.kind === 'topic') this.topics.indexTopics(botId,true);
+        this.store.run('UPDATE message_deletion_jobs SET cursor=?,next_attempt=0,attempts=0 WHERE id=?',memory.position,job.id);
+      });
+    } catch {
+      const attempts = Number(job.attempts)+1;
+      this.store.run('UPDATE message_deletion_jobs SET attempts=?,next_attempt=? WHERE id=?',attempts,now()+backoff[Math.min(attempts-1,backoff.length-1)],job.id);
+    } finally { this.controller = undefined; this.activeBot = undefined; }
   }
   check(settings: Row, signal: AbortSignal, refs: Source[] = []) {
     const current = this.settings(String(settings.bot_id));
@@ -343,7 +421,7 @@ export class AssistantMemory {
     const botId = String(settings.bot_id);
     const imported = this.store.get('SELECT * FROM assistant_memory_imports WHERE bot_id=? ORDER BY rowid LIMIT 1', botId);
     const cursor = imported ? Number(imported.from_seq)-1 : Number(settings.cursor_seq), offset = imported ? Number(imported.offset) : Number(settings.cursor_offset);
-    const messages = this.store.all("SELECT * FROM agent_messages WHERE bot_id=? AND seq>=? AND seq<=? AND role IN ('user','assistant','peer') AND (source_key NOT LIKE 'stock-history:%' OR ?) ORDER BY seq LIMIT 20", botId, cursor+(offset ? 0 : 1), imported?.to_seq ?? Number.MAX_SAFE_INTEGER, imported?1:0);
+    const messages = this.store.all("SELECT * FROM visible_agent_messages WHERE bot_id=? AND seq>=? AND seq<=? AND role IN ('user','assistant','peer') AND (source_key NOT LIKE 'stock-history:%' OR ?) ORDER BY seq LIMIT 20", botId, cursor+(offset ? 0 : 1), imported?.to_seq ?? Number.MAX_SAFE_INTEGER, imported?1:0);
     const batch: Array<{ id: string; role: string; text: string; at: number }> = []; const refs: Source[] = [];
     let remaining = Math.min(12000, Math.floor(this.store.modelLimitSettings({ ...this.store.modelConfig(botId), model: String(settings.model) || this.store.modelConfig().model }).contextWindow / 4));
     let nextSeq = cursor, nextOffset = offset;
@@ -380,6 +458,7 @@ export class AssistantMemory {
       for (const raw of result.items as Record<string, unknown>[]) {
         if (!['fact','experience'].includes(String(raw.kind)) || !Array.isArray(raw.sources) || !raw.sources.length) throw new Error('事实来源无效');
         const sources = raw.sources.map(key => { const ref = refs.find(ref => ref.id === key); if (!ref) throw new Error('模型引用了未知原文'); return ref; });
+        if (sources.some(ref => this.store.get('SELECT id FROM agent_messages WHERE id=? AND deleted_at IS NOT NULL',ref.id))) continue;
         const content = text(raw.content, 4000), title = text(raw.title, 120);
         const kind=sources.some(ref=>['assistant','episode'].includes(String(batch.find(row=>row.id===ref.id)?.role)))?'experience':String(raw.kind);
         if (!this.store.get("SELECT id FROM assistant_memories WHERE bot_id=? AND kind=? AND content=? AND refs_json=?", botId, kind, content, JSON.stringify(sources))) this.put(botId, kind, title, content, sources);
@@ -421,11 +500,11 @@ export class AssistantMemory {
     const totals=this.store.get('SELECT SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens,SUM(cache_read) cache_read,SUM(cache_write) cache_write,COUNT(*) calls,SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) unknown_calls FROM assistant_usage WHERE bot_id=? AND created_at>=?',botId,start.getTime());
     const groups=this.store.all('SELECT purpose,COUNT(*) calls,SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens FROM assistant_usage WHERE bot_id=? AND created_at>=? GROUP BY purpose',botId,start.getTime());
     const counts=this.store.all("SELECT kind,COUNT(*) count FROM assistant_memories WHERE bot_id=? AND status='active' GROUP BY kind",botId);
-    const pending=settings.version?Number(this.store.get("SELECT COUNT(*) n FROM agent_messages WHERE bot_id=? AND seq>? AND role IN ('user','assistant','peer')",botId,settings.cursor_seq)!.n)+(settings.cursor_offset?1:0):0;
+    const pending=settings.version?Number(this.store.get("SELECT COUNT(*) n FROM visible_agent_messages WHERE bot_id=? AND seq>? AND role IN ('user','assistant','peer')",botId,settings.cursor_seq)!.n)+(settings.cursor_offset?1:0):0;
     const injected=this.store.get('SELECT SUM(m.memory_tokens) tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE r.bot_id=? AND m.created_at>=?',botId,start.getTime());
     const trend=this.store.all("SELECT date(created_at/1000,'unixepoch','localtime') day,SUM(input_tokens+output_tokens) tokens,COUNT(*) calls FROM assistant_usage WHERE bot_id=? AND created_at>=? GROUP BY day ORDER BY day",botId,start.getTime());
     const compression=this.store.get('SELECT COUNT(*) count,MAX(tokens_before) largest FROM context_checkpoints WHERE bot_id=?',botId);
-    const historyRange=this.store.get('SELECT MIN(created_at) first,MAX(created_at) last FROM agent_messages WHERE bot_id=? AND seq<=?',botId,settings.cursor_seq);
+    const historyRange=this.store.get('SELECT MIN(created_at) first,MAX(created_at) last FROM visible_agent_messages WHERE bot_id=? AND seq<=?',botId,settings.cursor_seq);
     const topics=this.topics.list(botId),migration=this.store.get('SELECT state,snapshot_rowid,triaged_rowid,retired FROM assistant_memory_migrations WHERE bot_id=?',botId)??null;
     const stepStates=this.store.all('SELECT step,failures,next_at,error FROM assistant_memory_steps WHERE bot_id=?',botId);
     return {settings:{...settings,effective_daily_budget:effectiveDailyBudget(Number(settings.daily_budget))},steps:stepStates,totals,groups,trend,compression,historyRange,counts,calls:calls.slice(0,100),pending,imports:this.store.all('SELECT * FROM assistant_memory_imports WHERE bot_id=?',botId),memoryTokens:injected?.tokens??null,working:this.activeBot===botId,topics,migration,cost:null};

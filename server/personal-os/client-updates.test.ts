@@ -31,6 +31,19 @@ describe("client updates", () => {
     expect(newerVersion("0.9.9", "unknown")).toBe(true);
   });
 
+  it("exposes verified Apple distribution channels while keeping the downloadable installer for existing clients", async () => {
+    const file = manifest.platforms.android;
+    const invite = "https://testflight.apple.com/join/Example1";
+    const apple = (url: string) => parseManifest({ ...manifest, platforms: {
+      mac: { ...file, notarized: true }, ios: { ...file, testFlightUrl: url },
+    } });
+    const source = new ClientUpdateSource({ ...mirror, manifest: async () => apple(invite) });
+    expect((await source.downloads())?.mac?.notarized).toBe(true);
+    expect((await source.downloads())?.ios?.testFlightUrl).toBe(invite);
+    expect((await source.check("ios", "0.2.8", "https://core.test")).url).toContain("/api/client/installer/ios/");
+    expect(apple("https://example.test/join/Example1")?.platforms.ios?.testFlightUrl).toBeUndefined();
+  });
+
   it("drops manifest entries that could send a client elsewhere or fail verification", () => {
     const parsed = parseManifest({ ...manifest, platforms: {
       ...manifest.platforms,

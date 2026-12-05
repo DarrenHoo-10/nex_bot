@@ -30,7 +30,7 @@ export class RoutineModule {
     if (!occurrence || (occurrence.task_id && this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", occurrence.task_id))) throw new Error("执行记录不存在或已遗忘");
     const task = occurrence.task_id ? this.store.get("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE id=?", occurrence.task_id) ?? null : null;
     const messages = task ? this.store.all("SELECT id,role,content,created_at FROM transcript WHERE task_id=? ORDER BY created_at,rowid", task.id) : [];
-    const steps = task ? this.store.all("SELECT id,tool_name,status,created_at FROM tool_calls WHERE task_id=? ORDER BY created_at,rowid", task.id).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
+    const steps = task ? this.store.all("SELECT id,tool_name,status,created_at FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid", task.id).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
     const streaming = task ? this.agents.runtime.workers.get(String(task.id))?.streaming ?? "" : "";
     return { occurrence, task, messages, steps, streaming };
   }

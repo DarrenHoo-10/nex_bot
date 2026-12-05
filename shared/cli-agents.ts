@@ -1053,6 +1053,12 @@ export interface CliGitInfo {
   error?: string;
 }
 
+export interface CliGitWorktree {
+  path: string;
+  /** Display name only. Absent when HEAD is detached. */
+  branch?: string;
+}
+
 export interface CliGitBranches {
   /** false when `cwd` is outside a Git repository */
   git: boolean;
@@ -1062,6 +1068,8 @@ export interface CliGitBranches {
   dirty?: boolean;
   /** local branches of the repository, current / main / master first */
   branches: string[];
+  /** Existing checkouts on this device. Older executors omit this field. */
+  worktrees?: CliGitWorktree[];
 }
 
 export interface CliOpResult {
@@ -2030,11 +2038,16 @@ function gitBranches(o: Rec): CliGitBranches {
     branches.push(entry);
   }
   const current = present(o, "current") && isCliBranchName(o.current) ? o.current : undefined;
+  const worktrees = Array.isArray(o.worktrees) ? arr(o.worktrees, CLI_BRANCH_LIMIT).flatMap((entry) => {
+    const tree = rec(entry);
+    return isAbsoluteCwd(tree.path) ? [pick({ path: tree.path, branch: optStr(tree, "branch", CLI_LIMITS.gitBranch, 1) })] : [];
+  }) : undefined;
   return pick({
     git,
     current,
     dirty: o.dirty === true ? true : undefined,
     branches,
+    worktrees,
   });
 }
 

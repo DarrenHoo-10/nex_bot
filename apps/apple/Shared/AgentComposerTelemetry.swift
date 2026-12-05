@@ -9,11 +9,11 @@ enum NexAgentComposerPrefs {
 struct AgentQuotaWindowInfo: Identifiable, Sendable {
     var id: String { label }
     let label: String
-    let remainingPercent: Int
-    let usedPercent: Int
+    let remainingPercent: Double
+    var remainingText: String { remainingPercent.formatted(.number.precision(.fractionLength(0...2))) + "%" }
     let windowMinutes: Int
     let resetsIn: String?
-    let pace: String
+    let scope: String?
 }
 
 struct AgentQuotaProviderInfo: Identifiable, Sendable {
@@ -31,25 +31,23 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     let weekly: AgentQuotaWindowInfo?
     let providers: [AgentQuotaProviderInfo]
     let preferredProviderId: String?
-    let avgTps: Double?
-    let recentTps: Double?
+    let displayTps: Double?
     let ttftMs: Double?
     let cacheHitRate: Double?
 
-    var displayTps: Double? { avgTps ?? recentTps }
-    var hasInlinePills: Bool { fiveHour != nil || displayTps != nil || cacheHitRate != nil }
+    var hasInlinePills: Bool { fiveHour != nil || weekly != nil || displayTps != nil || cacheHitRate != nil }
 
     static func build(
         overview: CliStatsOverviewResponse?,
         quotas: CliStatsQuotasResponse?,
-        items _: [CliItem],
+        isRunning: Bool,
         engine: CliEngine,
         deviceId: String,
         sessionTelemetry: CliSessionTelemetry? = nil
     ) -> AgentComposerTelemetrySnapshot {
         let providers = buildProviders(quotas: quotas, deviceId: deviceId)
         let preferredKey = engineProviderKey(engine)
-        let preferred = providers.first(where: { $0.id == preferredKey }) ?? providers.first
+        let preferred = providers.first(where: { $0.id == preferredKey })
 
         let summary = (overview?.configured == true) ? overview?.summary : nil
         let cacheRate: Double? = summary?.cacheHitRate.value.flatMap { raw in
@@ -57,12 +55,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
             let pct = raw <= 1 ? raw * 100 : raw
             return min(100, max(0, pct))
         }
-        let overviewTps = sanitizeTps(summary?.outputTps.p50 ?? summary?.outputTps.value)
-        let liveTps = (sessionTelemetry?.streaming == true) ? sanitizeTps(sessionTelemetry?.liveTps) : nil
-        let idleTps = sanitizeTps(sessionTelemetry?.medianTps)
-            ?? overviewTps
-            ?? sanitizeTps(sessionTelemetry?.liveTps)
-        let unifiedTps = liveTps ?? idleTps
+        let liveTps = isRunning && sessionTelemetry?.streaming == true ? sanitizeTps(sessionTelemetry?.liveTps) : nil
         let ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs)
 
         return AgentComposerTelemetrySnapshot(
@@ -70,8 +63,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
             weekly: preferred?.weekly,
             providers: providers,
             preferredProviderId: preferred?.id,
-            avgTps: unifiedTps,
-            recentTps: unifiedTps,
+            displayTps: liveTps,
             ttftMs: ttftMs,
             cacheHitRate: cacheRate
         )
@@ -130,40 +122,42 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         return "\(mins)m"
     }
 
-    private static func isFiveHour(_ win: CliStatsQuotaWindow) -> Bool {
-        if win.windowMinutes > 0 && win.windowMinutes <= 420 { return true }
-        let lower = win.label.lowercased()
-        return lower.contains("5h") || lower.contains("5小时") || lower.contains("session")
-    }
-
-    private static func isWeekly(_ win: CliStatsQuotaWindow) -> Bool {
-        if win.windowMinutes >= 1440 { return true }
-        let lower = win.label.lowercased()
-        return lower.contains("week") || lower.contains("7d") || lower.contains("周")
+    private static func summaryWindow(_ windows: [AgentQuotaWindowInfo], minutes: Int) -> AgentQuotaWindowInfo? {
+        let matching = windows.filter { $0.windowMinutes == minutes }
+        return matching.first { $0.scope == nil } ?? (matching.count == 1 ? matching.first : nil)
     }
 
     private static func buildProviders(quotas: CliStatsQuotasResponse?, deviceId: String) -> [AgentQuotaProviderInfo] {
         guard let quotas, quotas.configured, !quotas.devices.isEmpty else { return [] }
-        let ordered = quotas.devices.sorted { a, b in
-            if a.deviceId == deviceId && b.deviceId != deviceId { return true }
-            return false
-        }
+        let now = Date()
         var order: [String] = []
         var grouped: [String: [AgentQuotaWindowInfo]] = [:]
-        for device in ordered {
-            for agent in device.agents where agent.status != "stale" && agent.status != "expired" {
+        for device in quotas.devices {
+            for agent in device.agents {
+                let status = agent.displayStatus(at: now)
+                guard device.deviceId == deviceId || device.installationId == deviceId ||
+                        agent.sources?.contains(where: { $0.deviceId == deviceId || $0.installationId == deviceId }) == true,
+                      status == "ready" || status == "ok" else { continue }
                 for win in agent.windows {
+                    if let raw = win.resetsAt, (raw > 1e12 ? raw / 1000 : raw) <= now.timeIntervalSince1970 { continue }
                     let key = normalizeProviderKey(harnessId: agent.harnessId, provider: win.provider)
-                    let used = min(100, max(0, Int(win.usedPercent.rounded())))
-                    let remaining = min(100, max(0, 100 - used))
-                    let label = isFiveHour(win) ? "5h窗口" : isWeekly(win) ? "周额度" : win.label
+                    let used = min(100, max(0, win.usedPercent))
+                    let remaining = ((100 - used) * 100).rounded() / 100
+                    let windowLabel: String = switch win.windowMinutes {
+                    case 300: "5h窗口"
+                    case 10080: "周额度"
+                    case 1440: "每日额度"
+                    default: win.label
+                    }
+                    let isAgy = ["agy", "antigravity"].contains(agent.harnessId.lowercased())
+                    let scope = isAgy && win.provider != "Google" ? win.provider : nil
+                    let label = [windowLabel, scope].compactMap { $0 }.joined(separator: " · ")
                     let mapped = AgentQuotaWindowInfo(
                         label: label,
                         remainingPercent: remaining,
-                        usedPercent: used,
                         windowMinutes: win.windowMinutes,
                         resetsIn: formatCountdown(resetsAt: win.resetsAt),
-                        pace: win.pace
+                        scope: scope
                     )
                     if grouped[key] == nil {
                         order.append(key)
@@ -176,11 +170,11 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         }
         return order.compactMap { key in
             guard let windows = grouped[key], !windows.isEmpty else { return nil }
-            let fiveHour = windows.first { ($0.windowMinutes > 0 && $0.windowMinutes <= 420) || $0.label.contains("5h") }
-            let weekly = windows.first { $0.windowMinutes >= 1440 || $0.label.contains("周") }
+            let fiveHour = summaryWindow(windows, minutes: 300)
+            let weekly = summaryWindow(windows, minutes: 10080)
             let (statusLabel, statusTone): (String, String) = {
-                if windows.contains(where: { $0.pace == "exhaust" || $0.remainingPercent <= 5 }) { return ("紧张", "exhaust") }
-                if windows.contains(where: { $0.pace == "tight" || $0.remainingPercent <= 25 }) { return ("偏紧", "tight") }
+                if windows.contains(where: { $0.remainingPercent <= 5 }) { return ("紧张", "exhaust") }
+                if windows.contains(where: { $0.remainingPercent <= 25 }) { return ("偏紧", "tight") }
                 if windows.contains(where: { $0.remainingPercent > 0 }) { return ("充裕", "ok") }
                 return ("空闲", "idle")
             }()
@@ -204,11 +198,30 @@ struct AgentComposerTelemetrySnapshot: Sendable {
 
     static func formatTps(_ tps: Double?) -> String {
         guard let tps, tps.isFinite, tps > 0 else { return "--" }
-        return String(format: "%.1f", tps)
+        return String(format: "%.0f", tps.rounded())
     }
 }
 
 // MARK: - Pixel Companions Perched on Top of the Composer
+
+struct ChatComposerCompanions: ViewModifier {
+    let state: CompanionState
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var enabled = true
+    @State private var celebrations = 0
+
+    func body(content: Content) -> some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            if enabled {
+                AgentPixelCompanions(running: state == .thinking || state == .working, celebrateNonce: celebrations)
+                    .padding(.trailing, 16)
+                    .onChange(of: state) { _, next in
+                        if next == .done { celebrations += 1 }
+                    }
+            }
+            content
+        }
+    }
+}
 
 struct AgentPixelCompanions: View {
     let running: Bool
@@ -340,19 +353,19 @@ struct AgentTelemetryControl: View {
         let _ = nexAgentSkinRaw
         HStack(spacing: 4) {
             #if os(macOS)
-            if let fiveHour = telemetry?.fiveHour {
+            if let quota = telemetry?.fiveHour ?? telemetry?.weekly {
                 telemetryPill {
-                    Text("5h").foregroundStyle(Theme.nexAgentMuted)
-                    Text("\(fiveHour.remainingPercent)%").fontWeight(.semibold).foregroundStyle(paceColor(fiveHour.pace, remaining: fiveHour.remainingPercent))
+                    Text(quota.windowMinutes == 300 ? "5h 剩余" : "周窗口剩余").foregroundStyle(Theme.nexAgentMuted)
+                    Text(quota.remainingText).fontWeight(.semibold).foregroundStyle(quotaColor(remaining: quota.remainingPercent))
                 }
-                .help("5h 配额剩余 \(fiveHour.remainingPercent)%\(fiveHour.resetsIn.map { " · \($0) 后重置" } ?? "")")
+                .help("\(quota.label) · 剩余 \(quota.remainingText)\(quota.resetsIn.map { " · \($0) 后重置" } ?? "")")
             }
             if let tps = telemetry?.displayTps {
                 telemetryPill {
                     Text(AgentComposerTelemetrySnapshot.formatTps(tps)).fontWeight(.semibold).foregroundStyle(Theme.nexAgentInk)
                     Text("tok/s").foregroundStyle(Theme.nexAgentMuted)
                 }
-                .help("TPS \(AgentComposerTelemetrySnapshot.formatTps(telemetry?.recentTps ?? tps)) tok/s · TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs))")
+                .help("TPS \(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s · TTFT \(AgentComposerTelemetrySnapshot.formatTtft(telemetry?.ttftMs))")
             }
             if let cache = telemetry?.cacheHitRate {
                 telemetryPill {
@@ -414,9 +427,9 @@ struct AgentTelemetryControl: View {
         .buttonStyle(.plain)
     }
 
-    private func paceColor(_ pace: String, remaining: Int) -> Color {
-        if pace == "exhaust" || remaining <= 5 { return Theme.nexAgentDanger }
-        if pace == "tight" || remaining <= 25 { return Theme.nexAgentWarn }
+    private func quotaColor(remaining: Double) -> Color {
+        if remaining <= 5 { return Theme.nexAgentDanger }
+        if remaining <= 25 { return Theme.nexAgentWarn }
         return Theme.nexAgentInk
     }
 }
@@ -481,7 +494,6 @@ struct AgentTelemetryPopover: View {
     private var hasMetricRows: Bool {
         (modelName?.isEmpty == false)
             || telemetry?.fiveHour != nil
-            || telemetry?.weekly != nil
             || telemetry?.displayTps != nil
             || telemetry?.ttftMs != nil
             || telemetry?.cacheHitRate != nil
@@ -489,19 +501,39 @@ struct AgentTelemetryPopover: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
-        HStack(alignment: .top, spacing: 14) {
-            liquidTubeColumn
-                .frame(width: 108)
-            detailsColumn
-                .frame(width: 248)
+        ViewThatFits(in: .vertical) {
+            popoverContent.fixedSize(horizontal: false, vertical: true)
+            GeometryReader { available in
+                let height = available.size.height
+                popoverContent
+                    .frame(width: available.size.width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .visualEffect { content, geometry in
+                        content.scaleEffect(min(1, height / max(1, geometry.size.height)), anchor: .top)
+                    }
+            }
         }
-        .padding(14)
+        .frame(idealWidth: 448, maxWidth: 448)
         .background(Theme.nexAgentSurface)
         .onAppear {
             if selectedProviderId.isEmpty {
                 selectedProviderId = telemetry?.preferredProviderId ?? telemetry?.providers.first?.id ?? ""
             }
         }
+    }
+
+    private var popoverContent: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                liquidTubeColumn.frame(width: 108)
+                detailsColumn.frame(minWidth: 238, maxWidth: .infinity)
+            }
+            HStack(alignment: .top, spacing: 8) {
+                liquidTubeColumn.frame(width: 94)
+                detailsColumn
+            }
+        }
+        .padding(14)
     }
 
     private var liquidTubeColumn: some View {
@@ -563,9 +595,11 @@ struct AgentTelemetryPopover: View {
                     .frame(height: 142)
                 }
             }
-            Text(speed.map { "\(AgentComposerTelemetrySnapshot.formatTps($0)) tok/s" } ?? (usage.map { CliContext.tokens($0.used) } ?? "--"))
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.nexAgentMuted)
+            if let speed {
+                Text("\(AgentComposerTelemetrySnapshot.formatTps(speed)) tok/s")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
         }
         .padding(.vertical, 10).padding(.horizontal, 8)
         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -614,10 +648,7 @@ struct AgentTelemetryPopover: View {
                         metricRow("当前模型", modelName)
                     }
                     if let five = telemetry?.fiveHour {
-                        metricRow("5h 配额", "\(five.remainingPercent)%\(five.resetsIn.map { " · \($0)" } ?? "")")
-                    }
-                    if let weekly = telemetry?.weekly {
-                        metricRow("周配额", "\(weekly.remainingPercent)%\(weekly.resetsIn.map { " · \($0)" } ?? "")")
+                        metricRow("5h 剩余" + (five.scope.map { " · " + $0 } ?? ""), "\(five.remainingText)\(five.resetsIn.map { " · \($0)" } ?? "")")
                     }
                     if let tps = telemetry?.displayTps {
                         metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
@@ -662,22 +693,22 @@ struct AgentTelemetryPopover: View {
                         }
                     }
 
-                    ForEach(activeProvider.windows.prefix(3)) { win in
+                    ForEach(activeProvider.windows) { win in
                         HStack(spacing: 8) {
                             Text(win.label)
                                 .font(.system(size: 11))
                                 .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 40, alignment: .leading)
+                                .frame(width: win.scope == nil ? 40 : 105, alignment: .leading)
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(Theme.nexAgentInset)
                                     Capsule()
                                         .fill(LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing))
-                                        .frame(width: max(4, geo.size.width * CGFloat(win.remainingPercent) / 100.0))
+                                        .frame(width: geo.size.width * CGFloat(win.remainingPercent) / 100.0)
                                 }
                             }
                             .frame(height: 6)
-                            Text("\(win.remainingPercent)%\(win.resetsIn.map { " · \($0)" } ?? "")")
+                            Text("剩余 \(win.remainingText)\(win.resetsIn.map { " · \($0)" } ?? "")")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundStyle(Theme.nexAgentInk)
                         }
@@ -694,8 +725,7 @@ struct AgentTelemetryPopover: View {
             Text(value)
                 .fontWeight(.medium)
                 .foregroundStyle(Theme.nexAgentInk)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .multilineTextAlignment(.trailing)
         }
         .font(.system(size: 12).monospacedDigit())
     }

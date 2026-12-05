@@ -1,6 +1,6 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { canonical, hash, id, now, text, type CoreStore, type Row } from './store.ts';
-import type { AgentModule } from './agents.ts';
+import { agentMessageColumns, type AgentModule } from './agents.ts';
 import type { TaskRuntime } from './runtime.ts';
 import { IdentityError } from './identity-provider.ts';
 import { assistantCompletion } from './assistant-model.ts';
@@ -198,7 +198,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
                 const inbox = this.store.get('SELECT next_seq FROM agent_inboxes WHERE bot_id=?', alias.bot_id)!;
                 this.store.insert('agent_messages', { id: messageId, bot_id: alias.bot_id, ...this.store.scope(), seq: inbox.next_seq, role: message.role!, kind: 'message', sender_bot_id: null, task_id: null, content: message.content!, source_key: `stock-history:${key}:${external}`, created_at: message.createdAt!, conversation_id: conversationId });
                 this.store.run('UPDATE agent_inboxes SET next_seq=next_seq+1 WHERE bot_id=?', alias.bot_id);
-                if (this.store.get('SELECT COUNT(*) n FROM agent_messages WHERE conversation_id=?', conversationId)?.n === 1) {
+                if (this.store.get('SELECT COUNT(*) n FROM visible_agent_messages WHERE conversation_id=?', conversationId)?.n === 1) {
                     this.store.run('UPDATE conversations SET title=? WHERE id=?', message.content!.slice(0, 60) || 'Stock 历史对话', conversationId);
                 }
                 // An append after an earlier runtime started must join that exact private projection.
@@ -216,7 +216,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
         }
     }
     private refreshTitle(conversationId: string) {
-        const first = this.store.get("SELECT content FROM agent_messages WHERE conversation_id=? AND content!='[已遗忘]' ORDER BY seq LIMIT 1", conversationId);
+        const first = this.store.get("SELECT content FROM visible_agent_messages WHERE conversation_id=? AND content!='[已遗忘]' ORDER BY seq LIMIT 1", conversationId);
         this.store.run('UPDATE conversations SET title=? WHERE id=?', String(first?.content ?? 'Stock 历史对话').trim().slice(0, 60) || 'Stock 历史对话', conversationId);
     }
     private save(runtimeId: string, manager: SessionManager) {
@@ -270,12 +270,12 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
     }
     async list(sessionId: string) {
         const scope = await this.sync(sessionId);
-        return { aliases: this.store.all(`SELECT a.session_id sessionId,a.conversation_id conversationId,a.bot_id botId,c.title,(SELECT COUNT(*) FROM agent_messages m WHERE m.conversation_id=a.conversation_id AND m.content<>'[已遗忘]') messageCount FROM stock_history_aliases a JOIN conversations c ON c.id=a.conversation_id WHERE a.scope_id=? AND a.deleted_at IS NULL AND c.status!='deleted'`, scope.key), import: this.store.get('SELECT cursor,has_more,tombstones,last_error FROM stock_history_cursors WHERE scope_id=?', scope.key) ?? null };
+        return { aliases: this.store.all(`SELECT a.session_id sessionId,a.conversation_id conversationId,a.bot_id botId,c.title,(SELECT COUNT(*) FROM visible_agent_messages m WHERE m.conversation_id=a.conversation_id AND m.content<>'[已遗忘]') messageCount FROM stock_history_aliases a JOIN conversations c ON c.id=a.conversation_id WHERE a.scope_id=? AND a.deleted_at IS NULL AND c.status!='deleted'`, scope.key), import: this.store.get('SELECT cursor,has_more,tombstones,last_error FROM stock_history_cursors WHERE scope_id=?', scope.key) ?? null };
     }
     async get(sessionId: string, legacySessionId: string, before?: number, after?: number) {
         const alias = await this.resolved(sessionId, legacySessionId), botId = String(alias.bot_id), conversationId = String(alias.conversation_id);
-        const messages = this.store.all(`SELECT * FROM (SELECT * FROM agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq<? AND seq>? ORDER BY seq ${after !== undefined ? 'ASC' : 'DESC'} LIMIT 200) ORDER BY seq`, botId, conversationId, before ?? Number.MAX_SAFE_INTEGER, after ?? -1);
-        const hasMore = messages.length > 0 && !!this.store.get(`SELECT id FROM agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq ${after !== undefined ? '>' : '<'} ? LIMIT 1`, botId, conversationId, after !== undefined ? messages.at(-1)!.seq : messages[0].seq);
+        const messages = this.store.all(`SELECT * FROM (SELECT ${agentMessageColumns} FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq<? AND seq>? ORDER BY seq ${after !== undefined ? 'ASC' : 'DESC'} LIMIT 200) ORDER BY seq`, botId, conversationId, before ?? Number.MAX_SAFE_INTEGER, after ?? -1);
+        const hasMore = messages.length > 0 && !!this.store.get(`SELECT id FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? AND content!='[已遗忘]' AND seq ${after !== undefined ? '>' : '<'} ? LIMIT 1`, botId, conversationId, after !== undefined ? messages.at(-1)!.seq : messages[0].seq);
         return { botId, conversationId, sessionId: legacySessionId, messages, hasMore, nextBefore: messages[0]?.seq ?? null, nextAfter: messages.at(-1)?.seq ?? null, streaming: [...this.runtime.workers.values()].filter(w => this.store.get('SELECT conversation_id FROM tasks WHERE id=?', w.taskId)?.conversation_id === conversationId).map(w => ({ taskId: w.taskId, text: w.streaming })) };
     }
     async send(sessionId:string,data:Record<string,unknown>){
@@ -308,7 +308,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
                 return [];
             }
         }));
-        const query = entries?.length ? "SELECT m.id,m.role,m.content FROM agent_messages m WHERE m.conversation_id=? AND m.source_key LIKE 'stock-history:%' AND m.content!='[已遗忘]' ORDER BY m.seq" : "SELECT m.id,m.role,m.content FROM agent_messages m LEFT JOIN tasks t ON t.id=m.task_id WHERE m.conversation_id=? AND m.content!='[已遗忘]' AND (m.source_key LIKE 'stock-history:%' OR t.ended_at IS NOT NULL) ORDER BY m.seq";
+        const query = entries?.length ? "SELECT m.id,m.role,m.content FROM visible_agent_messages m WHERE m.conversation_id=? AND m.source_key LIKE 'stock-history:%' AND m.content!='[已遗忘]' ORDER BY m.seq" : "SELECT m.id,m.role,m.content FROM visible_agent_messages m LEFT JOIN tasks t ON t.id=m.task_id WHERE m.conversation_id=? AND m.content!='[已遗忘]' AND (m.source_key LIKE 'stock-history:%' OR t.ended_at IS NOT NULL) ORDER BY m.seq";
         for (const message of this.store.all(query, alias.conversation_id))
             if (!known.has('message:' + message.id)) {
                 manager.appendCustomMessageEntry('nex.history', JSON.stringify({ historical: true, ref: 'message:' + message.id, role: message.role, content: message.content }), false);
@@ -343,7 +343,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
         const branch = manager.getBranch(), compaction = branch.findLast(entry => entry.type === 'compaction'), messages = manager.buildSessionContext().messages;
         const kept = compaction?.type === 'compaction' ? branch.findIndex(entry => entry.id === compaction.firstKeptEntryId) : -1;
         const summary = compaction?.type === 'compaction' ? { content: compaction.summary, covered_message_count: this.logicalCount(kept >= 0 ? branch.slice(0, kept) : branch.filter(entry => entry.id !== compaction.id)), created_at: Date.parse(compaction.timestamp) } : null;
-        return { session_id: legacySessionId, conversationId: alias.conversation_id, model: model?.model ?? null, context_window: model?.contextWindow ?? null, message_count: Number(this.store.get("SELECT COUNT(*) n FROM agent_messages WHERE conversation_id=? AND content!='[已遗忘]'", alias.conversation_id)?.n ?? 0), history_message_count: messages.length, history_tokens: tokens(messages), compression_enabled: true, trigger_tokens: model ? reductionLimits(model).soft : null, protected_turns: protectedTurns, compactable_message_count: this.logicalCount(range.entries.slice(0, range.cut)), summary };
+        return { session_id: legacySessionId, conversationId: alias.conversation_id, model: model?.model ?? null, context_window: model?.contextWindow ?? null, message_count: Number(this.store.get("SELECT COUNT(*) n FROM visible_agent_messages WHERE conversation_id=? AND content!='[已遗忘]'", alias.conversation_id)?.n ?? 0), history_message_count: messages.length, history_tokens: tokens(messages), compression_enabled: true, trigger_tokens: model ? reductionLimits(model).soft : null, protected_turns: protectedTurns, compactable_message_count: this.logicalCount(range.entries.slice(0, range.cut)), summary };
     }
     async compact(sessionId: string, legacySessionId: string) {
         const alias = await this.resolved(sessionId, legacySessionId), conversationId = String(alias.conversation_id);

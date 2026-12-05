@@ -1,33 +1,8 @@
 /* Connector catalog and account details share the existing settings theme. */
-.connector-catalog-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 26px; }
-.connector-catalog-heading h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -.4px; }
-.rk-workspace .connector-catalog-heading > button { border: 0; border-radius: 20px; padding: 9px 14px; background: var(--secondary); font-size: 12px; white-space: nowrap; }
-.connector-search { display: flex; align-items: center; gap: 10px; border: 1px solid var(--input); border-radius: 10px; padding: 0 13px; color: var(--muted-foreground); }
-.rk-workspace .connector-search input { min-width: 0; width: 100%; border: 0; box-shadow: none; border-radius: 10px; padding: 11px 0; background: transparent; color: var(--foreground); font-size: 13px; }
-.connector-search:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
-.connector-catalog-rows { margin-top: 16px; }
-.rk-workspace .connector-catalog-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: 16px; width: 100%; text-align: left; padding: 16px 10px; margin: 4px 0; border: 0; border-radius: 12px; background: transparent; }
-.rk-workspace .connector-catalog-row:hover { background: var(--secondary); }
-.rk-workspace .connector-catalog-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin: 4px 0; padding-right: 10px; border-radius: 12px; }
-.rk-workspace .connector-catalog-item:hover { background: var(--secondary); }
-.rk-workspace .connector-catalog-item > .connector-catalog-row { flex: 1 1 240px; width: auto; min-width: 0; margin: 0; }
-.rk-workspace .connector-catalog-item > .connector-catalog-row:hover { background: transparent; }
-.connector-catalog-item > .gmail-connect { flex: 0 1 auto; margin-left: auto; }
-.rk-workspace .connector-catalog-item > .gmail-connect.is-subtle > button { padding: 8px 18px; font-size: 13px; }
-.connector-catalog-item > .gmail-connect .gmail-authorization { text-align: right; }
-.connector-catalog-item > .gmail-connect .gmail-authorization > span { justify-content: flex-end; }
-.connector-catalog-item > .gmail-connect .gmail-authorization .actions { justify-content: flex-end; }
-.connector-catalog-item > .gmail-connect .connector-feedback { margin: 8px 0 12px; max-width: 280px; }
-.connector-catalog-copy { min-width: 0; }
-.connector-catalog-copy > strong { display: block; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
-.connector-catalog-copy > span { display: block; margin-top: 5px; color: var(--muted-foreground); font-size: 13px; line-height: 1.5; }
-.connector-catalog-state { display: inline-flex; align-items: center; gap: 7px; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
-.connector-catalog-state.is-added > svg { color: var(--success); }
 .connectors-page .connector-icon { width: 56px; height: 56px; display: grid; place-items: center; border-radius: 15px; border: 1px solid var(--input); background: var(--card); }
 .connectors-page .connector-icon.is-gmail { background: #fff; }
 .connectors-page .connector-icon.is-github { background: #fff; }
 .connector-icon img { width: 44px; height: 44px; object-fit: contain; }
-.connector-no-results { padding: 40px 12px; text-align: center; color: var(--muted-foreground); font-size: 13px; }
 .connector-navigation { margin-bottom: 30px; }
 .rk-workspace .connector-back { padding: 5px 0; gap: 5px; border: 0; background: transparent; color: var(--muted-foreground); font-size: 13px; }
 .rk-workspace .connector-back:hover { color: var(--foreground); }
@@ -89,18 +64,6 @@
 .connector-mcp-detail .connector-profile-heading { margin-bottom: 26px; }
 .connector-mcp-controls .connector-remove { margin-top: 12px; padding-top: 12px; }
 @media (max-width: 640px) {
-  .connector-catalog-heading { gap: 10px; margin-bottom: 22px; }
-  .connector-catalog-heading h1 { font-size: 20px; }
-  .rk-workspace .connector-catalog-heading > button { font-size: 11px; padding: 8px 12px; }
-  .rk-workspace .connector-catalog-row { grid-template-columns: 48px minmax(0, 1fr) auto; gap: 12px; padding: 14px 0; }
-  .rk-workspace .connector-catalog-item { gap: 0 12px; padding-right: 0; }
-  .rk-workspace .connector-catalog-item > .connector-catalog-row { flex-basis: 240px; }
-  .rk-workspace .connector-catalog-item > .gmail-connect.is-subtle > button { padding: 7px 14px; font-size: 12px; }
-  .connector-catalog-row .connector-icon { width: 48px; height: 48px; border-radius: 13px; }
-  .connector-catalog-row .connector-icon img { width: 38px; height: 38px; }
-  .connector-catalog-copy > strong { font-size: 15px; }
-  .connector-catalog-copy > span { font-size: 12px; }
-  .connector-catalog-state { gap: 4px; font-size: 11px; }
   .connector-navigation { margin-bottom: 24px; }
   .connector-profile-heading { gap: 15px; }
   .connector-profile-heading .connector-icon { width: 60px; height: 60px; border-radius: 16px; }
@@ -134,7 +97,6 @@
 .connectors-page .connector-icon.feishu-icon { background: #fff; overflow: hidden; }
 .connector-icon.feishu-icon img { width: 74%; height: 74%; object-fit: contain; }
 .feishu-avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
-.connector-catalog-state.is-error { color: var(--destructive); }
 .rk-workspace .feishu-add { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 20px; padding: 9px 14px; background: var(--secondary); font-size: 12px; white-space: nowrap; }
 .feishu-add-form { margin-top: 20px; padding: 16px 20px; }
 .feishu-add-form .actions { margin-top: 12px; }

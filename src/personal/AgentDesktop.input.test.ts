@@ -351,6 +351,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
   });
 
   it("shows the outgoing message immediately and replaces it once when the server row arrives", async () => {
+    const filename = "聊天记录备份_十二月报告.pdf";
     const history = [{ id: "m1", role: "user", kind: "message", content: "更早的问题", created_at: 1, seq: 1, source_key: "older" }];
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return state;
@@ -363,16 +364,23 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     let releaseInput: () => void = () => {};
     fixture.api.mockImplementation((route: string, body?: { clientId?: string }) => {
       if (route.startsWith("state?view=workspace")) return Promise.resolve(state);
+      if (route === "attachments") return Promise.resolve({ id: "file-1", name: filename, size: 4 });
       if (route === "agents/input") {
         clientId = String(body?.clientId ?? "");
         return new Promise((resolve) => { releaseInput = () => resolve({}); });
       }
       if (route.startsWith("agents/messages")) {
         const after = Number(new URLSearchParams(route.slice(route.indexOf("?"))).get("after") ?? 0);
-        const sent = clientId ? [{ id: "sent", role: "user", kind: "message", content: "刚发出去", created_at: 3, seq: 3, source_key: `agent-input:agent:${clientId}` }] : [];
+        const sent = clientId ? [{ id: "sent", role: "user", kind: "message", content: `刚发出去\n\n[${filename}](/api/attachments/file-1)`, created_at: 3, seq: 3, source_key: `agent-input:agent:${clientId}` }] : [];
         return Promise.resolve({ sync, messages: [...history, ...sent].filter((row) => Number(row.seq) > after), streaming: [], hasMore: false });
       }
       return Promise.resolve({});
+    });
+    const picker = container.querySelector<HTMLInputElement>('input[aria-label="上传附件"]')!;
+    Object.defineProperty(picker, "files", { value: [new File(["data"], filename)] });
+    await act(async () => {
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      await vi.waitFor(() => expect(fixture.api.mock.calls.some(([route]) => route === "attachments")).toBe(true));
     });
     await type("刚发出去");
     await enter();
@@ -382,6 +390,8 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(composer().value).toBe("");
     expect(container.querySelector(".boot")).toBeNull();
     const optimisticElement = container.querySelector('[data-message-id^="optimistic:"]');
+    expect(optimisticElement?.querySelector(".message-file-card")?.textContent).toBe(filename);
+    expect(optimisticElement?.querySelector(".message-file-card[href]")).toBeNull();
     expect(container.querySelector(".processing-caption")?.textContent).toBe("正在发送…");
     expect(container.querySelector(".task-status")).toBeNull();
     await act(async () => { releaseInput(); });
@@ -389,6 +399,10 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(transcript()).toContain("更早的问题");
     expect(transcript().split("刚发出去").length - 1).toBe(1);
     expect(container.querySelector('[data-message-id="sent"]')).toBe(optimisticElement);
+    const links = optimisticElement!.querySelectorAll<HTMLAnchorElement>("a.message-file-card[download]");
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute("href")).toBe("/api/attachments/file-1");
+    expect(links[0].textContent).toBe(filename);
   });
 
   it("keeps the in-progress row when a newer sync supersedes the send reload", async () => {
@@ -687,8 +701,7 @@ it("opens an inline finance topic in the shared chat and replies to its original
   const topic = {conversationId:"finance-test-thread", title:"示例讨论", audience:"private", sourceContext:{}, last_activity_at:1, message_count:1, unread_count:0, activeTask:null};
   const message = {id:"original", seq:1, role:"user", kind:"message", content:"主题内容", conversation_id:topic.conversationId, created_at:1};
   fixture.api.mockImplementation(async (route:string) => {
-    if (route.startsWith("state?view=workspace")) return state;
-    if (route === "agents/finance") return {botId:"agent"};
+    if (route.startsWith("state?view=workspace")) return { ...state, bots: [{ ...state.bots[0], chat_mode: "topics" }] };
     if (route.startsWith("agents/topics?")) return {topics:[topic]};
     if (route.startsWith("agents/tasks?")) return {tasks:[]};
     if (route.startsWith("agents/messages?")) return {messages: /[?&]after=[1-9]/.test(route) ? [] : [message], sync, streaming:[], hasMore:false};
@@ -703,6 +716,10 @@ it("opens an inline finance topic in the shared chat and replies to its original
   expect(container.querySelector(".transcript")?.textContent).toContain("主题内容");
   await type("继续会话"); await enter();
   expect(fixture.api).toHaveBeenCalledWith("agents/input",expect.objectContaining({conversationId:topic.conversationId,text:"继续会话"}));
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await type("新的研究"); await enter();
+  expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({ botId: "agent", text: "新的研究", newConversation: true }));
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
 });
 
 describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
@@ -788,7 +805,6 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   const withTopics: State = { ...state, bots: [{ id: "agent", name: "开发专家", instructions: "", topic_count: 1, topic_unread_count: 1, unread_count: 1 }] };
   fixture.api.mockImplementation(async (route: string) => {
     if (route.startsWith("state?view=workspace")) return withTopics;
-    if (route === "agents/finance") return { botId: "other-finance" };
     if (route.startsWith("agents/topics?")) return { topics: [topic] };
     if (route.startsWith("agents/messages?")) {
       if (route.includes("conversationId=forked-thread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : [topicMessage], sync, streaming: [], hasMore: false };
@@ -799,6 +815,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   fixture.api.mockClear();
   await act(async () => { root.render(createElement(AgentDesktop, { key: "non-finance-topics" })); });
   const bubble = container.querySelector<HTMLButtonElement>(".transcript-inner .topic-bubble");
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
   expect(bubble?.textContent).toContain("分支排查");
   expect(bubble?.textContent).toContain("1 未读");
   await type("主对话追问"); await enter();
@@ -860,7 +877,6 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     };
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return topicBotState;
-      if (route === "agents/finance") return { botId: "other-finance" };
       if (route.startsWith("agents/topics?")) return { topics: [unreadTopic] };
       if (route.startsWith("agents/messages?")) {
         if (route.includes("conversationId=topic-unread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : topicMessages, sync, streaming: [], hasMore: false };

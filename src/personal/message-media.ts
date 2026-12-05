@@ -24,8 +24,13 @@ export interface ParsedMessage {
   /** Message text with inline image and video references removed. */
   text: string;
   images: MessageImage[];
+  files?: MessageFile[];
 }
 
+export interface MessageFile { name: string; url: string }
+
+// Core appends one standalone link per upload at the end of a user message.
+const USER_ATTACHMENT_LINE = /^\[([^\]\n]*)\]\((\/api\/attachments\/[A-Za-z0-9-]+)\)$/;
 const IMAGE_EXTENSIONS = new Set(["jpeg", "jpg", "png", "webp", "gif"]);
 const IMAGE_MARKDOWN = /!\[([^\]\n]*)\]\(\s*(\/api\/(?:attachments|cli-agents\/images)\/)([A-Za-z0-9-]+)(?:\?[^)\s]*)?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
 const STANDALONE_CLI_IMAGE = /^\s*(?:https?:\/\/[^/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f-]+)(?:\?ticket=[^\s)]+)?\s*$/;
@@ -137,8 +142,9 @@ function transformLine(line: string, collect: CollectImage, seen: Set<string>, i
 }
 
 /** Extract image attachments and remove their Markdown from the display text. */
-export function parseMessageMedia(value: string, includeCli = false): ParsedMessage {
+export function parseMessageMedia(value: string, includeCli = false, includeUserFiles = false): ParsedMessage {
   const images: MessageImage[] = [];
+  const files: MessageFile[] = [];
   const seen = new Set<string>();
   const collect: CollectImage = (id, label, cli = false, kind = "image") => {
     const url = cli ? CLI_IMAGE_PREFIX + id : `/api/attachments/${id}`;
@@ -149,7 +155,12 @@ export function parseMessageMedia(value: string, includeCli = false): ParsedMess
   };
   const lines: string[] = [];
   let fence: { character: string; length: number } | null = null;
-  for (const line of value.replace(/\r\n?/g, "\n").split("\n")) {
+  const sourceLines = value.replace(/\r\n?/g, "\n").split("\n");
+  let fileBlockStart = sourceLines.length;
+  if (includeUserFiles) {
+    while (fileBlockStart > 0 && (!sourceLines[fileBlockStart - 1].trim() || USER_ATTACHMENT_LINE.test(sourceLines[fileBlockStart - 1]))) fileBlockStart--;
+  }
+  for (const [index, line] of sourceLines.entries()) {
     if (fence) {
       lines.push(line);
       const match = FENCE.exec(line);
@@ -164,6 +175,11 @@ export function parseMessageMedia(value: string, includeCli = false): ParsedMess
     }
     if (INDENTED_CODE.test(line)) {
       lines.push(line);
+      continue;
+    }
+    const file = index >= fileBlockStart && USER_ATTACHMENT_LINE.exec(line);
+    if (file && !isImageFileName(file[1]) && !isVideoFileName(file[1])) {
+      files.push({ name: file[1] || "附件", url: file[2] });
       continue;
     }
     const standalone = includeCli ? STANDALONE_CLI_IMAGE.exec(line) : null;
@@ -182,7 +198,7 @@ export function parseMessageMedia(value: string, includeCli = false): ParsedMess
     .replace(/(?:\n[ \t]*)+$/, "")
     .replace(/[ \t]+$/, "")
     .replace(/\n{3,}/g, "\n\n");
-  return { text: text.trim() ? text : "", images };
+  return { text: text.trim() ? text : "", images, ...(includeUserFiles ? { files } : {}) };
 }
 
 function stripMarkdownPreview(value: string): string {

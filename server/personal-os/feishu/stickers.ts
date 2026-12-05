@@ -46,7 +46,7 @@ export async function saveChatSticker(
   const files = new ChatFiles(store);
   const assertSource = () => {
     const request = store.get(`
-      SELECT m.id,m.seq,m.content FROM agent_messages m
+      SELECT m.id,m.seq,m.content FROM visible_agent_messages m
       JOIN agent_task_links l ON l.task_id=m.task_id AND l.origin='owner'
       WHERE m.task_id=? AND m.bot_id=? AND m.conversation_id=? AND m.role='user' AND m.kind='message'
         AND m.source_key LIKE 'agent-input:%'
@@ -58,7 +58,7 @@ export async function saveChatSticker(
     if (!request || !instruction) throw new Error("请在 NexBot 聊天中明确说明要把图片加入表情包库");
 
     const attachment = files.authorize(fileId, task.botId);
-    const source = store.get("SELECT seq FROM agent_messages WHERE id=? AND bot_id=? AND conversation_id=? AND role='user' AND kind='message'",
+    const source = store.get("SELECT seq FROM visible_agent_messages WHERE id=? AND bot_id=? AND conversation_id=? AND role='user' AND kind='message'",
       attachment.message_id, task.botId, task.conversationId);
     if (!source || Number(source.seq) > Number(request.seq)) throw new Error("请选择当前对话中你已发送的图片");
     if (Number(attachment.size) > MAX_STICKER_BYTES) throw new Error("表情包图片不能超过 10 MB");
@@ -339,6 +339,31 @@ export class FeishuStickerStore {
       if (score > 0 && (!best || score > best.score)) best = { sticker, score };
     }
     return best?.sticker;
+  }
+
+  /** Only offer stickers this app can deliver. Avoid repeating a recent sticker in the same group. */
+  groupCandidates(appId: string, chatId: string, cooldownMs: number, message: string, observe: boolean) {
+    const since = now() - 24 * 60 * 60_000;
+    const recent = this.store.all(
+      `SELECT json_extract(detail_json,'$.stickerId') AS sticker_id,created_at FROM feishu_task_actions
+       WHERE app_id=? AND chat_id=? AND action='sticker' AND created_at>?
+       UNION ALL
+       SELECT json_extract(interaction_json,'$.decision.stickerId') AS sticker_id,created_at FROM feishu_jev_decisions
+       WHERE app_id=? AND chat_id=? AND reason='matching_sticker' AND created_at>? AND
+         (outcome IN ('sent','unconfirmed') OR (?=1 AND outcome='observed'))
+       ORDER BY created_at DESC`, appId, chatId, since, appId, chatId, since, Number(observe),
+    );
+    if (recent.length && Number(recent[0].created_at) > now() - cooldownMs) return [];
+    const used = JSON.stringify([...new Set(recent.map(r => r.sticker_id).filter(Boolean))]);
+    return this.store.all(
+      `SELECT s.id,s.name,s.tags_json,s.usage_hint FROM feishu_stickers s
+       LEFT JOIN feishu_sticker_keys k ON k.sticker_id=s.id AND k.app_id=?
+       WHERE (s.local_path IS NOT NULL OR k.sticker_file_key IS NOT NULL OR k.image_key IS NOT NULL)
+         AND s.id NOT IN (SELECT value FROM json_each(?))
+       ORDER BY (instr(lower(?),lower(s.name))>0 OR EXISTS (
+         SELECT 1 FROM json_each(s.tags_json) t WHERE instr(lower(?),lower(t.value))>0
+       )) DESC,s.use_count DESC,s.created_at DESC,s.id LIMIT 12`, appId, used, message, message,
+    ).map(s => ({ id: String(s.id), name: String(s.name), tags: parseTags(s.tags_json), usage: String(s.usage_hint) }));
   }
 
   /** Compact sticker index injected into Feishu task context. */

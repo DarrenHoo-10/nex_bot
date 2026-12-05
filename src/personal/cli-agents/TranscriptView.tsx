@@ -1,4 +1,6 @@
 import { MoreContent } from "../components/MoreContent";
+import { applyTranscriptHighlights, clearTranscriptHighlights, SessionFindBar, useSessionFindShortcut } from "../components/SessionFindBar";
+import { searchTranscriptEntries, type SearchableEntry } from "../transcript-search";
 import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
@@ -352,16 +354,21 @@ function progressTimestamp(blocks: readonly Block[]): number | undefined {
   return latest > 0 ? latest : undefined;
 }
 
-function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean }) {
+function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false, findHit = false, findActive = false }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean; findHit?: boolean; findActive?: boolean }) {
   // onEdit is passed only for a message that may still be revised
+  const findAttrs = {
+    "data-find-id": block.id,
+    "data-find-hit": findHit ? "1" : undefined,
+    "data-find-active": findActive ? "1" : undefined,
+  };
   switch (block.kind) {
     case "user": {
       if(isInterruptRecord(block.item.text))return <div className="cli-notice">你已中断本次请求</div>;
       const teamCard = parseTeamCard(block.item.text);
-      if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
+      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
       return (
-        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} data-timeline-flash={flash ? "1" : undefined}>
+        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs} data-timeline-flash={flash ? "1" : undefined}>
           <UserMessageContent text={fullUserText}/>
           {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
           {guideStatus && <small>{guideStatus}</small>}
@@ -372,7 +379,7 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
     case "assistant": {
       const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}/>;
       return (
-        <div className="cli-msg is-assistant markdown" data-testid="cli-assistant">
+        <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
           {progress}
           {annotate ? annotate(reply) : reply}
@@ -380,11 +387,11 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       );
     }
     case "activity":
-      return <div className="cli-msg is-activity"><Activity items={block.items} /></div>;
+      return <div className="cli-msg is-activity" {...findAttrs}><Activity items={block.items} /></div>;
     case "notice": {
       const teamCard = parseTeamCard(block.text);
-      if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
-      return <div className="cli-notice" data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>;
+      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
+      return <div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>;
     }
   }
 }
@@ -918,6 +925,170 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => clearTimeout(timer);
   }, [editable.next]);
   useEffect(() => { setNow(Date.now()); }, [items]);
+  const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
+
+  // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
+  const [findSelectedId, setFindSelectedId] = useState<string | null>(null);
+  const [findNavNonce, setFindNavNonce] = useState(0);
+  const lastScrolledFindRef = useRef<{ id: string | null; nav: number; query: string }>({ id: null, nav: -1, query: "" });
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindSelectedId(null);
+    clearTranscriptHighlights();
+  }, []);
+
+  useEffect(() => {
+    closeFind();
+  }, [sessionKey, closeFind]);
+
+  useEffect(() => () => clearTranscriptHighlights(), []);
+
+  useSessionFindShortcut(!compact, (selected) => {
+    if (selected) setFindQuery(selected);
+    setFindOpen(true);
+    setFindFocusNonce((n) => n + 1);
+  });
+
+  useEffect(() => {
+    if (!findOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      closeFind();
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [findOpen, closeFind]);
+
+  const searchableEntries = useMemo<SearchableEntry[]>(() => {
+    if (!findOpen || !findQuery.trim()) return [];
+    const domTextById = new Map<string, string>();
+    const scroller = scrollRef.current;
+    if (scroller) {
+      for (const el of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+        const id = el.dataset.findId;
+        if (id && el.textContent) domTextById.set(id, el.textContent);
+      }
+    }
+    const pushBlock = (out: SearchableEntry[], block: Block, progressId?: string) => {
+      switch (block.kind) {
+        case "user": {
+          if (isInterruptRecord(block.item.text)) return;
+          const text = unwrapPastedContent(block.item.text);
+          if (text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text });
+          return;
+        }
+        case "assistant": {
+          const text = block.item.text;
+          const supplied = translations && Object.hasOwn(translations, text) ? translations[text] : undefined;
+          const domText = domTextById.get(block.id);
+          const altText = supplied || (domText && domText !== text ? domText : undefined);
+          if (text.trim() || altText?.trim()) {
+            out.push({ id: block.id, ...(progressId ? { progressId } : {}), text, ...(altText ? { altText } : {}) });
+          }
+          return;
+        }
+        case "activity": {
+          const parts: string[] = [];
+          for (const item of block.items) {
+            if (item.kind === "thinking") {
+              if (item.text.trim()) parts.push(item.text);
+            } else {
+              const line = [item.name, item.input, item.output ?? ""].filter((s) => s.trim()).join("\n");
+              if (line) parts.push(line);
+            }
+          }
+          if (parts.length) {
+            out.push({ id: block.id, ...(progressId ? { progressId } : {}), activityId: block.id, text: parts.join("\n") });
+          }
+          return;
+        }
+        case "notice": {
+          if (block.text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text: block.text });
+        }
+      }
+    };
+    const entries: SearchableEntry[] = [];
+    for (const row of visibleRows) {
+      if (row.kind === "progress") {
+        for (const block of row.blocks) pushBlock(entries, block, row.id);
+      } else {
+        pushBlock(entries, row);
+      }
+    }
+    return entries;
+  }, [findOpen, findQuery, visibleRows, translations]);
+
+  const findMatches = useMemo(
+    () => (findOpen ? searchTranscriptEntries(searchableEntries, findQuery) : []),
+    [findOpen, searchableEntries, findQuery],
+  );
+  const findMatchedIds = useMemo(() => new Set(findMatches.map((m) => m.id)), [findMatches]);
+  const findIndex = useMemo(() => {
+    if (!findMatches.length) return 0;
+    if (findSelectedId) {
+      const existing = findMatches.findIndex((m) => m.id === findSelectedId);
+      if (existing >= 0) return existing;
+    }
+    return findMatches.length - 1;
+  }, [findMatches, findSelectedId]);
+  const activeFindMatch = findMatches[findIndex] ?? null;
+
+  const stepFind = useCallback((dir: 1 | -1) => {
+    if (!findMatches.length) return;
+    const nextIndex = (findIndex + dir + findMatches.length) % findMatches.length;
+    setFindSelectedId(findMatches[nextIndex]!.id);
+    setFindNavNonce((n) => n + 1);
+  }, [findMatches, findIndex]);
+
+  useEffect(() => {
+    if (!findOpen || !findQuery.trim() || !findMatches.length) {
+      clearTranscriptHighlights();
+      lastScrolledFindRef.current = { id: null, nav: -1, query: "" };
+      return;
+    }
+    const activeId = activeFindMatch?.id ?? null;
+    const raf = requestAnimationFrame(() => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      let activeEl: HTMLElement | null = null;
+      if (activeId) {
+        for (const el of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+          if (el.dataset.findId === activeId) { activeEl = el; break; }
+        }
+      }
+      if (activeEl) {
+        let cur: HTMLElement | null = activeEl;
+        while (cur && cur !== scroller) {
+          if (cur.tagName === "DETAILS") (cur as HTMLDetailsElement).open = true;
+          cur = cur.parentElement;
+        }
+        if (activeFindMatch?.activityId) {
+          const outer = activeEl.querySelector<HTMLDetailsElement>("details.na-activity");
+          if (outer) outer.open = true;
+          for (const step of activeEl.querySelectorAll<HTMLDetailsElement>("details.cli-step")) {
+            if (searchTranscriptEntries([{ id: "step", text: step.textContent ?? "" }], findQuery).length > 0) {
+              step.open = true;
+            }
+          }
+        }
+      }
+      const anchor = applyTranscriptHighlights(scroller, findMatchedIds, activeId, findQuery);
+      const last = lastScrolledFindRef.current;
+      if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
+        lastScrolledFindRef.current = { id: activeId, nav: findNavNonce, query: findQuery };
+        followingRef.current = false;
+        (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce]);
+
   function renderBlock(block: Block, folded: boolean, progress?: ReactNode) {
           const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:");
           const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
@@ -935,11 +1106,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const annotate = onNotes && !localOnly
             ? (node: ReactNode) => <AnnotatedMessage onSide={onSide} key={block.id} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
             : undefined;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id}/>;
+          const isFindHit = findOpen && findMatchedIds.has(block.id);
+          const isFindActive = findOpen && activeFindMatch?.id === block.id;
+          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id} findHit={isFindHit} findActive={isFindActive}/>;
           // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
           return annotate && block.kind !== "assistant" ? annotate(message) : message;
   }
-  const visibleRows = rows.filter(row => row.kind !== "progress" || row.blocks.length > 0);
   const renderedRows: ReactNode[] = [];
   let seenAssistant = false;
   for (let i = 0; i < visibleRows.length; i++) {
@@ -949,7 +1121,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (next && next.kind === "assistant" && heads.has(next.id)) continue;
       const showByline = !seenAssistant;
       seenAssistant = true;
-      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs}>{() => row.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id}>{() => row.blocks.map(block => renderBlock(block, true))}</MoreContent>;
       renderedRows.push(showByline
         ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
         : disclosure);
@@ -960,7 +1132,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (row.kind === "assistant" && heads.has(row.id)) {
       const previous = visibleRows[i - 1];
       if (previous?.kind === "progress") {
-        attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs}>{() => previous.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+        attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id}>{() => previous.blocks.map(block => renderBlock(block, true))}</MoreContent>;
       }
       seenAssistant = true;
     }
@@ -968,6 +1140,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }
   return (
     <>
+      {!compact && findOpen ? (
+        <SessionFindBar
+          query={findQuery}
+          onQuery={setFindQuery}
+          index={findIndex}
+          total={findMatches.length}
+          focusNonce={findFocusNonce}
+          onStep={stepFind}
+          onClose={closeFind}
+          hasOlder={more}
+          loadingOlder={loadingOlder}
+          onLoadOlder={() => void loadOlder()}
+        />
+      ) : null}
       <div className="cli-transcript" ref={scrollRef} onScroll={onScroll} data-testid="cli-transcript">
         <div className="cli-transcript-list" ref={listRef}>
           {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>

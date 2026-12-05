@@ -127,6 +127,7 @@ export interface CliAgentsWorkspaceProps {
   sidebar: ReactNode | ((slot: CliSidebarSlot) => ReactNode);
   /** false on narrow screens: the list keeps its own full-width view and the sidebar drawer leaves it out */
   sidebarList?: boolean;
+  directoryFooter?: ReactNode;
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
@@ -144,7 +145,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -525,6 +526,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}
             </aside>}
           </div>
+          {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
         </main>
       </div>
       {forking && bots && onOpenTopic ? (

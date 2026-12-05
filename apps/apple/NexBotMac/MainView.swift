@@ -15,7 +15,7 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
-    @State private var restoredSelection = false
+    @State private var windowWidth: CGFloat = 0
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
@@ -28,6 +28,8 @@ struct MainView: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
+        let reader = AgentUI.shared.reader
+        let reading = reader != nil && reader?.botID == workspace.selectedBotID && !ui.agentsVisible && !ui.todosVisible && workspace.state != nil
         HStack(spacing: 0) {
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
@@ -90,20 +92,27 @@ struct MainView: View {
                         AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }) { id in ui.agentsVisible = false; workspace.select(id) }
                     } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                         if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                        else { ConversationView(workspace: workspace, botID: id).id(id) }
+                        else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
                     } else {
                         if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
                         else { EmptyChat(noAgents: false) }
                     }
                 }
             }
-            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: reading ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if ui.agentsVisible {
                     Theme.nexAgentCanvas.ignoresSafeArea()
                 }
             }
-            if panelOpen, let id = workspace.selectedBotID {
+            if reading, let reader {
+                ChatFileReader(workspace: workspace, botID: reader.botID, path: reader.path) { AgentUI.shared.reader = nil }
+                    .id(reader.path)
+                    .frame(width: min(560, max(248, windowWidth * 0.32)))
+                    .padding(.top, 28)
+                    .overlay(alignment: .leading) { Divider() }
+            }
+            if panelOpen, !reading || windowWidth >= 1380, let id = workspace.selectedBotID {
                 InspectorView(workspace: workspace, botID: id)
                     .frame(width: 296)
                     .background {
@@ -168,30 +177,32 @@ struct MainView: View {
             }
             AppUpdater.shared.start { workspace.client }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
         .onDisappear {
+            AgentUI.shared.reader = nil
             AppUpdater.shared.stop()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             workspace.recoverAfterWake()
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
-        .onChange(of: ui.todosVisible || ui.agentsVisible, initial: true) { _, hidden in workspace.setChatVisible(!hidden) }
+        .onChange(of: ui.todosVisible || ui.agentsVisible, initial: true) { _, hidden in
+            if hidden { AgentUI.shared.reader = nil }
+            workspace.setChatVisible(!hidden)
+        }
         .onChange(of: workspace.selectedBotID) { _, next in
+            AgentUI.shared.reader = nil
             if let next { preferences.selectedAgentID = next }
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
+            AgentUI.shared.reader = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
         .task(id: workspace.connection) {
-            if workspace.connection == .connected {
-                await workspace.loadFinanceAssistant()
-                if !restoredSelection {
-                    restoredSelection = true
-                    if workspace.selectedBotID == nil, let saved = preferences.selectedAgentID, workspace.bot(saved) != nil {
-                        workspace.select(saved)
-                    }
-                }
+            if workspace.connection == .connected, workspace.selectedBotID == nil {
+                let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
+                if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
             }
         }
         .onChange(of: model.credential?.token) { old, new in

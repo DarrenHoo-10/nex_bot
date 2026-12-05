@@ -573,4 +573,35 @@ describe("Claude desktop session store", () => {
     expect(updated.sessions.has(SID(2))).toBe(false);
     expect(updated.deleted.has(SID(2))).toBe(true);
   });
+
+  it("scans back past large trailing attachments to recover assistant context usage and model", async () => {
+    const now = Date.now();
+    writeTranscript(
+      "proj",
+      SID(77),
+      [
+        user("hello"),
+        {
+          type: "assistant",
+          timestamp: "2026-11-29T14:40:00.000Z",
+          message: {
+            role: "assistant",
+            model: "musicbuddy/claude-opus-5-5",
+            usage: { input_tokens: 2, cache_creation_input_tokens: 203_634, cache_read_input_tokens: 0, output_tokens: 233 },
+            content: [{ type: "text", text: "done" }],
+          },
+        },
+        // 150 KB trailing attachment pushes the assistant record outside the 64 KB tail window.
+        { type: "attachment", timestamp: "2026-11-29T14:40:01.000Z", payload: "x".repeat(150_000) },
+        { type: "system", subtype: "turn_duration", timestamp: "2026-11-29T14:40:02.000Z" },
+      ],
+      new Date(now - 1000),
+    );
+    const entries = await scanHistory(dir, { now });
+    const found = entries.find((e) => e.sessionId === SID(77));
+    expect(found?.model).toBe("musicbuddy/claude-opus-5-5");
+    expect(found?.contextUsed).toBe(203_869);
+    const rows = mergeClaude(dir, [], entries);
+    expect(rows.find((r) => r.nativeId === SID(77))?.context).toEqual({ used: 203_869, window: 1_000_000 });
+  });
 });

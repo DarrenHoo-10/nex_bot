@@ -149,7 +149,7 @@
   background: linear-gradient(160deg, var(--me-a), var(--me-b));
   box-shadow: 0 6px 18px color-mix(in srgb, var(--me-b) 26%, transparent);
 }
-.rk-workspace .message.user .markdown a { color: #fff; text-decoration: underline; }
+.rk-workspace .message.user .markdown a:not(.file-chip) { color: #fff; text-decoration: underline; }
 .rk-workspace .message.user .markdown code { background: #ffffff2e; color: inherit; }
 .rk-workspace .message.user .markdown blockquote { border-left-color: #ffffff8c; }
 .rk-workspace .message.peer .bubble { border: 1px solid var(--border); }

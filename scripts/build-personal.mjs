@@ -50,18 +50,27 @@ const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" c
 writeFileSync(indexHtml, versionedHtml);
 writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
 writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
-// The Feishu SDK reads its own package.json relative to its CommonJS entry at load time.
-const larkPackage = realpathSync(path.join(root, "node_modules/@larksuiteoapi/node-sdk/package.json"));
-const lark = JSON.parse(readFileSync(larkPackage, "utf8"));
-const larkOutput = path.join(serverOutput, "core/node_modules", lark.name);
-await build({
-  entryPoints: [path.resolve(path.dirname(larkPackage), lark.main)],
-  outfile: path.resolve(larkOutput, lark.main),
-  bundle: true, platform: "node", target: "node22", format: "cjs", legalComments: "linked",
-});
-copyFileSync(larkPackage, path.join(larkOutput, "package.json"));
-copyFileSync(path.join(path.dirname(larkPackage), "LICENSE"), path.join(larkOutput, "LICENSE"));
-await build({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/workspaces.ts", "server/personal-os/worker.ts"].map((file) => path.join(root, file)), outdir: path.join(serverOutput, "core"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs", lark.name], banner: { js: "import { createRequire as nexCreateRequire } from 'node:module'; const require = nexCreateRequire(import.meta.url);" } });
+// These SDKs resolve package data relative to their CommonJS entry at runtime.
+const externalSdks = ["@larksuiteoapi/node-sdk", "@google-cloud/speech"];
+for (const name of externalSdks) {
+  const manifest = realpathSync(path.join(root, "node_modules", name, "package.json"));
+  const sdk = JSON.parse(readFileSync(manifest, "utf8"));
+  const destination = path.join(serverOutput, "core/node_modules", name);
+  await build({
+    entryPoints: [path.resolve(path.dirname(manifest), sdk.main)], outfile: path.resolve(destination, sdk.main),
+    bundle: true, platform: "node", target: "node22", format: "cjs", legalComments: "linked",
+  });
+  copyFileSync(manifest, path.join(destination, "package.json"));
+  copyFileSync(path.join(path.dirname(manifest), "LICENSE"), path.join(destination, "LICENSE"));
+  if (name === "@google-cloud/speech") {
+    // gax and grpc-js look up .proto files from their build/src directory; the SDK bundle has the same layout.
+    const gaxEntry = createRequire(manifest).resolve("google-gax");
+    const grpcDir = path.dirname(createRequire(gaxEntry).resolve("@grpc/grpc-js/package.json"));
+    cpSync(path.resolve(path.dirname(gaxEntry), "../protos"), path.join(destination, "build/protos"), { recursive: true });
+    cpSync(path.join(grpcDir, "proto"), path.join(destination, "proto"), { recursive: true });
+  }
+}
+await build({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/workspaces.ts", "server/personal-os/worker.ts"].map((file) => path.join(root, file)), outdir: path.join(serverOutput, "core"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs", ...externalSdks], banner: { js: "import { createRequire as nexCreateRequire } from 'node:module'; const require = nexCreateRequire(import.meta.url);" } });
 await build({ entryPoints: [path.join(root, "server/personal-os/service.ts")], outfile: path.join(serverOutput, "core/service.js"), bundle: true, platform: "node", target: "node24", format: "esm", legalComments: "linked" });
 for (const file of ["schema.sql", "node-schema.sql", "agent-schema.sql", "memory-schema.sql", "memory-lifecycle-schema.sql", "client-schema.sql", "task-control-schema.sql", "identity-schema.sql"]) copyFileSync(path.join(root, "server", "personal-os", file), path.join(serverOutput, "core", file));
 cpSync(path.join(root, "server/personal-os/skills"), path.join(serverOutput, "core/skills"), { recursive: true });

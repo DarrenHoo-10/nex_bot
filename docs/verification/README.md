@@ -1,5 +1,10 @@
 # Verifying OpenMausBot
 
+- [四端按住听写、Google 连接预热与采音延迟 · 0.9.78 发布记录（2026-12-04）](press-dictation-0978-release-20261204.md)
+- [Android 麦克风听写与 Google 实测 · 0.2.76 发布记录（2026-12-04）](android-dictation-0276-release-20261204.md)
+- [四端语音听写、Apple 正式签名与 TestFlight · 0.9.77 发布记录（2026-12-04）](dictation-0977-release-20261204.md)
+- [跨设备账号配额、桌面采集器与 Apple 原生界面 · 0.9.76 四端发布记录（2026-12-02）](quota-accounts-0976-release-20261202.md)
+- [跨设备配额、连接器和手机统计页 · Core 和网页部署（2026-12-02）](quota-connectors-mobile-stats-core-20261202.md)
 - [删除助手后重连被锁 · 0.9.75 四端与生产 Core 发布记录（2026-12-01）](deleted-assistant-reconnect-0975-release-20261201.md)
 - [Codex 中断后续发与运行中引导 · 0.9.74 四端与生产 Core 发布记录（2026-12-01）](codex-delivery-0974-release-20261201.md)
 

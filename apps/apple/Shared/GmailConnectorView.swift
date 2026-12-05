@@ -32,32 +32,26 @@ struct GmailCatalogButton: View {
         self.workspace = workspace; self.open = open
         _authorization = State(initialValue: authorization)
     }
-    private var added: Bool { workspace.state?.connectors.contains { $0.isGmail } == true }
-    private var direct: Bool { !added && workspace.state?.gmailAvailable == true }
+    private var accounts: [ConnectorView] { workspace.state?.connectors.filter(\.isGmail) ?? [] }
+    private var available: Bool { workspace.state?.gmailAvailable == true }
+    private var direct: Bool { accounts.isEmpty && available }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Button(action: open) {
-                    HStack(spacing: 14) {
-                        GmailMark(size: 44)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Gmail").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text("搜索、读取邮件与会话。").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
-                        }
-                        Spacer(minLength: 8)
-                        if added {
-                            Image(systemName: "checkmark").foregroundStyle(Theme.success)
-                            Text("已添加").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                        } else if !direct { Image(systemName: "chevron.right").foregroundStyle(Theme.muted) }
-                    }
-                    .padding(.vertical, 12).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).accessibilityIdentifier("gmail-catalog")
-                if direct && authorization.authorizationURL == nil { connectButton }
+            Button(action: open) {
+                ConnectorAppLabel(name: "Gmail", description: "搜索和读取邮件",
+                                  status: direct ? nil : .accounts(accounts, available: available),
+                                  count: accounts.isEmpty ? nil : "\(accounts.count) 个账户") { GmailMark(size: 36) }
+            }.buttonStyle(.plain).accessibilityIdentifier("gmail-catalog")
+            if direct {
+                VStack(alignment: .leading, spacing: 6) {
+                    Divider()
+                    if authorization.authorizationURL == nil { connectButton }
+                    status
+                }.padding(.horizontal, 14).padding(.bottom, 9)
             }
-            if direct { status }
         }
+        .modifier(ConnectorCatalogCard())
         .task(id: "\(authorization.attempt?.id ?? "")-\(scenePhase == .active)") {
             if scenePhase == .active { await authorization.waitForCompletion() }
         }
@@ -72,8 +66,8 @@ struct GmailCatalogButton: View {
                 if authorization.starting { ProgressView().controlSize(.small) }
                 Text(authorization.starting ? "准备连接…" : "连接")
             }
-            .font(.system(size: 13)).foregroundStyle(Theme.foreground)
-            .padding(.horizontal, 16).padding(.vertical, 7).background(Theme.secondary, in: Capsule())
+            .font(.subheadline.weight(.medium)).foregroundStyle(Theme.brandInk)
+            .padding(.horizontal, 12).padding(.vertical, 6).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain).disabled(authorization.busy).accessibilityIdentifier("gmail-catalog-connect")
     }
@@ -89,11 +83,11 @@ struct GmailCatalogButton: View {
                 HStack(spacing: 14) { waiting; Spacer(minLength: 8); actions }
                 VStack(alignment: .leading, spacing: 8) { waiting; actions }
             }
-            .font(.system(size: 13)).buttonStyle(.borderless).padding(.leading, 70).padding(.bottom, 12)
+            .font(.subheadline).buttonStyle(.borderless)
             .accessibilityIdentifier("gmail-catalog-authorizing")
         } else if let message = authorization.error {
             Text(message).font(.system(size: 13)).foregroundStyle(Theme.danger)
-                .padding(.leading, 70).padding(.bottom, 12).accessibilityIdentifier("gmail-catalog-feedback")
+                .accessibilityIdentifier("gmail-catalog-feedback")
         }
     }
 

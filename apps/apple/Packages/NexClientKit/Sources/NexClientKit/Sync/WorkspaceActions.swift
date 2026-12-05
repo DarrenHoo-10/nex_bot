@@ -265,6 +265,13 @@ extension WorkspaceStore {
         try await act { try await client.deleteConnector(id: c.id, version: c.version) }
     }
 
+    public func saveWecom(_ app: WecomAppView?, wecomBotID: String, secret: String, name: String, botID: String) async throws {
+        try await act { try await client.wecomSave(app, wecomBotID: wecomBotID, secret: secret, name: name, botID: botID) }
+    }
+    public func refreshWecomCode(_ app: WecomAppView) async throws { try await act { try await client.wecomRefreshCode(app) } }
+    public func toggleWecom(_ app: WecomAppView) async throws { try await act { try await client.wecomToggle(app) } }
+    public func removeWecom(_ app: WecomAppView) async throws { try await act { try await client.wecomDelete(app) } }
+
     // MARK: Feishu
 
     private func feishuApp(_ id: String) throws -> FeishuAppView {

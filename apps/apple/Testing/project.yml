@@ -35,6 +35,9 @@ targetTemplates:
       - path: ../Shared/RoleAvatarOptions.swift
       - path: ../Shared/Theme.swift
       - path: ../Shared/Glass.swift
+      - path: ../Shared/DictationButton.swift
+      - path: ../Shared/DictationMicrophone.swift
+      - path: ../Shared/DictationOverlay.swift
       - path: ../Shared/ChatMarkdownBlocks.swift
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
@@ -48,6 +51,7 @@ targetTemplates:
       - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
       - path: ../Shared/AgentSessionDetail.swift
+      - path: ../Shared/SessionFindBar.swift
       - path: ../Shared/SecretViews.swift
       - path: ../Shared/AgentMessageTimeline.swift
       - path: ../Shared/AgentTeamViews.swift

@@ -1,3 +1,5 @@
+import { WecomModule, type WecomOptions } from "./wecom/module.ts";
+import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
@@ -7,6 +9,7 @@ import os from "node:os";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
+import { changeFileAnnotation, filePreview } from "./file-preview.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
 import { DeviceGateway } from "./devices.ts";
@@ -31,8 +34,12 @@ import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
+import { DictationStream } from "./dictation/stream.ts";
+import { configuredDictationProvider } from "./dictation/configuration.ts";
+import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
+import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { JobModule } from "./jobs.ts";
@@ -68,7 +75,10 @@ import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 
-export interface AppOptions { groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions }
+export interface AppOptions {
+  /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
+  dictationProvider?: DictationProvider | null;
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -79,6 +89,8 @@ export async function createPersonalApp(options: AppOptions) {
   const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
   const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
+    : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
     if (token.startsWith("stock_")) return finance.authenticate(token);
     const session = identity ? await identity.authenticate(token, finance.hasBinding()) : clients.authenticate(token);
@@ -89,6 +101,7 @@ export async function createPersonalApp(options: AppOptions) {
   let lastLegacyStreamRefresh = 0;
   const verifyingStreams = new Set<ServerResponse>();
   let closing = false;
+  let wecom!: WecomModule;
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
   let secretEventHook: { onSubmit: (res: SubmitResult) => void; onDismiss: (res: DismissResult) => void; onReveal: (requestId: string) => void } | undefined;
@@ -117,10 +130,11 @@ export async function createPersonalApp(options: AppOptions) {
         }
         continue;
       }
-      if (!(token.startsWith("stock_") ? finance.locallyAllowed(token) : identity ? identity.locallyAllowed(token) : clients.authenticate(token))) endEventStream(response, true);
+      if (!localSession(token)) endEventStream(response, true);
       else response.write(`id: ${snapshot.cursor}\nevent: change\ndata: ${JSON.stringify(snapshot)}\n\n`);
     }
     feishu?.scanApprovals();
+    wecom?.scan();
   };
   const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
   const vault = new Vault(store, changed);
@@ -148,16 +162,18 @@ export async function createPersonalApp(options: AppOptions) {
   };
   runtime.memory.retrieval.config.defaults = options.retrieval ?? {};
   const connectors = new ConnectorModule(store, changed, options.gmail, options.github, options.publicOrigin);
-  runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
+  runtime.connectorExecutor = (call, args, authorize) => finance.handles(args) ? finance.execute(call, args, authorize, runtime.isTopicTask(String(call.task_id))?.audience === "public" || wecom?.isGroupTask(String(call.task_id)) ? "public" : "private") : feishu?.handles(args) ? feishu.execute(call, args, authorize) : connectors.execute(call, args, authorize);
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
+  runtime.isStockAssistant = (botId) => finance.connectedAssistantId() === botId;
   if (identity) {
     runtime.authorizeTask = (task) => finance.hasSession(String(task.authorized_session_id)) ? finance.authorizeTask(String(task.authorized_session_id)) : identity.authorizeTask(task, finance.hasBinding());
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
+      if (!temporary) dictation.closeSession(sessionId);
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
-        for (const worker of runtime.workers.values()) if (store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
       }
       changed();
     };
@@ -169,6 +185,7 @@ export async function createPersonalApp(options: AppOptions) {
   const memoryPlugin = new ExternalMemoryPlugin(store, runtime.memory.ledger, changed);
 
   const agents = new AgentModule(store, runtime);
+  const messageActions = new MessageActions(store,agents);
   const groups = new GroupChats(store, runtime, changed, options.groupJudge, runtimeId => runtime.projection.clear(runtimeId));
   runtime.groupPrompt = taskId => groups.prompt(taskId);
   runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
@@ -180,12 +197,12 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.onSettled = taskId => { if (!groups.settle(taskId)) previousSettlement?.(taskId); };
   runtime.groupExecutor = (call, args) => {
     const auth = store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id);
-    if (finance.hasSession(String(auth?.authorized_session_id)) || runtime.isExternalTask?.(String(call.task_id))) throw new IdentityError(403, "原生群操作需要 NexBot 工作区身份");
+    if (finance.hasSession(String(auth?.authorized_session_id)) || runtime.isExternalTask(String(call.task_id))) throw new IdentityError(403, "原生群操作需要 NexBot 工作区身份");
     return groups.tool(call, args);
   };
   const monitors = new GithubMonitorModule(store, changed, connectors.oauth, agents);
   connectors.monitors = monitors;
-  const lifecycle = new AssistantLifecycle(store,runtime,ids=>feishu?.detachDeleted(ids));
+  const lifecycle = new AssistantLifecycle(store,runtime,ids => { feishu?.detachDeleted(ids); wecom?.detachDeleted(ids); });
   const stockHistory=new StockHistory(store,agents,runtime,finance);
   finance.onHistorySession=(sessionId)=>stockHistory.schedule(sessionId);
   runtime.prepareConversation=(conversationId)=>stockHistory.prepare(conversationId);
@@ -206,20 +223,26 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.agentExecutor = (call, args) => args.action === "agent.feishuDelivery" ? feishu.manageDelivery(call,args) : agents.tool(call, args);
   // A change of who may see a topic is told in the conversation where the user asked for it.
   runtime.memory.personal.tree.notify = (botId, taskId, text, key) => agents.publish(botId, "system", "activity", text, key, taskId);
+  wecom = new WecomModule(store, changed, agents, runtime, files, vault, options.wecom);
   feishu = new FeishuModule(store, changed, agents, runtime, {
     ...(options.feishu ?? { registerApp: sdkRegisterApp, transport: wsTransportFactory }),
+    otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
   });
   feishu.vault = vault;
-  runtime.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
+  runtime.externalChannel = taskId => wecom.isExternalTask(taskId) ? "wecom" : feishu.isExternalTask(taskId) ? "feishu" : undefined;
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
   runtime.onTaskProgress = ({ taskId, text }) => { if (!closing) feishu.onTaskProgress(taskId, text); };
   finance.startReports(report => feishu.ingestReport(report));
-  if (identity) identity.channelAuthorize = (task) => feishu.channelAuthorize(task);
+  if (identity) {
+    identity.boundChannelAuthorization = task => wecom.authorization(task);
+    identity.channelAuthorize = task => feishu.channelAuthorize(task);
+  } else runtime.localTaskAllowed = task => wecom.authorization(task) !== false;
   agents.onPublished = (botId, publication) => {
     if (closing) return;
     feishu.onPublished(botId,publication);
+    wecom.scan();
     const unread = agents.contacts().reduce((count, bot) => count + Number(bot.unread_count), 0);
     process.send?.({ type: "inbox", unread, botId, name: store.get("SELECT name FROM bots WHERE id=?", botId)?.name });
   };
@@ -232,7 +255,7 @@ export async function createPersonalApp(options: AppOptions) {
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   gateway.leases = leases;
   gateway.vault = vault;
-  gateway.isExternalTask = (taskId) => feishu.isExternalTask(taskId);
+  gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
@@ -375,18 +398,27 @@ export async function createPersonalApp(options: AppOptions) {
     return hosts.has(host);
   };
   const originFor = (host: string) => options.publicOrigin && host === new URL(options.publicOrigin).host ? new URL(options.publicOrigin).origin : `http://${host}`;
+  function ownerSocketSession(session: Row | undefined) {
+    if (!session) return { ok: false, status: 401 } as const;
+    if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 } as const;
+    return { ok: true, sessionId: String(session.id), expiresAt: Number(session.expires_at) } as const;
+  }
   const cliStream = new CliAgentStream(cliHub, {
     hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs,
-    // Only the owner's own login may reach a device terminal; a finance delegation never does.
-    authorize: async (token): Promise<StreamAuth> => {
-      let session;
-      try { session = await authenticate(token); } catch { return { ok: false, status: 503 }; }
-      if (!session) return { ok: false, status: 401 };
-      if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 };
-      return { ok: true, sessionId: String(session.id) };
+    authorize: async (token: string): Promise<StreamAuth> => {
+      try { return ownerSocketSession(await authenticate(token)); } catch { return { ok: false, status: 503 }; }
     },
   });
-  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade });
+  // An injected provider can be shared by multiple workspace fixtures or apps. Its caller owns the transport.
+  const ownedDictationProvider = options.dictationProvider === undefined ? configuredDictationProvider() : undefined;
+  const dictation = new DictationStream({
+    hostAllowed, originFor, session: token => ownerSocketSession(localSession(token)),
+  }, options.dictationProvider ?? ownedDictationProvider);
+  async function closeDictation() {
+    dictation.close();
+    await ownedDictationProvider?.close?.();
+  }
+  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
@@ -408,6 +440,7 @@ export async function createPersonalApp(options: AppOptions) {
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
     const base = store.state(view === "full");
+    const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
       ...base.tasks.filter(task => task.ended_at == null),
       ...base.tasks.filter(task => task.ended_at != null && task.bot_id === botId && task.origin === "owner").slice(0, 12),
@@ -423,11 +456,12 @@ export async function createPersonalApp(options: AppOptions) {
       } : {}),
       ...(settings ? { connectors: connectors.list(), connectorCatalog: connectors.catalog(), connectorMonitors: monitors.list() } : {}),
       feishu: feishu.state(),
+      wecom: wecom.state(),
       sync: sync.snapshot(),
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
       memoryPlugin: memoryPlugin.status(),
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -653,7 +687,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
-      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); }
+      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); }
       await identity.logout(token); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return;
     }
     if (identity && url.pathname === "/api/auth/refresh" && request.method === "POST") {
@@ -699,7 +733,8 @@ export async function createPersonalApp(options: AppOptions) {
       const session = await authenticate(token);
       if (!session) { json(response, 401, { error: "Unauthorized" }); return; }
       if (finance.hasSession(String(session.id))) {
-        const botId = agents.finance().botId;
+        const botId = finance.connectedAssistantId();
+        if (!botId) throw new IdentityError(403, "此账号尚未连接金融助手");
         const route = request.method + " " + url.pathname;
         const get = ["GET /api/agents/topics", "GET /api/agents/messages", "GET /api/agents/tasks", "GET /api/agents/context"];
         const post = ["POST /api/agents/input", "POST /api/agents/read", "POST /api/agents/cancel", "POST /api/agents/retry", "POST /api/agents/edit", "POST /api/agents/delete-topic"];
@@ -738,7 +773,8 @@ export async function createPersonalApp(options: AppOptions) {
         json(response,404,{error:"Not found"});return;
       }
       if (url.pathname === "/api/finance/models" && request.method === "GET") {
-        const {botId} = agents.finance();
+        const botId = finance.connectedAssistantId();
+        if (!botId) throw new IdentityError(404, "金融助手尚未连接");
         const profile = store.get("SELECT version FROM bots WHERE id=?", botId);
         json(response, 200, {botId, version: profile?.version, selection: store.botModelSelection(botId), connections: store.connections()}); return;
       }
@@ -922,6 +958,7 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response,403,{error:"此账号没有管理待办的权限"});return; }
         if (url.pathname === "/api/todos" && request.method === "GET") { json(response,200,{items:todos.list()});return; }
       }
+      if (url.pathname === "/api/wecom" && request.method === "GET") { json(response, 200, wecom.state()); return; }
       if(url.pathname === "/api/feishu/destinations" && request.method === "GET"){json(response,200,feishu.destinations());return;}
       if(url.pathname === "/api/feishu/subscriptions" && request.method === "GET") { json(response,200,feishu.subscriptions());return; }
       if(url.pathname === "/api/feishu/deliveries" && request.method === "GET") {
@@ -968,6 +1005,10 @@ export async function createPersonalApp(options: AppOptions) {
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
         json(response, 200, stateBody(session, view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
       }
+      if (url.pathname === "/api/agents/messages/destinations" && request.method === "GET") {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "无权转发聊天记录");
+        json(response, 200, { destinations: messageActions.destinations() }); return;
+      }
       if (url.pathname === "/api/agents/search" && request.method === "GET") {
         if(session.user_id!==store.owner){json(response,403,{error:'此账号没有搜索会话的权限'});return;}
         const result=agents.searchConversations(text(url.searchParams.get('q'),200),url.searchParams.has('before')?Number(url.searchParams.get('before')):undefined);
@@ -982,13 +1023,12 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === '/api/agents/tasks' && request.method === 'GET') { json(response,200,{tasks:agents.topicTasks(text(url.searchParams.get('bot'),100),text(url.searchParams.get('conversationId'),100))}); return; }
       if (url.pathname === '/api/agents/finance' && request.method === 'GET') {
-        const result = agents.finance();
-        if (finance.hasBinding()) stockHistory.schedule(String(session.id));
-        json(response, 200, result); return;
+        // Legacy clients call this even from ordinary chat. Discovery must never create an assistant.
+        json(response, 200, {botId: finance.connectedAssistantId() ?? null}); return;
       }
       if (url.pathname === '/api/agents/topics' && request.method === 'GET') {
         const botId = text(url.searchParams.get('bot'), 100);
-        if (finance.hasBinding() && agents.finance().botId === botId) stockHistory.schedule(String(session.id));
+        if (finance.connectedAssistantId() === botId) stockHistory.schedule(String(session.id));
         json(response, 200, {topics: agents.topics(botId, url.searchParams.get("view") === "compact", optionalText(url.searchParams.get("conversationId"), 100) || undefined)}); return;
       }
       if (url.pathname === "/api/agents/skills" && request.method === "GET") {
@@ -1041,7 +1081,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
           const callId = text(url.searchParams.get("callId"), 100);
-          const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
+          const call = store.get("SELECT id,task_id,bot_id,tool_name,target_kind,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE id=? AND retention_stage<2 AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", callId);
           if (!call || groups.isExecution(String(call.task_id)) || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
           let previewImages: Array<{ mimeType: string; data: string }> | undefined;
@@ -1061,28 +1101,7 @@ export async function createPersonalApp(options: AppOptions) {
           }
           json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
-        const targetPath = text(url.searchParams.get("path"), 1024);
-        const rootDir = node.config?.root ? path.resolve(node.config.root) : "";
-        if (rootDir && existsSync(rootDir)) {
-          const resolved = path.resolve(rootDir, targetPath);
-          if ((resolved === rootDir || resolved.startsWith(rootDir + path.sep)) && existsSync(resolved) && statSync(resolved).isFile()) {
-            const stat = statSync(resolved);
-            const content = readFileSync(resolved, "utf8").slice(0, 24_000);
-            json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: true, size: stat.size, updatedAt: stat.mtimeMs, content }); return;
-          }
-        }
-        for (const call of store.all("SELECT task_id,arguments_json,result_json,created_at FROM tool_calls WHERE tool_name='device.read' AND status='succeeded' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 30")) {
-          if (store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) continue;
-          try {
-            const args = JSON.parse(String(call.arguments_json)) as { path?: string };
-            if (args.path === targetPath || path.basename(String(args.path ?? "")) === path.basename(targetPath)) {
-              const res = JSON.parse(String(call.result_json)) as { content?: string; text?: string };
-              const content = String(res.content ?? res.text ?? call.result_json).slice(0, 24_000);
-              json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: true, size: Buffer.byteLength(content), updatedAt: call.created_at, content }); return;
-            }
-          } catch { /* ignore */ }
-        }
-        json(response, 200, { kind: "file", path: targetPath, title: path.basename(targetPath), exists: false, content: "未在当前授权共享目录或最近读取记录中找到该文件。可在「设备网络」中配置后端允许读取的目录或让 Agent 调用 device.read 读取。" }); return;
+        json(response, 200, filePreview(store, node.config?.root, text(url.searchParams.get("path"), 1024), targetBot)); return;
       }
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
@@ -1099,7 +1118,10 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
+        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
+      }
       if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
         json(response, 200, url.pathname.endsWith("/test") ? await memoryPlugin.test(data) : await memoryPlugin.save(data, async () => {
@@ -1113,7 +1135,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
@@ -1148,6 +1170,10 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/feishu/register/start") { json(response, 200, feishu.startRegister(data)); return; }
       if (url.pathname === "/api/feishu/register/cancel") { feishu.cancelRegister(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/wecom/save") { json(response, 200, wecom.save(data)); return; }
+      if (url.pathname === "/api/wecom/bind/start") { json(response, 200, wecom.bindStart(data)); return; }
+      if (url.pathname === "/api/wecom/toggle") { json(response, 200, wecom.toggle(data)); return; }
+      if (url.pathname === "/api/wecom/delete") { json(response, 200, wecom.remove(data)); return; }
       if (url.pathname === "/api/feishu/save") { json(response, 200, feishu.save(data)); return; }
       if (url.pathname === "/api/feishu/bind/start") { json(response, 200, feishu.bindStart(data)); return; }
       if (url.pathname === "/api/feishu/user-auth/start") { json(response, 200, feishu.startUserAuth(data)); return; }
@@ -1212,6 +1238,15 @@ export async function createPersonalApp(options: AppOptions) {
       if(url.pathname==='/api/finance/alias'){json(response,202,await stockHistory.send(String(session.id),data));return;}
       if(url.pathname==='/api/finance/alias/compact'){json(response,200,await stockHistory.compact(String(session.id),text(data.sessionId,200)));return;}
       if(url.pathname==='/api/finance/alias/delete'){json(response,200,await stockHistory.remove(String(session.id),text(data.sessionId,200)));return;}
+      const messageAction = url.pathname.match(/^\/api\/agents\/messages\/(delete|export|forward)$/)?.[1];
+      if (messageAction === 'delete' || messageAction === 'export' || messageAction === 'forward') {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "无权操作聊天记录");
+        const result = await messageActions.apply(messageAction, data, String(session.id), async () => {
+          if ((await authenticate(token))?.user_id !== store.owner) throw new IdentityError(401,"登录已失效");
+        });
+        if (messageAction !== 'export') changed();
+        json(response, messageAction === 'delete' ? 202 : 200, result); return;
+      }
       if (url.pathname === "/api/agents/input") {
         const botId = text(data.botId, 100), clientId = text(data.clientId, 200), attachments = data.attachments ?? [];
         if(data.newConversation!==undefined&&typeof data.newConversation!=='boolean'||data.conversationId!==undefined&&typeof data.conversationId!=='string'||data.sourceContext!==undefined&&(!data.sourceContext||typeof data.sourceContext!=='object'||Array.isArray(data.sourceContext))) throw new Error('话题参数无效');
@@ -1290,7 +1325,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/model") { json(response, 200, { ok: true, selection: agents.updateModel(data) }); return; }
       if (url.pathname === "/api/bots/policy") { agents.updatePolicy(data); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/bots/approval-mode") { agents.updateApprovalMode(data); json(response, 200, { ok: true }); return; }
-      if (url.pathname === "/api/bots/archive") { agents.archive(data); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/bots/archive") { agents.archive(data); wecom.pauseReceiver(String(data.id)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/conversations") { const conversationId = store.createConversation(text(data.botId, 100)); changed(); json(response, 200, { id: conversationId }); return; }
       if (url.pathname === "/api/input") { const taskId = runtime.input(text(data.conversationId, 100), text(data.text), typeof data.clientId === "string" ? data.clientId : id(), String(session.id)); json(response, 202, { taskId }); return; }
       if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
@@ -1356,7 +1391,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); await closeDictation(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1394,20 +1429,25 @@ export async function createPersonalApp(options: AppOptions) {
   let archiveJob: Promise<unknown> | undefined;
   const archive = () => {
     if (closing) return;
+    try { if (pruneCoreCalls(store)) changed(); } catch { console.warn("Call retention will retry"); }
     try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
     if (!options.attachmentObjects || archiveJob) return;
     archiveJob = files.migrate(() => closing).catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
   };
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
-  if(!options.accountWorkspaces) feishu.start();
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  if (!options.accountWorkspaces) {
+    feishu.start(); wecom.start();
+    dictation.provider?.warmup?.();
+  }
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
+    await closeDictation();
     await heartbeatJob;
     routines.close();
-    await finance.close(); await stockHistory.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
+    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.

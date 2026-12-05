@@ -1,6 +1,6 @@
 name: NexBot
 options:
-  bundleIdPrefix: com.nexbot
+  bundleIdPrefix: cn.nexorai.nexbot
   createIntermediateGroups: true
   deploymentTarget:
     macOS: "14.0"
@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.68"
-    CURRENT_PROJECT_VERSION: "70"
+    MARKETING_VERSION: "0.2.71"
+    CURRENT_PROJECT_VERSION: "74"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -55,11 +55,12 @@ targets:
         LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
         NSAccessibilityUsageDescription: "允许 NexBot 读取应用界面元素并代为点击与输入，以完成指定的电脑操作"
         NSScreenCaptureUsageDescription: "允许 NexBot 截取应用窗口或屏幕画面，以便观察界面状态并完成电脑操作"
+        NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nexbot.mac
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_MAC_BUNDLE_ID)"
         PRODUCT_NAME: NexBot
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_HARDENED_RUNTIME: YES
@@ -76,6 +77,9 @@ targets:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/Executor/.bundled
   NexBotiOS:
     type: application
+    configFiles:
+      Debug: Config/iOS.xcconfig
+      Release: Config/iOS.xcconfig
     platform: iOS
     sources:
       - NexBotiOS
@@ -97,21 +101,24 @@ targets:
         CFBundleDisplayName: NexBot
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSMicrophoneUsageDescription: "将你说的话转成聊天草稿"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSPhotoLibraryAddUsageDescription: "保存对话中的图片和视频到相册"
+        NexBotDistributionChannel: "$(NEXBOT_DISTRIBUTION_CHANNEL)"
+        NexBotAppStoreURL: "$(NEXBOT_APP_STORE_URL)"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nexbot.ios
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_IOS_BUNDLE_ID)"
         PRODUCT_NAME: NexBot
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
-        CODE_SIGN_IDENTITY: "-"
 schemes:
   NexBotMac:
     build: { targets: { NexBotMac: all } }

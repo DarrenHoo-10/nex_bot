@@ -10,6 +10,7 @@ deploy/podman/*.sh text eol=lf
 # Vendor patch hashes and original notices must survive Windows checkout
 # byte-for-byte. Do not let core.autocrlf rewrite these reviewed inputs.
 third_party/browser/** text eol=lf
+third_party/tokendance-collector/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 # The live-eval judge prompts are checksummed in their manifest, and the golden
 # scenarios are compared byte for byte with what the redactor writes (LF), in
 # evals/live/live-suite.test.ts and evals/golden/golden.test.ts. A CRLF checkout
@@ -37,7 +38,9 @@ android/gradlew.bat text eol=crlf
 android/core/src/test/resources/fixtures/** text eol=lf
 # Native build scripts and generated avatar metadata must survive Windows-to-Mac builds.
 apps/apple/Executor/*.sh text eol=lf
-# Apple's code-signing entitlement parser rejects CRLF even when plutil accepts it.
+apps/apple/scripts/*.sh text eol=lf
+# Apple's code-signing entitlement and privacy manifest parsers reject CRLF even when plutil accepts it.
 apps/apple/**/*.entitlements text eol=lf
+apps/apple/**/*.xcprivacy text eol=lf
 apps/apple/Packages/NexClientKit/Sources/NexClientKit/Support/GraphicAvatarCatalog.swift text eol=lf
 apps/apple/Shared/Assets.xcassets/graphic-*.imageset/Contents.json text eol=lf

@@ -70,8 +70,9 @@ async function fixture() {
   const exchange = () => api("finance/exchange", serviceKey, {instanceId:scope.instanceId, code:"verified"});
   const owner = await api("auth/start", options.token, {account:"owner@example.test",name:"Owner"});
   expect(owner.status).toBe(200);
-  expect((await api("auth/respond", options.token, {...owner.data,password:" synthetic password "})).status).toBe(200);
-  return { service, api, state, exchange, operations, scope };
+  const ownerLogin = await api("auth/respond", options.token, {...owner.data,password:" synthetic password "});
+  expect(ownerLogin.status).toBe(200);
+  return { service, api, state, exchange, operations, scope, ownerToken: String(ownerLogin.data.token) };
 }
 
 it("routes a verified Stock subject to the same native workspace, and confines its browser credential to finance", async () => {
@@ -81,7 +82,16 @@ it("routes a verified Stock subject to the same native workspace, and confines i
   const native = await f.api("auth/respond","",{...newLogin.data,password:" synthetic password "});
   expect(native.status).toBe(200);
   const grant = first.data, stock = String(grant.token);
+  expect(await f.api("agents/finance", f.ownerToken)).toMatchObject({ status: 200, data: { botId: null } });
+  const ownerRoster = (await f.api("state?view=workspace&page=chat", f.ownerToken)).data.bots as { id: string }[];
+  expect(ownerRoster.map(bot => bot.id)).not.toContain(grant.botId);
   expect((await f.api("agents/finance",String(native.data.token))).data.botId).toBe(grant.botId);
+  const nativeToken = String(native.data.token);
+  const other = await f.api("bots", nativeToken, { name: "Another assistant" });
+  expect(other.status).toBe(200);
+  const roster = (await f.api("state?view=workspace&page=chat", nativeToken)).data.bots as { id: string; chat_mode?: string }[];
+  expect(roster.filter(bot => bot.chat_mode === "topics").map(bot => bot.id)).toEqual([grant.botId]);
+  expect(roster).toContainEqual(expect.objectContaining({ id: other.data.id }));
   expect((await f.exchange()).data.botId).toBe(grant.botId);
   expect(f.service.workspaces.size).toBe(1);
   expect((await f.api("state",stock)).status).toBe(403);
@@ -93,6 +103,45 @@ it("routes a verified Stock subject to the same native workspace, and confines i
   f.state.revoked = true;
   expect((await f.api("agents/finance",stock)).status).toBe(401);
   expect((await f.api("agents/finance",String(native.data.token))).status).toBe(200);
+});
+
+it("keeps ordinary chat and existing topics independent of legacy finance role rows", async () => {
+  const f = await fixture();
+  const start = await f.api("auth/start", "", { account: "other@example.test", name: "Test" });
+  const login = await f.api("auth/respond", "", { ...start.data, password: " synthetic password " });
+  const token = String(login.data.token);
+  const app = [...f.service.workspaces.values()][0];
+  const state = () => f.api("state?view=workspace&page=chat", token);
+  const discover = () => f.api("agents/finance", token);
+  const original = (await state()).data.bots;
+  expect(await discover()).toMatchObject({ status: 200, data: { botId: null } });
+  expect((await state()).data.bots).toEqual(original);
+  expect(app.store.get("SELECT bot_id FROM agent_roles WHERE role='finance_assistant'")).toBeUndefined();
+
+  // Reproduce an upgraded workspace that renamed a contact created by the old chat screen.
+  const { botId } = app.agents.finance();
+  app.store.run("UPDATE bots SET name=? WHERE id=?", "Legacy contact", botId);
+  const topic = app.agents.createTopic(botId, { title: "Earlier discussion", audience: "private" });
+  expect(await discover()).toMatchObject({ status: 200, data: { botId: null } });
+  const bots = (await state()).data.bots as { id: string; topic_count: number; chat_mode?: string }[];
+  const contact = bots.find(bot => bot.id === botId);
+  expect(contact?.topic_count).toBe(1);
+  expect(contact?.chat_mode).toBeUndefined();
+  expect((await f.api(`agents/topics?bot=${botId}`, token)).data.topics).toContainEqual(expect.objectContaining({ conversationId: topic.conversationId }));
+  expect(app.store.get("SELECT instance_id FROM stock_finance_bindings")).toBeUndefined();
+});
+
+it("restores continuous chat when the Stock connector is disabled and reuses the contact when re-enabled", async () => {
+  const f = await fixture();
+  const { data: grant } = await f.exchange();
+  const app = [...f.service.workspaces.values()][0];
+  const setEnabled = (enabled: number) => app.store.run("UPDATE personal_connectors SET enabled=? WHERE kind='stock-finance'", enabled);
+  setEnabled(0);
+  expect(app.finance.connectedAssistantId()).toBeUndefined();
+  expect((await f.exchange()).status).toBe(403);
+  setEnabled(1);
+  expect(app.finance.connectedAssistantId()).toBe(grant.botId);
+  expect((await f.exchange()).data.botId).toBe(grant.botId);
 });
 
 it("renews an accepted task separately from the browser lease, and stops at verified upstream revocation", async () => {

@@ -8,7 +8,7 @@ const repo = "https://github.com/DarrenHoo-10/nex_bot";
 export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
 const links = { releases: `${repo}/releases` };
 
-interface ClientDownload { name?: string; url: string; version: string; publishedAt: string; tag?: string }
+interface ClientDownload { name?: string; url: string; version: string; publishedAt: string; tag?: string; notarized?: boolean; testFlightUrl?: string }
 interface ClientDownloads { windows?: ClientDownload; android?: ClientDownload; mac?: ClientDownload; ios?: ClientDownload }
 /** Core resolves the shared release manifest; unavailable platforms fall back to the release list. */
 function useClientDownloads() {
@@ -27,7 +27,7 @@ const writing: Appearance = { kind: "companion", shape: "pebble", color: "clay" 
 
 const features = [
   { icon: Bot, title: "专属助手", text: "为写作、研究、工作整理分别创建助手，支持预设角色与上传自定义头像，随任务状态显示表情与动作。" },
-  { icon: MonitorSmartphone, title: "跨设备接着聊", text: "用电脑、手机和网页继续对话，历史图片按需同步，查看过的图片缓存在本机。" },
+  { icon: MonitorSmartphone, title: "跨设备接着聊", text: "在电脑、手机和网页上接着聊。按住麦克风说话，松开后文字填入草稿，可编辑再发送。" },
   { icon: FileText, title: "处理文件", text: "上传文档、PDF 和图片，让助手阅读、总结和整理。" },
   { icon: SquareTerminal, title: "操作电脑", text: "Windows 和 Mac 客户端登录后连接本机，助手可读取文件、运行命令。" },
   { icon: Plug, title: "连接工具", text: "添加 MCP 连接器或连接 Gmail，所有助手即可使用。" },
@@ -42,13 +42,18 @@ function platforms({ windows, android, mac, ios }: ClientDownloads) {
   return [
     { icon: Laptop, name: "Windows", detail: windows ? `${windows.version} · ${windowsFormat}` : "Windows x64", note: windows?.name?.endsWith("-Client-Setup.exe") ? "运行安装向导；覆盖安装沿用原目录" : "可让助手操作这台电脑", href: windows?.url ?? links.releases, action: windows ? "下载 EXE" : "前往 GitHub 下载" },
     { icon: Smartphone, name: "Android", detail: android ? `${android.version} · Android 8.0 及以上` : "Android 8.0 及以上", note: "查看消息、发送任务、处理审批。已同步的历史消息保存在本机。", href: android?.url ?? links.releases, action: android ? "下载 APK" : "前往 GitHub 下载" },
-    { icon: Laptop, name: "Mac", detail: mac ? `${mac.version} · Apple 芯片，macOS 14 及以上` : "Apple 芯片，macOS 14 及以上", note: "临时签名，尚未公证", href: mac?.url ?? links.releases, action: mac ? "下载 DMG" : "前往 GitHub 下载" },
-    { icon: Smartphone, name: "iPhone", detail: ios ? `${ios.version} · iOS 17 及以上` : "iOS 17 及以上", note: "未签名 IPA，需自行签名安装", href: ios?.url ?? links.releases, action: ios ? "下载 IPA" : "前往 GitHub 下载" },
+    { icon: Laptop, name: "Mac", detail: mac ? `${mac.version} · Apple 芯片，macOS 14 及以上` : "Apple 芯片，macOS 14 及以上", note: mac?.notarized ? "Apple 已公证，打开 DMG 后拖入「应用程序」" : "临时签名，尚未公证", href: mac?.url ?? links.releases, action: mac ? "下载 DMG" : "前往 GitHub 下载" },
+    { icon: Smartphone, name: "iPhone", detail: ios ? `${ios.version} · iOS 17 及以上` : "iOS 17 及以上", note: ios?.testFlightUrl ? "通过 Apple TestFlight 安装和更新预览版" : "侧载 IPA，需自行签名安装", href: ios?.testFlightUrl ?? ios?.url ?? links.releases, action: ios?.testFlightUrl ? "加入 TestFlight" : ios ? "下载 IPA" : "前往 GitHub 下载" },
     { icon: Globe, name: "网页版", detail: "浏览器直接使用", note: "对话和管理助手，无需安装", href: "#login", action: "立即登录" },
   ];
 }
-function releaseNote({ windows, android, mac, ios }: ClientDownloads) {
-  const published = [windows?.publishedAt, android?.publishedAt, mac?.publishedAt, ios?.publishedAt].filter(Boolean).sort().at(-1);
+export function latestClientRelease({ windows, android, mac, ios }: ClientDownloads) {
+  return [windows, android, mac, ios]
+    .filter((client) => client !== undefined)
+    .sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))[0];
+}
+
+function releaseNote(published?: string) {
   const date = published ? new Date(published).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" }) : "";
   return `${date ? `最新预览版发布于 ${date}。` : "安装包发布在 GitHub。"}Windows 包尚无发布者签名，Android 包为测试签名。`;
 }
@@ -105,7 +110,7 @@ function ProductPreview() {
 
 export function HomePage({ login, signedIn = false }: { login: ReactNode; signedIn?: boolean }) {
   const downloads = useClientDownloads();
-  const publishedClient = downloads.windows;
+  const publishedClient = latestClientRelease(downloads);
   return <div className="home">
     <header className="home-nav">
       <a className="home-logo" href="#top"><BrandMark size={30}/><strong>NexBot</strong></a>
@@ -132,7 +137,7 @@ export function HomePage({ login, signedIn = false }: { login: ReactNode; signed
         <div className="home-features">{features.map(({ icon: Icon, title, text }) => <article key={title}><span className="home-icon"><Icon size={19}/></span><h3>{title}</h3><p>{text}</p></article>)}</div>
       </section>
       <section id="platforms" className="home-section">
-        <div className="home-section-head"><p className="home-eyebrow">下载</p><h2>在常用的设备上使用</h2><p>{releaseNote(downloads)}</p></div>
+        <div className="home-section-head"><p className="home-eyebrow">下载</p><h2>在常用的设备上使用</h2><p>{releaseNote(publishedClient?.publishedAt)}</p></div>
         <div className="home-platforms">{platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) => <a key={name} href={signedIn && href === "#login" ? "#workspace" : href} {...external(href)} onClick={!signedIn && href === "#login" ? toLogin : undefined}>
           <span className="home-icon"><Icon size={19}/></span><strong>{name}</strong><span>{detail}</span><small>{note}</small><b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowRight size={14}/></b>
         </a>)}</div>

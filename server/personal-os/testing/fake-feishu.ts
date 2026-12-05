@@ -30,8 +30,8 @@ export interface FakeFeishu {
   deliver(appId: string, event: unknown): void;
   card(appId: string, event: unknown): Promise<unknown>;
   sent: Array<{ path: string; targetId?: string; body: Record<string, unknown> }>;
+  registrationRequests: Array<Pick<RegisterAppOptions, "appPreset" | "addons">>;
   /** 通用工具打到的 OpenAPI 调用（bot/user 身份都会记录）。 */
-  registrationPresets: Array<RegisterAppOptions["appPreset"]>;
   apiCalls: Array<{ method: string; path: string; authorization: string; body: Record<string, unknown> }>;
   setOnlineInstances(count: number): void;
   failRegister(message: string): void;
@@ -51,7 +51,7 @@ export interface FakeFeishu {
 export async function startFakeFeishu(): Promise<FakeFeishu> {
   const sent: FakeFeishu["sent"] = [];
   const apiCalls: FakeFeishu["apiCalls"] = [];
-  const registrationPresets: FakeFeishu["registrationPresets"] = [];
+  const registrationRequests: FakeFeishu["registrationRequests"] = [];
   const transports = new Map<string, FakeTransportEntry>();
   let online = 0, tokenRequests = 0, userAccess = 0, polls = 0, pendingPolls = 0;
   let registerFailure = "";
@@ -167,9 +167,9 @@ export async function startFakeFeishu(): Promise<FakeFeishu> {
   return {
     origin, sent, apiCalls,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-    registrationPresets,
+    registrationRequests,
     async registerApp(options) {
-      registrationPresets.push(options.appPreset);
+      registrationRequests.push({ appPreset: options.appPreset, addons: options.addons });
       options.onQRCodeReady({ url: `${origin}/fake-qr?scan=1`, expireIn: 300 });
       if (registerFailure) throw new Error(registerFailure);
       return { client_id: appIds.shift() ?? "cli_fake", client_secret: "fake-secret", user_info: { open_id: "ou_owner", tenant_brand: "feishu" } };

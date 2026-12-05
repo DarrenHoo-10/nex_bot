@@ -87,6 +87,8 @@ public struct FeishuJevConfig: Codable, Sendable, Equatable {
     public var aliases: [String]
     public var directThreshold: Double
     public var banterThreshold: Double
+    public var interactionStyle: String
+    public var observeSocial: Bool
     public var banterEnabled: Bool
     public var jevContextCount: Int
     public var botContextCount: Int
@@ -117,6 +119,8 @@ public struct FeishuJevConfig: Codable, Sendable, Equatable {
         aliases: [String] = [],
         directThreshold: Double = 0.35,
         banterThreshold: Double = 0.81,
+        interactionStyle: String = "natural",
+        observeSocial: Bool = false,
         banterEnabled: Bool = true,
         jevContextCount: Int = 5,
         botContextCount: Int = 8,
@@ -128,6 +132,8 @@ public struct FeishuJevConfig: Codable, Sendable, Equatable {
         self.aliases = aliases
         self.directThreshold = directThreshold
         self.banterThreshold = banterThreshold
+        self.interactionStyle = interactionStyle
+        self.observeSocial = observeSocial
         self.banterEnabled = banterEnabled
         self.jevContextCount = jevContextCount
         self.botContextCount = botContextCount
@@ -137,12 +143,18 @@ public struct FeishuJevConfig: Codable, Sendable, Equatable {
         self.ignoreOtherBots = ignoreOtherBots
     }
 
+    public init(from decoder: Decoder) throws {
+        self.init(object: try [String: JSONValue](from: decoder))
+    }
+
     init(object: [String: JSONValue]?) {
         guard let object else { self = .defaults; return }
         let d = Self.defaults
         self.aliases = object["aliases"]?.arrayValue?.compactMap(\.stringValue) ?? d.aliases
         self.directThreshold = object["directThreshold"]?.doubleValue ?? d.directThreshold
         self.banterThreshold = object["banterThreshold"]?.doubleValue ?? d.banterThreshold
+        self.interactionStyle = object["interactionStyle"]?.stringValue ?? d.interactionStyle
+        self.observeSocial = object["observeSocial"]?.boolValue ?? d.observeSocial
         self.banterEnabled = object["banterEnabled"]?.boolValue ?? d.banterEnabled
         self.jevContextCount = object["jevContextCount"]?.intValue ?? d.jevContextCount
         self.botContextCount = object["botContextCount"]?.intValue ?? d.botContextCount
@@ -192,7 +204,7 @@ public struct FeishuGroup: RowBacked {
         ("topic", "话题内免 @", "它参与过的话题里不用 @"),
         ("ambient", "默认应答", "回复所有消息，有人 @ 别人时不插话"),
         ("never", "全部回复", "回复群里每条消息"),
-        ("jev", "智能插话（Jev）", "结合前 5 条上下文判断是否需要回复"),
+        ("jev", "智能插话（Jev）", "结合群聊上下文选择回应方式"),
     ]
     public static let replyModes: [(id: String, title: String, hint: String)] = [
         ("inline", "直接回复", "直接引用回复，不开话题"),

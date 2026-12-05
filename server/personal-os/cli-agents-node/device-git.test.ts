@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
+import { parseCliGitBranches } from "../../../shared/cli-agents.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -271,6 +272,22 @@ describe("worktree creation", () => {
 });
 
 describe("branch listing and in-place switch", () => {
+  it("lists registered checkouts from a linked tree, including detached HEAD and paths with spaces", async () => {
+    const repo = tempRepo();
+    const linked = path.join(repo, "已有 工作树");
+    const detached = path.join(repo, "detached");
+    const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { windowsHide: true });
+    git(["worktree", "add", "-b", "feature/reuse", linked]);
+    git(["worktree", "add", "--detach", detached]);
+    const info = parseCliGitBranches(await new DeviceGit().branches(linked));
+    const trees = info?.worktrees?.map((tree) => ({ ...tree, path: realpathSync.native(tree.path) }));
+    expect(trees).toEqual(expect.arrayContaining([
+      { path: realpathSync.native(repo), branch: "main" },
+      { path: realpathSync.native(linked), branch: "feature/reuse" },
+      { path: realpathSync.native(detached) },
+    ]));
+  });
+
   it("lists local branches with current first and reports dirty state", async () => {
     const repo = tempRepo();
     const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };

@@ -1,10 +1,13 @@
 import type { TodoSummary } from "../../shared/personal-todos";
 import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
-import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView } from "../../shared/personal-connectors";
-export type { ConnectorTool, ConnectorView } from "../../shared/personal-connectors";
+import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
+import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
+export type { ConnectorTool, ConnectorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
 export interface FeishuAppView { id: string; appId: string; brand: string; status: string; error: string | null; ownerBound: boolean; botId: string; botName: string; enabled: boolean; version: number; userAuthorized: boolean; userScopes: string[]; userExpiresAt: number | null; name?: string | null; avatarUrl?: string | null; profileStatus?: string | null; groupCount?: number }
 export interface FeishuState { job?: { stage: string; url?: string; scanPath?: string; expiresAt?: number; error?: string }; userAuth?: { id?: string; stage: string; url?: string; expiresAt?: number; error?: string }; apps: FeishuAppView[] }
 export interface FeishuJevConfigView {
+  interactionStyle?: "quiet" | "natural" | "lively";
+  observeSocial?: boolean;
   aliases: string[];
   directThreshold: number;
   banterThreshold: number;
@@ -67,7 +70,8 @@ export const openJob = (job: Job) => job.endedAt === null && job.stage !== "stop
 /** Jobs running or about to run (they make the assistant "working"). */
 export const busyJob = (job: Job) => job.stage === "running" || job.stage === "queued" || job.stage === "approval";
 export interface PreviewImage { mimeType: string; data: string }
-export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[] }
+export interface FileAnnotation { id: string; start: number; end: number; body: string }
+export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; format?: string; highlights?: FileSyntaxSpan[]; truncated?: boolean; annotations?: FileAnnotation[] }
 /** A model provider ("供应商"). `models` is its 启用 list; null means every model the provider lists. */
 export interface ModelOptions { imageInput: boolean | null; reasoning: ReasoningLevel[]; version: number }
 export interface Connection {
@@ -106,6 +110,7 @@ export interface State {
   connectorCatalog?: ConnectorCatalogEntry[];
   connectorMonitors?: ConnectorMonitorView[];
   feishu?: FeishuState;
+  wecom?: WecomState;
   sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number };
   config?: RecordRow; bots: RecordRow[]; conversations: RecordRow[]; approvals: RecordRow[];
   approvalRules?: Array<{ id: string; bot_id: string; label: string; active?: boolean }>;
@@ -128,6 +133,7 @@ export interface ClientUpdateState { status: "idle" | "checking" | "current" | "
 type Bridge = {
   platform?: "android";
   saveFile?(name: string, content: string): Promise<unknown>;
+  saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;
@@ -187,3 +193,12 @@ export const str = (value: string | number | null | undefined) => String(value ?
 export const toolLabel = (tool: string) => toolLabels[tool] ?? (tool.startsWith("pi.") ? `Pi 插件 · ${tool.slice(3)}` : tool);
 export const toolPhrase = (tool: string) => toolPhrases[tool] ?? (tool.startsWith("pi.") ? `正在运行插件 ${tool.slice(3)}` : undefined);
 export const taskPhrase = (task?: RecordRow) => !task ? "" : task.status === "needs_reconciliation" ? "等待核对执行结果" : task.status === "cancelling" ? "正在停止…" : task.status === "awaiting_approval" ? "等你批准" : (task.active_tool && toolPhrase(str(task.active_tool))) || statuses[str(task.status)] || "执行中";
+
+type WecomConfig = { id?: string; version?: number; wecomBotId: string; secret: string; botId: string; name: string };
+export const wecomApi = {
+  list: () => api<WecomState>("wecom"),
+  save: (config: WecomConfig) => api<{ id: string }>("wecom/save", config),
+  bind: ({ id, version }: WecomAppView) => api<{ code: string }>("wecom/bind/start", { id, version }),
+  toggle: ({ id, version, enabled }: WecomAppView) => api("wecom/toggle", { id, version, enabled: !enabled }),
+  remove: ({ id, version }: WecomAppView) => api("wecom/delete", { id, version }),
+};

@@ -8,7 +8,7 @@ struct SettingsConnectorsPane: View {
     private struct Feedback { var text: String; var isError = false }
     private struct Editor: Identifiable { var id: String; var existing: ConnectorView? }
 
-    @State private var selectedID: String?
+    @State private var selection: ConnectorCatalogTarget?
     @State private var search = ""
     @State private var feedback: Feedback?
     @State private var editor: Editor?
@@ -17,142 +17,76 @@ struct SettingsConnectorsPane: View {
     @State private var confirmingRemove = false
     @State private var scrollTarget: String?
     @State private var openTools: Set<String> = []
-    @State private var showingGmail = false
-    @State private var showingGithub = false
-
-    private var connectors: [ConnectorView] { (workspace.state?.connectors ?? []).filter { !$0.isGmail && !$0.isGithub && $0.kind != "feishu" } }
-    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    private var matchesGmail: Bool { query.isEmpty || "gmail 邮件 google".contains(query) || "gmail".contains(query) }
-    private var matchesGithub: Bool { query.isEmpty || "github 仓库 pr ci issue".contains(query) || "github".contains(query) }
-    private var matchesFeishu: Bool { query.isEmpty || "飞书 lark feishu 群聊".contains(query) || "飞书".contains(query) }
-    private var visible: [ConnectorView] {
-        return query.isEmpty ? connectors : connectors.filter {
-            $0.name.lowercased().contains(query) || $0.url.lowercased().contains(query)
-        }
+    private var selected: ConnectorView? {
+        guard case .mcp(let id) = selection else { return nil }
+        return workspace.state?.connectors.first { $0.id == id }
     }
-    private var selected: ConnectorView? { visible.first { $0.id == selectedID } ?? visible.first }
 
     var body: some View {
         ZStack {
-            if showingGmail { GmailConnectorView(workspace: workspace, back: { showingGmail = false }) }
-            else if showingGithub { GithubConnectorView(workspace: workspace, back: { showingGithub = false }) }
-            else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        header
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                            TextField("", text: $search, prompt: Text("搜索 Gmail、GitHub、飞书或 MCP 地址…").foregroundStyle(Theme.muted))
-                                .textFieldStyle(.plain).font(.system(size: 12.5))
-                                .accessibilityLabel("搜索连接器")
-                            if !search.isEmpty {
-                                Button { search = "" } label: {
-                                    Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                                }.buttonStyle(.plain)
+            switch selection {
+            case .gmail: GmailConnectorView(workspace: workspace, back: goBack)
+            case .github: GithubConnectorView(workspace: workspace, back: goBack)
+            default:
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if selection != nil {
+                                Button(action: goBack) { Label("连接器", systemImage: "chevron.left") }
+                                    .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
+                            } else {
+                                header
                             }
-                        }
-                        .padding(.horizontal, 12).frame(height: 36)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(.top, 16)
-
-                        if matchesGmail || matchesGithub {
-                            VStack(spacing: 0) {
-                                if matchesGmail {
-                                    GmailCatalogButton(workspace: workspace, open: { showingGmail = true })
-                                        .padding(.horizontal, 14)
-                                }
-                                if matchesGmail && matchesGithub { Hairline().padding(.leading, 72) }
-                                if matchesGithub {
-                                    GithubCatalogButton(workspace: workspace, open: { showingGithub = true })
-                                        .padding(.horizontal, 14)
+                            if let feedback { MBBanner(text: feedback.text, isError: feedback.isError) }
+                            if selection == .wecom {
+                                WecomConnectorView(workspace: workspace)
+                            } else if selection == .feishu {
+                                SettingsFeishuCard(workspace: workspace)
+                            } else if let c = selected {
+                                detail(c).modifier(ConnectorCatalogCard())
+                            } else {
+                                ConnectorCatalog(workspace: workspace, search: $search) { target in
+                                    feedback = nil; selection = target
                                 }
                             }
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
-                            .padding(.top, 18)
                         }
-                        if let feedback { MBBanner(text: feedback.text, isError: feedback.isError).padding(.top, 18) }
-                        if workspace.state?.feishu != nil && matchesFeishu { SettingsFeishuCard(workspace: workspace).padding(.top, 18) }
-                        if !connectors.isEmpty { twoPane.padding(.top, 20) }
-                        else if !query.isEmpty && !matchesGmail && !matchesGithub && !matchesFeishu {
-                            Text("没有匹配的连接器").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
-                                .frame(maxWidth: .infinity).padding(.vertical, 36)
-                        }
+                        .padding(.bottom, 34).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.bottom, 34)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    #if DEBUG
+                    .onChange(of: scrollTarget) { _, id in if let id { proxy.scrollTo(id, anchor: .top) } }
+                    #endif
                 }
-                #if DEBUG
-                .onChange(of: scrollTarget) { _, id in if let id { proxy.scrollTo(id, anchor: .top) } }
-                #endif
-            }
             }
             if let editor {
                 ConnectorEditor(existing: editor.existing, close: { self.editor = nil }) { name, url, transport, token, clear in
                     let id = try await workspace.saveConnector(existing: editor.existing, name: name, url: url, transport: transport, token: token, clearToken: clear)
-                    selectedID = id; search = ""
+                    selection = .mcp(id); search = ""
                     feedback = Feedback(text: "已保存。点击“测试连接”获取工具目录。")
                     self.editor = nil
                 }
             }
         }
-        .onChange(of: selected?.id) { confirmingRemove = false }
+        .onChange(of: selected?.id) {
+            confirmingRemove = false
+            if case .mcp = selection, selected == nil { goBack() }
+        }
         #if DEBUG
         .task { MBDebug.start() }
         .onReceive(NotificationCenter.default.publisher(for: .mbDebug)) { handleDebug($0) }
         #endif
     }
 
-    // MARK: Header
+    private func goBack() {
+        selection = nil; feedback = nil; confirmingRemove = false
+    }
 
     private var header: some View {
-        paneHeader("连接器", "") {
-            MBButton(title: "添加连接器", kind: .brand, icon: "plus") { editor = Editor(id: "new", existing: nil) }
-        }
-    }
-
-    // MARK: List and detail
-
-    private var twoPane: some View {
-        HStack(alignment: .top, spacing: 0) {
-            list.frame(width: 236)
-            Theme.border.frame(width: 1)
-            Group {
-                if let c = selected { detail(c) }
-                else { Text("没有匹配的连接器").font(.system(size: 12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, minHeight: 200) }
+        paneHeader("连接器") {
+            HStack(spacing: 9) {
+                ConnectorCatalogSearch(text: $search).frame(minWidth: 110, idealWidth: 180, maxWidth: 200)
+                MBButton(title: "添加连接器", kind: .brand, icon: "plus") { editor = Editor(id: "new", existing: nil) }
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
-        .frame(minHeight: 520, alignment: .top)
-    }
-
-    private var list: some View {
-        VStack(spacing: 10) {
-            ForEach(visible) { c in
-                let on = c.id == selected?.id
-                Button { selectedID = c.id } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "powerplug").font(.system(size: 13)).foregroundStyle(Theme.muted).frame(width: 22)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(c.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                            Text(c.subtitle).font(.system(size: 10)).foregroundStyle(Theme.muted)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(Theme.muted)
-                    }
-                    .padding(.horizontal, 14).frame(height: 60)
-                    .background(on ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .accessibilityLabel("连接器列表")
     }
 
     private func detail(_ c: ConnectorView) -> some View {
@@ -246,7 +180,7 @@ struct SettingsConnectorsPane: View {
                 Text("移除连接器？").font(.system(size: 12, weight: .semibold))
                 HStack(spacing: 8) {
                     MBButton(title: "确认移除", kind: .danger, busy: busy) {
-                        perform(nil) { try await workspace.removeConnector(c.id); confirmingRemove = false; selectedID = nil }
+                        perform(nil) { try await workspace.removeConnector(c.id); goBack() }
                     }
                     MBButton(title: "取消") { confirmingRemove = false }
                 }
@@ -288,12 +222,13 @@ struct SettingsConnectorsPane: View {
         case "scroll": scrollTarget = nil; DispatchQueue.main.async { scrollTarget = cmd.arg }
         case "add": editor = Editor(id: "new", existing: nil)
         case "edit": if let c = selected { editor = Editor(id: c.id, existing: c) }
-        case "search": search = cmd.arg
+        case "search": goBack(); search = cmd.arg
+        case "open": if let c = workspace.state?.connectors.first(where: { $0.provider == "mcp" && $0.kind != "wecom" && $0.kind != "feishu" && $0.name == cmd.arg }) { selection = .mcp(c.id) }
         case "test": if let c = selected { test(c) }
         case "toggle": if let c = selected { perform(nil) { try await workspace.setConnectorEnabled(c.id, enabled: !c.enabled) } }
         case "expand": if let c = selected { openTools.insert(c.id + "/" + cmd.arg) }
         case "confirmremove": confirmingRemove = true
-        case "remove": if let c = selected { perform(nil) { try await workspace.removeConnector(c.id); confirmingRemove = false; selectedID = nil } }
+        case "remove": if let c = selected { perform(nil) { try await workspace.removeConnector(c.id); goBack() } }
         default: break
         }
     }

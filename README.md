@@ -24,8 +24,8 @@
 | 方式 | 适合什么场景 | 当前状态 |
 | --- | --- | --- |
 | Windows EXE | 日常对话、完整设置，以及让助手操作这台电脑 | x64 桌面客户端，安装版 |
-| Mac 应用 | 原生 macOS 客户端：对话、完整设置，以及让助手读取文件、运行命令 | Apple Silicon，macOS 14 及以上，DMG 测试版 |
-| iPhone 应用 | 原生 iOS 客户端：对话、附件、审批与设置 | iOS 17 及以上，未签名 IPA，需用 AltStore 重签（每 7 天续签） |
+| Mac 应用 | 原生 macOS 客户端：对话、完整设置，以及让助手读取文件、运行命令 | Apple Silicon，macOS 14 及以上，Developer ID 签名和 Apple 公证 |
+| iPhone 应用 | 原生 iOS 客户端：对话、附件、审批与设置 | iOS 17 及以上，通过 TestFlight 安装正式签名的预览版 |
 | Android APK | 随时查看消息、发送任务、上传文件和处理审批 | Android 8.0 及以上，测试版 |
 | 网页版 | 不安装应用，直接开始对话和管理助手 | 浏览器访问即可 |
 
@@ -33,7 +33,7 @@ Android 与 Windows 共用账号设置、模型、记忆服务、连接器、设
 
 ## 下载与安装
 
-飞书可以接入多个应用，每个机器人对应一个助手；连接器里点开应用，可以为每个群设置触发方式（必须 @、话题内免 @、默认应答、全部回复）、回复方式（默认直接回复，可选开话题回复）和只对该群生效的系统上下文；引用他人消息 @ 助手时会自动附带引用内容并可按需拉取群聊前后文。助手支持预设角色与上传不超过 10 MB 的自定义头像，并自动同步到各端与飞书应用资料。飞书里的话题对应 NexBot 话题，网页上接收飞书的助手会像金融助手一样显示话题卡片。网页和 Windows 的左上角可切换 NexBot / NexAgent，NexAgent 按电脑 → 项目 → 会话整理 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。NexAgent 的项目可拖动排序（新项目排在最前），时钟按钮按时间列出全部会话，放大镜可按标题和会话内容搜索；输入框可选模型和推理强度，支持粘贴图片；发往 Claude 桌面端或终端会话（含跳过权限模式）的消息由该电脑上的客户端送达。模型菜单列出所选运行工具在这台电脑上可用的模型；新建会话直接在右侧的输入框里写第一条消息，上方可浏览或新建目录、选运行工具和工作树，提交后会话立即出现；侧栏置顶「进行中」，输入框在圆环左侧显示当前模型，圆环按会话实际使用的模型以 K / M 显示上下文用量，历史记录可一直往前翻，新建会话勾选 Worktree 即在新的工作树里运行。NexAgent 可在「设置 → 模型 → 翻译服务」选择已连接的模型，异步翻译已完成的英文回复。Jev 判定超时或不可用时，继续按本地规则筛选。助手设置中的长 Token 用量显示为 4.2M 一类的简写。NexAgent 回复可复制或从该处创建私人聊天分支，选区菜单支持复制，后台任务显示简称。发送的消息立即显示，发出 20 秒内可编辑后重发（模型输出中点击会立即中断并回显文字与附件）；模型调用失败时居中提示原因。Claude、Codex 需要确认或提问时，各端在消息流下方显示悬浮毛玻璃动作岛，支持一键允许、本会话总是允许、拒绝以及单选/多选与「其他」自定义输入，工具调用以无框时间轴展示；新建会话默认完全访问，也可切换为「每次询问」。Windows 客户端关闭窗口默认最小化到系统托盘，可在托盘菜单恢复窗口、暂停/恢复本机控制或彻底退出。NexAgent 现支持多 Agent 协作与无感实时流式解码 TPS / 分位分布统计（中位数 P50、均值与 P99），并完整兼容 Claude `reply` 与 Antigravity `Quote` 引用渲染：电脑端随 Windows / Mac 客户端内置 `nex` CLI、`nex-mcp`（Codex 单次启动隔离挂载）与 Claude Code 技能插件，主控会话可并行派发多个协作工人并按 `--after` 串接依赖；Web、Windows、Android、Mac 与 iPhone 侧栏均在主会话下折叠展示协作工人，支持顶部快速切换、协作简报与审查分级标签、暂停/恢复协作及「设置 → NexAgent 协作」策略配置。当前发布的客户端为 Windows 0.9.75、Android 0.2.73 和 Mac / iOS 0.2.68。每个工作区都有一个金融助手，在 NexBot 或已连接的 `nex_stock` 中新建对话，会在同一个助手下生成独立话题。
+飞书可以接入多个应用，每个机器人对应一个助手；连接器里点开应用，可以为每个群设置触发方式（必须 @、话题内免 @、默认应答、全部回复）、回复方式（默认直接回复，可选开话题回复）和只对该群生效的系统上下文；引用他人消息 @ 助手时会自动附带引用内容并可按需拉取群聊前后文。助手支持预设角色与上传不超过 10 MB 的自定义头像，并自动同步到各端与飞书应用资料。飞书里的话题对应 NexBot 话题，网页上接收飞书的助手会像金融助手一样显示话题卡片。网页和 Windows 的左上角可切换 NexBot / NexAgent，NexAgent 按电脑 → 项目 → 会话整理 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。NexAgent 的项目可拖动排序（新项目排在最前），时钟按钮按时间列出全部会话，放大镜可按标题和会话内容搜索；输入框可选模型和推理强度，支持粘贴图片；发往 Claude 桌面端或终端会话（含跳过权限模式）的消息由该电脑上的客户端送达。模型菜单列出所选运行工具在这台电脑上可用的模型；新建会话直接在右侧的输入框里写第一条消息，上方可浏览或新建目录、选运行工具和工作树，提交后会话立即出现；侧栏置顶「进行中」，输入框在圆环左侧显示当前模型，圆环按会话实际使用的模型以 K / M 显示上下文用量，历史记录可一直往前翻，新建会话勾选 Worktree 即在新的工作树里运行。NexAgent 可在「设置 → 模型 → 翻译服务」选择已连接的模型，异步翻译已完成的英文回复。Jev 判定超时或不可用时，继续按本地规则筛选。助手设置中的长 Token 用量显示为 4.2M 一类的简写。NexAgent 回复可复制或从该处创建私人聊天分支，选区菜单支持复制，后台任务显示简称。发送的消息立即显示，发出 20 秒内可编辑后重发（模型输出中点击会立即中断并回显文字与附件）；模型调用失败时居中提示原因。Claude、Codex 需要确认或提问时，各端在消息流下方显示悬浮毛玻璃动作岛，支持一键允许、本会话总是允许、拒绝以及单选/多选与「其他」自定义输入，工具调用以无框时间轴展示；新建会话默认完全访问，也可切换为「每次询问」。Windows 客户端关闭窗口默认最小化到系统托盘，可在托盘菜单恢复窗口、暂停/恢复本机控制或彻底退出。NexAgent 现支持多 Agent 协作与无感实时流式解码 TPS / 分位分布统计（中位数 P50、均值与 P99），并完整兼容 Claude `reply` 与 Antigravity `Quote` 引用渲染：电脑端随 Windows / Mac 客户端内置 `nex` CLI、`nex-mcp`（Codex 单次启动隔离挂载）与 Claude Code 技能插件，主控会话可并行派发多个协作工人并按 `--after` 串接依赖；Web、Windows、Android、Mac 与 iPhone 侧栏均在主会话下折叠展示协作工人，支持顶部快速切换、协作简报与审查分级标签、暂停/恢复协作及「设置 → NexAgent 协作」策略配置。每个工作区都有一个金融助手，在 NexBot 或已连接的 `nex_stock` 中新建对话，会在同一个助手下生成独立话题。
 
 在 NexAgent 的「运行工具」选择 Antigravity CLI，即可在已登录 AGY 的 Windows 或 Mac 电脑上新建会话。需要 Antigravity CLI 1.5.15 或更新版本。可续接已退出的本机 CLI 会话、按内容搜索 AGY 会话，也可在有终端组件的电脑上打开这段会话。
 
@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.75 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.75-preview.1/NexBot-0.9.75-x64-Client-Setup.exe) | 运行安装向导；首次可选目录，升级沿用原目录 |
-| Android 8.0+ · 0.2.73 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.75-preview.1/nexbot-0.2.73-debug.apk) | 在手机上打开并安装，与上一版使用相同测试签名 |
-| Mac（Apple 芯片）· 0.2.68 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.75-preview.1/NexBot-0.2.68-mac-arm64.dmg) | 打开 DMG，把 NexBot 拖进「应用程序」；临时签名，尚未公证 |
-| iPhone（iOS 17+）· 0.2.68 | [下载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.75-preview.1/NexBot-0.2.68-ios-unsigned.ipa) | 未签名，用 AltStore 或 Sideloadly 签名后安装 |
-| 校验文件 | [SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.75-preview.1/SHA256SUMS.txt) | 核对下载文件完整性 |
+| Windows x64 · 0.9.78 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.9.78-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.77 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/nexbot-0.2.77-debug.apk) | 可覆盖安装 0.2.76 |
+| Mac（Apple 芯片）· 0.2.71 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.2.71-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.71 | [加入 TestFlight](https://testflight.apple.com/join/HZTgGRER) | 通过 TestFlight 安装和更新，外部测试的可用版本以 Apple 邀请页为准 |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-[0.9.75 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.75-preview.1)：修复删除当前选中的助手（如私人秘书）后，重连停在「助手不存在」、重新登录也进不去的问题。修复在 Core，已部署，旧版客户端同样适用；已删除的助手不会恢复。Windows 安装包尚无发布者签名；GitHub 的「Source code」压缩包是源码，不能直接安装。
+四端输入框均可按住麦克风说话，松开将识别文字填入原草稿，上滑后松开可取消。Windows 安装包尚无发布者签名。[0.9.78 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.78-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -78,26 +78,16 @@ Android 当前为测试版，尚未上架应用商店。
 
 1. 下载 `NexBot-<版本>-mac-arm64.dmg`（Apple 芯片，macOS 14 及以上），双击打开。
 2. 把 NexBot 拖到「应用程序」文件夹。
-3. 首次打开：应用尚未经过苹果公证，直接双击会被系统拦下。在「应用程序」中右键 NexBot，选择「打开」，再点「打开」；或在终端执行 `xattr -dr com.apple.quarantine /Applications/NexBot.app` 后正常打开。之后可以像普通应用一样启动。
+3. 在「应用程序」里打开 NexBot。这版应用和 DMG 都已通过 Apple 公证。
 4. 使用 NexorAI 账号登录，默认连接 NexBot 正式服务。登录后这台 Mac 会自动成为可供助手读取文件、运行命令的设备，可在设置里暂停。
 
 **更新方式：** 退出 NexBot，用新版 DMG 里的应用替换「应用程序」中的旧版，再打开。使用同一账号登录后继续查看原有助手和消息。下载后可用 `shasum -a 256` 对照校验文件核对完整性。
 
-### iPhone：用 AltStore 安装
+### 在 iPhone 上安装
 
-IPA 没有苹果签名，不能直接安装，需要用你自己的 Apple ID 签名。免费 Apple ID 即可，但签名 **7 天后过期**，需要续签（见下方）。
+先安装 Apple 的 TestFlight，然后在 iPhone 上打开 NexBot 的邀请链接。内部测试用户可以通过原有邀请更新，外部测试在 Apple 完成该构建的审核后开放。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-1. 在电脑（Mac 或 Windows）上安装 [AltServer](https://altstore.io)，用数据线把 iPhone 连上电脑，按 AltStore 官网步骤把 AltStore 装到 iPhone，使用你的 Apple ID 登录。
-2. iPhone 上打开「设置 → 隐私与安全性 → 开发者模式」并重启（iOS 16 及以上需要）。
-3. 在 iPhone 上下载 `NexBot-<版本>-ios-unsigned.ipa`，用 AltStore 打开：「My Apps」右上角「＋」选择该文件，等待签名安装。
-4. 首次打开如提示未受信任的开发者，到「设置 → 通用 → VPN 与设备管理」信任你的 Apple ID。
-5. 使用 NexorAI 账号登录，默认连接 NexBot 正式服务。
-
-**续签：** 让电脑开着 AltServer 并与手机在同一 Wi-Fi，AltStore 会每 7 天自动后台续签，不需要重新下载 IPA，数据和登录状态保留。也可以打开 AltStore 在「My Apps」里手动点「Refresh」。超过 7 天没续签，应用会打不开，在 AltStore 里续签或重新安装即可。Sideloadly 也可以安装并自动刷新。
-
-**更新方式：** 下载新版 IPA，用 AltStore 或 Sideloadly 覆盖安装。
-
-免费 Apple ID 同时最多签 3 个应用，每周最多新建 10 个应用 ID。目前没有 TestFlight 或应用商店版本；也可以按 [Apple 客户端说明](apps/apple/README.md) 从源码构建。
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.78-preview.1/NexBot-0.2.71-ios-unsigned.ipa)
 
 ## 第一次使用
 

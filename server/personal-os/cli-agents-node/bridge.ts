@@ -317,6 +317,7 @@ export class CliAgentBridge {
       platform: this.platform,
       env: options.env ?? process.env,
       homedir: options.homedir,
+      settingsDir: path.join(options.dir, "stream-observer"),
       disabled: Boolean(options.claudeDirs),
       onTelemetry: (ref, telemetry) => this.pushSessionTelemetry(ref, telemetry),
       log: (level, message) => this.log(level, message),
@@ -1780,11 +1781,26 @@ export class CliAgentBridge {
   /** "网络 · 跟随系统代理" (default): every terminal launch gets this computer's system proxy, read at launch time.
    * Claude Code applies its user settings "env" (e.g. `NO_PROXY=*`) over the process environment, so it also gets
    * the same variables as `--settings`, which outranks user settings. "不干预" leaves every CLI as configured. */
-  private async applyNetwork(engine: CliEngine, plan: { argv: string[]; env: Record<string, string> }): Promise<void> {
-    if (this.teamConfig.networkProxy === "off") return;
+  private async applyNetwork(
+    engine: CliEngine,
+    plan: { argv: string[]; env: Record<string, string> },
+    options: { writeClaudeSettings?: boolean } = {},
+  ): Promise<Record<string, string>> {
+    if (this.teamConfig.networkProxy === "off") return {};
     const proxyEnv = await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, this.options.env ?? process.env).catch(() => ({}));
-    if (!Object.keys(proxyEnv).length) return;
+    if (!Object.keys(proxyEnv).length) return {};
     plan.env = { ...plan.env, ...proxyEnv };
+    if (options.writeClaudeSettings !== false) {
+      await this.writeClaudeNetworkSettings(engine, plan, proxyEnv);
+    }
+    return proxyEnv;
+  }
+
+  private async writeClaudeNetworkSettings(
+    engine: CliEngine,
+    plan: { argv: string[] },
+    proxyEnv: Record<string, string>,
+  ): Promise<void> {
     const settings = engine === "claude" ? claudeNetworkSettings(proxyEnv) : null;
     if (!settings) return;
     const file = path.join(this.options.dir, "claude-network-settings.json");
@@ -1987,7 +2003,7 @@ export class CliAgentBridge {
     if (newCodex) plan.labels[FIRST_CODEX_INPUT] = "1";
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
-    await this.applyNetwork(args.engine, plan);
+    const proxyEnv = await this.applyNetwork(args.engine, plan, { writeClaudeSettings: false });
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const teamEnv = await this.teamSessionEnv(ref);
@@ -2013,9 +2029,22 @@ export class CliAgentBridge {
     }
     // the fork reads the parent from the config home the parent lives in
     if (fork) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
+    let claudeSettingsWritten = false;
     if (nativeId) {
-      const observerEnv = await this.streamObserver.sessionEnvFor(args.engine, nativeId, { ...(this.options.env ?? process.env), ...plan.env });
-      plan.env = { ...plan.env, ...observerEnv };
+      const observer = await this.streamObserver.sessionLaunchFor(
+        args.engine,
+        nativeId,
+        { ...(this.options.env ?? process.env), ...plan.env },
+        { claudeConfigDir: fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+      );
+      plan.env = { ...plan.env, ...observer.env };
+      if (observer.argv.length) {
+        plan.argv.push(...observer.argv);
+        claudeSettingsWritten = true;
+      }
+    }
+    if (!claudeSettingsWritten) {
+      await this.writeClaudeNetworkSettings(args.engine, plan, proxyEnv);
     }
     const launchedAt = Date.now();
     const terminal = await this.runTerminal(hc, args.engine, plan, size);
@@ -2078,9 +2107,19 @@ export class CliAgentBridge {
     );
     const teamEnv = await this.teamSessionEnv(args.ref);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, row.configDir), ...extraEnv, ...teamEnv };
-    await this.applyNetwork(parsed.engine, plan);
-    const observerEnv = await this.streamObserver.sessionEnvFor(parsed.engine, parsed.nativeId, { ...(this.options.env ?? process.env), ...plan.env });
-    plan.env = { ...plan.env, ...observerEnv };
+    const proxyEnv = await this.applyNetwork(parsed.engine, plan, { writeClaudeSettings: false });
+    const observer = await this.streamObserver.sessionLaunchFor(
+      parsed.engine,
+      parsed.nativeId,
+      { ...(this.options.env ?? process.env), ...plan.env },
+      { claudeConfigDir: row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+    );
+    plan.env = { ...plan.env, ...observer.env };
+    if (observer.argv.length) {
+      plan.argv.push(...observer.argv);
+    } else {
+      await this.writeClaudeNetworkSettings(parsed.engine, plan, proxyEnv);
+    }
     if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
       const { mcpScript } = this.ensureTeamBinPaths();
       plan.argv.push(...codexMcpArgs({

@@ -9,7 +9,8 @@
 // so `tokendance-collector` uploads them as orthogonal `model_timing_recorded` events
 // (never double-counting tokens, requests, or costs).
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -18,6 +19,7 @@ import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import type { CliEngine, CliSessionRef, CliSessionTelemetry } from "../../../shared/cli-agents.ts";
+import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate.ts";
 import { agyProxyEnvironment } from "./agy-native.ts";
 
 const MIN_OUTPUT_TOKENS = 16;
@@ -55,11 +57,14 @@ interface SessionMetricsBucket {
   samples: number[];
   liveTps?: number;
   ttftMs?: number;
-  streaming: boolean;
+  activeStream?: symbol;
+  expiry?: NodeJS.Timeout;
   lastPushAt: number;
 }
 
 interface ExternalStreamState {
+  streamId: symbol;
+  rate: LiveOutputRate;
   ref: CliSessionRef;
   engine: "agy" | "zcode";
   nativeId: string;
@@ -78,9 +83,16 @@ export interface StreamObserverOptions {
   env?: NodeJS.ProcessEnv;
   homedir?: string;
   metricsDir?: string;
+  /** Directory for per-session Claude `--settings` override files. Default: `<metricsDir>/.claude-settings`. */
+  settingsDir?: string;
   disabled?: boolean;
   onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   log?: (level: "debug" | "warn", message: string) => void;
+}
+
+export interface StreamObserverLaunch {
+  env: Record<string, string>;
+  argv: string[];
 }
 
 function estimateChunkTokens(text: string): number {
@@ -165,10 +177,58 @@ function appendNoProxy(existing: string | undefined): string {
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
+  if (parts.includes("*")) return "*";
   for (const host of ["127.0.0.1", "localhost"]) {
     if (!parts.some((entry) => entry.toLowerCase() === host)) parts.push(host);
   }
   return parts.join(",");
+}
+
+const MAX_CLAUDE_SETTINGS_BYTES = 2 * 1024 * 1024;
+
+/** Reads Claude Code's effective `env.ANTHROPIC_BASE_URL` and `env.NO_PROXY` from
+ * project/user settings.json in Claude's precedence order (local > project > user). */
+export function readClaudeSettingsEnv(
+  configDir: string,
+  cwd?: string,
+): { anthropicBaseUrl?: string; noProxy?: string } {
+  const candidates: string[] = [];
+  if (cwd?.trim()) {
+    candidates.push(path.join(cwd, ".claude", "settings.local.json"));
+    candidates.push(path.join(cwd, ".claude", "settings.json"));
+  }
+  if (configDir.trim()) {
+    candidates.push(path.join(configDir, "settings.json"));
+  }
+
+  let anthropicBaseUrl: string | undefined;
+  let noProxy: string | undefined;
+  for (const file of candidates) {
+    if (anthropicBaseUrl && noProxy) break;
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > MAX_CLAUDE_SETTINGS_BYTES) continue;
+      const parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const env = (parsed as Record<string, unknown>).env;
+      if (!env || typeof env !== "object" || Array.isArray(env)) continue;
+      const rec = env as Record<string, unknown>;
+      if (!anthropicBaseUrl && typeof rec.ANTHROPIC_BASE_URL === "string" && rec.ANTHROPIC_BASE_URL.trim()) {
+        anthropicBaseUrl = rec.ANTHROPIC_BASE_URL.trim();
+      }
+      if (!noProxy) {
+        const np = typeof rec.NO_PROXY === "string" && rec.NO_PROXY.trim()
+          ? rec.NO_PROXY.trim()
+          : typeof rec.no_proxy === "string" && rec.no_proxy.trim()
+            ? rec.no_proxy.trim()
+            : undefined;
+        if (np) noProxy = np;
+      }
+    } catch {
+      // Missing or unreadable settings file is normal.
+    }
+  }
+  return { anthropicBaseUrl, noProxy };
 }
 
 function sanitizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -247,6 +307,7 @@ interface SseTapState {
 /** Parses SSE lines in a read-only pass for both Anthropic Messages & OpenAI Responses/Chat streams. */
 function createSseTap(
   onLive: (liveTps: number, ttftMs: number | undefined) => void,
+  onStop: () => void,
   onFinalize: (result: {
     model: string | null;
     outputTokens: number;
@@ -255,7 +316,7 @@ function createSseTap(
     ttftMs: number | undefined;
     accuracy: "exact" | "derived";
   }) => void,
-): { push(chunk: Buffer): void; finish(): void } {
+): { push(chunk: Buffer): void; finish(): void; abort(): void } {
   const state: SseTapState = {
     startedAt: Date.now(),
     firstTokenAt: null,
@@ -266,10 +327,18 @@ function createSseTap(
     deltaCount: 0,
     lastLivePushAt: 0,
   };
+  const rate = new LiveOutputRate();
   let buffer = "";
   let finalized = false;
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    onStop();
+  };
 
   const noteDelta = (deltaText: string) => {
+    if (stopped) return;
     const now = Date.now();
     if (state.firstTokenAt === null) {
       state.firstTokenAt = now;
@@ -278,25 +347,21 @@ function createSseTap(
     state.deltaCount += 1;
     if (deltaText) state.estimatedOutputTokens += estimateChunkTokens(deltaText);
 
-    const elapsedMs = now - state.firstTokenAt;
-    if (
-      state.deltaCount >= 3 &&
-      elapsedMs >= 400 &&
-      state.estimatedOutputTokens >= 6 &&
-      now - state.lastLivePushAt >= LIVE_THROTTLE_MS
-    ) {
-      const liveTps = state.estimatedOutputTokens / (elapsedMs / 1000);
-      if (liveTps >= MIN_TPS && liveTps <= MAX_TPS) {
-        state.lastLivePushAt = now;
-        const ttft = state.firstTokenAt - state.startedAt;
-        onLive(round1(liveTps), ttft >= 10 && ttft <= 300_000 ? ttft : undefined);
-      }
+    const liveTps = rate.observe(now, state.estimatedOutputTokens);
+    if (liveTps !== null && now - state.lastLivePushAt >= LIVE_THROTTLE_MS) {
+      state.lastLivePushAt = now;
+      const ttft = state.firstTokenAt - state.startedAt;
+      onLive(round1(liveTps), ttft >= 10 && ttft <= 300_000 ? ttft : undefined);
     }
   };
 
   const handleDataLine = (raw: string) => {
     const payload = raw.trim();
-    if (!payload || payload === "[DONE]") return;
+    if (!payload) return;
+    if (payload === "[DONE]") {
+      stop();
+      return;
+    }
     let obj: Record<string, unknown>;
     try {
       const parsed = JSON.parse(payload);
@@ -307,6 +372,12 @@ function createSseTap(
     }
 
     const type = typeof obj.type === "string" ? obj.type : "";
+
+    if (type === "message_stop" || obj.error || type === "error" || type === "response.failed" ||
+        type === "response.incomplete" || type === "response.cancelled") {
+      stop();
+      return;
+    }
 
     // Anthropic Messages API SSE
     if (type === "message_start") {
@@ -353,6 +424,7 @@ function createSseTap(
       return;
     }
     if (type === "response.completed" || type === "response.done") {
+      stop();
       const resp = obj.response as Record<string, unknown> | undefined;
       if (resp && typeof resp.model === "string" && resp.model) state.model = resp.model;
       const usage = (resp?.usage ?? obj.usage) as Record<string, unknown> | undefined;
@@ -381,6 +453,7 @@ function createSseTap(
         }
         if (text) noteDelta(text);
       }
+      if (first?.finish_reason) stop();
     }
     const usage = obj.usage as Record<string, unknown> | undefined;
     if (usage) {
@@ -406,11 +479,17 @@ function createSseTap(
       }
       if (buffer.length > 256 * 1024) buffer = buffer.slice(-64 * 1024);
     },
+    abort() {
+      finalized = true;
+      buffer = "";
+      stop();
+    },
     finish() {
       if (finalized) return;
       finalized = true;
       if (buffer.startsWith("data:")) handleDataLine(buffer.slice(5));
       buffer = "";
+      stop();
       if (state.firstTokenAt === null || state.lastTokenAt === null || state.deltaCount < 2) return;
       const decodeDurationMs = state.lastTokenAt - state.firstTokenAt;
       const durationMs = Math.max(decodeDurationMs, Date.now() - state.startedAt);
@@ -434,7 +513,9 @@ function createSseTap(
 export class StreamObserver {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly homedir: string;
   private readonly metricsDir: string;
+  private readonly settingsDir: string;
   private readonly disabled: boolean;
   private readonly onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   private readonly log?: (level: "debug" | "warn", message: string) => void;
@@ -449,12 +530,14 @@ export class StreamObserver {
   private readonly tokenByRef = new Map<CliSessionRef, string>();
   private readonly buckets = new Map<CliSessionRef, SessionMetricsBucket>();
   private readonly externalStreams = new Map<CliSessionRef, ExternalStreamState>();
+  private readonly createdSettingsFiles = new Set<string>();
 
   constructor(options: StreamObserverOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
-    const home = options.homedir ?? os.homedir();
-    this.metricsDir = options.metricsDir ?? path.join(home, ".nexbot", "stream-metrics");
+    this.homedir = options.homedir ?? os.homedir();
+    this.metricsDir = options.metricsDir ?? path.join(this.homedir, ".nexbot", "stream-metrics");
+    this.settingsDir = options.settingsDir ?? path.join(this.metricsDir, ".claude-settings");
     this.disabled = options.disabled === true || envLookup(this.env, "NEX_DISABLE_STREAM_OBSERVER", this.platform) === "1";
     this.onTelemetry = options.onTelemetry;
     this.log = options.log;
@@ -492,24 +575,27 @@ export class StreamObserver {
     return this.starting;
   }
 
-  /** Returns zero-config env overrides for a NexBot-launched CLI session, or `{}` if unsupported/unavailable. */
-  async sessionEnvFor(
+  /** Returns zero-config env + CLI flag overrides for a NexBot-launched CLI session.
+   * For Claude Code, reads settings.json to preserve custom `env.ANTHROPIC_BASE_URL` upstreams
+   * and passes `--settings <file>` so user/project settings.json does not overwrite the observer URL. */
+  async sessionLaunchFor(
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-  ): Promise<Record<string, string>> {
-    if (this.disabled || this.closed) return {};
-    if (engine !== "claude" && engine !== "codex") return {};
+    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+  ): Promise<StreamObserverLaunch> {
+    if (this.disabled || this.closed) return { env: {}, argv: [] };
+    if (engine !== "claude" && engine !== "codex") return { env: {}, argv: [] };
     // For Codex, only intercept OpenAI REST/SSE when OPENAI_BASE_URL or OPENAI_API_KEY is present,
     // leaving ChatGPT WebSocket OAuth untouched so auth/WS transport is never disrupted.
     if (engine === "codex") {
       const hasOpenAiUrl = Boolean(envLookup(childEnv, "OPENAI_BASE_URL", this.platform)?.trim());
       const hasOpenAiKey = Boolean(envLookup(childEnv, "OPENAI_API_KEY", this.platform)?.trim());
-      if (!hasOpenAiUrl && !hasOpenAiKey) return {};
+      if (!hasOpenAiUrl && !hasOpenAiKey) return { env: {}, argv: [] };
     }
 
     const port = await this.ensurePort();
-    if (!port) return {};
+    if (!port) return { env: {}, argv: [] };
 
     const ref = `${engine}:${nativeId}` as CliSessionRef;
     let token = this.tokenByRef.get(ref);
@@ -517,8 +603,19 @@ export class StreamObserver {
       token = randomBytes(12).toString("hex");
       this.tokenByRef.set(ref, token);
     }
+
+    const claudeSettings =
+      engine === "claude"
+        ? readClaudeSettingsEnv(
+            context?.claudeConfigDir?.trim() ||
+              envLookup(childEnv, "CLAUDE_CONFIG_DIR", this.platform)?.trim() ||
+              path.join(this.homedir, ".claude"),
+            context?.cwd,
+          )
+        : {};
+
     const anthropicUpstream = sanitizeBaseUrl(
-      envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
+      claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
       DEFAULT_ANTHROPIC_UPSTREAM,
     );
     const openaiUpstream = sanitizeBaseUrl(
@@ -527,21 +624,50 @@ export class StreamObserver {
     );
     this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream });
 
-    const existingNoProxy = envLookup(childEnv, "NO_PROXY", this.platform) ?? envLookup(childEnv, "no_proxy", this.platform);
+    const existingNoProxy =
+      claudeSettings.noProxy ??
+      envLookup(childEnv, "NO_PROXY", this.platform) ??
+      envLookup(childEnv, "no_proxy", this.platform);
     const nextNoProxy = appendNoProxy(existingNoProxy);
 
     if (engine === "claude") {
-      return {
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}/s/${token}/anthropic`,
+      const loopbackUrl = `http://127.0.0.1:${port}/s/${token}/anthropic`;
+      const env: Record<string, string> = {
+        ANTHROPIC_BASE_URL: loopbackUrl,
         NO_PROXY: nextNoProxy,
         no_proxy: nextNoProxy,
       };
+      const settingsEnv: Record<string, string> = { ...context?.extraSettingsEnv, ...env };
+      const argv: string[] = [];
+      try {
+        await mkdir(this.settingsDir, { recursive: true, mode: 0o700 });
+        const settingsFile = path.join(this.settingsDir, `claude-${token}.json`);
+        await writeFile(settingsFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
+        this.createdSettingsFiles.add(settingsFile);
+        argv.push("--settings", settingsFile);
+      } catch (err) {
+        this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
+      }
+      return { env, argv };
     }
     return {
-      OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,
-      NO_PROXY: nextNoProxy,
-      no_proxy: nextNoProxy,
+      env: {
+        OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,
+        NO_PROXY: nextNoProxy,
+        no_proxy: nextNoProxy,
+      },
+      argv: [],
     };
+  }
+
+  /** Returns zero-config env overrides for a NexBot-launched CLI session, or `{}` if unsupported/unavailable. */
+  async sessionEnvFor(
+    engine: CliEngine,
+    nativeId: string,
+    childEnv: NodeJS.ProcessEnv,
+    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+  ): Promise<Record<string, string>> {
+    return (await this.sessionLaunchFor(engine, nativeId, childEnv, context)).env;
   }
 
   /** Returns the current verified telemetry snapshot for a session, or undefined if none recorded. */
@@ -549,16 +675,15 @@ export class StreamObserver {
     const bucket = this.buckets.get(ref);
     if (!bucket) return undefined;
     const stats = computeStats(bucket.samples);
-    const out: CliSessionTelemetry = {
+    return {
       ...(bucket.liveTps !== undefined ? { liveTps: bucket.liveTps } : {}),
       ...(stats.median !== undefined ? { medianTps: stats.median } : {}),
       ...(stats.mean !== undefined ? { meanTps: stats.mean } : {}),
       ...(stats.p99 !== undefined ? { p99Tps: stats.p99 } : {}),
       ...(bucket.ttftMs !== undefined ? { ttftMs: bucket.ttftMs } : {}),
-      ...(bucket.streaming ? { streaming: true } : {}),
+      streaming: bucket.activeStream !== undefined,
       ...(bucket.samples.length > 0 ? { sampleCount: bucket.samples.length } : {}),
     };
-    return Object.keys(out).length > 0 ? out : undefined;
   }
 
   /** Tracks incremental streaming chunks from ACP (Antigravity) or App-Server (ZCode). */
@@ -579,6 +704,8 @@ export class StreamObserver {
     if (!state) {
       const ttftRaw = info.turnStartedAt && now >= info.turnStartedAt ? now - info.turnStartedAt : undefined;
       state = {
+        streamId: Symbol(),
+        rate: new LiveOutputRate(),
         ref,
         engine: info.engine,
         nativeId: info.nativeId,
@@ -591,9 +718,10 @@ export class StreamObserver {
         chunks: 1,
         ttftMs: ttftRaw !== undefined && ttftRaw >= 10 && ttftRaw <= 300_000 ? ttftRaw : undefined,
       };
+      state.rate.observe(now, tokens);
       this.externalStreams.set(ref, state);
       if (state.ttftMs !== undefined) {
-        this.updateLive(ref, undefined, state.ttftMs, true);
+        this.updateLive(ref, state.streamId, undefined, state.ttftMs);
       }
       return;
     }
@@ -603,14 +731,8 @@ export class StreamObserver {
     state.totalTokens += tokens;
     state.chunks += 1;
 
-    const deltaTokens = state.totalTokens - state.baselineTokens;
-    const elapsedMs = now - state.firstChunkAt;
-    if (state.chunks >= 3 && elapsedMs >= 400 && deltaTokens >= 6) {
-      const tps = deltaTokens / (elapsedMs / 1000);
-      if (tps >= MIN_TPS && tps <= MAX_TPS) {
-        this.updateLive(ref, round1(tps), state.ttftMs, true);
-      }
-    }
+    const tps = state.rate.observe(now, state.totalTokens);
+    if (tps !== null) this.updateLive(ref, state.streamId, round1(tps), state.ttftMs);
   }
 
   /** Finalizes an in-flight ACP / ZCode streaming segment (called on tool switch or turn end). */
@@ -621,6 +743,7 @@ export class StreamObserver {
     const state = this.externalStreams.get(ref);
     if (!state) return;
     this.externalStreams.delete(ref);
+    this.clearStreaming(ref, state.streamId);
     const model = options.model ?? state.model;
     const deltaTokens = Math.round(state.totalTokens - state.baselineTokens);
     const decodeMs = state.lastChunkAt - state.firstChunkAt;
@@ -644,7 +767,6 @@ export class StreamObserver {
         return;
       }
     }
-    this.clearStreaming(ref);
   }
 
   async close(): Promise<void> {
@@ -656,6 +778,10 @@ export class StreamObserver {
     this.routesByToken.clear();
     this.tokenByRef.clear();
     this.externalStreams.clear();
+    for (const bucket of this.buckets.values()) clearTimeout(bucket.expiry);
+    const files = [...this.createdSettingsFiles];
+    this.createdSettingsFiles.clear();
+    await Promise.allSettled(files.map((file) => rm(file, { force: true })));
     if (srv) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
@@ -664,17 +790,23 @@ export class StreamObserver {
   private getOrCreateBucket(ref: CliSessionRef): SessionMetricsBucket {
     let bucket = this.buckets.get(ref);
     if (!bucket) {
-      bucket = { samples: [], streaming: false, lastPushAt: 0 };
+      bucket = { samples: [], lastPushAt: 0 };
       this.buckets.set(ref, bucket);
     }
     return bucket;
   }
 
-  private updateLive(ref: CliSessionRef, liveTps: number | undefined, ttftMs: number | undefined, streaming: boolean): void {
+  private updateLive(ref: CliSessionRef, streamId: symbol, liveTps: number | undefined, ttftMs: number | undefined): void {
     const bucket = this.getOrCreateBucket(ref);
-    if (liveTps !== undefined) bucket.liveTps = liveTps;
+    if (bucket.activeStream === streamId && bucket.expiry) {
+      bucket.expiry.refresh();
+    } else {
+      clearTimeout(bucket.expiry);
+      bucket.expiry = setTimeout(() => this.clearStreaming(ref, streamId), LIVE_TPS_WINDOW_MS).unref();
+    }
+    bucket.activeStream = streamId;
+    bucket.liveTps = liveTps;
     if (ttftMs !== undefined) bucket.ttftMs = ttftMs;
-    bucket.streaming = streaming;
     const now = Date.now();
     if (now - bucket.lastPushAt >= LIVE_THROTTLE_MS) {
       bucket.lastPushAt = now;
@@ -683,10 +815,13 @@ export class StreamObserver {
     }
   }
 
-  private clearStreaming(ref: CliSessionRef): void {
+  private clearStreaming(ref: CliSessionRef, streamId: symbol): void {
     const bucket = this.buckets.get(ref);
-    if (!bucket || !bucket.streaming) return;
-    bucket.streaming = false;
+    if (!bucket || bucket.activeStream !== streamId) return;
+    clearTimeout(bucket.expiry);
+    delete bucket.expiry;
+    delete bucket.activeStream;
+    delete bucket.liveTps;
     bucket.lastPushAt = Date.now();
     const snap = this.snapshot(ref);
     if (snap) this.onTelemetry?.(ref, snap);
@@ -699,9 +834,7 @@ export class StreamObserver {
     if (bucket.samples.length > MAX_SESSION_SAMPLES) {
       bucket.samples.splice(0, bucket.samples.length - MAX_SESSION_SAMPLES);
     }
-    bucket.liveTps = rounded;
-    if (ttftMs !== undefined) bucket.ttftMs = ttftMs;
-    bucket.streaming = false;
+    if (ttftMs !== undefined && !bucket.activeStream) bucket.ttftMs = ttftMs;
     bucket.lastPushAt = Date.now();
     const snap = this.snapshot(ref);
     if (snap) this.onTelemetry?.(ref, snap);
@@ -810,6 +943,10 @@ export class StreamObserver {
     }
 
     const onResponse = (upstreamRes: IncomingMessage) => {
+      if (clientRes.destroyed) {
+        upstreamRes.destroy();
+        return;
+      }
       const resHeaders: http.OutgoingHttpHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue;
@@ -827,10 +964,10 @@ export class StreamObserver {
         return;
       }
 
+      const streamId = Symbol();
       const tap = createSseTap(
-        (liveTps, ttftMs) => {
-          this.updateLive(route.ref, liveTps, ttftMs, true);
-        },
+        (liveTps, ttftMs) => this.updateLive(route.ref, streamId, liveTps, ttftMs),
+        () => this.clearStreaming(route.ref, streamId),
         (sample) => {
           const tps = sample.outputTokens / (sample.decodeDurationMs / 1000);
           if (tps >= MIN_TPS && tps <= MAX_TPS) {
@@ -845,8 +982,6 @@ export class StreamObserver {
               ttftMs: sample.ttftMs,
               accuracy: sample.accuracy,
             });
-          } else {
-            this.clearStreaming(route.ref);
           }
         },
       );
@@ -860,11 +995,15 @@ export class StreamObserver {
       if (decoder) {
         decoder.on("data", (decoded: Buffer) => tap.push(decoded));
         decoder.on("end", () => tap.finish());
-        decoder.on("error", () => {
-          this.clearStreaming(route.ref);
-        });
+        decoder.on("error", () => tap.abort());
       }
 
+      clientRes.once("close", () => {
+        if (!clientRes.writableEnded) {
+          tap.abort();
+          upstreamRes.destroy();
+        }
+      });
       upstreamRes.on("data", (chunk: Buffer) => {
         clientRes.write(chunk);
         if (decoder) decoder.write(chunk);
@@ -875,14 +1014,12 @@ export class StreamObserver {
         if (decoder) decoder.end();
         else tap.finish();
       });
-      upstreamRes.on("error", () => {
+      const abort = () => {
+        tap.abort();
         if (!clientRes.writableEnded) clientRes.end();
-        tap.finish();
-      });
-      upstreamRes.on("aborted", () => {
-        if (!clientRes.writableEnded) clientRes.end();
-        tap.finish();
-      });
+      };
+      upstreamRes.on("error", abort);
+      upstreamRes.on("aborted", abort);
     };
 
     upstreamReq.on("response", onResponse);

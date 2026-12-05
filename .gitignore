@@ -34,6 +34,10 @@ cloudflare/control-plane/worker-configuration.d.ts
 *.jks
 *.keystore
 *.p12
+*.p8
+*.cer
+*.mobileprovision
+*.provisionprofile
 
 # per-tenant deploy settings (see deploy/.env.example)
 deploy/.env
@@ -47,6 +51,8 @@ apps/apple/*.xcodeproj
 apps/apple/Packages/*/.build/
 apps/apple/Packages/*/.swiftpm/
 apps/apple/Config/Signing.local.xcconfig
+apps/apple/Config/Release.local.env
+apps/apple/Config/*.release.generated.xcconfig
 
 # Staged macOS device executor (scripts/build-mac-executor.mjs)
 apps/apple/build/

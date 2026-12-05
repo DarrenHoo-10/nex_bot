@@ -12,6 +12,7 @@ if (process.platform === "win32" && process.isMainFrame) {
 }
 contextBridge.exposeInMainWorld("nex", {
   mode: "client",
+  saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
   deviceState: () => ipcRenderer.invoke("client:device-state"),
   setDevicePaused: (paused) => ipcRenderer.invoke("client:device-paused", paused),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),

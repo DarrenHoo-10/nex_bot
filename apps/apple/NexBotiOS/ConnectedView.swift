@@ -21,7 +21,8 @@ struct ConnectedView: View {
     }
 
     private var chatVisible: Bool {
-        !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
+        if case .file? = nav.path.last { return false }
+        return !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
 
     var body: some View {
@@ -72,10 +73,7 @@ struct ConnectedView: View {
 
     private var workspaceBoundContacts: some View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
-            .task(id: workspace.connection) {
-                syncAgentStream()
-                if workspace.connection == .connected { await workspace.loadFinanceAssistant() }
-            }
+            .task(id: workspace.connection) { syncAgentStream() }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
             .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
     }
@@ -147,7 +145,7 @@ struct ConnectedView: View {
     }
 
     private func pollUpdates() async {
-        guard scenePhase == .active else { return }
+        guard scenePhase == .active, !updater.isStoreDistribution else { return }
         while !Task.isCancelled {
             if let offer = await updater.checkIfDue(workspace.client), offer.version != skipped {
                 update = offer

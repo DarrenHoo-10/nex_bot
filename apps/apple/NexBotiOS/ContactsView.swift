@@ -86,6 +86,7 @@ struct ContactsView: View {
                     preferences.selectedAgentID = id
                     if !isSplit { nav.openChat(id) }
                 }
+                AgentDirectoryAccountButton(workspace: workspace)
             } else {
                 Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                     HStack {
@@ -234,10 +235,10 @@ struct ContactsView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("添加联系人")
+                Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace)) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("账号菜单")
             }
-            Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace), agentMode: nav.agentMode) }
-                .buttonStyle(.plain)
-                .accessibilityLabel("账号菜单")
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }
