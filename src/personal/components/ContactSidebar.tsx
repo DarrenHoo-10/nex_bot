@@ -49,6 +49,7 @@ export function ContactSidebar(props: Props) {
     return () => document.removeEventListener("pointerdown", outside);
   }, [accountOpen]);
   const contacts = state.bots;
+  const summary = state.todoSummary;
   const waiting = state.cliAgents?.waiting ?? 0;
   const agentMode = modes && page === "cli";
   const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateGroup ? "添加联系人" : "添加 Agent", run: props.onCreateGroup ? () => setCreateOpen(v => !v) : props.onCreate };
@@ -64,7 +65,7 @@ export function ContactSidebar(props: Props) {
       </> : <>
       {collapsed ? <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { focusSearch.current = true; props.onToggle(); }}><Search size={16}/></button>
         : <label className="sidebar-search"><Search size={15}/><input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}/>{search && <button className="icon-button" aria-label="清空搜索" onClick={() => props.onSearch("")}><X size={13}/></button>}</label>}
-      <button type="button" className={`contact-item todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label="待办" aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}><ListTodo size={19}/>{!collapsed && <strong>待办</strong>}</button>
+      <button type="button" className={`contact-item todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}><ListTodo size={19}/>{!collapsed && <strong>待办</strong>}{summary && summary.total > 0 && (!collapsed || summary.attention) && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total}</span>}</button>
       {collapsed ? null : <div className="contact-list-label"><span>对话</span><span>{state.bots.length}</span></div>}<div className="contact-groups">
         {props.onGroup && <GroupContacts key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={collapsed} open={props.onGroup}/>}
         {!collapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId,state.sync.bootId,state.sync.privacyEpoch])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{collapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {

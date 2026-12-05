@@ -1,3 +1,4 @@
+import type { TodoSummary } from "../../shared/personal-todos";
 import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
 import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView } from "../../shared/personal-connectors";
 export type { ConnectorTool, ConnectorView } from "../../shared/personal-connectors";
@@ -96,6 +97,7 @@ export function resolveReasoning(choice: string | null | undefined, offered: rea
 /** The models a provider lists, with its saved key unless one is typed. */
 export const listConnectionModels = (connectionId: string, apiKey = "") => api<{ models: string[]; hasMore: boolean; names?: Record<string, string> }>("models/list", { connectionId, ...(apiKey.trim() ? { apiKey } : {}) });
 export interface State {
+  todoSummary?: TodoSummary;
   historySeq?: number;
   connections?: Connection[];
   imageModelSelection?: { models: string[]; version: number };

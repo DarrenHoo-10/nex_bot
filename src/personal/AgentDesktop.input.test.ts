@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
+import type { TodoItem } from "../../shared/personal-todos";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api }));
@@ -993,4 +994,132 @@ it("returns to NexAgent when closing settings opened from NexAgent", async () =>
   } finally {
     fetchSpy.mockRestore();
   }
+});
+
+describe("Web todo surfaces", () => {
+  const today = "2026-12-05";
+  function todo(id: string, patch: Partial<TodoItem> = {}): TodoItem {
+    return { id, title: id, owner: "agent", date: today, status: "todo", description: "", steps: [], log: [], priority: "普通",
+      taskId: null, taskStatus: null, result: "", version: 7, createdAt: 1, updatedAt: 2, ...patch };
+  }
+  async function showTodos(items: TodoItem[], messages: object[] = [], dailyPanel = false) {
+    state = { ...state, todoSummary: { date: today, overdue: 1, dueToday: 1, review: 1, total: 3, attention: true, dailyPanel, dailyPanelEnabled: true } };
+    fixture.api.mockImplementation(async (route: string, data?: Record<string, unknown>) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) {
+        const after = new URLSearchParams(route.split("?")[1]).get("after");
+        return { sync, messages: after && Number(after) > 0 ? [] : messages, streaming: [], hasMore: false };
+      }
+      if (route === "todos") return { items: [...items] };
+      if (route === "todos/daily-panel") {
+        const summary = state.todoSummary!;
+        state = { ...state, todoSummary: { ...summary, dailyPanel: false,
+          dailyPanelEnabled: data?.action === "shown" ? summary.dailyPanelEnabled : data?.action === "enable" } };
+        return { ok: true };
+      }
+      if (route === "clients") return { sessions: [] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "todo-fixture" })); });
+  }
+  const click = (button: HTMLButtonElement) => act(async () => { button.click(); });
+  const button = (parent: ParentNode, text: string) =>
+    [...parent.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === text)!;
+  const message = (seq: number, fields: object) => ({ id: `m${seq}`, role: "assistant", kind: "message", content: "已记录", seq, created_at: seq, ...fields });
+
+  it("accepts and revises only the inspected assistant's open todos using the version displayed", async () => {
+    await showTodos([todo("评审交付", { status: "review" }), todo("已结束", { status: "done" }), todo("他人的", { owner: "other" })]);
+    const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle")!;
+    if (toggle.getAttribute("aria-expanded") !== "true") await click(toggle);
+    const group = container.querySelector<HTMLElement>('[aria-label="助手待办"]')!;
+    expect(group.textContent).toContain("评审交付");
+    expect(group.textContent).not.toMatch(/已结束|他人的/);
+    await click(button(group, "验收"));
+    expect(fixture.api).toHaveBeenCalledWith("todos/action", { id: "评审交付", version: 7, action: "complete", clientId: expect.any(String) });
+    await click(button(group, "修改"));
+    const form = container.querySelector<HTMLFormElement>('.modal form')!;
+    form.querySelector("textarea")!.value = "请附上截图";
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/action", { id: "评审交付", version: 7, action: "start", feedback: "请附上截图", clientId: expect.any(String) });
+  });
+
+  it("uses the multiple-card projection once per link, handles the single fallback, and opens the current item", async () => {
+    const past = todo("one", { title: "当前标题", date: "2026-12-01" });
+    const saved = { id: past.id, action: "save" }, deleted = { id: "gone", action: "delete" };
+    await showTodos([past], [message(1, { todos: [saved, deleted], todo: deleted }), message(2, { todo: saved })]);
+    const cards = container.querySelectorAll(".todo-chat-card");
+    expect(cards).toHaveLength(3);
+    expect(cards[0].textContent).toContain("当前标题");
+    expect(cards[1].textContent).toContain("这条待办已删除");
+    expect(cards[2].textContent).toContain("当前标题");
+    expect(fixture.api.mock.calls.filter(([route]) => route === "todos")).toHaveLength(1);
+    await click(cards[0].querySelector<HTMLButtonElement>(".todo-line-title")!);
+    expect(container.querySelector(".todo-edit-title")?.textContent).toBe(past.title);
+    expect(container.querySelector(".calendar-range h2")?.textContent).toContain("12月1日");
+  });
+
+  it("sends today's server date by default and explicit null from the quick-add date chip", async () => {
+    HTMLElement.prototype.showPopover ??= function () {};
+    HTMLElement.prototype.hidePopover ??= function () {};
+    await showTodos([]);
+    const entry = container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!;
+    expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
+    await click(entry);
+    const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
+    const submit = async (title: string) => {
+      const input = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, title);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    };
+    await submit("有日期");
+    expect(fixture.api).toHaveBeenCalledWith("todos/save", expect.objectContaining({ title: "有日期", date: today, version: 0 }));
+    await click(form.querySelector<HTMLButtonElement>('[aria-label="新待办日期"]')!);
+    await click(button(form.querySelector(".picker-calendar")!, "无日期"));
+    await submit("无日期");
+    expect(fixture.api).toHaveBeenCalledWith("todos/save", expect.objectContaining({ title: "无日期", date: null, version: 0 }));
+  });
+
+  it("reloads the workspace state at Shanghai midnight without a sync event", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-05T15:59:59.998Z"));
+      await showTodos([]);
+      const reads = () => fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace")).length;
+      const before = reads();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(reads()).toBe(before);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(reads()).toBeGreaterThan(before);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("acknowledges the daily panel once, shares its preference with settings and keeps locked overdue rows visible", async () => {
+    await showTodos([todo("锁定", { date: "2026-12-04", status: "running", taskId: "job" }), todo("今天处理"),
+      todo("交付", { date: "2026-12-03", status: "review" }), todo("收件箱条目", { date: "" })], [], true);
+    const panel = container.querySelector<HTMLDialogElement>(".daily-todo-panel")!;
+    expect(fixture.api.mock.calls.filter(([route, data]) => route === "todos/daily-panel" && data.action === "shown")).toHaveLength(1);
+    expect(panel.querySelector('[aria-label="已过期"]')?.textContent).toContain("锁定");
+    expect(panel.querySelector('[aria-label="已过期"]')?.textContent).not.toContain("交付");
+    expect(button(panel, "改到今天").disabled).toBe(true);
+    expect(panel.textContent).not.toContain("收件箱条目");
+    await act(async () => { panel.querySelector("input")!.click(); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "disable" });
+    expect(panel.querySelector("input")!.checked).toBe(false);
+    await click(button(panel, "打开待办"));
+    expect(container.querySelector(".daily-todo-panel")).toBeNull();
+    expect(container.querySelector(".todo-overdue-group")?.textContent).toContain("交付");
+    for (const view of ["日", "周", "月"]) {
+      await click(container.querySelector<HTMLButtonElement>(`.period-switch [aria-label="${view}"]`)!);
+      expect(container.querySelector(".unscheduled-tray")?.textContent).toContain("收件箱条目");
+    }
+    await click(container.querySelector<HTMLButtonElement>(".workspace-account-name")!);
+    await click(button(container.querySelector(".account-menu")!, "设置"));
+    const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
+    expect(preference.checked).toBe(false);
+    await act(async () => { preference.click(); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "enable" });
+  });
 });

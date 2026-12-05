@@ -30,6 +30,11 @@ struct ConnectedView: View {
             .environment(nav)
             .environment(preferences)
             .environment(updater)
+            .modifier(DailyTodoPresentation(workspace: workspace) { id in
+                nav.agentMode = false
+                nav.selectedTodo = id
+                nav.push(.todos)
+            })
             .sheet(isPresented: $nav.showMenu) {
                 AccountMenu(model: model, nav: nav)
                     .environment(workspace)

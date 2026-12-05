@@ -137,6 +137,8 @@ public final class WorkspaceStore {
     }
 
     func clearLocalAssets() {
+        invalidateTodoList()
+        todoItems = nil
         assetEpoch += 1
         localAssets.removeAll()
         botAvatars.removeAll()
@@ -144,6 +146,60 @@ public final class WorkspaceStore {
         for task in botAvatarInFlight.values { task.cancel() }
         botAvatarInFlight.removeAll()
         feishuGroupLists.removeAll()
+    }
+
+    public struct TodoListRevision: Equatable, Sendable {
+        let sync: SyncIdentity
+        let date: String
+    }
+
+    public var todoToday: String { state?.todoSummary?.date ?? TodoDates.key(now()) }
+    public var todoListRevision: TodoListRevision? {
+        sync.map { TodoListRevision(sync: $0, date: todoToday) }
+    }
+    public private(set) var todoItems: [TodoItem]?
+    public private(set) var todoLoadError: String?
+    private var loadedTodoRevision: TodoListRevision?
+    @ObservationIgnored private var todoLoad: (revision: TodoListRevision, task: Task<Void, Error>)?
+    @ObservationIgnored private var midnightTask: Task<Void, Never>?
+
+    /// Freeze panel membership only after a successful read for this exact generation, cursor and day.
+    public var currentTodoItems: [TodoItem]? {
+        guard let revision = todoListRevision, loadedTodoRevision == revision else { return nil }
+        return todoItems
+    }
+
+    func invalidateTodoList() {
+        todoLoad?.task.cancel()
+        todoLoad = nil
+        loadedTodoRevision = nil
+        todoLoadError = nil
+    }
+
+    /// Visible cards, the inspector and the todo screens share a single in-flight read.
+    public func loadTodos() async throws {
+        guard let revision = todoListRevision else { throw CancellationError() }
+        if loadedTodoRevision == revision { return }
+        if let todoLoad, todoLoad.revision == revision { return try await todoLoad.task.value }
+        invalidateTodoList()
+        let task = Task { [client] in
+            defer { if !Task.isCancelled { todoLoad = nil } }
+            do {
+                let items = try await client.todos()
+                try Task.checkCancellation()
+                guard todoListRevision == revision else { throw CancellationError() }
+                todoItems = items
+                loadedTodoRevision = revision
+            } catch {
+                guard !Task.isCancelled, todoListRevision == revision else { throw CancellationError() }
+                let failure = report(error)
+                if failure.status == 403 { todoItems = nil }
+                if !failure.isCancellation { todoLoadError = failure.message }
+                throw failure
+            }
+        }
+        todoLoad = (revision, task)
+        try await task.value
     }
 
     public var bots: [Bot] { state?.bots ?? [] }
@@ -311,6 +367,17 @@ public final class WorkspaceStore {
         started = true
         if state == nil { connection = .connecting }
         openStream()
+        midnightTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let now = Date()
+                guard let midnight = TodoDates.calendar.dateInterval(of: .day, for: now)?.end else { return }
+                try? await Task.sleep(for: .seconds(midnight.timeIntervalSince(now)))
+                guard !Task.isCancelled, let self else { return }
+                // Old empty dates are projected as today by Core, even when the cursor is unchanged.
+                self.invalidateTodoList()
+                await self.refresh()
+            }
+        }
         let interval = timing.fallbackInterval
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -418,6 +485,7 @@ public final class WorkspaceStore {
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
         started = false; serial += 1
+        midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
         streamTask = nil; timerTask = nil; debounceTask = nil
     }

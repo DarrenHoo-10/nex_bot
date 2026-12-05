@@ -87,8 +87,15 @@ struct ContactsView: View {
                     if !isSplit { nav.openChat(id) }
                 }
             } else {
-                Button { nav.push(.todos) } label: {
-                    HStack { Label("待办", systemImage: "checklist"); Spacer(); Image(systemName: "chevron.right").font(.caption) }
+                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                    HStack {
+                        Label("待办", systemImage: "checklist")
+                        Spacer()
+                        if let summary = workspace.state?.todoSummary {
+                            TodoCountBadge(count: summary.total, attention: summary.attention)
+                        }
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
                         .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
                 }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)

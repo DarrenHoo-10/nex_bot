@@ -6,7 +6,7 @@ import { networkInterfaces } from "node:os";
 import os from "node:os";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { CoreStore, text, optionalText, id } from "./store.ts";
+import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
 import { DeviceGateway } from "./devices.ts";
@@ -401,7 +401,7 @@ export async function createPersonalApp(options: AppOptions) {
    * itself so a client can tell that its request was understood. Everything
    * else, including the default when `view` is absent or unknown, is what
    * every existing client already receives. */
-  function stateBody(view: "full" | "summary" | "workspace", requestOrigin: string, page?: string, botId?: string, conversationId?: string, resources?: string) {
+  function stateBody(session: Row, view: "full" | "summary" | "workspace", requestOrigin: string, page?: string, botId?: string, conversationId?: string, resources?: string) {
     const scoped = view === "workspace";
     const chat = !scoped || page === "chat" || page === "work" || page === "chat-settings";
     const taskStatus = chat || page === "tasks";
@@ -447,6 +447,7 @@ export async function createPersonalApp(options: AppOptions) {
       ...(view !== "full" ? {} : { journal: store.all("SELECT * FROM agent_journal WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100") }),
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: cliHub.summary(),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary() } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: store.dir,
       runtime: "Pi 1.0.4",
@@ -965,7 +966,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/state") {
         const requested = url.searchParams.get("view");
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
-        json(response, 200, stateBody(view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
+        json(response, 200, stateBody(session, view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
       }
       if (url.pathname === "/api/agents/search" && request.method === "GET") {
         if(session.user_id!==store.owner){json(response,403,{error:'此账号没有搜索会话的权限'});return;}
@@ -1241,6 +1242,7 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/todos/save") { json(response,200,todos.save(data));return; }
       if (url.pathname === "/api/todos/action") { json(response,200,todos.action(data,String(session.id)));return; }
+      if (url.pathname === "/api/todos/daily-panel" && request.method === "POST") { json(response,200,todos.setDailyPanel(data.action));return; }
       if (url.pathname === "/api/routines") { json(response, 200, routines.save(data)); return; }
       if (url.pathname === "/api/routines/toggle") { if (typeof data.enabled !== "boolean") throw new Error("启用状态无效"); routines.toggle(text(data.id, 100), Number(data.version), data.enabled); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/routines/run") { routines.runNow(text(data.id, 100), text(data.clientId, 100)); json(response, 200, { ok: true }); return; }

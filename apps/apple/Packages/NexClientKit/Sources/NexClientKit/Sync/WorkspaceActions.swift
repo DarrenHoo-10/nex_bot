@@ -733,3 +733,47 @@ extension WorkspaceStore {
         try await act(refresh: false) { try await client.revealSecretRequest(requestId: requestId) }
     }
 }
+
+extension WorkspaceStore {
+    public func setDailyPanel(_ action: DailyPanelAction) async throws {
+        try await act { try await client.setDailyPanel(action) }
+    }
+
+    @discardableResult
+    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
+        try await mutateTodos { try await client.saveTodo(item) }
+    }
+
+    public func actOnTodo(_ item: TodoItem, _ action: String, feedback: String? = nil) async throws {
+        try await mutateTodos { try await client.performTodoAction(TodoAction(item, action: action, feedback: feedback)) }
+    }
+
+    public func moveTodosToToday(_ items: [TodoItem]) async throws {
+        guard let generation = sync else { throw CancellationError() }
+        let today = todoToday
+        try await mutateTodos {
+            for var item in items where !item.runningAI {
+                try Task.checkCancellation()
+                guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
+                item.date = today
+                _ = try await client.saveTodo(item)
+            }
+        }
+    }
+
+    private func mutateTodos<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
+        guard let generation = sync else { throw CancellationError() }
+        let result: Result<T, Error>
+        do { result = .success(try await operation()) }
+        catch { result = .failure(report(error)) }
+        if sync?.sameGeneration(as: generation) == true {
+            // Also reconcile partial bulk saves and version conflicts.
+            invalidateTodoList()
+            await refresh()
+            if sync?.sameGeneration(as: generation) == true { try? await loadTodos() }
+        }
+        let value = try result.get()
+        guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
+        return value
+    }
+}

@@ -21,7 +21,7 @@ import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoSchema } from "./todo-schema.ts";
+import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
@@ -734,6 +734,10 @@ CREATE TABLE personal_connector_deliveries (
       ) STRICT;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 69, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=70")) this.transaction(() => {
+      this.db.exec(todoInboxSchema);
+      this.insert("schema_migrations", { version: 70, checksum: hash(todoInboxSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

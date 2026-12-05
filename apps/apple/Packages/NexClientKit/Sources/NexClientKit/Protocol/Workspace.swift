@@ -131,6 +131,8 @@ public struct WorkspaceState: Codable, Sendable {
     public var connectorMonitors: [ConnectorMonitor] = []
     public var gmailAvailable: Bool { connectorCatalog.first { $0.id == "gmail" }?.available == true }
     public var githubAvailable: Bool { connectorCatalog.first { $0.id == "github" }?.available == true }
+    /// Owner-only summary. Older Cores and non-owner sessions omit it.
+    public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
@@ -183,6 +185,7 @@ public struct WorkspaceState: Codable, Sendable {
         connectors = rows("connectors").map(ConnectorView.init); memories = rows("memories").map(Memory.init)
         connectorCatalog = rows("connectorCatalog").map(ConnectorCatalogEntry.init)
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
+        todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
@@ -272,6 +275,13 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    public var todo: MessageTodo? { MessageTodo(row: row["todo"]?.objectValue) }
+    public var todos: [MessageTodo] {
+        if let entries = row["todos"]?.arrayValue {
+            return entries.compactMap { MessageTodo(row: $0.objectValue) }
+        }
+        return todo.map { [$0] } ?? []
+    }
     /// Structured secret fill/reveal card projected by Core on `secret:*` messages.
     public var secretCard: SecretCardView? { row["secret"].flatMap(SecretCardView.decode(from:)) }
     /// The report text without its first line, which repeats the title.

@@ -1,6 +1,6 @@
-import { userErrorText } from "../../lib/http-errors";
+import { todoStatusLabels as labels } from "./TodoSurfaces";
+import { editableDate, newTodo, useTodoCache, useTodoSnapshot, type TodoCache } from "./todo-api";
 import {
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -31,7 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { AgentAvatar } from "../components/AgentAvatar";
-import { api, desktop, statuses, type State } from "../api";
+import { desktop, statuses, type State } from "../api";
 import type {
   TodoItem as Item,
   TodoStatus as Status,
@@ -39,7 +39,8 @@ import type {
 import { GlowButton, GlassSwitch } from "./controls";
 import { SoftSelect, DatePicker } from "./pickers";
 import {
-  isoDate,
+  isCalendarOverdue,
+  shanghaiDate,
   shiftDate,
   weekDays,
   monthDays,
@@ -47,17 +48,6 @@ import {
   matchesStatus,
   periodTitle,
 } from "./calendar-model";
-const dateOf = (offset = 0) => {
-  const d = new Date();
-  d.setDate(d.getDate() + offset);
-  return isoDate(d);
-};
-const labels: Record<Status, string> = {
-  todo: "未开始",
-  running: "进行中",
-  review: "待验收",
-  done: "已完成",
-};
 const priorityOptions = ["高", "普通", "低"].map((value) => ({
   value,
   label: value,
@@ -78,12 +68,12 @@ function StatusIcon({ status, size = 15 }: { status: Status; size?: number }) {
     <Circle size={size} />
   );
 }
-function due(date: string) {
+function due(date: string, today: string) {
   return !date
     ? "无截止日期"
-    : date === dateOf()
+    : date === today
       ? "今天"
-      : date === dateOf(1)
+      : date === shiftDate(today, 1)
         ? "明天"
         : `${Number(date.slice(5, 7))}月${Number(date.slice(8))}日`;
 }
@@ -140,73 +130,59 @@ function Modal({
   );
 }
 
-export function TodoWorkspace({
-  state,
-  sidebar,
-  overlay,
-  dark,
-  collapsed,
-  onNavigation,
-  onOpenAgent,
-}: {
+interface WorkspaceProps {
   state: State;
+  cache?: TodoCache;
+  initialItem?: { id?: string; date?: string };
   sidebar: ReactNode;
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
   onNavigation(): void;
   onOpenAgent(id: string): void;
-}) {
-  const [items, setItems] = useState<Item[]>([]),
-    [selected, setSelected] = useState<string | null>(null);
+}
+
+export function TodoWorkspace(props: WorkspaceProps) {
+  return props.cache ? <TodoCalendar {...props} cache={props.cache}/> : <StandaloneWorkspace {...props}/>;
+}
+function StandaloneWorkspace(props: WorkspaceProps) {
+  const { sync, todoSummary } = props.state;
+  const scope = JSON.stringify([sync.coreId, sync.bootId, sync.privacyEpoch]);
+  const cache = useTodoCache(scope, true, JSON.stringify([sync.cursor, todoSummary?.date]));
+  return <TodoCalendar key={scope} {...props} cache={cache}/>;
+}
+function TodoCalendar({
+  state, cache, initialItem, sidebar, overlay, dark, collapsed, onNavigation, onOpenAgent,
+}: WorkspaceProps & { cache: TodoCache }) {
+  const { items, busy, loaded, error } = useTodoSnapshot(cache);
+  const today = state.todoSummary?.date ?? shanghaiDate();
+  const [selected, setSelected] = useState<string | null>(initialItem?.id ?? null);
   const [filter, setFilter] = useState("all"),
     [view, setView] = useState("day"),
     [search, setSearch] = useState(""),
-    [anchor, setAnchor] = useState(dateOf());
+    [anchor, setAnchor] = useState(initialItem?.date || today);
+  const previousToday = useRef(today);
+  useEffect(() => {
+    const previous = previousToday.current;
+    previousToday.current = today;
+    setAnchor(current => current === previous ? today : current);
+  }, [today]);
+  const [quickDate, setQuickDate] = useState<string | null>();
+  const quickTarget = quickDate === undefined ? anchor : quickDate;
   const [quick, setQuick] = useState(""),
-    [toast, setToast] = useState(""),
-    [error, setError] = useState(""),
-    [loading, setLoading] = useState(true),
-    [busy, setBusy] = useState(false);
+    [toast, setToast] = useState("");
   type ModalKind = "new" | "edit" | "result" | "revise" | "delete" | null;
   const [modal, setModalState] = useState<ModalKind>(null),
     [editing, setEditing] = useState<Item | null>(null),
     [newId, setNewId] = useState(crypto.randomUUID());
-  const inputRef = useRef<HTMLInputElement>(null),
-    locked = useRef(false),
-    generation = useRef(0),
-    mounted = useRef(true);
+  const inputRef = useRef<HTMLInputElement>(null);
   const task = items.find((x) => x.id === selected);
   const setModal = (value: ModalKind) => {
-    if (locked.current) return;
-    setError("");
+    if (busy) return;
     if (value === "edit") setEditing(task ?? null);
     if (value === "new") setNewId(crypto.randomUUID());
     setModalState(value);
   };
-  const load = useCallback(async () => {
-    const seq = ++generation.current;
-    try {
-      const response = await api<{ items: Item[] }>("todos");
-      if (mounted.current && seq === generation.current)
-        setItems(response.items);
-    } catch (e) {
-      if (mounted.current && seq === generation.current)
-        setError(userErrorText(e, "读取待办失败"));
-    } finally {
-      if (mounted.current && seq === generation.current) setLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      generation.current++;
-    };
-  }, []);
-  useEffect(() => {
-    void load();
-  }, [load, state.sync.cursor]);
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(""), 3000);
@@ -219,51 +195,20 @@ export function TodoWorkspace({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [modal]);
-  const perform = async (route: string, data: unknown, message: string) => {
-    if (locked.current) return false;
-    locked.current = true;
-    setBusy(true);
-    setError("");
-    generation.current++;
-    try {
-      await api(route, data);
-      await load();
-      if (mounted.current) setToast(message);
-      return true;
-    } catch (e) {
-      if (mounted.current)
-        setError(userErrorText(e, "操作失败，请重试"));
-      await load();
-      return false;
-    } finally {
-      locked.current = false;
-      if (mounted.current) setBusy(false);
-    }
+  const save = async (fields: object, message = "已保存待办") => {
+    const saved = await cache.save(fields);
+    if (saved) setToast(message);
+    return saved;
   };
-  const action = (item: Item, action: string, feedback?: string) =>
-    perform(
-      "todos/action",
-      {
-        id: item.id,
-        version: item.version,
-        action,
-        clientId: crypto.randomUUID(),
-        ...(feedback ? { feedback } : {}),
-      },
-      action === "start"
-        ? "已交给 AI"
-        : action === "stop"
-          ? "正在停止"
-          : "已更新待办",
-    );
-  const update = (id: string, patch: Partial<Item>) => {
+  const action = cache.action;
+  const update = (id: string, patch: Partial<Omit<Item, "date">> & { date?: string | null }) => {
     const item = items.find((x) => x.id === id);
     if (!item) return;
     if (patch.status) {
       void action(item, patch.status === "done" ? "complete" : "reopen");
       return;
     }
-    void perform("todos/save", { ...item, ...patch }, "已保存待办");
+    void save({ ...item, ...patch });
   };
   const choose = (id: string) => setSelected(id);
   const selectPeriod = (value: string) => {
@@ -298,25 +243,10 @@ export function TodoWorkspace({
   };
   const addQuick = async () => {
     if (!quick.trim()) return;
-    const id = crypto.randomUUID();
-    if (
-      await perform(
-        "todos/save",
-        {
-          id,
-          version: 0,
-          title: quick.trim(),
-          owner: "me",
-          date: anchor,
-          priority: "普通",
-          description: "",
-          steps: [],
-        },
-        "已添加待办",
-      )
-    ) {
+    const fields = newTodo(quick.trim(), "me", quickTarget);
+    if (await save(fields, "已添加待办")) {
       setQuick("");
-      choose(id);
+      choose(fields.id);
     }
   };
   const ownerName = (id: string) =>
@@ -359,6 +289,9 @@ export function TodoWorkspace({
     unscheduled = scoped.filter(
       (x) => !x.date && matchesStatus(x.status, filter),
     );
+  const pinOverdue = view === "day" && anchor === today;
+  const overdue = pinOverdue ? scoped.filter(item => isCalendarOverdue(item, today) && matchesStatus(item.status, filter))
+    .sort((a, b) => a.date.localeCompare(b.date)) : [];
   const week = weekDays(anchor),
     month = monthDays(anchor),
     title = "待办",
@@ -370,12 +303,12 @@ export function TodoWorkspace({
     { id: "done", label: "已完成" },
   ].map((x) => ({
     ...x,
-    count: scoped.filter((i) => (!i.date || inPeriod(i.date, anchor, view)) && matchesStatus(i.status, x.id)).length,
+    count: scoped.filter((i) => (!i.date || inPeriod(i.date, anchor, view) || (pinOverdue && isCalendarOverdue(i, today))) && matchesStatus(i.status, x.id)).length,
   }));
-  function Row({ item, card = false }: { item: Item; card?: boolean }) {
+  function Row({ item, moveable = false }: { item: Item; moveable?: boolean }) {
     return (
       <div
-        className={`todo-row status-${item.status} ${card ? "todo-board-card" : ""} ${selected === item.id ? "is-selected" : ""}`}
+        className={`todo-row status-${item.status} ${selected === item.id ? "is-selected" : ""}`}
       >
         <button
           type="button"
@@ -410,13 +343,13 @@ export function TodoWorkspace({
             )}
             <span
               className={
-                item.date && item.date < dateOf() && item.status !== "done"
+                isCalendarOverdue(item, today)
                   ? "overdue"
                   : ""
               }
             >
               <CalendarDays size={12} />
-              {due(item.date)}
+              {due(item.date, today)}
             </span>
             {item.steps.length > 0 && (
               <span>
@@ -434,10 +367,9 @@ export function TodoWorkspace({
           title={ownerName(item.owner)}
         >
           <Avatar owner={item.owner} size={22} />
-          {!card && (
-            <span className="todo-row-owner-name">{ownerName(item.owner)}</span>
-          )}
+          <span className="todo-row-owner-name">{ownerName(item.owner)}</span>
         </button>
+        {moveable && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void cache.moveToToday([item], today)}>改到今天</button>}
       </div>
     );
   }
@@ -507,16 +439,13 @@ export function TodoWorkspace({
               {error}
               <button
                 className="text-button"
-                onClick={() => {
-                  setError("");
-                  void load();
-                }}
+                onClick={() => void cache.load()}
               >
                 重新加载
               </button>
             </div>
           )}
-          {loading && (
+          {!loaded && !error && (
             <div role="status" className="todo-load-state">
               正在读取待办…
             </div>
@@ -524,7 +453,7 @@ export function TodoWorkspace({
           <section
             className="todo-content glass"
             data-view={view}
-            aria-busy={loading || busy}
+            aria-busy={(!loaded && !error) || busy}
           >
             <div className="todo-header-band">
               <div className="todo-header-inner">
@@ -532,7 +461,7 @@ export function TodoWorkspace({
                   <div className="todo-heading-main">
                     <h1>
                       {title}
-                      <span>{filtered.length + unscheduled.length}</span>
+                      <span>{overdue.length + filtered.length + unscheduled.length}</span>
                     </h1>
                     <span className="todo-heading-sep" aria-hidden="true" />
                     <div className="calendar-range">
@@ -540,10 +469,11 @@ export function TodoWorkspace({
                       <DatePicker
                         label="选择查看日期"
                         compact
+                        today={today}
                         clearable={false}
                         value={anchor}
                         onChange={(date) => {
-                          setAnchor(date);
+                          if (date) setAnchor(date);
                           setSelected(null);
                         }}
                       />
@@ -569,7 +499,7 @@ export function TodoWorkspace({
                         type="button"
                         className="calendar-today"
                         onClick={() => {
-                          setAnchor(dateOf());
+                          setAnchor(today);
                           setSelected(null);
                         }}
                       >
@@ -618,7 +548,13 @@ export function TodoWorkspace({
               className={`todo-list-scroll calendar-scroll view-${view}`}
               key={`${view}-${anchor}-${filter}`}
             >
-              {view === "day" && (filtered.length > 0 || unscheduled.length === 0) && (
+              {overdue.length > 0 && <section className="todo-group todo-overdue-group" aria-label="已过期">
+                <div className="todo-group-heading"><h2>已过期</h2><span>{overdue.length}</span>
+                  <button className="text-button" disabled={busy || !overdue.some(editableDate)} onClick={() => void cache.moveToToday(overdue, today)}>全部改到今天</button>
+                </div>
+                <div className="todo-group-list">{overdue.map(item => <Row key={item.id} item={item} moveable />)}</div>
+              </section>}
+              {view === "day" && (filtered.length > 0 || (!overdue.length && !unscheduled.length)) && (
                 <div className="day-agenda">
                   {filtered.length === 0 ? (
                     <div className="todo-empty">
@@ -670,7 +606,7 @@ export function TodoWorkspace({
                     const dayItems = filtered.filter((x) => x.date === day);
                     return (
                       <section
-                        className={`week-day ${day === dateOf() ? "is-today" : ""}`}
+                        className={`week-day ${day === today ? "is-today" : ""}`}
                         key={day}
                       >
                         <div className="week-day-heading">
@@ -693,7 +629,7 @@ export function TodoWorkspace({
                               }
                             </span>
                             <strong>{Number(day.slice(8))}</strong>
-                            {day === dateOf() && <i />}
+                            {day === today && <i />}
                           </button>
                           <button
                             className="day-add"
@@ -751,7 +687,7 @@ export function TodoWorkspace({
                       return (
                         <section
                           key={day}
-                          className={`month-day ${day.slice(0, 7) !== anchor.slice(0, 7) ? "outside-month" : ""} ${day === dateOf() ? "is-today" : ""}`}
+                          className={`month-day ${day.slice(0, 7) !== anchor.slice(0, 7) ? "outside-month" : ""} ${day === today ? "is-today" : ""}`}
                         >
                           <div className="month-day-heading">
                             <button
@@ -813,22 +749,21 @@ export function TodoWorkspace({
                   </div>
                 </div>
               )}
-              {unscheduled.length > 0 && (
-                <details className="unscheduled-tray" open>
-                  <summary>
-                    <span>
-                      <ListTodo size={14} />
-                      未安排<small>{unscheduled.length}</small>
-                    </span>
-                    <ChevronDown size={15} />
-                  </summary>
-                  <div className="todo-group-list">
-                    {unscheduled.map((item) => (
-                      <Row key={item.id} item={item} />
-                    ))}
-                  </div>
-                </details>
-              )}
+              <details className="unscheduled-tray" open>
+                <summary>
+                  <span>
+                    <ListTodo size={14} />
+                    收件箱<small>{unscheduled.length}</small>
+                  </span>
+                  <ChevronDown size={15} />
+                </summary>
+                <div className="todo-group-list">
+                  {!unscheduled.length && <p className="todo-inbox-empty">没有无日期的待办</p>}
+                  {unscheduled.map((item) => (
+                    <Row key={item.id} item={item} />
+                  ))}
+                </div>
+              </details>
             </div>
             <div className="todo-quick-wrap">
               <form
@@ -848,16 +783,17 @@ export function TodoWorkspace({
                 </button>
                 <input
                   ref={inputRef}
-                  placeholder={`添加待办 · ${due(anchor)}`}
+                  placeholder="添加待办，回车保存"
                   aria-label="快速添加待办"
                   value={quick}
                   onChange={(e) => setQuick(e.target.value)}
                   maxLength={120}
                 />
+                <DatePicker label="新待办日期" today={today} value={quickTarget ?? ""} onChange={setQuickDate} />
                 <button
                   className="todo-send"
                   type="submit"
-                  disabled={!quick.trim()}
+                  disabled={busy || !quick.trim()}
                   aria-label="添加待办"
                 >
                   <ArrowUp size={16} />
@@ -923,7 +859,7 @@ export function TodoWorkspace({
                   </span>
                   <DatePicker
                     label="截止日期"
-                    clearable={false}
+                    today={today}
                     disabled={
                       busy || (task.status === "running" && !!task.taskId)
                     }
@@ -1171,11 +1107,11 @@ export function TodoWorkspace({
                   title: String(data.get("title")).trim(),
                   description: String(data.get("description")),
                   owner: String(data.get("owner")),
-                  date: String(data.get("date")),
+                  date: String(data.get("date") ?? "") || null,
                   priority: String(data.get("priority")),
                   steps: modal === "edit" ? editing!.steps : [],
                 };
-                if (await perform("todos/save", fields, "已保存待办")) {
+                if (await save(fields)) {
                   setModalState(null);
                   choose(fields.id);
                 }
@@ -1222,7 +1158,7 @@ export function TodoWorkspace({
                     <span>截止日期</span>
                     <DatePicker
                       label="截止日期"
-                      clearable={false}
+                      today={today}
                       name="date"
                       defaultValue={modal === "edit" ? editing?.date : anchor}
                     />

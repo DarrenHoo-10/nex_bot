@@ -42,6 +42,34 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try decode(LoginTransaction.self, #"{"transactionId":"t"}"#))
     }
 
+    func testTodoSummaryFromOwnerState() throws {
+        let state = try decode(WorkspaceState.self, """
+        {"sync":{"coreId":"fixture","bootId":"one"},"todoSummary":{"date":"2026-12-05",
+         "overdue":2,"dueToday":3,"review":1,"total":6,"attention":true,"dailyPanel":false,"dailyPanelEnabled":true}}
+        """)
+        let summary = try XCTUnwrap(state.todoSummary)
+        XCTAssertEqual(summary.date, "2026-12-05")
+        XCTAssertEqual([summary.overdue, summary.dueToday, summary.review, summary.total], [2, 3, 1, 6])
+        XCTAssertTrue(summary.attention)
+        XCTAssertFalse(summary.dailyPanel)
+        XCTAssertTrue(summary.dailyPanelEnabled)
+        XCTAssertNil(try decode(WorkspaceState.self, #"{"sync":{}}"#).todoSummary)
+    }
+
+    func testMessageTodoArrayTakesPrecedenceOverLastWrite() throws {
+        let single = try decode(AgentMessage.self, #"{"todo":{"id":"a","action":"save"}}"#)
+        XCTAssertEqual(single.todos.map(\.id), ["a"])
+        XCTAssertEqual(single.todos.first?.action, .save)
+        let multi = try decode(AgentMessage.self, """
+        {"todos":[{"id":"a","action":"save"},{"id":"b","action":"delete"}],"todo":{"id":"b","action":"delete"}}
+        """)
+        XCTAssertEqual(multi.todos.map(\.id), ["a", "b"])
+        XCTAssertEqual(multi.todos.last?.action, .delete)
+        XCTAssertEqual(multi.todos.last, multi.todo)
+        XCTAssertTrue(try decode(AgentMessage.self, #"{"todos":[],"todo":{"id":"b","action":"delete"}}"#).todos.isEmpty)
+        XCTAssertTrue(try decode(AgentMessage.self, #"{"todo":{"id":"x","action":"unknown"}}"#).todos.isEmpty)
+    }
+
     func testWorkspaceStateDecoding() throws {
         let json = """
         {"sync":{"cursor":12,"privacyEpoch":1.0,"coreId":"c1","bootId":"b"},"extra":{"a":1},

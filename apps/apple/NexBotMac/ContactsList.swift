@@ -37,7 +37,8 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                TodosRailButton(active: ui.todosVisible, collapsed: collapsed, disabled: workspace.state == nil) {
+                TodosRailButton(active: ui.todosVisible, collapsed: collapsed, disabled: workspace.state == nil,
+                                count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true) {
                     ui.todosVisible = true
                 }
                 if !collapsed {
@@ -296,6 +297,8 @@ private struct TodosRailButton: View {
     let active: Bool
     let collapsed: Bool
     let disabled: Bool
+    let count: Int
+    let attention: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
@@ -305,7 +308,17 @@ private struct TodosRailButton: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: "checklist").font(.system(size: 16, weight: .medium))
-                if !collapsed { Text("待办").font(.system(size: 13, weight: active ? .semibold : .medium)); Spacer() }
+                    .overlay(alignment: .topTrailing) {
+                        if collapsed && attention {
+                            TodoCountBadge(count: count, attention: true)
+                                .fixedSize().offset(x: 10, y: -8)
+                        }
+                    }
+                if !collapsed {
+                    Text("待办").font(.system(size: 13, weight: active ? .semibold : .medium))
+                    Spacer()
+                    TodoCountBadge(count: count, attention: attention)
+                }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
             .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(height: 40)
@@ -325,7 +338,7 @@ private struct TodosRailButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .accessibilityLabel("待办")
+        .accessibilityLabel(count > 0 ? "待办，\(count) 项需要处理" : "待办")
         .disabled(disabled)
     }
 }

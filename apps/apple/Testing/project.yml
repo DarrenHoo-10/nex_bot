@@ -39,6 +39,9 @@ targetTemplates:
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
       - path: ../Shared/RoutineOccurrenceDetailView.swift
+      - path: ../Shared/TodoCardView.swift
+      - path: ../Shared/DailyTodoPanel.swift
+      - path: ../Shared/TodosView.swift
       - path: ../Shared/JobViews.swift
       - path: ../Shared/ConversationActionButtonStyle.swift
       - path: ../Shared/WorkspaceSurface.swift

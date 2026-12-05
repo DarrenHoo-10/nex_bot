@@ -428,6 +428,14 @@
     background: var(--brand);
   }
 
+  .todo-entry .todo-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+  .todo-entry .todo-count:not(.contact-unread) { font-size: 12px; color: var(--muted-foreground); }
+  .app.rk-workspace[data-left="closed"] .todo-entry .todo-count {
+    position: absolute;
+    inset: 1px 0 auto auto;
+    box-shadow: 0 0 0 2px var(--card);
+  }
+
   /* Account Footer & Avatar */
   .rk-workspace .account-avatar {
     background: linear-gradient(145deg, #5285ff 0%, #2859dc 100%);

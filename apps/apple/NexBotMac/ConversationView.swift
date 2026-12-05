@@ -621,6 +621,17 @@ private struct MessageRow: View {
     private var actionsVisible: Bool { hover || copied || AgentUI.shared.alwaysShowActions }
 
     var body: some View {
+        if message.todos.isEmpty {
+            messageBody
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                messageBody
+                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+            }
+        }
+    }
+
+    @ViewBuilder private var messageBody: some View {
         if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isJobReport {
