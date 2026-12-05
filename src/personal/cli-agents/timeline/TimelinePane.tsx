@@ -23,9 +23,13 @@ export function TimelinePane({stream,onSelect,onBack}: {stream: CliStream; onSel
       if (evt.type === "message" && (evt.message.type === "list.delta" || evt.message.type === "list") && !timer)
         timer = setTimeout(()=>{ timer=undefined; reload(n=>n+1); },5000);
     });
-    const tick = setInterval(()=>setClock(Date.now()),60000);
-    return ()=>{off(); clearTimeout(timer); clearInterval(tick);};
+    return ()=>{off(); clearTimeout(timer);};
   },[stream]);
+  useEffect(()=>{
+    if (!range.live) return;
+    const tick = setInterval(()=>setClock(Date.now()),60000);
+    return ()=>clearInterval(tick);
+  },[range.live]);
   const to = range.live ? Math.max(range.to,clock) : range.to;
   const from = to-(range.to-range.from);
   useEffect(()=>{
@@ -34,7 +38,7 @@ export function TimelinePane({stream,onSelect,onBack}: {stream: CliStream; onSel
     fetchTimeline(from,to,abort.signal).then(next=>{if (!abort.signal.aborted) setData(next);})
       .catch(e=>{if (!abort.signal.aborted) setError(cliErrorText(e,"时间线读取失败"));});
     return ()=>abort.abort();
-  },[from,to,refresh,clock]);
+  },[from,to,refresh]);
   function choose(r:Range) { setData(undefined); setRange(r); }
   function move(direction:number) {
     const delta = (to-from)*direction;

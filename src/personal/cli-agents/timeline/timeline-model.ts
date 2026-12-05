@@ -45,23 +45,28 @@ export function scaleTicks(scale: TimelineScale) {
   const ticks: { ts: number; label: string }[] = [];
   for (const [i,p] of scale.parts.entries()) {
     if (p.gap) continue;
-    for (let t = ceil(p.s); t <= p.e; t += H) {
+    const firstTick = i > 0 && ceil(p.s) === p.s ? p.s + H : ceil(p.s);
+    for (let t = firstTick; t <= p.e; t += H) {
       if (t === p.e && i+1 < scale.parts.length) continue;
       const hour = new Date(t+8*H).getUTCHours(), date = shanghaiDate(t);
-      const prefix = !hour || (t === ceil(p.s) && i > 0 && date !== shanghaiDate(scale.parts[i-1].s));
-      ticks.push({ ts:t, label: (prefix ? date.slice(5)+" " : "") + String(hour).padStart(2,"0")+":00" });
+      const prefix = t === firstTick && i > 0 && date !== shanghaiDate(scale.parts[i-1].s);
+      const time = String(hour).padStart(2,"0")+":00";
+      ticks.push({ ts:t, label: hour === 0 ? date.slice(5) : prefix ? date.slice(5)+" "+time : time });
     }
   }
   return ticks;
 }
 export function candidates(t: TimelineSegment) {
   const done = t.plan?.done ?? [];
-  const sentence = (s?: string) => s?.trim().match(/^[^\n。！？!?]+(?:[。！？!?]|$)|^[^\n]+/)?.[0].split(/\.\s/)[0] ?? "";
+  const sentence = (s?: string) => s?.trim().match(/^[^\r\n。！？!?]*[。！？!?]?/)?.[0].split(/\.\s/,1)[0] ?? "";
   return [...new Set([done.join("、"),done.length > 1 ? done[0]+" 等 "+done.length+" 项" : "",...done,
     sentence(t.prompt),sentence(t.reply)].filter(Boolean))];
 }
 export function fitText(options: string[], width: number, measure: (s: string) => number) {
   return options.find(label => measure(label) <= width) ?? "";
+}
+export function cardContent(options: string[], width: number, expanded: boolean, measure: (s: string) => number) {
+  return { title: fitText(options,width-12,measure), showList: expanded && width >= 94 };
 }
 export function cardWidth(scale: TimelineScale, start: number, next?: number) {
   const gap = scale.parts.find(p => p.gap && p.s >= start);

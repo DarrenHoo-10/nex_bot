@@ -443,7 +443,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   const single=groups.length===1&&groups[0].device.online;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
     {timeline && <button type="button" className="na-new-session" aria-pressed={timeline.selected} onClick={timeline.open}>
-      <span>时间线</span><small>{timeline.waiting} 个等你处理</small>
+      <span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>

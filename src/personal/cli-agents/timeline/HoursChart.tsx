@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { HOUR_MS, type HourRow, type TimelineSegment } from "../../../../shared/cli-timeline";
-import { buildScale, candidates, cardWidth, fitText, scaleTicks } from "./timeline-model";
+import { buildScale, candidates, cardWidth, cardContent, scaleTicks } from "./timeline-model";
 import type { Range } from "./RangePicker";
 const font = "500 12px system-ui";
 let ctx: CanvasRenderingContext2D | null;
@@ -40,13 +40,13 @@ export function HoursChart({rows, range, now, expanded, toggle, select}: {
             const duration = Math.min(available,Math.max(2,scale.x(t.e)-x));
             const width = open ? Math.min(available, Math.max(duration,220)) : duration;
             if (width <= 0) return null;
-            const labels = candidates(t), title = fitText(labels,width-12,measure);
+            const labels = candidates(t), {title, showList} = cardContent(labels,width,open,measure);
             const state = t.kind === "wait" ? "wait" : t.outcome === "open" && t.e >= now-1000 ? "live" : "done";
             return <button key={t.id} className={open?"timeline-card":"timeline-bar"} data-tone={state}
               style={{left:x,width}} title={[hm(t.s)+"–"+hm(t.e), labels[0]].filter(Boolean).join(" · ")} onClick={()=>select(row.key)}>
               {open && <i className="timeline-ribbon" style={{width:duration}} />}
               {title && <strong>{title}</strong>}
-              {open && width >= 94 && <ul>{details(t).map((v,n)=><li key={n}>{v}</li>)}</ul>}
+              {showList && <ul>{details(t).map((v,n)=><li key={n}>{v}</li>)}</ul>}
             </button>;
           })}
         </div></div>;
