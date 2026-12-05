@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [时间线按工作段重做、提问卡片与工作树命名 · 0.9.80 四端发布记录（2026-12-06）](timeline-0980-release-20261206.md)
 - [待办收件箱、会话时间线与会话摘要 · 0.9.79 四端发布记录（2026-12-05）](todo-timeline-0979-release-20261205.md)
 - [四端按住听写、Google 连接预热与采音延迟 · 0.9.78 发布记录（2026-12-04）](press-dictation-0978-release-20261204.md)
 - [Android 麦克风听写与 Google 实测 · 0.2.76 发布记录（2026-12-04）](android-dictation-0276-release-20261204.md)
