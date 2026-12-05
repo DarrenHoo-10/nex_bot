@@ -1,4 +1,7 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { SessionSummaries } from "./session-summary.ts";
+import { saveTurns } from "./timeline.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
 // user's devices. Devices push session rows and transcript items over the DCP
@@ -136,7 +139,7 @@ export class TrackedOpError extends Error {
 }
 
 /** A session delta can include a replacement for the entire device list. */
-export type ListDelta = { upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] };
+export type ListDelta = { summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] };
 
 /** One browser socket as the hub sees it. `data` gets a complete binary frame
  * addressed with the browser sid and calls `done` once it has left the socket. */
@@ -290,6 +293,7 @@ export class CliAgentHub {
   private readonly byDevice = new Map<string, Map<number, StreamEntry>>();
   private nextBrowserSid = 1;
   private nextDeviceSid = 1;
+  readonly summaries: SessionSummaries;
   private readonly pruneTimer: NodeJS.Timeout;
   private closed = false;
   /** Invalid `cli.*` payloads from capable devices; they are dropped, not fatal. */
@@ -303,9 +307,12 @@ export class CliAgentHub {
     readonly changed: () => void,
     tuning: Partial<CliHubTuning> = {},
   ) {
+    this.summaries = new SessionSummaries(store, settingsChanged => this.emitList({ upserts: [], removes: [], summarySettingsChanged: settingsChanged === true }));
     this.tuning = { graceMs: 1000, streamBufferMax: CORE_STREAM_BUFFER_MAX, streamOpenMs: 15_000, requestSweepMs: 30_000, ...tuning };
     // A restart loses every in-flight answer; the device may or may not have acted.
     store.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", now());
+    store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,min(?,(SELECT last_activity_at
+      FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
     this.prune();
     this.pruneTimer = setInterval(() => this.prune(), 3_600_000);
     this.pruneTimer.unref();
@@ -314,6 +321,9 @@ export class CliAgentHub {
   }
 
   private prune() {
+    const cutoff = now() - 8 * DAY_MS;
+    this.store.run("DELETE FROM cli_agent_spans WHERE ended_at<?", cutoff);
+    this.store.run("DELETE FROM cli_agent_turns WHERE coalesce(ended_at,updated_at)<?", cutoff);
     // A start or continue stays while Core still lists its session: it is what lets that session use `nex secret`.
     this.store.run(
       "DELETE FROM cli_agent_ops WHERE created_at<? AND NOT (op IN ('start','continue') AND status='succeeded' AND session_key IN (SELECT key FROM cli_agent_sessions))",
@@ -323,6 +333,7 @@ export class CliAgentHub {
   }
 
   close() {
+    const closing = this.summaries.close();
     this.closed = true;
     clearInterval(this.pruneTimer);
     clearInterval(this.sweepTimer);
@@ -346,6 +357,7 @@ export class CliAgentHub {
     this.secretCallHandler = null;
     this.secretRequestsProvider = null;
     this.teamSnapshot = null;
+    return closing;
   }
 
   // -------------------------------------------------------------------------
@@ -364,7 +376,7 @@ export class CliAgentHub {
       .all("SELECT id FROM cli_agent_ops WHERE device_id=? AND status='unknown' ORDER BY created_at DESC LIMIT 50", deviceId)
       .map((row) => String(row.id));
     try {
-      this.link.sendCli(deviceId, reconcileOps.length ? { type: "cli.resync", reconcileOps } : { type: "cli.resync" });
+      this.link.sendCli(deviceId, { type: "cli.resync", ...(reconcileOps.length ? { reconcileOps } : {}), ...(cap.turnLedger ? { turnLedger: 1 } : {}) });
     } catch { /* the link dropped again; the offline path cleans up */ }
     for (const key of this.watchers.keys()) {
       const parsed = parseCliKey(key);
@@ -379,6 +391,8 @@ export class CliAgentHub {
 
   deviceOffline(deviceId: string) {
     if (this.closed) return;
+    this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
+      session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
     this.seqs.delete(deviceId);
     for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
@@ -439,6 +453,15 @@ export class CliAgentHub {
   private dispatch(deviceId: string, message: DeviceCliMessage) {
     switch (message.type) {
       case "cli.sessions": this.onSessions(deviceId, message); break;
+      case "cli.turns":
+        if (this.caps.get(deviceId)?.turnLedger) {
+          const key = cliKey(deviceId, message.ref);
+          if (saveTurns(this.store, key, message.turns, message.deviceNow, now(), () => this.summaries.enqueue(key))) {
+            const view = this.viewOf(key);
+            if (view) this.emitList({ upserts: [view], removes: [] });
+          }
+        }
+        break;
       case "cli.items": this.onItems(deviceId, message); break;
       case "cli.reply": this.onReply(deviceId, message); break;
       case "cli.turn": this.onTurn(deviceId, message); break;
@@ -707,6 +730,11 @@ export class CliAgentHub {
         } else if (telemetryChanged) {
           upserts.push(key);
         }
+        const at = now();
+        if (previous && previous.state !== values.state) this.store.run(
+          "UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE session_key=? AND ended_at IS NULL", at, key);
+        if (values.state === "running" || values.state === "waiting") this.store.run(
+          "INSERT OR IGNORE INTO cli_agent_spans(session_key,state,started_at) VALUES(?,?,?)", key, values.state, at);
       }
       if (message.full) {
         for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) this.liveNexbotSessions.delete(key);
@@ -1712,6 +1740,12 @@ export class CliAgentHub {
   onSummary(listener: (summary: { waiting: number; running: number }) => void): () => void {
     this.summaryListeners.add(listener);
     return () => { this.summaryListeners.delete(listener); };
+  }
+
+  summaryConnectionChanged(connectionId?: unknown) {
+    const selected = this.store.get("SELECT connection_id FROM cli_summary_settings WHERE id=1")?.connection_id;
+    if (selected && (connectionId === undefined || selected === connectionId))
+      this.emitList({upserts:[], removes:[], summarySettingsChanged:true});
   }
 
   private emitList(delta: ListDelta) {

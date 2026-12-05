@@ -125,6 +125,7 @@ struct SettingsModelView: View {
                 ImageModelSection(workspace: workspace)
                     .id("\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")")
                 TranslationModelSection(workspace: workspace)
+                SummaryModelSection(workspace: workspace)
                 RetrievalSection(workspace: workspace)
             }
         }

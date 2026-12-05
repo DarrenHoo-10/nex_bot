@@ -6,8 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliTurnReason, DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { TurnLedger } from "./turn-ledger.ts";
+import type { TurnDigest } from "../../../shared/cli-timeline.ts";
+import { readdir } from "node:fs/promises";
 import { ZcodeDb, ZcodeScanner, zcodeHomeExists, pidAlive, readZcodeProviderMeta } from "./zcode.ts";
 import { ZcodeRuntime } from "./zcode-runtime.ts";
 import { harnessFor, allHarnesses } from "./harness.ts";
@@ -257,6 +260,22 @@ describe("discovery", () => {
 });
 
 describe("transcript", () => {
+  it("feeds a ZCode database prompt and raw completed tool input to the device ledger", async () => {
+    const ts = Date.now();
+    const home = tempHome([{id:"sess_t",timeUpdated:ts,messages:[
+      {id:"q",sessionId:"sess_t",timeCreated:ts-4000,sequence:1,data:{role:"user"},parts:[{type:"text",text:"run"}]},
+      {id:"r",sessionId:"sess_t",timeCreated:ts-3000,sequence:2,data:{role:"assistant"},parts:[
+        {type:"tool",tool:"Bash",state:{status:"completed",input:{command:"git push origin main 2>&1"},output:"done"}}]},
+    ]}]);
+    const dir = path.join(home,"ledger"), db = new ZcodeDb(home), sent: TurnDigest[] = [];
+    const ledger = new TurnLedger(dir,(_ref,turns)=>{sent.push(...turns);return true;},1);
+    try {
+      ledger.offer({ref:"zcode:sess_t",engine:"zcode",activity:ts,app:{db,chat:{threadId:"sess_t"}}});
+      await vi.waitFor(async()=>expect((await readdir(dir)).some(n=>n.endsWith(".json"))).toBe(true));
+      expect(sent).toMatchObject([{turnId:"q",prompt:"run",outcome:"open",events:[{label:"推送 main"}]}]);
+    } finally { ledger.close(); db.close(); }
+  });
+
   const user = (id: string, text: string, sequence = 0) => ({
     id, sessionId: "sess_t", timeCreated: 1000, sequence,
     data: { role: "user", time: { created: 1000 } },

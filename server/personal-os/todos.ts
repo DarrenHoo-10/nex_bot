@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   CoreStore,
   canonical,
@@ -11,6 +12,7 @@ import type { AgentModule } from "./agents.ts";
 import type { JobModule } from "./jobs.ts";
 import type {
   TodoItem,
+  TodoSummary,
   TodoStatus,
   TodoStep,
 } from "../../shared/personal-todos.ts";
@@ -19,9 +21,10 @@ export class TodoConflict extends Error {
   status = 409;
 }
 // The workspace calendar uses China time even when Core runs in another timezone.
-export const todayForTodos = (at = new Date()) => new Intl.DateTimeFormat("en-CA", {
+const todoDateFormat = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-}).format(at);
+});
+export const todayForTodos = (at = new Date()) => todoDateFormat.format(at);
 export class TodoModule {
   constructor(
     readonly store: CoreStore,
@@ -69,7 +72,7 @@ export class TodoModule {
       title: String(row.title),
       description: String(row.description),
       owner: row.bot_id ? String(row.bot_id) : "me",
-      date: String(row.due_date) || todayForTodos(),
+      date: row.undated ? "" : String(row.due_date) || todayForTodos(),
       priority: String(row.priority),
       status: row.status as TodoStatus,
       version: Number(row.version),
@@ -98,6 +101,51 @@ export class TodoModule {
   }
   get(todoId: string) {
     return this.view(this.row(todoId));
+  }
+  summary(at = new Date()): TodoSummary {
+    const date = todayForTodos(at);
+    const scope = [this.store.workspace, this.store.owner];
+    const counts = this.store.get(`
+      SELECT COALESCE(sum(version),0) todoVersions,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date!='' AND due_date<?) overdue,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date IN ('',?)) dueToday,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status='review') review,
+             (SELECT value_json FROM user_preferences WHERE key='todo.dailyPanel') preference
+      FROM todos WHERE workspace_id=? AND owner_user_id=?
+    `, date, date, ...scope)!;
+    const events = this.store.get(`
+      SELECT COALESCE(max(id),0) lastEvent FROM todo_events WHERE todo_id IN
+        (SELECT id FROM todos WHERE workspace_id=? AND owner_user_id=?)
+    `, ...scope)!;
+    const tasks = this.store.all(`
+      SELECT t.id, t.status, t.version, COALESCE(length(t.result_summary),-1) resultLength,
+             f.task_id IS NOT NULL forgotten
+      FROM tasks t LEFT JOIN memory_forgotten_tasks f ON f.task_id=t.id
+      WHERE t.id IN (SELECT task_id FROM todos WHERE workspace_id=? AND owner_user_id=?
+                     AND deleted_at IS NULL AND task_id IS NOT NULL)
+      ORDER BY t.id
+    `, ...scope).map(t => [t.id, t.status, t.version, t.resultLength, t.forgotten]);
+    const fingerprint = JSON.stringify([counts.todoVersions, events.lastEvent, tasks]);
+    // Thirteen hex digits fit exactly in the JSON number consumed by both clients.
+    const rev = Number.parseInt(createHash("sha1").update(fingerprint).digest("hex").slice(0, 13), 16);
+    const overdue = Number(counts.overdue), dueToday = Number(counts.dueToday), review = Number(counts.review);
+    const total = overdue + dueToday + review;
+    const preference = JSON.parse(String(counts.preference ?? "{}")) as { enabled?: boolean; shownOn?: string };
+    const dailyPanelEnabled = preference.enabled !== false;
+    return { date, rev, overdue, dueToday, review, total, attention: overdue + review > 0,
+      dailyPanelEnabled, dailyPanel: dailyPanelEnabled && total > 0 && preference.shownOn !== date };
+  }
+  setDailyPanel(action: unknown) {
+    if (action !== "shown" && action !== "enable" && action !== "disable") throw new Error("未知的每日面板操作");
+    const patch = JSON.stringify(action === "shown" ? { shownOn: todayForTodos() } : { enabled: action === "enable" });
+    const result = this.store.run(`
+      INSERT INTO user_preferences(key,value_json,updated_at)
+      VALUES('todo.dailyPanel',json_patch('{"enabled":true,"shownOn":""}',?),?)
+      ON CONFLICT(key) DO UPDATE SET value_json=json_patch(value_json,?), version=version+1, updated_at=excluded.updated_at
+      WHERE value_json!=json_patch(value_json,?)
+    `, patch, now(), patch, patch);
+    if (result.changes) this.agents.runtime.changed();
+    return { ok: true };
   }
   // Broker and the panel share the same records. Saving a note never starts work.
   tool(call: Row, args: Record<string, unknown>) {
@@ -139,7 +187,7 @@ export class TodoModule {
         title: args.title ?? existing?.title,
         description: args.description ?? existing?.description ?? "",
         owner: args.owner ?? existing?.owner ?? "me",
-        date: args.date ?? existing?.date ?? "",
+        date: args.date,
         priority: args.priority ?? existing?.priority ?? "普通",
         steps: args.steps ?? existing?.steps ?? [],
       });
@@ -155,7 +203,7 @@ export class TodoModule {
     const todoId = text(data.id, 100),
       title = text(data.title, 120),
       description = optionalText(data.description, 4000),
-      date = optionalText(data.date, 10) || todayForTodos(),
+      date = data.date === null ? null : optionalText(data.date, 10),
       owner = text(data.owner, 100),
       priority = text(data.priority, 10);
     if (
@@ -202,12 +250,15 @@ export class TodoModule {
         const row = this.checked(data);
         if (row.status === "running" && row.task_id)
           throw new TodoConflict("请先停止执行，再编辑待办");
+        const undated = date === null || (!date && row.undated === 1);
+        const dueDate = data.date === undefined ? row.due_date : (undated ? "" : date || todayForTodos());
         this.store.run(
-          "UPDATE todos SET title=?,description=?,bot_id=?,due_date=?,priority=?,steps_json=?,task_id=CASE WHEN bot_id IS NOT ? THEN NULL ELSE task_id END,status=CASE WHEN bot_id IS NOT ? AND status IN ('review','running') THEN 'todo' ELSE status END,version=version+1,updated_at=? WHERE id=?",
+          "UPDATE todos SET title=?,description=?,bot_id=?,due_date=?,undated=?,priority=?,steps_json=?,task_id=CASE WHEN bot_id IS NOT ? THEN NULL ELSE task_id END,status=CASE WHEN bot_id IS NOT ? AND status IN ('review','running') THEN 'todo' ELSE status END,version=version+1,updated_at=? WHERE id=?",
           title,
           description,
           bot,
-          date,
+          dueDate,
+          undated ? 1 : 0,
           priority,
           steps,
           bot,
@@ -224,7 +275,8 @@ export class TodoModule {
           title,
           description,
           bot_id: bot,
-          due_date: date,
+          due_date: date === null ? "" : date || todayForTodos(),
+          undated: date === null ? 1 : 0,
           priority,
           status: "todo",
           steps_json: steps,

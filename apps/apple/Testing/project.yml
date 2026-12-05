@@ -42,9 +42,13 @@ targetTemplates:
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
       - path: ../Shared/RoutineOccurrenceDetailView.swift
+      - path: ../Shared/TodoCardView.swift
+      - path: ../Shared/DailyTodoPanel.swift
+      - path: ../Shared/TodosView.swift
       - path: ../Shared/JobViews.swift
       - path: ../Shared/ConversationActionButtonStyle.swift
       - path: ../Shared/WorkspaceSurface.swift
+      - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
       - path: ../Shared/AgentSessionDetail.swift
       - path: ../Shared/SessionFindBar.swift
@@ -56,6 +60,7 @@ targetTemplates:
       - path: ../Shared/AgentImages.swift
       - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
+      - path: ../Shared/MessageSelection.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
       - path: ../Shared/AgentStatsView.swift

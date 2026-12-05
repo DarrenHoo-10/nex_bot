@@ -22,8 +22,8 @@ import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoSchema } from "./todo-schema.ts";
-import { cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -819,9 +819,15 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("schema_migrations", { version: 73, checksum: hash(callRetentionSchema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=74")) this.transaction(() => {
-      this.db.exec(cliWorktreeAliasesSchema);
-      this.insert("schema_migrations", { version: 74, checksum: hash(cliWorktreeAliasesSchema), applied_at: now() });
+      this.db.exec(todoInboxSchema);
+      this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
     });
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema]] as const) {
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
+        this.db.exec(schema);
+        this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });
+      });
+    }
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

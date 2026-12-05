@@ -30,6 +30,11 @@ import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
 import { CreateBotDialog } from "./components/CreateBotDialog";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
+import type { TodoItem } from "../../shared/personal-todos";
+import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
+import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
+import { DailyTodoPanel } from "./todo/DailyTodoPanel";
+import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { PixelCompanions } from "./components/PixelCompanions";
 import { readCompanionsEnabled } from "./cli-agents/composer-telemetry";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
@@ -385,6 +390,29 @@ export function AgentDesktop() {
   const historyPageRequest = useRef<string | undefined>(undefined);
   const [focusedMessage,setFocusedMessage]=useState("");
   const messages = useMemo(() => topicMode && !conversation && !focusedMessage ? topicTimeline(rawMessages,topics) : rawMessages, [topicMode, conversation, focusedMessage, rawMessages, topics]);
+  const summary = state?.todoSummary;
+  const todoScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
+  const dailyKey = JSON.stringify([todoScope, summary?.date]);
+  const [daily, setDaily] = useState({ key: "", open: false });
+  const dailyOpen = daily.key === dailyKey && daily.open;
+  useEffect(() => {
+    if (summary?.dailyPanel) setDaily(current => current.key === dailyKey ? current : { key: dailyKey, open: true });
+  }, [summary?.dailyPanel, dailyKey]);
+  const hasCards = useMemo(() => messages.some(m => m.todo || m.todos), [messages]);
+  const needsTodos = !!state && (page === "todo" || (!!summary && (dailyOpen || summary.dailyPanel ||
+    (page === "agent" && ((detail && tab === "profile" && !!bot) || (chatVisible && hasCards))))));
+  const todoRevision = todoListRevision(state);
+  const todoCache = useTodoCache(todoScope, needsTodos, todoRevision);
+  const [todoTarget, setTodoTarget] = useState<{ scope: string; id?: string; date?: string; sequence: number }>();
+  const openTodo = useCallback((item?: TodoItem) => {
+    setDaily(current => ({ ...current, open: false }));
+    setTodoTarget(current => ({ scope: todoScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
+    setPage("todo");
+    setSidebarOpen(false);
+  }, [todoScope]);
+  const supportsTodos = !!summary;
+  const todoNavigation = useMemo(() => supportsTodos ? { cache: todoCache, openTodo } : undefined, [supportsTodos, todoCache, openTodo]);
+
   const lastJobReply = useMemo(() => {
     const replies = new Map<string, number>();
     messages.forEach((message, index) => {
@@ -676,6 +704,31 @@ export function AgentDesktop() {
     }
     if (valid()) { publishedSync.current = next.sync; setState(next); setConnected(true); setError(""); setHistoryLoading(false); releaseSend(); }
   }, [chatVisible, section, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead]);
+  const midnightReload = useRef(reload);
+  useLayoutEffect(() => { midnightReload.current = reload; }, [reload]);
+  const coreDate = summary?.date;
+  useEffect(() => {
+    if (!coreDate) return;
+    const scope = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const scheduleMidnight = () => {
+      // Shifting the clock also catches a mount during the three seconds after midnight.
+      timer = setTimeout(() => void refresh(0), untilShanghaiMidnight(Date.now() - 3_000));
+    };
+    const refresh = async (retries: number) => {
+      try { await midnightReload.current(false, scope.signal); }
+      catch (error) { if (!scope.signal.aborted) setError(userErrorText(error)); }
+      if (scope.signal.aborted) return;
+      if (coreDate < shanghaiDate() && retries < 3) {
+        timer = setTimeout(() => void refresh(retries + 1), 30_000);
+      } else {
+        scheduleMidnight();
+      }
+    };
+    scheduleMidnight();
+    // Publishing a new Core date cancels pending retries and starts the next day's schedule.
+    return () => { scope.abort(); clearTimeout(timer); };
+  }, [todoScope, coreDate]);
   useEffect(() => {
     const query = new URLSearchParams({ incremental: "1" });
     if (publishedSync.current?.cursor) query.set("after", String(publishedSync.current.cursor));
@@ -1150,6 +1203,19 @@ export function AgentDesktop() {
   const openOccurrence = (id: string) => setDialog(<RoutineOccurrenceDetail key={id} id={id} close={closeDialog} renderContent={(value, pending) => <RichText value={value} pending={pending}/>}/>);
   // A job opens as its own conversation in place of the main chat; on a narrow window the profile drawer closes for it.
   const openJobDetail = useCallback((id: string) => { setJobView(id); if (!wide) setDetail(false); }, [wide]);
+  const reviseTodo = useCallback((item: TodoVersion) => {
+    setDialog(<Editor title="继续修改" onClose={closeDialog} fields={[{ name: "feedback", label: "告诉 AI 要调整什么", multiline: true, required: true }]}
+      onSubmit={data => run(async () => {
+        const feedback = data.feedback.trim();
+        if (!feedback) throw new Error("请填写修改要求");
+        if (supportsTodos) {
+          if (!await todoCache.action(item, "start", feedback)) throw new Error(todoCache.snapshot().error || "请稍后重试");
+        } else {
+          await api("todos/action", { ...item, action: "start", clientId: crypto.randomUUID(), feedback });
+        }
+        closeDialog();
+      })}/>);
+  }, [todoCache, closeDialog, supportsTodos, run]);
   // The card's acceptance and revision are the todo panel's own versioned actions.
   const jobActions = useMemo<JobCardActions>(() => ({
     open: openJobDetail,
@@ -1157,8 +1223,8 @@ export function AgentDesktop() {
     // A failed job runs a new round in its own conversation when it gets input.
     retry: (job) => void run(() => api("jobs/input", { jobId: job.id, text: "再试一次", clientId: crypto.randomUUID() })),
     accept: (job) => void run(() => api("todos/action", { id: job.todoId, version: job.todoVersion, action: "complete" })),
-    revise: (job) => setDialog(<Editor title="继续修改" onClose={closeDialog} fields={[{ name: "feedback", label: "告诉 AI 要调整什么", multiline: true, required: true }]} onSubmit={(data) => run(async () => { await api("todos/action", { id: job.todoId, version: job.todoVersion, action: "start", clientId: crypto.randomUUID(), feedback: data.feedback }); closeDialog(); })}/>),
-  }), [openJobDetail, run, closeDialog]);
+    revise: (job) => { if (job.todoId && job.todoVersion != null) reviseTodo({ id: job.todoId, version: job.todoVersion }); },
+  }), [openJobDetail, run, reviseTodo]);
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
   const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
@@ -1291,11 +1357,11 @@ export function AgentDesktop() {
       return <div key={transcriptMessageKey(m)} data-find-id={msgId || undefined} data-find-hit={isFindHit ? "1" : undefined} data-find-active={isFindActive ? "1" : undefined} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -1379,6 +1445,7 @@ export function AgentDesktop() {
       if (!wide) setDetail(false);
       return;
     }
+    if (target === "todo") setTodoTarget(undefined);
     if (target === "todo" || (target === "cli" && agentSection)) { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
@@ -1387,16 +1454,17 @@ export function AgentDesktop() {
     onSettings={() => navigate("settings")} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>;
   const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={page === "cli" && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
-  const dialogOverlay = dialog === "create-bot" ? <CreateBotDialog onClose={closeDialog} onCreated={id => {
+  const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
+    {dialog === "create-bot" ? <CreateBotDialog onClose={closeDialog} onCreated={id => {
     pendingCreatedBotId.current = id;
     closeDialog();
     select(id);
-  }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null;
+  }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
-  if (page === "todo") return <TodoWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
+  if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
 
   return <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
@@ -1574,6 +1642,7 @@ export function AgentDesktop() {
 
       <div className="inspector-content">
         {tab === "profile" ? <>
+          {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
           {openJobs.length > 0 ? <>
             <h2>后台任务</h2>
             <div className="job-list" aria-label="后台任务列表">
@@ -1658,7 +1727,7 @@ function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
 }
-function AgentMessage({ message: m, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView }; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: (path: string) => void; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
+function AgentMessage({ todoNavigation, message: m, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[] }; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: (path: string) => void; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const toggleStep = (step: ToolStep) => {
     if (step.tool_name === "device.read" && step.summary) { onPreviewFile(step.summary); return; }
@@ -1669,13 +1738,14 @@ function AgentMessage({ message: m, hasJobReply, bot, bots, jobs, jobActions, bu
   };
   const direction = str(m.a2a_direction), peer = bots.find((b) => b.id === (m.a2a_peer_id ?? m.sender_bot_id));
   const jobId = str(m.job_id), job = jobId ? jobs.get(jobId) : undefined;
+  const cards = todoNavigation && (m.todos ?? (m.todo ? [m.todo] : [])).map(link =>
+    <TodoCard key={link.id} link={link} bots={bots} {...todoNavigation}/>);
   const secretCard = m.secret;
-  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/><div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
-  if (jobId && str(m.source_key).startsWith("job-start:")) return <JobMarker message={m} job={job} open={jobActions.open}/>;
-  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <RichText value={value} onPreviewFile={onPreviewFile}/>} onDeleteImage={(image) => onDeleteImage(str(m.id), image)}/><div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
-  if (direction === "sent" || direction === "returned") return <A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>;
-  if (direction === "received") return <A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>;
-  if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/><time>{formatTime(m.created_at)}</time></div></article>;
+  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
+  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <RichText value={value} onPreviewFile={onPreviewFile}/>} onDeleteImage={(image) => onDeleteImage(str(m.id), image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (direction === "sent" || direction === "returned" || direction === "received") return <><A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>{cards}</>;
+  if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;
   const canAct = m.role === "user" || m.role === "assistant" || m.role === "peer";
   const steps = Array.isArray(m.tool_steps) ? m.tool_steps : [];
   const earliestStep = steps.reduce((min, step) => step.created_at > 0 && (min === 0 || step.created_at < min) ? step.created_at : min, 0);
@@ -1699,6 +1769,7 @@ function AgentMessage({ message: m, hasJobReply, bot, bots, jobs, jobActions, bu
           {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} pending={str(m.id).startsWith("optimistic:")}/>)}
         </div>}
       </div> : null}
+      {cards}
       <div className="message-meta">{m.role !== "user" && (groupEnd || !assistant) ? <time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time> : null}{canAct ? <span className="message-tools"><button type="button" className="tool-link" onClick={() => onQuote(m)} title="引用回复"><CornerUpLeft size={11}/>引用</button><button type="button" className="tool-link" onClick={() => onCopy(str(m.id), str(m.content))} title="复制内容">{copiedId === str(m.id) ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button></span> : null}</div>
     </div>
   </article>;

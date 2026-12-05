@@ -716,12 +716,30 @@ export class AgentModule {
         if (card) projected = { ...projected, secret: card };
       }
       if (projected.role === "assistant" && projected.kind === "message" && !String(projected.source_key).startsWith("image:") && projected.task_id && projected.content !== "[已遗忘]" && !this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", String(projected.task_id))) {
-        const calls = this.store.all("SELECT id,tool_name,target_id,arguments_json,result_json,status,created_at FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid", String(projected.task_id));
+        const calls = this.store.all(`
+          SELECT c.id,c.tool_name,c.target_id,c.arguments_json,c.result_json,c.status,c.created_at,t.id todo_id,
+                 CASE WHEN t.id IS NOT NULL AND c.tool_name='todo.save' AND json_valid(c.result_json)
+                      THEN COALESCE(json_extract(c.result_json,'$.item.title'),t.title)
+                      ELSE t.title END todo_title
+          FROM tool_calls c LEFT JOIN todo_tool_receipts r ON r.call_id=c.id AND c.status='succeeded'
+          LEFT JOIN todos t ON t.id=r.todo_id AND t.workspace_id=? AND t.owner_user_id=?
+          WHERE c.task_id=? AND c.retention_stage<2 ORDER BY c.created_at,c.rowid`, this.store.workspace, this.store.owner, String(projected.task_id));
         if (calls.length) {
+          const cards = new Map<string, { id: string; action: "save" | "delete" }>();
+          for (const c of calls) {
+            if (c.todo_id && (c.tool_name === "todo.save" || c.tool_name === "todo.delete")) {
+              const id = String(c.todo_id);
+              cards.delete(id);
+              cards.set(id, { id, action: c.tool_name === "todo.delete" ? "delete" : "save" });
+            }
+          }
+          const todos = [...cards.values()];
           projected = {
             ...projected,
+            ...(todos.length ? { todo: todos.at(-1) } : {}),
+            ...(todos.length > 1 ? { todos } : {}),
             tool_steps: calls.map((c) => {
-              let summary = String(c.target_id ?? "");
+              let summary = String(c.todo_title ?? c.target_id ?? "");
               try {
                 const a = JSON.parse(String(c.arguments_json || "{}")) as Record<string, unknown>;
                 if (c.tool_name === "memory.write" || c.tool_name === "memory.search" || c.tool_name === "memory.reflect") summary = String(a.title || a.query || summary).slice(0, 80);

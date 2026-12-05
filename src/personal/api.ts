@@ -1,3 +1,4 @@
+import type { TodoSummary } from "../../shared/personal-todos";
 import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
 import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
 import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
@@ -100,6 +101,7 @@ export function resolveReasoning(choice: string | null | undefined, offered: rea
 /** The models a provider lists, with its saved key unless one is typed. */
 export const listConnectionModels = (connectionId: string, apiKey = "") => api<{ models: string[]; hasMore: boolean; names?: Record<string, string> }>("models/list", { connectionId, ...(apiKey.trim() ? { apiKey } : {}) });
 export interface State {
+  todoSummary?: TodoSummary;
   historySeq?: number;
   connections?: Connection[];
   imageModelSelection?: { models: string[]; version: number };
@@ -173,8 +175,8 @@ export async function listModels(settings: { provider: string; endpoint: string;
   if (!result) throw new Error(httpErrorText(502));
   return result;
 }
-export async function api<T>(url: string, data?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
+export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST"): Promise<T> {
+  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {

@@ -80,7 +80,7 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             header
             if nav.agentMode {
-                AgentSessionsView(model: agents, workspace: workspace) { id in
+                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
                     nav.agentMode = false
                     workspace.select(id)
                     preferences.selectedAgentID = id
@@ -88,8 +88,15 @@ struct ContactsView: View {
                 }
                 AgentDirectoryAccountButton(workspace: workspace)
             } else {
-                Button { nav.push(.todos) } label: {
-                    HStack { Label("待办", systemImage: "checklist"); Spacer(); Image(systemName: "chevron.right").font(.caption) }
+                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                    HStack {
+                        Label("待办", systemImage: "checklist")
+                        Spacer()
+                        if let summary = workspace.state?.todoSummary {
+                            TodoCountBadge(count: summary.total, attention: summary.attention)
+                        }
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
                         .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
                 }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)

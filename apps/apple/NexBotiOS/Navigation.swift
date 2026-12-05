@@ -18,6 +18,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 @MainActor @Observable
 final class Navigation {
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, agentSessions }
+    var selectedTodo: String?
     var path: [Route] = []
     /// Top-level dual-brand mode (`NexBot` vs `NexAgent`), matching Android/Web and Mac.
     var agentMode = false
@@ -91,10 +92,10 @@ final class Navigation {
                 ChatView(workspace: workspace, botID: id)
             }
         case .approvals: ApprovalsView(workspace: workspace)
-        case .todos: TodosView(workspace: workspace) { id in workspace.select(id); self.openChat(id) }.toolbar(.visible, for: .navigationBar)
+        case .todos: TodosView(workspace: workspace, selected: Bindable(self).selectedTodo) { id in workspace.select(id); self.openChat(id) }.toolbar(.visible, for: .navigationBar)
         case .agentSessions:
             VStack(spacing: 0) {
-                AgentSessionsView(model: agents, workspace: workspace) { id in workspace.select(id); self.openChat(id) }
+                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
                 AgentDirectoryAccountButton(workspace: workspace)
             }
             .toolbar(.visible, for: .navigationBar)

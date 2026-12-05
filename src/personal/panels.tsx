@@ -1,4 +1,5 @@
-﻿import { useEffect, useId, useState, type ReactNode } from "react";
+﻿import { DailyPanelToggle } from "./todo/TodoSurfaces";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { userErrorText } from "../lib/http-errors";
 import { AccountControls, useAccount } from "./auth";
 import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
@@ -8,6 +9,7 @@ import { ConnectorsPage } from "./ConnectorsPage";
 import { ProviderSettings } from "./ProviderSettings";
 import { MemoryDashboard } from './MemoryDashboard';
 import { ImageModelSettings } from './ImageModelSettings';
+import { SummarySettings } from './SummarySettings';
 import { TranslationSettings } from './TranslationSettings';
 import { RetrievalSettings } from './RetrievalSettings';
 import { SecretsSettings } from './SecretsSettings';
@@ -72,13 +74,16 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <section id={`${sectionId}-account`} hidden={category !== "account"} aria-label="账号与登录设备" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>账号与登录设备</h2></div>
           <AccountControls/>
+          {state.todoSummary && <section className="preferences-section"><div className="preferences-section-heading"><h3>今日待办</h3></div>
+            <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
+          </section>}
           <ClientSessions cursor={state.sync.cursor} run={run} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
         <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>模型</h2></div>
           <ProviderSettings state={state} refresh={refresh} active={category === "model"}/>
           <ImageModelSettings state={state} refresh={refresh} active={category === "model"}/>
-          {category === "model" && <TranslationSettings connections={state.connections ?? []}/>}
+          {category === "model" && <><TranslationSettings connections={state.connections ?? []}/><SummarySettings connections={state.connections ?? []}/></>}
           <RetrievalSettings active={category === "model"}/>
         </section>
         <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">

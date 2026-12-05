@@ -40,6 +40,7 @@ export interface SessionListProps {
   selectedKey: CliSessionKey | null;
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
+  timeline?: { open(): void; waiting: number; selected: boolean };
   /** logical-session rows from Core; absent in the isolated preview */
   workbench?: ReadonlyMap<CliSessionKey, WorkbenchMeta>;
   /** collaboration runs index (leads and workers) */
@@ -86,7 +87,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -441,6 +442,9 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
+    {timeline && <button type="button" className="na-timeline-entry" aria-pressed={timeline.selected} onClick={timeline.open}>
+      <span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
+    </button>}
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">

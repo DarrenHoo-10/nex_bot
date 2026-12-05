@@ -26,6 +26,8 @@ public final class CliAgentsModel {
     public static let notifyDefault = "nexbot.cliNotify"
 
     public private(set) var devices: [CliDevice] = []
+    public private(set) var summarySettingsRevision = 0
+    public private(set) var timelineRevision = 0
     public private(set) var sessions: [CliSession] = []
     public private(set) var workbench: [CliWorkbenchSession] = []
     public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:]
@@ -1082,6 +1084,8 @@ public final class CliAgentsModel {
             if let runs { setTeams(runs) }
             else if let run { mergeTeamRun(run) }
         case .list(let newDevices, let newSessions):
+            summarySettingsRevision &+= 1
+            timelineRevision &+= 1
             generation += 1
             devices = newDevices; sessions = newSessions
             // the requests of every session that has some follow this list
@@ -1090,7 +1094,9 @@ public final class CliAgentsModel {
             settleLaunches()
             evaluateNotifications()
             Task { [weak self] in await self?.refreshTeams() }
-        case .listDelta(let upserts, let removes, let newDevices):
+        case .listDelta(let upserts, let removes, let newDevices, let settingsChanged):
+            if settingsChanged { summarySettingsRevision &+= 1 }
+            timelineRevision &+= 1
             generation += 1
             var next = sessions
             for session in upserts {

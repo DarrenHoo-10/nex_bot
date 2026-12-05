@@ -103,6 +103,7 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
+    date: { anyOf: [{ type: "string" }, { type: "null" }] },
     query: { type: "string" }, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1 },
   });
 });

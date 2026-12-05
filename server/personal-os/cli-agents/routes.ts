@@ -44,6 +44,8 @@ import {
   type TokenDanceClient,
 } from "./tokendance-client.ts";
 
+import { readTimeline, timelineRange } from "./timeline.ts";
+
 export interface CliRouteRequest {
   method: string;
   pathname: string;
@@ -137,6 +139,12 @@ export class CliAgentRoutes {
     try {
       if (get) {
         switch (pathname) {
+          case "/api/cli-agents/summary-settings": return { status: 200, body: this.hub.summaries.settings() };
+          case "/api/cli-agents/session-summary": {
+            const key = request.search.get("key") ?? "";
+            if (!this.hub.session(key)) return cliErrorResult("not_found");
+            return { status: 200, body: this.hub.summaries.detail(key) };
+          }
           case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.settings() };
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
@@ -152,6 +160,11 @@ export class CliAgentRoutes {
           case "/api/cli-agents/dirs": return await this.dirs(request);
           case "/api/cli-agents/branches": return await this.branches(request);
           case "/api/cli-agents/worktrees": return this.listWorktrees(request);
+          case "/api/cli-agents/timeline": {
+            const range = timelineRange(request.search);
+            if (!range) return { status: 400, body: { error: "时间范围无效" } };
+            return { status: 200, body: readTimeline(this.hub, range.from, range.to) };
+          }
           case "/api/cli-agents/stats/overview": return await this.statsOverview(request);
           case "/api/cli-agents/stats/models": return await this.statsModels(request);
           case "/api/cli-agents/stats/skills": return await this.statsSkills(request);
@@ -170,6 +183,7 @@ export class CliAgentRoutes {
       }
       const data = request.data ?? {};
       if (put) {
+        if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
         return this.putSupervision(data);
       }
@@ -999,6 +1013,8 @@ const POST_ROUTES = new Set([
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/session-summary",
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",
   "/api/cli-agents",
   "/api/cli-agents/items",
@@ -1015,6 +1031,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/dirs",
   "/api/cli-agents/branches",
   "/api/cli-agents/worktrees",
+  "/api/cli-agents/timeline",
   "/api/cli-agents/stats/overview",
   "/api/cli-agents/stats/models",
   "/api/cli-agents/stats/skills",
@@ -1023,6 +1040,7 @@ const GET_ROUTES = new Set([
 ]);
 
 const PUT_ROUTES = new Set([
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/supervision",
   "/api/cli-agents/team-settings",
 ]);

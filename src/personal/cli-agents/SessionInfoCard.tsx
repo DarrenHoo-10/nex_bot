@@ -4,7 +4,10 @@ import type {CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
 import {sessionActivity,type ActivityEntry} from "./session-activity";
 import {useReview} from "./WorkbenchReview";
-import { fetchGit, type CliGitInfo } from "./api";
+import type { SavedSessionSummary } from "../../../shared/cli-timeline";
+import { SummaryText } from "./SessionSummary";
+import type { CliStream } from "./stream";
+import { CliApiError, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 
 interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
@@ -15,9 +18,51 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
+export function SessionInfoCard({session,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd];
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
+  const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
+  const [settingsRevision,setSettingsRevision] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    const refreshSettings = () => setSettingsRevision(value => value+1);
+    const off = stream.on(event => {
+      if (event.type !== "message") return;
+      const message = event.message;
+      if (message.type === "list") refreshSettings();
+      if (message.type === "list.delta") {
+        // Earlier summary-capable Cores used an empty delta for configuration changes.
+        const changed = message.summarySettingsChanged ?? (!message.devices && !message.upserts.length && !message.removes.length);
+        if (changed) refreshSettings();
+      }
+    });
+    window.addEventListener("nex-summary-settings",refreshSettings);
+    return () => { off(); window.removeEventListener("nex-summary-settings",refreshSettings); };
+  },[open,stream]);
+  useEffect(() => {
+    if (!open) { setSaved(undefined); return; }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let enabled = false;
+    const load = async () => {
+      try {
+        if (!enabled) {
+          enabled = (await fetchSummarySettings(controller.signal)).available;
+          if (controller.signal.aborted) return;
+          if (!enabled) { setSaved(undefined); return; }
+        }
+        const {summary} = await fetchSessionSummary(session.key,controller.signal);
+        if (!controller.signal.aborted) setSaved({key:session.key,summary});
+      } catch (failure) {
+        if (!controller.signal.aborted) setSaved(undefined);
+        if (failure instanceof CliApiError && failure.status === 404) return;
+      }
+      if (!controller.signal.aborted) timer = setTimeout(load,30_000);
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  },[open,session.key,settingsRevision]);
+  const summary = open && saved?.key === session.key && saved.summary;
   const [reading,setReading]=useState(false);
   const activity=useMemo(()=>sessionActivity(items,session.state,session.online),[items,session.state,session.online]);
   useEffect(()=>{
@@ -59,6 +104,7 @@ export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:Cli
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
   return <aside className="na-info" aria-label="工作区信息">
+    {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
       <header><GitBranch size={15}/><strong>Git 工作区</strong><small>{AGENT_LABEL[session.engine]}</small>
         {open && <button disabled={reading} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>

@@ -86,6 +86,9 @@ private struct AgentGitInfoPane: View {
     let model: CliAgentsModel
     let session: CliSession
     var onOpenTerminal: (() -> Void)? = nil
+    @State private var summary: CliSessionSummary?
+    private struct SummaryQuery: Equatable { let key: String; let revision: Int }
+    @State private var summaryKey: String?
     @State private var git: CliGitInfo?
     @State private var loading = false
     @State private var error = ""
@@ -124,6 +127,13 @@ private struct AgentGitInfoPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                if let summary, summaryKey == session.key {
+                    VStack(alignment:.leading,spacing:5) {
+                        Text("会话摘要").font(.subheadline.bold())
+                        Text(summary.lines.joined(separator:"\n")).font(.caption)
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
+                        .background(Theme.nexAgentSurface, in:RoundedRectangle(cornerRadius:10))
+                }
                 if CliSessions.canAttach(session), let onOpenTerminal {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
@@ -233,6 +243,28 @@ private struct AgentGitInfoPane: View {
             .padding(12)
         }
         .task(id: session.key) { await load() }
+        .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
+            var enabled = false
+            while !Task.isCancelled {
+                do {
+                    if !enabled {
+                        let settings = try await model.currentClient.cliTranslationSettings(summary: true)
+                        guard !Task.isCancelled else { return }
+                        enabled = settings.available
+                        if !enabled { summary = nil; return }
+                    }
+                    let value = try await model.currentClient.sessionSummary(key: session.key)
+                    guard !Task.isCancelled else { return }
+                    summary = value
+                    summaryKey = session.key
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    summary = nil
+                    if (error as? CoreError)?.status == 404 { return }
+                }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
     }
 
     private func activityCard(title: String, symbol: String, entries: [CliSessionActivity.Entry]) -> some View {

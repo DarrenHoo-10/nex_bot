@@ -24,6 +24,7 @@ import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { useCliRequests } from "./use-requests";
+import { TimelinePane } from "./timeline/TimelinePane";
 import { SessionList } from "./SessionList";
 import { Composer } from "./Composer";
 import { useSideChats } from "./use-side-chats";
@@ -33,7 +34,8 @@ import { CLOSE_UNAUTHORIZED, CliStream, type StreamStatus } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 
-function readSelected(): CliSessionKey | null {
+type Selection = CliSessionKey | "timeline" | null;
+function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
     if (fromQuery) return fromQuery;
@@ -41,7 +43,7 @@ function readSelected(): CliSessionKey | null {
   } catch { return null; }
 }
 
-function writeSelected(key: CliSessionKey | null): void {
+function writeSelected(key: Selection): void {
   try {
     if (key) localStorage.setItem(SELECTED_KEY, key);
     else localStorage.removeItem(SELECTED_KEY);
@@ -131,6 +133,7 @@ export interface CliAgentsWorkspaceProps {
   collapsed: boolean;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
+  onModelSettings?(): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
@@ -142,7 +145,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -222,7 +225,8 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     setReloadToken(token => token + 1);
     return {};
   }, [reload]);
-  const [selectedKey, setSelectedKey] = useState<CliSessionKey | null>(readSelected);
+  const [selection, setSelectedKey] = useState<Selection>(readSelected);
+  const selectedKey = selection === "timeline" ? null : selection;
   const launcher = useLaunches(sessions, () => { setReloadToken(token => token + 1); void reload(); });
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
@@ -236,8 +240,8 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   }, []);
 
   useEffect(() => {
-    if (!isLaunchKey(selectedKey)) writeSelected(selectedKey);
-  }, [selectedKey]);
+    if (!isLaunchKey(selection)) writeSelected(selection);
+  }, [selection]);
 
   const replaceSelection = useCallback((previous: CliSessionKey, next: CliSessionKey) => {
     setSelectedKey((current) => current === previous ? next : current);
@@ -377,6 +381,8 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
         back={listBack}
         groups={groups}
         selectedKey={selectedKey}
+        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); },
+          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: selection === "timeline" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
@@ -452,6 +458,8 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
+              ) : selection === "timeline" ? (
+                <TimelinePane stream={stream} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : launching ? (
                 <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
                   onRetry={() => launcher.retry(launching.id)}

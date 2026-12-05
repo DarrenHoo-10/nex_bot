@@ -2689,18 +2689,20 @@ struct AgentTokenCalendarView: View {
                     Text("Token 活跃热力图")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(p.ink)
+                    // the streak sits beside the title, as on the web
+                    if streak > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill").font(.system(size: 10))
+                            Text(verbatim: "连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        }
+                        .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color(hex: 0xF59E0B).opacity(dark ? 0.16 : 0.11), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color(hex: 0xD97706).opacity(dark ? 0.28 : 0.20), lineWidth: 1))
+                        .padding(.leading, 2)
+                    }
                 }
                 Spacer()
-                if streak > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "flame.fill").font(.system(size: 10))
-                        Text("连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                    }
-                    .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color(hex: 0xF59E0B).opacity(dark ? 0.16 : 0.11), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(hex: 0xD97706).opacity(dark ? 0.28 : 0.20), lineWidth: 1))
-                }
                 if !compact, let activeDays, activeDays > 0 {
                     Text("累计活跃 \(activeDays) 天")
                         .font(.system(size: 11)).monospacedDigit()
@@ -2712,7 +2714,8 @@ struct AgentTokenCalendarView: View {
 
             HStack {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("\(meta.year) 年 \(meta.monthNum) 月")
+                    // verbatim: a localized Int would group the year as "2,026"
+                    Text(verbatim: "\(meta.year) 年 \(meta.monthNum) 月")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(p.ink)
                     Text("已点亮 \(litDays) 天")

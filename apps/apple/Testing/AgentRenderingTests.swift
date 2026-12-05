@@ -13,7 +13,7 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
         let payload: Any
         switch url.path {
         case "/api/cli-agents":
-            let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex", "agy"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach"]]
+            let cap: [String: Any] = ["version": 1, "engines": ["claude", "codex", "agy"], "terminal": ["name": "herdr-core", "version": "0.1.21", "ready": true], "features": ["launchOptions", "models", "dirs", "attach", "gitBranch"]]
             func session(_ id: String, _ title: String, _ state: String, _ cwd: String, _ at: Int, context: [String: Any]? = nil, engine: String = "claude", liveIn: String? = nil) -> [String: Any] {
                 var s: [String: Any] = ["key": "win:\(engine):\(id)", "deviceId": "win", "hidden": false, "online": true, "engine": engine, "nativeId": id, "configDir": "",
                                         "cwd": cwd, "title": title, "state": state, "lastActivityAt": at, "repoRoot": cwd.components(separatedBy: "/.claude/").first ?? cwd]
@@ -37,6 +37,22 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
                 : ["path": path, "parent": "D:/ProgrammingProjects", "exists": true, "git": true,
                    "entries": [["name": "android", "path": path + "/android"], ["name": "apps", "path": path + "/apps"], ["name": "docs", "path": path + "/docs"],
                                ["name": "server", "path": path + "/server"], ["name": "src", "path": path + "/src"]]]
+        case "/api/cli-agents/branches":
+            payload = ["git": true, "current": "main", "dirty": false, "branches": ["main", "release/apple-0.2.6"], "worktrees": []]
+        case "/api/cli-agents/stats/overview":
+            // the screenshot's month: this month's first days lit, ending today
+            let fmt = DateFormatter()
+            fmt.timeZone = TimeZone(identifier: "Asia/Shanghai"); fmt.dateFormat = "yyyy-MM-dd"
+            let tokens = [828_000_000, 264_000_000, 60_000_000, 118_000_000, 384_000_000]
+            let days: [[String: Any]] = tokens.enumerated().map { index, total in
+                ["date": fmt.string(from: Date().addingTimeInterval(Double(index - tokens.count + 1) * 86_400)), "totalTokens": total, "activeTimeMs": 3_600_000, "level": 2]
+            }
+            let metric: [String: Any] = ["coverage": "none"]
+            payload = ["configured": true, "period": "30d", "calendar": days, "devices": [], "availableAgents": [], "availableModels": [],
+                       "summary": ["totalTokens": 1_654_000_000, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0,
+                                   "reasoningTokens": 0, "cacheHitRate": metric, "outputTps": metric, "activeTimeMs": 0, "activeDays": 22,
+                                   "currentStreakDays": 22, "longestStreakDays": 22, "sessionCount": 0, "childSessionCount": 0, "modelRequestCount": 0,
+                                   "toolCallCount": 0, "skillUseCount": 0, "codeAddedLines": 0, "codeRemovedLines": 0, "codeFileTouchCount": 0]]
         case "/api/cli-agents/items":
             payload = ["items": [["id": "u1", "ts": 1_800_000_000_000, "kind": "user", "text": "侧栏再优化一下，状态要一眼看出来"],
                                  ["id": "a1", "ts": 1_800_000_001_000, "kind": "assistant", "text": "好的，我先看一下现在的列表结构。"]], "more": false]
@@ -74,6 +90,16 @@ final class AgentRenderingTests: XCTestCase {
         }
         .padding(16).background(Theme.background)
         try await snapshot(view, name: "agent-list-and-new-session", size: CGSize(width: 1100, height: 680), wait: 900)
+    }
+
+    /// The new-session page as the web draws it: heatmap with the streak beside its title and a plain year,
+    /// the three chips side by side, and model with effort in one menu beside the add button.
+    @MainActor func testNewSessionHeatmapAndComposer() async throws {
+        let model = try await model()
+        let client = CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic",
+                                session: CoreClient.makeSession(protocolClasses: [AgentFixtureProtocol.self]))
+        let view = AgentNewSessionPage(model: model, client: client, target: AgentNewTarget(deviceId: "win", cwd: "D:/ProgrammingProjects/nex_bot")) { _ in }
+        try await snapshot(view, name: "agent-new-session-heatmap", size: CGSize(width: 1000, height: 800), wait: 1500)
     }
 
     @MainActor func testFolderBrowser() async throws {

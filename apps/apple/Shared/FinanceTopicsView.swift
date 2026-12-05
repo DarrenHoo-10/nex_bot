@@ -559,6 +559,9 @@ struct FinanceTopicsView: View {
                 }
                 .padding(.trailing, 28)
             }
+            if !message.todos.isEmpty {
+                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+            }
             ForEach(files) { link in
                 Button { Task { await downloadAttachment(link) } } label: {
                     HStack(spacing: 8) {

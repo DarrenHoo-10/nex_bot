@@ -1,0 +1,42 @@
+.na-timeline-entry .timeline-count { margin-inline-start:auto; min-width:18px; padding:1px 6px; border-radius:999px; font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; background:#ffe4c3; color:#73400e; }
+.session-timeline { --name:clamp(112px,20vw,218px); --paper:var(--na-panel,#fff); --edge:var(--na-border,#dbe2eb); display:flex; flex-flow:column; width:100%; height:100%; min-height:0; color:inherit; background:var(--paper); }
+[data-dark="1"] .session-timeline { --paper:#20262c; --edge:#3c454e; }
+.session-timeline header { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:12px 16px; border-bottom:1px solid var(--edge); }
+.session-timeline h2 { font-size:16px; margin:0 auto 0 0; }
+.session-timeline button { font:inherit; color:inherit; cursor:pointer; }
+.session-timeline button:disabled { opacity:.45; cursor:default; }
+.session-timeline header button, .timeline-range input { border:1px solid var(--edge); border-radius:6px; padding:4px 8px; background:var(--paper); }
+.timeline-navigation { display:flex; gap:2px; }
+.timeline-range { position:relative; }
+.timeline-range fieldset { position:absolute; z-index:6; right:0; width:230px; padding:12px; background:var(--paper); border:1px solid var(--edge); border-radius:8px; box-shadow:0 5px 20px #0002; }
+.timeline-range label { display:flex; align-items:center; justify-content:space-between; margin:8px 0; }
+.timeline-presets { display:flex; flex-wrap:wrap; gap:4px; }
+.session-timeline p { padding:12px 16px; }
+.timeline-scroll { overflow:auto; flex:1; min-height:0; user-select:none; overscroll-behavior:contain; }
+.timeline-grid { display:grid; width:max-content; min-width:100%; align-content:start; }
+.timeline-row { display:contents; }
+.timeline-grid .timeline-name,.timeline-axis,.timeline-day,.timeline-track { box-sizing:border-box; border:0; border-bottom:1px solid var(--edge); }
+.timeline-grid .timeline-name { position:sticky; left:0; z-index:2; display:block; align-content:center; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; text-align:left; padding:0 10px; font-size:13px; background:var(--paper); border-right:1px solid var(--edge); }
+.timeline-grid .timeline-axis { position:sticky; top:0; z-index:3; height:36px; background:var(--paper); font-size:12px; }
+.timeline-grid .timeline-corner { z-index:4; }
+.timeline-track { position:relative; overflow:hidden; }
+.timeline-scroll { container-type:inline-size; }
+.timeline-sticky-summary { position:sticky; left:var(--name); width:max-content; max-width:min(100%,calc(100cqw - var(--name))); box-sizing:border-box; padding:8px 12px; }
+.session-summary-text { font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+.timeline-tick,.timeline-gap-label { position:absolute; top:9px; font-size:11px; white-space:nowrap; }
+.timeline-gap-label { text-align:center; }
+.timeline-gap { position:absolute; inset-block:0; background:repeating-linear-gradient(120deg,transparent,transparent 4px,#8295a21c 4px,#8295a21c 6px); }
+.timeline-now-line { position:absolute; top:0; bottom:0; width:1px; background:#3480c8; pointer-events:none; }
+.timeline-track button { box-sizing:border-box; border:0; position:absolute; overflow:hidden; text-align:left; border-radius:5px; padding:0 6px; font:500 12px system-ui; }
+.timeline-track button[data-tone=done] { --tone:#cee3fa; --ink:#19426d; }
+.timeline-track button[data-tone=live] { --tone:#2167ae; --ink:white; }
+.timeline-track button[data-tone=wait] { --tone:#ffdfb7; --ink:#653d13; }
+.timeline-track .timeline-bar { top:12px; height:26px; background:var(--tone); color:var(--ink); }
+.timeline-track button strong { display:block; overflow:hidden; white-space:nowrap; font-weight:500; }
+.timeline-track .timeline-card { top:7px; bottom:7px; align-content:start; background:var(--paper); border:1px solid var(--edge); padding-top:11px; }
+.timeline-ribbon { position:absolute; inset:0 auto auto 0; height:6px; background:var(--tone); }
+.timeline-track ul { overflow:auto; max-height:calc(100% - 21px); padding:0 0 0 13px; margin:4px 0; }
+.timeline-track li { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; line-height:20px; }
+.timeline-day { display:grid; place-items:center; height:46px; border-right:1px solid var(--edge); }
+.timeline-day button { width:76%; height:16px; border:0; border-radius:4px; background:#8bbce9; }
+@media(min-width:801px){.timeline-back{display:none}}

@@ -2,7 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TurnLedger } from "./turn-ledger.ts";
+import type { TurnDigest } from "../../../shared/cli-timeline.ts";
+import { readdir } from "node:fs/promises";
 import { CodexAppDb, latestDb } from "./codex-app-db.ts";
 import { CodexScanner, isExcludedCodexSession } from "./codex.ts";
 
@@ -69,14 +72,14 @@ interface ItemRow {
   type?: string;
 }
 
-function makeHistory(n: number, threadId: string, turns: Array<{ id: string; status: string; startedAt: number; completedAt: number | null }>, items: ItemRow[]): void {
+function makeHistory(n: number, threadId: string, turns: Array<{ id: string; status: string; startedAt: number; completedAt: number | null }>, items: ItemRow[], itemClock = NOW): void {
   const db = new DatabaseSync(path.join(home, `thread_history_${n}.sqlite`));
   db.exec("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER, rollout_end_ordinal INTEGER)");
   db.exec("CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT, updated_at_ordinal INTEGER)");
   const turnInsert = db.prepare("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?)");
   turns.forEach((turn, index) => turnInsert.run(threadId, turn.id, index, turn.status, turn.startedAt, turn.completedAt));
   const itemInsert = db.prepare("INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-  for (const item of items) itemInsert.run(threadId, item.turn, item.id, item.ordinal, NOW - 5000 + item.ordinal, JSON.stringify(item.json), item.type ?? null, item.ordinal);
+  for (const item of items) itemInsert.run(threadId, item.turn, item.id, item.ordinal, itemClock - 5000 + item.ordinal, JSON.stringify(item.json), item.type ?? null, item.ordinal);
   db.close();
 }
 
@@ -205,6 +208,21 @@ describe("CodexAppDb.scan", () => {
 });
 
 describe("CodexAppDb.page", () => {
+  it("feeds a database-only completed turn and its raw shell result to the device ledger", async () => {
+    const ts = Date.now(), dir = path.join(home,"ledger"), sent: TurnDigest[] = [];
+    makeHistory(1,ID,[{id:"t",status:"completed",startedAt:ts-6000,completedAt:ts-1000}],[
+      {turn:"t",id:"q",ordinal:1,json:{id:"q",type:"userMessage",content:[{type:"text",text:"ship"}]}},
+      {turn:"t",id:"c",ordinal:2,json:{id:"c",type:"commandExecution",command:"git commit -m work",
+        exitCode:0,status:"completed",aggregatedOutput:"[main abc1234] work"}},
+    ],ts);
+    const ledger = new TurnLedger(dir,(_ref,turns)=>{sent.push(...turns);return true;},1);
+    try {
+      ledger.offer({ref:`codex:${ID}`,engine:"codex",activity:ts,app:{db:new CodexAppDb(home),chat:{threadId:ID}}});
+      await vi.waitFor(async()=>expect((await readdir(dir)).some(n=>n.endsWith(".json"))).toBe(true));
+      expect(sent).toMatchObject([{turnId:"t",prompt:"ship",outcome:"end",events:[{label:"提交 abc1234"}]}]);
+    } finally { ledger.close(); }
+  });
+
   it("maps turns and thread items in order and pages backwards", async () => {
     makeHistory(
       1,

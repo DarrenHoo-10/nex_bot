@@ -12,6 +12,8 @@ const fixture = vi.hoisted(() => ({
   fetchItems: vi.fn(),
   fetchQueue: vi.fn(),
   fetchGit: vi.fn(),
+  fetchSummarySettings: vi.fn(),
+  fetchSessionSummary: vi.fn(),
   startSession: vi.fn(),
   continueSession: vi.fn(),
   sendMessage: vi.fn(),
@@ -115,6 +117,8 @@ beforeEach(() => {
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "", paused: false, entries: [] });
+  fixture.fetchSummarySettings.mockReset().mockResolvedValue({available:false});
+  fixture.fetchSessionSummary.mockReset().mockResolvedValue({});
   fixture.fetchGit.mockRejectedValue(new Error("no git in this test"));
   fixture.fetchBranches.mockResolvedValue({ git: false, branches: [] });
   fixture.sendMessage.mockResolvedValue({});
@@ -131,6 +135,23 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+it("pauses summary reads when disabled or unsupported and resumes on a settings change",async () => {
+  await mount({ devices:[device()], sessions:[session()] },"dev1:claude:s1");
+  await act(async () => socket.open());
+  vi.useFakeTimers();
+  try {
+    await click(container.querySelector('button[aria-label="Git 工作区"]'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    expect(fixture.fetchSummarySettings).toHaveBeenCalledTimes(1);
+    expect(fixture.fetchSessionSummary).not.toHaveBeenCalled();
+    fixture.fetchSummarySettings.mockResolvedValue({available:true});
+    fixture.fetchSessionSummary.mockRejectedValue(new CliApiError("missing",undefined,404));
+    await act(async () => socket.push({type:"list.delta",upserts:[],removes:[],summarySettingsChanged:true}));
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    expect(fixture.fetchSessionSummary).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
 });
 
 describe("session list", () => {

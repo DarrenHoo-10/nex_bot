@@ -37,24 +37,30 @@ struct CliChip: View {
 struct AgentSessionsView: View {
     let model: CliAgentsModel
     let workspace: WorkspaceStore
+    let openModelSettings: () -> Void
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var errorText = ""
     #if os(macOS)
+    @Binding var timelineOpen: Bool
     @Binding var composing: AgentNewTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+        self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
+        self._timelineOpen = timelineOpen
         self._composing = composing
         self.openAssistant = openAssistant
     }
     #else
     /// the new-session page, while it is open
     @State private var composing: AgentNewTarget?
+    @State private var timelineOpen = false
     @State private var pushed: CliSessionKey?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+        self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
         self.openAssistant = openAssistant
@@ -119,7 +125,8 @@ struct AgentSessionsView: View {
             selected: composing == nil ? model.selectedKey : nil,
             onSelect: { key in composing = nil; onSelect(key) },
             onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
-            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) }
+            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
+            onTimeline: { timelineOpen = true }, timelineSelected: timelineOpen
         )
     }
     #endif
@@ -131,6 +138,11 @@ struct AgentSessionsView: View {
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
+                } else if timelineOpen {
+                    AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
+                        timelineOpen = false
+                        model.select(key)
+                    }
                 } else if let launch = model.selectedLaunch {
                     AgentLaunchDetail(model: model, launch: launch).id(launch.id)
                 } else if let key = model.selectedKey, model.selected != nil {
@@ -172,6 +184,16 @@ struct AgentSessionsView: View {
             list { key in model.select(key); pushed = key }
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
+        .navigationDestination(isPresented: $timelineOpen) {
+            AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
+                model.select(key)
+                timelineOpen = false
+                DispatchQueue.main.async { pushed = key }
+            }
+            .background { WorkspaceSurface(kind: .nexAgent) }
+            .navigationTitle("时间线")
+            .toolbar(.visible, for: .navigationBar)
+        }
         .navigationDestination(item: $pushed) { key in
             Group {
                 if let launch = model.launches.first(where: { $0.key == key }) {
@@ -222,6 +244,8 @@ struct AgentSessionList: View {
     let onSelect: (CliSessionKey) -> Void
     let onCreate: () -> Void
     let onNew: (String, String?) -> Void
+    var onTimeline: (() -> Void)? = nil
+    var timelineSelected = false
 
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
@@ -622,6 +646,25 @@ struct AgentSessionList: View {
         ScrollView {
             let _ = nexAgentSkinRaw
             LazyVStack(alignment: .leading, spacing: 10) {
+                if let onTimeline {
+                    let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
+                    Button(action: onTimeline) {
+                        HStack {
+                            Label("时间线", systemImage: "calendar.day.timeline.left")
+                            Spacer()
+                            if waiting > 0 {
+                                Text("\(waiting)").font(.caption2.weight(.semibold)).monospacedDigit()
+                                    .padding(.horizontal,6).padding(.vertical,2)
+                                    .foregroundStyle(Theme.approval).background(Theme.approval.opacity(0.16),in:Capsule())
+                                    .accessibilityLabel("\(waiting) 个等你处理")
+                            }
+                        }
+                        .padding(.horizontal, 8).frame(height: 34)
+                        .background(timelineSelected ? Theme.nexAgentAccent.opacity(0.15) : Color.clear,in:RoundedRectangle(cornerRadius:8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
                 if !archivedMode {
                     Button(action: onCreate) {
                         Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))

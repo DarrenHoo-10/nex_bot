@@ -28,6 +28,8 @@ import { isVideoFileName, videoExtension } from "../../../shared/cli-images.ts";
 import { inboxWords } from "./inbox.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
 
+/** Full device-local tool input/output requested only by the turn ledger. */
+export type LedgerToolInputs = Map<string, { input: unknown; output: unknown }>;
 export type ToolItem = Extract<CliItem, { kind: "tool" }>;
 
 /** How a message reaches a session that runs outside nex_bot's terminals. Device only: the socket

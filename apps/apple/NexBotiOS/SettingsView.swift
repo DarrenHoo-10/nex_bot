@@ -129,6 +129,7 @@ struct SettingsDetailView: View {
                 FactRow(title: "本次登录有效期", value: model.credential.map { Self.date(Date(timeIntervalSince1970: $0.expiresAt / 1000)) } ?? "—")
             }
             .padding(.horizontal, 14).cardStyle()
+            DailyPanelToggle(workspace: workspace)
             HStack {
                 Text("登录设备").font(.subheadline.weight(.semibold))
                 Spacer()

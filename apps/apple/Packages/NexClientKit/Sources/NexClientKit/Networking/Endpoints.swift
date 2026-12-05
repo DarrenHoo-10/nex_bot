@@ -691,3 +691,24 @@ extension CoreClient {
     /// `GET /api/preview?callId=`.
     public func preview(callID: String) async throws -> PreviewItem { try await get("/api/preview", query: [("callId", callID)]) }
 }
+
+extension CoreClient {
+    public func todos() async throws -> [TodoItem] {
+        let list: TodoList = try await get("/api/todos")
+        return list.items
+    }
+
+    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
+        try await post("/api/todos/save", body: TodoSaveRequest(item: item))
+    }
+
+    public func performTodoAction(_ action: TodoAction) async throws {
+        try await post("/api/todos/action", body: action)
+    }
+
+    public func setDailyPanel(_ action: DailyPanelAction) async throws {
+        struct Receipt: Decodable { let ok: Bool }
+        let receipt: Receipt = try await post("/api/todos/daily-panel", body: ["action": action])
+        guard receipt.ok else { throw CoreError(kind: .decoding, message: "每日面板设置未保存") }
+    }
+}

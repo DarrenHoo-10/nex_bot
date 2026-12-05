@@ -14,6 +14,7 @@ struct MainView: View {
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
+    @State private var selectedTodo: String?
     @State private var windowWidth: CGFloat = 0
 
     init(workspace: WorkspaceStore) {
@@ -86,9 +87,9 @@ struct MainView: View {
                 NoticeBanner(workspace: workspace)
                 Group {
                     if ui.todosVisible {
-                        TodosView(workspace: workspace) { id in ui.todosVisible = false; workspace.select(id) }
+                        TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.todosVisible = false; workspace.select(id) }
                     } else if ui.agentsVisible {
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing) { id in ui.agentsVisible = false; workspace.select(id) }
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }) { id in ui.agentsVisible = false; workspace.select(id) }
                     } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                         if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
                         else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
@@ -130,6 +131,13 @@ struct MainView: View {
         .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
         .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
         .ignoresSafeArea(.container, edges: .top)
+        .modifier(DailyTodoPresentation(workspace: workspace) { id in
+            selectedTodo = id
+            ui.todosVisible = true
+        })
+        .onChange(of: ui.todosVisible) { _, visible in
+            if !visible { selectedTodo = nil }
+        }
         .overlay { if ui.accountMenuOpen { accountMenuLayer } }
         .animation(.easeOut(duration: 0.15), value: ui.accountMenuOpen)
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
@@ -159,6 +167,7 @@ struct MainView: View {
             AgentNotifier.shared.onOpenCliSession = { key in
                 ui.todosVisible = false
                 ui.agentsVisible = true
+                ui.agentTimeline = false
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)

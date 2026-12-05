@@ -835,9 +835,9 @@ export class CliAgentTeamScheduler {
       "# NexAgent 多 Agent 协作指南 (`nex`)",
       "",
       "## 核心角色边界（开启协作模式时）",
-      "- **主会话只做规划、派发、决策与最终交付，本身不干活**：严禁主会话自己编写/修改项目代码、修 bug 或替代实现工人动手；协作进行期间系统也会拦截主会话直接修改项目文件。",
-      "- **审查闭环（Loop）**：审查员报出需要修复的问题时，**严禁自己改代码**；必须用 `nex send <实现工人> --file .nex-team/fixes.md` 派回原实现者修改，等其汇报后，再用 `nex send <审查工人> --file .nex-team/recheck.md` 请审查员复审，循环直至审查通过（或你决策接受/询问用户）后再调用 `nex done`。",
-      "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件（不要直接创建或编辑业务代码文件）。",
+      "- 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。",
+      "- 建议用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者。收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请审查员复审。通过后用 `nex done` 收尾。对仍有分歧的问题，主会话可以决定接受或询问用户。",
+      "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
       "- `nex agents` — 查看本机可派活的 Agent 与各引擎当前可用模型 ID",
@@ -3339,8 +3339,7 @@ export class CliAgentTeamScheduler {
     return /审|review/i.test(String(row.role ?? "")) || /审|review/i.test(String(row.title ?? ""));
   }
 
-  /** Role-aware next-step hint appended for the lead LLM (stripped from UI cards) to enforce
-   * the implement -> review -> fix -> re-review loop and prevent the lead from coding itself. */
+  /** Suggests the next handoff in the review loop (stripped from UI cards). */
   private leadReportFooter(runId: string, workerId: string, workerName: string, isReview: boolean): string {
     const peers = this.store.all(
       "SELECT id, name, role, title, status FROM cli_team_workers WHERE run_id=? AND status!='failed' ORDER BY created_at DESC, rowid DESC",
@@ -3350,15 +3349,15 @@ export class CliAgentTeamScheduler {
     if (isReview) {
       const implementer = others.find((row) => !this.isReviewWorkerRow(row));
       if (implementer) {
-        return `\n\n主控提示（协作模式下只做规划与决策，严禁自行修改项目代码）：若需修复审查问题，请运行 \`nex send ${String(implementer.name)} --file .nex-team/fixes.md\` 派回原实现者修改，待其汇报后再运行 \`nex send ${workerName} --file .nex-team/recheck.md\` 请审查员复审；确认无需修改且全部结算后再运行 \`nex done --file .nex-team/summary.md\`。`;
+        return `\n\n主控提示（建议后续步骤）：若需修复审查问题，请运行 \`nex send ${String(implementer.name)} --file .nex-team/fixes.md\` 派回原实现者修改，待其汇报后再运行 \`nex send ${workerName} --file .nex-team/recheck.md\` 请审查员复审；确认无需修改且全部结算后再运行 \`nex done --file .nex-team/summary.md\`。`;
       }
-      return `\n\n主控提示（协作模式下只做规划与决策，严禁自行修改项目代码）：若需修复审查问题，请派发给实现工人修改后再请 ${workerName} 复审；确认无需修改后运行 \`nex done --file .nex-team/summary.md\`。`;
+      return `\n\n主控提示（建议后续步骤）：若需修复审查问题，请派发给实现工人修改后再请 ${workerName} 复审；确认无需修改后运行 \`nex done --file .nex-team/summary.md\`。`;
     }
     const reviewer = others.find((row) => this.isReviewWorkerRow(row));
     if (reviewer) {
-      return `\n\n主控提示（协作模式下只做规划与决策，严禁自行修改项目代码）：实现者已汇报，请运行 \`nex send ${String(reviewer.name)} --file .nex-team/recheck.md\` 请审查员复审；如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`；全部验收通过后再运行 \`nex done --file .nex-team/summary.md\`。`;
+      return `\n\n主控提示（建议后续步骤）：实现者已汇报，请运行 \`nex send ${String(reviewer.name)} --file .nex-team/recheck.md\` 请审查员复审；如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`；全部验收通过后再运行 \`nex done --file .nex-team/summary.md\`。`;
     }
-    return `\n\n主控提示（协作模式下只做规划与决策，严禁自行修改项目代码）：如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`，如需代码审查请运行 \`nex start <agent> --role 审查 --in ${workerName} --permissions readonly --title "代码审查" --file .nex-team/review.md\`，全部完成后运行 \`nex done --file .nex-team/summary.md\`。`;
+    return `\n\n主控提示（建议后续步骤）：如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`，如需代码审查请运行 \`nex start <agent> --role 审查 --in ${workerName} --permissions readonly --title "代码审查" --file .nex-team/review.md\`，全部完成后运行 \`nex done --file .nex-team/summary.md\`。`;
   }
 
   private senderLabel(runId: string, sender: string): string {

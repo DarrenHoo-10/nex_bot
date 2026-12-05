@@ -3,6 +3,57 @@
 // No sync_events triggers: these tables change constantly, and a trigger would
 // make every client refetch the whole state each time. The hub calls changed()
 // itself when the waiting/running counts move.
+export const cliSpanSchema = `
+CREATE TABLE cli_agent_spans (
+  id INTEGER PRIMARY KEY, session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  state TEXT NOT NULL CHECK(state IN ('running','waiting')), started_at INTEGER NOT NULL, ended_at INTEGER
+) STRICT;
+CREATE INDEX cli_agent_spans_time ON cli_agent_spans(started_at);
+CREATE UNIQUE INDEX cli_agent_spans_open ON cli_agent_spans(session_key) WHERE ended_at IS NULL;
+CREATE INDEX cli_agent_spans_session_time ON cli_agent_spans(session_key,started_at);
+`;
+export const cliSummarySchema = `
+CREATE TABLE cli_summary_settings (
+  id INTEGER PRIMARY KEY CHECK(id=1), connection_id TEXT REFERENCES model_connections(id), model TEXT,
+  version INTEGER NOT NULL, CHECK((connection_id IS NULL) = (model IS NULL))
+) STRICT;
+CREATE TABLE cli_agent_summaries (
+  session_key TEXT PRIMARY KEY REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  summary_json TEXT NOT NULL, covered_until INTEGER NOT NULL, covered_turn_id TEXT NOT NULL,
+  model TEXT NOT NULL, generated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX assistant_usage_summary_day ON assistant_usage(created_at) WHERE purpose='cli-session-summary';
+ALTER TABLE cli_agent_sessions ADD COLUMN summary_attempt_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX cli_agent_turns_ended ON cli_agent_turns(session_key,ended_at,turn_id) WHERE ended_at IS NOT NULL;
+`;
+// Progress can exist before a session has produced a valid summary.
+export const cliSummaryRetrySchema = `
+ALTER TABLE cli_agent_summaries RENAME TO cli_agent_summaries_v73;
+CREATE TABLE cli_agent_summaries (
+  session_key TEXT PRIMARY KEY REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  summary_json TEXT, covered_until INTEGER NOT NULL DEFAULT 0, covered_turn_id TEXT NOT NULL DEFAULT '',
+  model TEXT, generated_at INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0, failed_batch TEXT, retry_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO cli_agent_summaries(session_key,summary_json,covered_until,covered_turn_id,model,generated_at)
+  SELECT session_key,summary_json,covered_until,covered_turn_id,model,generated_at FROM cli_agent_summaries_v73;
+DROP TABLE cli_agent_summaries_v73;
+`;
+// v74 combined parse and transport failures. Carry that history into backoff only.
+export const cliSummaryFailureKindsSchema = `
+ALTER TABLE cli_agent_summaries RENAME COLUMN failures TO transient_failures;
+ALTER TABLE cli_agent_summaries ADD COLUMN parse_failures INTEGER NOT NULL DEFAULT 0;
+`;
+export const cliTurnSchema = `
+CREATE TABLE cli_agent_turns (
+  session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER,
+  outcome TEXT NOT NULL CHECK(outcome IN ('open','end','error','interrupted')),
+  digest_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_key,turn_id)
+) STRICT;
+CREATE INDEX cli_agent_turns_time ON cli_agent_turns(started_at);
+`;
+
 export const cliAgentSchema = `
 CREATE TABLE cli_agent_sessions (
   key TEXT PRIMARY KEY,
@@ -343,7 +394,7 @@ CREATE TABLE cli_team_settings (
 ) STRICT;
 `;
 
-/** User-named favorite Git worktrees, migration 74. Stored per account workspace
+/** User-named favorite Git worktrees, migration 80. Stored per account workspace
  * so aliases sync across Web, Windows, Android, macOS, and iOS. */
 export const cliWorktreeAliasesSchema = `
 CREATE TABLE IF NOT EXISTS cli_worktree_aliases (
