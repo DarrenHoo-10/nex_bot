@@ -22,8 +22,6 @@ import { parsePromptScreen } from "../cli-agents-node/screen-prompts.ts";
 import {
   codexMcpArgs,
   ensureTeamBin,
-  isLeadAllowedTempFilePath,
-  isLeadBlockedShellCommand,
   leadInstruction,
 } from "../cli-agents-node/team-cli.ts";
 
@@ -507,6 +505,15 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
       JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "nex status && echo LEAK" } }),
     );
     expect(blockChain.stdout.trim()).toBe("");
+
+    const writeProject = await runNode(
+      HOOK_SCRIPT,
+      ["nex_pre"],
+      claudeEnv,
+      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "echo updated > plan.md" } }),
+    );
+    expect(writeProject.code).toBe(0);
+    expect(writeProject.stdout).toBe("");
 
     // Toggle allowNexInAsk off -> pure nex no longer auto-allowed
     allowInAsk = false;
@@ -1164,96 +1171,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(statusRes.text).toContain("有效工人 5/5");
   });
 
-  it("enforces lead-only planner mode via activeLeadRefs/hooks, supports concise briefings, guides review-fix-recheck loop, and excludes failed starts from maxWorkers", async () => {
-    const dir = tempDir("nex-lead-guard-");
-    let isLeadActive = false;
-    const live = new Set<string>(["claude:c-lead"]);
-    const emit = () => true;
-    const server = new HookServer({
-      dir,
-      emit,
-      turns: new TurnTracker(emit),
-      active: () => true,
-      isLive: (ref) => live.has(ref),
-      isTeamLive: (ref) => live.has(ref),
-      sessionCwd: () => dir,
-      allowNexInAsk: () => true,
-      isActiveTeamLead: (ref) => isLeadActive && ref === "claude:c-lead",
-      socketDir: dir,
-      teamCall: async () => ({ ok: true, text: "ok" }),
-    });
-    cleanups.push(() => server.close());
-    await server.start();
-
-    const claudeEnv = { ...process.env, ...server.environment("claude:c-lead", process.execPath) };
-    const projectFile = path.join(dir, "coil-arcade.html");
-    const specFile = path.join(dir, ".nex-team", "fixes.md");
-
-    // Helper checks: allowed temp paths vs project files & shell bypasses
-    expect(isLeadAllowedTempFilePath(specFile, dir)).toBe(true);
-    expect(isLeadAllowedTempFilePath(".nex-team/plan.md", dir)).toBe(true);
-    expect(isLeadAllowedTempFilePath(projectFile, dir)).toBe(false);
-    expect(isLeadAllowedTempFilePath(path.join(dir, ".nex-team", "..", "coil-arcade.html"), dir)).toBe(false);
-    expect(isLeadBlockedShellCommand("nex send agy-1 --file .nex-team/fixes.md", dir)).toBe(false);
-    expect(isLeadBlockedShellCommand("git diff --stat", dir)).toBe(false);
-    expect(isLeadBlockedShellCommand("cat <<'EOF' > .nex-team/fixes.md\nhello > world\nEOF", dir)).toBe(false);
-    expect(isLeadBlockedShellCommand("cat > coil-arcade.html <<'EOF'\nhack\nEOF", dir)).toBe(true);
-    expect(isLeadBlockedShellCommand("sed -i 's/a/b/' coil-arcade.html", dir)).toBe(true);
-    expect(isLeadBlockedShellCommand("Set-Content coil-arcade.html 'x'", dir)).toBe(true);
-    expect(isLeadBlockedShellCommand("echo ok\necho hack > coil-arcade.html", dir)).toBe(true);
-
-    // 1. Before collaboration starts: Edit/Write/Bash are NOT blocked
-    const editWhenIdle = await runNode(
-      HOOK_SCRIPT,
-      ["lead_guard"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: { file_path: projectFile } }),
-    );
-    expect(editWhenIdle.stdout.trim()).toBe("");
-
-    // 2. While collaboration is active: Edit & project Write & mutating Bash are DENIED, `.nex-team/` Write & pure `nex` pass
-    isLeadActive = true;
-    const editBlocked = await runNode(
-      HOOK_SCRIPT,
-      ["lead_guard"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: { file_path: projectFile } }),
-    );
-    expect(JSON.parse(editBlocked.stdout)?.hookSpecificOutput?.permissionDecision).toBe("deny");
-
-    const writeProjectBlocked = await runNode(
-      HOOK_SCRIPT,
-      ["lead_guard"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Write", tool_input: { file_path: projectFile } }),
-    );
-    expect(JSON.parse(writeProjectBlocked.stdout)?.hookSpecificOutput?.permissionDecision).toBe("deny");
-
-    const writeSpecAllowed = await runNode(
-      HOOK_SCRIPT,
-      ["lead_guard"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Write", tool_input: { file_path: specFile } }),
-    );
-    expect(writeSpecAllowed.stdout.trim()).toBe("");
-
-    const bashMutateBlocked = await runNode(
-      HOOK_SCRIPT,
-      ["nex_pre"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "sed -i 's/1/2/' coil-arcade.html" } }),
-    );
-    expect(JSON.parse(bashMutateBlocked.stdout)?.hookSpecificOutput?.permissionDecision).toBe("deny");
-
-    const bashNexAllowed = await runNode(
-      HOOK_SCRIPT,
-      ["nex_pre"],
-      claudeEnv,
-      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "nex status" } }),
-    );
-    expect(JSON.parse(bashNexAllowed.stdout)?.hookSpecificOutput?.permissionDecision).toBe("allow");
-
-    // 3. Concise briefing extraction for review & implementer reports
+  it("summarizes reports, guides the review-fix-recheck loop, and excludes failed starts from maxWorkers", async () => {
     const reviewBrief = buildTeamReportBrief({
       isReview: true,
       body: [
@@ -1276,7 +1194,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       { severity: "p1", label: "P1", count: 2 },
     ]);
 
-    // 4. End-to-end Core scheduler: activeLeadRefs push, review->fix->recheck loop footers, and failed start not counting against maxWorkers
+    // End-to-end Core scheduler: activeLeadRefs push, review->fix->recheck loop footers, and failed start not counting against maxWorkers
     const f = await fixture();
     const dev = await connectDevice(f);
     const leadRef: CliSessionRef = "claude:lead-loop";
@@ -1316,7 +1234,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     })).ok).toBe(true);
     await until(() => dev.sentTexts.some((s) => s.ref === leadRef && s.text.includes("实现了贪吃蛇核心逻辑")), "impl brief delivered");
 
-    // Start reviewer (codex-1) and report P1/P2 findings -> footer MUST direct lead to `nex send agy-2` (NOT edit itself!)
+    // Start reviewer (codex-1) and report P1/P2 findings -> footer MUST direct lead to `nex send agy-2`
     const revStart = await dev.teamCall(leadRef, "start", { agent: "codex", role: "审查", title: "代码审查", body: "只读审查", in: "agy-2", permissions: "readonly" });
     expect(revStart.ok).toBe(true);
     const revRef = dev.started[1]!.ref as CliSessionRef;
@@ -1334,7 +1252,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       "review brief delivered to lead",
     );
     expect(reviewDelivery.text).toContain("nex send agy-2");
-    expect(reviewDelivery.text).toContain("严禁自行修改项目代码");
+    expect(reviewDelivery.text).toContain("nex send codex-1 --file .nex-team/recheck.md");
 
     // Lead sends fix round back to agy-2 -> agy-2 receives follow-up reminder to call `nex report`
     expect((await dev.teamCall(leadRef, "send", { worker: "agy-2", body: "请修复 P1 和 P2 缺陷" })).ok).toBe(true);
@@ -1352,7 +1270,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     );
     expect(fixDelivery.text).toContain("nex send codex-1");
 
-    // Finish run -> activeLeadRefs clears leadRef so normal editing resumes after collaboration ends!
+    // Finish run -> activeLeadRefs clears leadRef.
     expect((await dev.teamCall(leadRef, "done", { body: "全部修复并复审通过" })).ok).toBe(true);
     await until(
       () => dev.msgs.filter((m) => m.type === "cli.team.config").at(-1)?.config?.activeLeadRefs?.length === 0,
