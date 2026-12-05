@@ -53,13 +53,22 @@ struct AgentTimelineView: View {
     @State private var offset = TimelineOffset()
     #if os(macOS)
     @State private var pan = TimelinePan()
+    @GestureState private var panning = false
     #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                HStack { Text("时间线").font(.headline); Spacer(); navigation; rangeMenu; expandAll }
-                VStack(alignment: .leading) { Text("时间线").font(.headline); HStack { navigation; rangeMenu; expandAll } }
+            HStack {
+                #if os(macOS)
+                ViewThatFits(in: .horizontal) {
+                    HStack { Text("时间线").font(.headline); Spacer(); navigation }
+                    VStack(alignment:.leading) { Text("时间线").font(.headline); navigation }
+                }
+                #else
+                navigation
+                #endif
+                rangeMenu
+                expandAll
             }.padding(10)
             Divider()
             if !error.isEmpty {
@@ -199,13 +208,16 @@ struct AgentTimelineView: View {
                 #if os(macOS)
                 .background(ScrollProbe(pan:pan))
                 .simultaneousGesture(DragGesture(minimumDistance:5,coordinateSpace:.global)
-                    .onChanged { pan.drag($0.translation) }.onEnded { _ in pan.end() },
+                    .updating($panning) { _, active, _ in active = true }
+                    .onChanged { pan.drag($0.translation) },
                     including:pan.available ? .all : .subviews)
+                .onChange(of:panning) { _, active in if !active { pan.end() } }
+                .onDisappear { pan.reset() }
                 #endif
             }
             .buttonStyle(.plain)
             .coordinateSpace(name:"agentTimeline")
-            .onPreferenceChange(TimelineOrigin.self) { point in offset.update(point) }
+            .onPreferenceChange(TimelineOrigin.self) { [offset] point in MainActor.assumeIsolated { offset.update(point) } }
         }
     }
     private func activate(_ action: () -> Void) {
@@ -216,7 +228,7 @@ struct AgentTimelineView: View {
     }
 }
 
-@Observable private final class TimelineOffset {
+@MainActor @Observable private final class TimelineOffset {
     var x: CGFloat = 0
     var y: CGFloat = 0
     func update(_ point: CGPoint) {
@@ -399,6 +411,7 @@ import AppKit
         clip.scroll(to:clip.constrainBoundsRect(bounds).origin)
         scroll.reflectScrolledClipView(clip)
     }
+    func reset() { origin = nil; dragged = false }
     func end() {
         origin = nil
         // Button release and the gesture ending may be delivered in either order.
