@@ -984,6 +984,8 @@ export interface CliOpArgs {
      * dirty tree would refuse: discard them, or let git carry them over; absent
      * refuses the switch (the composer asks the user first) */
     branchDirty?: "discard" | "keep";
+    /** create `branch` via `git switch -c` inside `cwd` when it does not exist yet */
+    branchCreate?: boolean;
     /** a real context fork of this session (same device and engine as `engine`):
      * the CLI resumes it into a new session id instead of starting blank. A device
      * that does not list the engine in `capability.forkEngines` must not be sent it. */
@@ -1041,6 +1043,8 @@ export interface CliGitInfo {
   project?: string;
   /** the working tree the session runs in */
   worktree?: string;
+  /** user-defined alias for `worktree`, populated by Core when bound */
+  worktreeName?: string;
   branch?: string;
   head?: string;
   /** changed files, porcelain names relative to the worktree */
@@ -1057,6 +1061,67 @@ export interface CliGitWorktree {
   branch?: string;
 }
 
+export const CLI_WORKTREE_NAME_MAX = 60;
+export const CLI_NAMED_WORKTREES_LIMIT = 200;
+
+export interface CliNamedWorktree {
+  id: string;
+  deviceId: string;
+  repoRoot: string;
+  path: string;
+  name: string;
+  /** Live branch checked out in this worktree when present on disk. */
+  branch?: string;
+  /** True when `git worktree list` no longer reports this path. */
+  stale?: boolean;
+  lastUsedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CliWorktreeClassification {
+  kind: "local" | "tool";
+  tool?: string;
+  folder: string;
+}
+
+/** Canonical comparison key for worktree & repo paths across separators, long-path prefixes, and case. */
+export function normalizeWorktreePathKey(raw: string): string {
+  const clean = raw
+    .trim()
+    .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+    .replace(/^\\\\\?\\/, "")
+    .replace(/[\\/]+/g, "/");
+  if (clean === "/") return "/";
+  if (/^[a-zA-Z]:\/?$/.test(clean)) return `${clean[0].toLowerCase()}:/`;
+  return clean.replace(/\/+$/, "").toLowerCase();
+}
+
+/** Classifies a git worktree path into user-managed local worktrees vs third-party / temp / team tool worktrees. */
+export function classifyWorktreePath(rawPath: string): CliWorktreeClassification {
+  const key = normalizeWorktreePathKey(rawPath);
+  const parts = rawPath.replace(/^\\\\\?\\/, "").split(/[\\/]+/).filter(Boolean);
+  const base = parts[parts.length - 1] || rawPath;
+  const tail2 = parts.length >= 2 ? `${parts[parts.length - 2]}/${base}` : base;
+
+  if (/\/\.codex\/worktrees\//.test(key)) return { kind: "tool", tool: "Codex", folder: tail2 };
+  if (/\/\.gemini\/antigravity\/worktrees\//.test(key)) return { kind: "tool", tool: "Gemini", folder: base };
+  if (/\/\.claude\/worktrees\//.test(key)) return { kind: "tool", tool: "Claude", folder: base };
+  if (/\/\.zcode\/worktrees\//.test(key)) return { kind: "tool", tool: "ZCode", folder: tail2 };
+  if (/\/appdata\/local\/temp\/|^\/(?:private\/)?tmp\//.test(key)) return { kind: "tool", tool: "临时", folder: base };
+  if (/-team-[a-z0-9]+$/i.test(base) || /\/\.nexbot-worktrees\/.*\/\.nexbot-worktrees\//.test(key)) {
+    return { kind: "tool", tool: "协作", folder: base };
+  }
+  return { kind: "local", folder: base };
+}
+
+/** Suggests a concise editable display name when binding an existing worktree. */
+export function suggestWorktreeAlias(tree: { path: string; branch?: string }): string {
+  const { folder } = classifyWorktreePath(tree.path);
+  const raw = (tree.branch?.split("/").pop() || folder || "").replace(/[-_]+/g, " ").trim();
+  return (raw || folder).slice(0, CLI_WORKTREE_NAME_MAX);
+}
+
 export interface CliGitBranches {
   /** false when `cwd` is outside a Git repository */
   git: boolean;
@@ -1068,6 +1133,10 @@ export interface CliGitBranches {
   branches: string[];
   /** Existing checkouts on this device. Older executors omit this field. */
   worktrees?: CliGitWorktree[];
+  /** Main repository root derived from `worktrees[0]`. */
+  repoRoot?: string;
+  /** User-named favorite worktrees for this repository on this device. */
+  namedWorktrees?: CliNamedWorktree[];
 }
 
 export interface CliOpResult {
@@ -1818,8 +1887,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       // a fork resumes a session of the engine being started, never another one
       if (!forkFrom.startsWith(`${engine}:`)) fail();
     }
+    const branchDirty = present(o, "branchDirty") ? oneOf(o.branchDirty, ["discard", "keep"] as const) : undefined;
+    const branchCreate = present(o, "branchCreate") ? bool(o.branchCreate) || undefined : undefined;
     const createDir = present(o, "createDir") ? bool(o.createDir) || undefined : undefined;
     if (branch && (worktree || forkFrom || createDir)) fail();
+    if ((branchDirty || branchCreate) && !branch) fail();
     let team: CliTeamStartMeta | undefined;
     if (present(o, "team")) {
       const parsed = parseTeamStartMeta(o.team);
@@ -1833,6 +1905,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       rows: present(o, "rows") ? rows(o.rows) : undefined,
       worktree,
       branch,
+      branchDirty,
+      branchCreate,
       forkFrom,
       createDir,
       team,
@@ -1952,6 +2026,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       source,
       project: optStr(o, "project", CLI_LIMITS.cwd, 1),
       worktree: optStr(o, "worktree", CLI_LIMITS.cwd, 1),
+      worktreeName: optStr(o, "worktreeName", CLI_WORKTREE_NAME_MAX, 1),
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
@@ -2021,6 +2096,35 @@ export function parseCliDirListing(value: unknown): CliDirListing | null {
   return guard(() => dirListing(rec(value)));
 }
 
+function namedWorktree(value: unknown): CliNamedWorktree {
+  const o = rec(value);
+  const repoRoot = o.repoRoot;
+  const path = o.path;
+  if (!isAbsoluteCwd(repoRoot) || !isAbsoluteCwd(path)) fail();
+  const name = str(o.name, CLI_WORKTREE_NAME_MAX, 1).trim();
+  if (!name) fail();
+  return pick({
+    id: str(o.id, 128, 1),
+    deviceId: deviceIdOf(o.deviceId),
+    repoRoot,
+    path,
+    name,
+    branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
+    stale: o.stale === true ? true : undefined,
+    lastUsedAt: optInt(o, "lastUsedAt", 0, COUNTER_MAX),
+    createdAt: int(o.createdAt, 0, COUNTER_MAX),
+    updatedAt: int(o.updatedAt, 0, COUNTER_MAX),
+  });
+}
+
+export function parseCliNamedWorktree(value: unknown): CliNamedWorktree | null {
+  return guard(() => namedWorktree(value));
+}
+
+export function parseCliNamedWorktrees(value: unknown): CliNamedWorktree[] | null {
+  return guard(() => arr(value, CLI_NAMED_WORKTREES_LIMIT).map(namedWorktree));
+}
+
 export function parseCliGitBranches(value: unknown): CliGitBranches | null {
   return guard(() => gitBranches(rec(value)));
 }
@@ -2039,12 +2143,21 @@ function gitBranches(o: Rec): CliGitBranches {
     const tree = rec(entry);
     return isAbsoluteCwd(tree.path) ? [pick({ path: tree.path, branch: optStr(tree, "branch", CLI_LIMITS.gitBranch, 1) })] : [];
   }) : undefined;
+  const repoRoot = present(o, "repoRoot") && isAbsoluteCwd(o.repoRoot) ? o.repoRoot : undefined;
+  const namedWorktrees = Array.isArray(o.namedWorktrees)
+    ? arr(o.namedWorktrees, CLI_NAMED_WORKTREES_LIMIT).flatMap((entry) => {
+        const parsed = parseCliNamedWorktree(entry);
+        return parsed ? [parsed] : [];
+      })
+    : undefined;
   return pick({
     git,
     current,
     dirty: o.dirty === true ? true : undefined,
     branches,
     worktrees,
+    repoRoot,
+    namedWorktrees,
   });
 }
 

@@ -6081,6 +6081,14 @@
     font-style: normal;
     line-height: 16px;
   }
+  .na-options-menu .na-branch-tag.is-busy {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: var(--mm-inset, #eef4f1);
+    color: var(--mm-muted, #5a7067);
+  }
   .na-options-menu .na-branch-panel {
     display: grid;
     gap: 6px;
@@ -6148,9 +6156,24 @@
     min-height: 38px;
     font-size: 13px;
   }
-  .na-options-menu button.na-branch-option:hover,
-  .na-options-menu button.na-branch-option[data-active] {
+  .na-options-menu button.na-branch-option:hover:enabled,
+  .na-options-menu button.na-branch-option[data-active]:enabled {
     background: var(--na-hover);
+  }
+  .na-options-menu button.na-branch-option:disabled {
+    opacity: 0.56;
+    cursor: not-allowed;
+  }
+  .na-options-menu button.na-branch-option.na-branch-create {
+    margin-top: 2px;
+    padding-top: 6px;
+    border-top: 1px solid var(--mm-line);
+    border-radius: 0 0 8px 8px;
+    color: var(--na-accent);
+    font-weight: 600;
+  }
+  .na-options-menu button.na-branch-option.na-branch-create > svg {
+    flex: none;
   }
   .na-options-menu button.na-branch-option[aria-selected="true"] {
     background: color-mix(in srgb, var(--na-soft) 50%, var(--na-paper));
@@ -6174,6 +6197,451 @@
     text-align: center;
     font-size: 12px;
     color: var(--mm-muted);
+  }
+  /* Plan B Worktree mode tabs, named worktree list & binding subviews */
+  .na-options-menu .na-mode-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--mm-inset);
+  }
+  .na-options-menu button.na-mode-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--mm-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    transform: none;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .na-options-menu[data-sheet="true"] button.na-mode-tab {
+    height: 34px;
+    min-height: 34px;
+    font-size: 13px;
+  }
+  .na-options-menu button.na-mode-tab:hover {
+    color: var(--mm-ink);
+  }
+  .na-options-menu button.na-mode-tab[aria-selected="true"] {
+    background: var(--mm-paper);
+    color: var(--mm-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(10, 32, 24, 0.10);
+  }
+  .na-options-menu .na-tab-count {
+    flex: none;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--mm-soft);
+    color: var(--mm-accent);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 16px;
+  }
+  .na-options-menu .na-wt-list {
+    display: grid;
+    gap: 3px;
+    max-height: 176px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .na-options-menu[data-sheet="true"] .na-wt-list {
+    max-height: 220px;
+  }
+  .na-options-menu .na-wt-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    padding: 2px 4px 2px 2px;
+    border-radius: 10px;
+    transition: background-color 0.12s ease;
+  }
+  .na-options-menu .na-wt-row:hover {
+    background: var(--mm-hover);
+  }
+  .na-options-menu .na-wt-row[data-selected] {
+    background: color-mix(in srgb, var(--mm-soft) 52%, var(--mm-paper));
+  }
+  .na-options-menu button.na-wt-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 32px;
+    padding: 4px 6px 4px 8px;
+    border: 0;
+    background: transparent;
+    color: var(--mm-ink);
+    text-align: left;
+    transform: none;
+  }
+  .na-options-menu[data-sheet="true"] button.na-wt-main {
+    min-height: 38px;
+  }
+  .na-options-menu .na-wt-check {
+    flex: none;
+    color: var(--mm-accent);
+  }
+  .na-options-menu .na-wt-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .na-options-menu .na-wt-row[data-selected] .na-wt-name {
+    color: var(--mm-accent);
+    font-weight: 600;
+  }
+  .na-options-menu .na-wt-dirty-dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #d97706;
+  }
+  .na-options-menu .na-wt-branch {
+    flex: none;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: var(--mm-inset);
+    color: var(--mm-muted);
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    line-height: 18px;
+  }
+  .na-options-menu .na-wt-row[data-selected] .na-wt-branch {
+    background: var(--mm-paper);
+    color: var(--mm-accent);
+  }
+  .na-options-menu .na-wt-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .na-options-menu .na-wt-row:hover .na-wt-actions,
+  .na-options-menu .na-wt-row:focus-within .na-wt-actions,
+  .na-options-menu[data-sheet="true"] .na-wt-actions {
+    opacity: 1;
+  }
+  .na-options-menu button.na-wt-icon-btn {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--mm-muted);
+    transform: none;
+  }
+  .na-options-menu[data-sheet="true"] button.na-wt-icon-btn {
+    width: 30px;
+    height: 30px;
+    min-height: 30px;
+  }
+  .na-options-menu button.na-wt-icon-btn:hover {
+    background: var(--mm-hover);
+    color: var(--mm-ink);
+  }
+  .na-options-menu .na-wt-rename {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    padding: 4px 4px;
+  }
+  .na-options-menu .na-wt-rename input,
+  .na-options-menu input.na-wt-name-input {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    height: 32px;
+    padding: 0 9px;
+    border: 1px solid var(--mm-accent);
+    border-radius: 8px;
+    background: var(--mm-paper);
+    color: var(--mm-ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    outline: none;
+    box-shadow: 0 0 0 3px var(--mm-soft);
+  }
+  .na-options-menu input.na-wt-name-input {
+    height: 36px;
+    border-radius: 10px;
+  }
+  .na-options-menu button.na-mini-btn {
+    flex: none;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 7px;
+    background: var(--mm-accent);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+    transform: none;
+  }
+  .na-options-menu button.na-mini-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .na-options-menu button.na-mini-btn.ghost {
+    border: 1px solid var(--mm-line-strong);
+    background: transparent;
+    color: var(--mm-muted);
+  }
+  .na-options-menu button.na-mini-btn.ghost:hover:enabled {
+    background: var(--mm-hover);
+    color: var(--mm-ink);
+  }
+  .na-options-menu button.na-wt-add-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 10px;
+    border: 1px dashed var(--mm-line-strong);
+    border-radius: 10px;
+    background: transparent;
+    color: var(--mm-accent);
+    font-size: 12.5px;
+    font-weight: 600;
+    transform: none;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+  .na-options-menu[data-sheet="true"] button.na-wt-add-btn {
+    height: 38px;
+    min-height: 38px;
+  }
+  .na-options-menu button.na-wt-add-btn:hover {
+    border-color: var(--mm-accent);
+    background: var(--mm-soft);
+  }
+  .na-options-menu .na-wt-empty {
+    display: grid;
+    gap: 10px;
+    padding: 14px 12px;
+    border-radius: 12px;
+    background: var(--mm-inset);
+    text-align: center;
+  }
+  .na-options-menu .na-wt-empty p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--mm-muted);
+  }
+  .na-options-menu .na-wt-stale {
+    display: grid;
+    gap: 2px;
+    padding-top: 2px;
+  }
+  .na-options-menu .na-wt-row.is-stale {
+    justify-content: space-between;
+    padding: 4px 6px 4px 10px;
+    opacity: 0.72;
+  }
+  .na-options-menu .na-wt-stale-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--mm-muted);
+    text-decoration: line-through;
+  }
+  .na-options-menu .na-wt-subview {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+  }
+  .na-options-menu .na-subhead {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--mm-line);
+  }
+  .na-options-menu .na-subhead strong {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--mm-ink);
+  }
+  .na-options-menu button.na-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 8px 0 5px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--mm-inset);
+    color: var(--mm-ink);
+    font-size: 12px;
+    font-weight: 600;
+    transform: none;
+  }
+  .na-options-menu button.na-back-btn:hover {
+    background: var(--mm-hover);
+  }
+  .na-options-menu .na-bind-list {
+    display: grid;
+    gap: 4px;
+    max-height: 280px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .na-options-menu .na-bind-sec {
+    padding: 4px 6px 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--mm-muted);
+  }
+  .na-options-menu button.na-bind-item {
+    display: grid;
+    gap: 2px;
+    width: 100%;
+    min-width: 0;
+    padding: 7px 9px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--mm-ink);
+    text-align: left;
+    transform: none;
+  }
+  .na-options-menu button.na-bind-item:hover {
+    background: var(--mm-hover);
+  }
+  .na-options-menu .na-bind-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .na-options-menu .na-bind-branch {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .na-options-menu .na-bind-folder {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--mm-muted);
+  }
+  .na-options-menu .na-tool-tag {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--mm-inset);
+    color: var(--mm-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .na-options-menu button.na-collapse-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 6px 6px 4px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--mm-muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    transform: none;
+  }
+  .na-options-menu button.na-collapse-toggle > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .na-options-menu button.na-collapse-toggle small {
+    font-size: 11px;
+    font-weight: 400;
+  }
+  .na-options-menu button.na-collapse-toggle:hover {
+    background: var(--mm-hover);
+    color: var(--mm-ink);
+  }
+  .na-options-menu .na-name-card {
+    display: grid;
+    gap: 10px;
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--mm-inset);
+  }
+  .na-options-menu .na-name-target {
+    display: grid;
+    gap: 2px;
+    padding: 8px 10px;
+    border: 1px solid var(--mm-line);
+    border-radius: 9px;
+    background: var(--mm-paper);
+    min-width: 0;
+  }
+  .na-options-menu .na-name-target code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px;
+    color: var(--mm-accent);
+  }
+  .na-options-menu .na-name-target small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--mm-muted);
+  }
+  .na-options-menu .na-name-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
   .na-options-menu .na-option-alert {
     display: flex;

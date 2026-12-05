@@ -17,10 +17,12 @@ export interface LaunchRequest {
   branch?: string;
   /** base branch to create the new worktree from (only with `branch`) */
   baseBranch?: string;
-  /** switch `cwd` to this existing local branch before launching (only without `branch`) */
+  /** switch `cwd` to this local branch before launching (only without `branch`) */
   switchBranch?: string;
   /** what happens to uncommitted changes when that switch hits a dirty tree: discard them, or let git carry them over */
   switchDirty?: "discard" | "keep";
+  /** create `switchBranch` via `git switch -c` inside `cwd` when it does not exist yet */
+  switchCreate?: boolean;
   /** make `cwd` first: it did not exist when it was picked */
   createDir?: boolean;
   /** the first message; may be empty */
@@ -140,7 +142,13 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
                 }
               : {
                   ...(launch.createDir ? { createDir: true } : {}),
-                  ...(launch.switchBranch ? { branch: launch.switchBranch, ...(launch.switchDirty ? { branchDirty: launch.switchDirty } : {}) } : {}),
+                  ...(launch.switchBranch
+                    ? {
+                        branch: launch.switchBranch,
+                        ...(launch.switchDirty ? { branchDirty: launch.switchDirty } : {}),
+                        ...(launch.switchCreate ? { branchCreate: true } : {}),
+                      }
+                    : {}),
                   ...options,
                 },
           )).key;

@@ -567,6 +567,7 @@ public struct CliGitInfo: Sendable, Hashable, Decodable {
     public var source: String
     public var project: String?
     public var worktree: String?
+    public var worktreeName: String?
     public var branch: String?
     public var head: String?
     public var files: [String]
@@ -574,13 +575,14 @@ public struct CliGitInfo: Sendable, Hashable, Decodable {
     public var removed: Int?
     public var error: String?
 
-    enum CodingKeys: String, CodingKey { case source, project, worktree, branch, head, files, added, removed, error }
+    enum CodingKeys: String, CodingKey { case source, project, worktree, worktreeName, branch, head, files, added, removed, error }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         source = (try? c.decode(String.self, forKey: .source)) ?? "none"
         project = try? c.decodeIfPresent(String.self, forKey: .project)
         worktree = try? c.decodeIfPresent(String.self, forKey: .worktree)
+        worktreeName = try? c.decodeIfPresent(String.self, forKey: .worktreeName)
         branch = try? c.decodeIfPresent(String.self, forKey: .branch)
         head = try? c.decodeIfPresent(String.self, forKey: .head)
         files = (try? c.decodeIfPresent([String].self, forKey: .files)) ?? []

@@ -104,8 +104,12 @@ private struct AgentGitInfoPane: View {
         CliSessions.normalizePath(path)
     }
 
-    /// Compares the actual working tree (`git.worktree ?? session.cwd`) against the main repo root (`session.repoRoot`).
+    /// Compares the actual working tree (`git.worktree ?? session.cwd`) against the main repo root (`session.repoRoot`),
+    /// preferring the user's named worktree alias when present.
     private var worktreeLabel: String {
+        if let alias = git?.worktreeName?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
         let currentTree = git?.worktree ?? session.cwd
         if let mainRoot = session.repoRoot, !mainRoot.isEmpty, !currentTree.isEmpty {
             if normalizedPath(mainRoot) == normalizedPath(currentTree) {

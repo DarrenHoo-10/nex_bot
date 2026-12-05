@@ -326,6 +326,10 @@ describe("branch listing and in-place switch", () => {
     expect(await git.switchBranch(repo, "dev")).toEqual({ ok: true });
     expect(run(["branch", "--show-current"])).toBe("dev");
 
+    // creating and switching to a new branch inside the working tree
+    expect(await git.switchBranch(repo, "feat/in-place-new", undefined, true)).toEqual({ ok: true });
+    expect(run(["branch", "--show-current"])).toBe("feat/in-place-new");
+
     // branch already checked out in another worktree: clear error
     const other = mkdtempSync(path.join(os.tmpdir(), "nex-device-git-busy-"));
     cleanups.push(() => rmSync(other, { recursive: true, force: true }));

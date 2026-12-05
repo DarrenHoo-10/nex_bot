@@ -6,7 +6,7 @@ import {sessionActivity,type ActivityEntry} from "./session-activity";
 import {useReview} from "./WorkbenchReview";
 import { fetchGit, type CliGitInfo } from "./api";
 
-interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;source?:string;error?:string;project?:string}
+interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
   if (!entries.length) return null;
   return <details className="na-activity-group" data-compact={compact || undefined} open={title==="待办" || undefined}>
@@ -52,7 +52,9 @@ export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:Cli
   const mainRoot=git?.project && (!session.repoRoot || !samePath(git.project, git.worktree ?? ""))
     ? git.project
     : session.repoRoot?.trim() || git?.project;
-  const worktree=git?.worktree
+  const worktree=git?.worktreeName
+    ? git.worktreeName
+    : git?.worktree
     ? (mainRoot && samePath(mainRoot,git.worktree) ? "主工作树" : folderLabel(git.worktree))
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");

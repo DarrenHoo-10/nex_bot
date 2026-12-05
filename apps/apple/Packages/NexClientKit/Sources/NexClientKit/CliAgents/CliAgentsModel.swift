@@ -657,7 +657,8 @@ public final class CliAgentsModel {
             if target == nil {
                 let key = try await clientProvider().cliStart(deviceId: request.deviceId, engine: request.engine, cwd: request.cwd, worktreeBranch: request.branch,
                                                               requestId: entry.requestId, model: request.model, effort: request.effort, createDir: request.createDir,
-                                                              permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty, worktreeBaseBranch: request.baseBranch)
+                                                              permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty,
+                                                              branchCreate: request.switchCreate ? true : nil, worktreeBaseBranch: request.baseBranch)
                 target = key
                 updateLaunch(id) { $0.target = key }
                 await refresh()
@@ -720,6 +721,18 @@ public final class CliAgentsModel {
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
         guard device(deviceId)?.cliAgents?.features.contains("gitBranch") == true else { return nil }
         return try? await clientProvider().cliBranches(deviceId: deviceId, cwd: cwd)
+    }
+
+    public func saveWorktree(deviceId: String, repoRoot: String, path: String, name: String) async throws -> CliNamedWorktree {
+        try await clientProvider().cliSaveWorktree(deviceId: deviceId, repoRoot: repoRoot, path: path, name: name)
+    }
+
+    public func renameWorktree(id: String, name: String) async throws -> CliNamedWorktree {
+        try await clientProvider().cliRenameWorktree(id: id, name: name)
+    }
+
+    public func deleteWorktree(id: String) async throws {
+        try await clientProvider().cliDeleteWorktree(id: id)
     }
 
     /// Running or waiting sessions on every computer, pinned above the projects.

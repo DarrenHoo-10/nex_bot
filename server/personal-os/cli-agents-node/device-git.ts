@@ -171,11 +171,12 @@ export class DeviceGit {
     }
   }
 
-  /** Switches `cwd` to an existing local branch. `dirty` decides what happens to
-   * uncommitted changes: the default refuses to switch, "discard" wipes them
-   * (`reset --hard` + `clean -fd`), "keep" lets git carry them over (it fails on
-   * a conflicting change). Already being on `branch` is a no-op either way. */
-  async switchBranch(cwd: string, branch: string, dirty?: "discard" | "keep"): Promise<{ ok: true } | { ok: false; error: string }> {
+  /** Switches `cwd` to a local branch (or creates & switches with `create: true`).
+   * `dirty` decides what happens to uncommitted changes: the default refuses to
+   * switch, "discard" wipes them (`reset --hard` + `clean -fd`), "keep" lets git
+   * carry them over (it fails on a conflicting change). Already being on `branch`
+   * is a no-op either way. */
+  async switchBranch(cwd: string, branch: string, dirty?: "discard" | "keep", create = false): Promise<{ ok: true } | { ok: false; error: string }> {
     if (!isCliBranchName(branch) || !isSafeCliArg(branch)) return { ok: false, error: "分支名不合法" };
     if (dirty !== undefined && dirty !== "discard" && dirty !== "keep") return { ok: false, error: "未提交改动处理方式不合法" };
     try {
@@ -200,7 +201,11 @@ export class DeviceGit {
           return false;
         },
       );
-      if (!exists) return { ok: false, error: `找不到本地分支 ${branch}` };
+      if (!exists) {
+        if (!create) return { ok: false, error: `找不到本地分支 ${branch}` };
+        await this.run(cwd, ["switch", "-c", branch]);
+        return { ok: true };
+      }
       await this.run(cwd, ["switch", branch]);
       return { ok: true };
     } catch (error) {

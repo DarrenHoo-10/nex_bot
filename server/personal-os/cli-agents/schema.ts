@@ -342,3 +342,23 @@ CREATE TABLE cli_team_settings (
   updated_at INTEGER NOT NULL
 ) STRICT;
 `;
+
+/** User-named favorite Git worktrees, migration 74. Stored per account workspace
+ * so aliases sync across Web, Windows, Android, macOS, and iOS. */
+export const cliWorktreeAliasesSchema = `
+CREATE TABLE IF NOT EXISTS cli_worktree_aliases (
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  repo_root TEXT NOT NULL,
+  repo_root_key TEXT NOT NULL,
+  path TEXT NOT NULL,
+  path_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  last_used_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (device_id, path_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_worktree_aliases_repo
+  ON cli_worktree_aliases(device_id, repo_root_key, last_used_at DESC, updated_at DESC);
+`;

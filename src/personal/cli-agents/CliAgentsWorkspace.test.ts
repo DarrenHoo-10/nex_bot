@@ -33,6 +33,9 @@ const fixture = vi.hoisted(() => ({
   fetchModels: vi.fn(),
   listDirs: vi.fn(),
   fetchBranches: vi.fn(),
+  saveNamedWorktree: vi.fn(),
+  renameNamedWorktree: vi.fn(),
+  deleteNamedWorktree: vi.fn(),
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
@@ -1162,24 +1165,75 @@ describe("new session", () => {
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
   });
 
-  it("starts in the selected checkout without switching branches or creating another worktree", async () => {
-    const linked = "/work/已有 工作树";
-    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature", dirty: true, branches: ["main", "feature"],
-      worktrees: [{ path: ALPHA, branch: "feature" }, { path: linked }] });
+  it("lets the user bind, pick, and switch branches inside a named worktree without exposing raw paths", async () => {
+    const linked = "/work/.nexbot-worktrees/alpha/feat-long-term";
+    const toolWt = "/Users/dev/.codex/worktrees/4e67/alpha";
+    fixture.fetchBranches.mockImplementation(async (_dev: string, cwd: string) => {
+      if (cwd === linked) {
+        return {
+          git: true,
+          current: "feat/long-term",
+          dirty: true,
+          branches: ["feat/long-term", "main", "dev"],
+          worktrees: [{ path: ALPHA, branch: "main" }, { path: linked, branch: "feat/long-term" }, { path: toolWt, branch: "codex/temp" }],
+          repoRoot: ALPHA,
+          namedWorktrees: [{ id: "wt1", deviceId: "dev1", repoRoot: ALPHA, path: linked, name: "长期优化工作树", branch: "feat/long-term", createdAt: 1, updatedAt: 1 }],
+        };
+      }
+      return {
+        git: true,
+        current: "main",
+        dirty: false,
+        branches: ["main", "feat/long-term", "dev"],
+        worktrees: [{ path: ALPHA, branch: "main" }, { path: linked, branch: "feat/long-term" }, { path: toolWt, branch: "codex/temp" }],
+        repoRoot: ALPHA,
+        namedWorktrees: [],
+      };
+    });
+    fixture.saveNamedWorktree.mockResolvedValue({
+      id: "wt1",
+      deviceId: "dev1",
+      repoRoot: ALPHA,
+      path: linked,
+      name: "长期优化工作树",
+      createdAt: 1,
+      updatedAt: 1,
+    });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:reuse" });
     await mount({ devices: [device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } })], sessions: [session({ cwd: ALPHA })] });
     const page = await openNew();
     await flush();
     await click(page.querySelector("button[aria-label=会话选项]"));
-    const select = page.querySelector<HTMLSelectElement>(".na-options-menu select")!;
-    await act(async () => {
-      select.value = linked;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const worktreeToggle = [...document.querySelectorAll("label")].find((label) => label.textContent === "Worktree")!.querySelector("input")!;
+    await click(worktreeToggle);
+    // Switch to 常用工作树 tab and bind a local worktree (tool worktrees are collapsed by default)
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-mode-tab")].find((el) => el.textContent?.includes("常用工作树"))!);
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-wt-add-btn")][0]!);
+    const bindItems = [...document.querySelectorAll<HTMLButtonElement>(".na-bind-item")];
+    expect(bindItems.map((el) => el.textContent)).toEqual([expect.stringContaining("feat/long-term")]);
+    await click(bindItems[0]!);
+    const nameInput = document.querySelector<HTMLInputElement>("input[aria-label=工作树显示名称]")!;
+    await typeInto(nameInput, "长期优化工作树");
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-name-actions button")].find((el) => el.textContent === "保存并选中")!);
+    await flush();
+    // Daily list shows custom alias and never raw path; outer chip shows alias
+    expect(document.querySelector(".na-wt-list")?.textContent).toContain("长期优化工作树");
+    expect(document.querySelector(".na-wt-list")?.textContent).not.toContain("/work/.nexbot-worktrees");
     expect(page.querySelector("input[aria-label=新分支名称]")).toBeNull();
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("长期优化工作树");
+    // Open in-worktree branch picker: `main` is marked as occupied by 主工作树, `dev` is selectable
+    await click(document.querySelector("button[aria-label=工作树内分支]"));
+    const mainOption = [...document.querySelectorAll<HTMLButtonElement>(".na-branch-option")].find((el) => el.getAttribute("data-value") === "main")!;
+    expect(mainOption.disabled).toBe(true);
+    expect(mainOption.textContent).toContain("主工作树占用");
+    // Pick `dev` inside dirty worktree -> requires dirty resolution before launch
+    const devOption = [...document.querySelectorAll<HTMLButtonElement>(".na-branch-option")].find((el) => el.getAttribute("data-value") === "dev")!;
+    await click(devOption);
+    expect(document.querySelector(".na-option-alert")?.textContent).toContain("该工作树有未提交改动");
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-option-alert-action")].find((el) => el.textContent === "带着变更切换")!);
     await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     await flush();
-    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", linked, {});
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", linked, { branch: "dev", branchDirty: "keep" });
   });
 
   it("prefills the branch picker with main (master next, then the current branch) and switches in place", async () => {
@@ -1385,6 +1439,22 @@ describe("Git workspace card", () => {
     await click(container.querySelector('button[aria-label="Git 工作区"]'));
     await flush();
     expect(worktreeText()).toBe("主工作树");
+
+    // bound worktree alias replaces raw folder name in the Git card
+    fixture.fetchGit.mockResolvedValue({
+      source: "worktree",
+      project: mainCwd,
+      worktree: linkedCwd,
+      worktreeName: "长期优化工作树",
+      branch: "feat/long-term-opt",
+      head: "5f30f134",
+      files: [],
+      added: 0,
+      removed: 0,
+    });
+    await click(container.querySelector('button[aria-label="刷新 Git 状态"]'));
+    await flush();
+    expect(worktreeText()).toBe("长期优化工作树");
   });
 });
 

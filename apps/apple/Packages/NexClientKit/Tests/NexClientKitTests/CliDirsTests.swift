@@ -57,20 +57,36 @@ final class CliPathsTests: XCTestCase {
     }
 
     func testGitBranchesDecode() throws {
-        let json = #"{"git":true,"current":"main","dirty":true,"branches":["main","dev"],"worktrees":[{"path":"/work/repo","branch":"main"},{"path":"/work/已有 工作树"}]}"#
+        let json = #"{"git":true,"current":"main","dirty":true,"branches":["main","dev"],"repoRoot":"/work/repo","worktrees":[{"path":"/work/repo","branch":"main"},{"path":"/work/已有 工作树"}],"namedWorktrees":[{"id":"w1","deviceId":"d1","repoRoot":"/work/repo","path":"/work/已有 工作树","name":"长期优化工作树","branch":"dev","createdAt":1,"updatedAt":2}]}"#
         let branches = try JSONDecoder().decode(CliGitBranches.self, from: Data(json.utf8))
         XCTAssertTrue(branches.git)
         XCTAssertEqual(branches.current, "main")
         XCTAssertTrue(branches.dirty)
         XCTAssertEqual(branches.branches, ["main", "dev"])
+        XCTAssertEqual(branches.repoRoot, "/work/repo")
         XCTAssertEqual(branches.worktrees.map(\.path), ["/work/repo", "/work/已有 工作树"])
         XCTAssertNil(branches.worktrees.last?.branch)
+        XCTAssertEqual(branches.namedWorktrees.count, 1)
+        XCTAssertEqual(branches.namedWorktrees.first?.name, "长期优化工作树")
         let minimal = try JSONDecoder().decode(CliGitBranches.self, from: Data(#"{"git":false}"#.utf8))
         XCTAssertFalse(minimal.git)
         XCTAssertNil(minimal.current)
         XCTAssertFalse(minimal.dirty)
         XCTAssertEqual(minimal.branches, [])
         XCTAssertTrue(minimal.worktrees.isEmpty)
+        XCTAssertTrue(minimal.namedWorktrees.isEmpty)
+    }
+
+    func testWorktreeHelpers() {
+        XCTAssertEqual(CliWorktrees.normalizePathKey(#"\\?\D:\Work\Repo\"#), "d:/work/repo")
+        XCTAssertEqual(CliWorktrees.classifyPath(#"C:\Users\A\.codex\worktrees\4e67\nex_bot"#).tool, "Codex")
+        XCTAssertEqual(CliWorktrees.classifyPath(#"D:\Work\.nexbot-worktrees\nex_bot\feat-opt"#).kind, .local)
+        XCTAssertEqual(CliWorktrees.suggestAlias(path: "/w/feat-opt", branch: "feat/long-term-opt"), "long term opt")
+        let trees = [CliGitWorktree(path: "/work/repo", branch: "main"), CliGitWorktree(path: "/work/wt1", branch: "feat/opt")]
+        let named = [CliNamedWorktree(id: "w1", deviceId: "d1", repoRoot: "/work/repo", path: "/work/wt1", name: "长期优化工作树")]
+        XCTAssertEqual(CliWorktrees.occupiedBranchLabel(branch: "main", activePath: "/work/wt1", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named), "主工作树占用")
+        XCTAssertEqual(CliWorktrees.occupiedBranchLabel(branch: "feat/opt", activePath: "/work/repo", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named), "长期优化工作树占用")
+        XCTAssertNil(CliWorktrees.occupiedBranchLabel(branch: "feat/opt", activePath: "/work/wt1", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named))
     }
 
     func testActiveSessionsAndWorktreesUnderTheirRepository() {
@@ -133,8 +149,9 @@ final class CliDirsModelTests: XCTestCase {
         XCTAssertNil(stub.recorded("/api/cli-agents/start").last?.json["createDir"], "no new folder together with a worktree")
         XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["worktreeBaseBranch"] as? String, "dev")
         XCTAssertNil(stub.recorded("/api/cli-agents/start").last?.json["branch"])
-        _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/app", branch: "dev")
+        _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/app", branch: "dev", branchCreate: true)
         XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["branch"] as? String, "dev")
+        XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["branchCreate"] as? Bool, true)
         XCTAssertNil(stub.recorded("/api/cli-agents/start").last?.json["worktreeBranch"])
     }
 }

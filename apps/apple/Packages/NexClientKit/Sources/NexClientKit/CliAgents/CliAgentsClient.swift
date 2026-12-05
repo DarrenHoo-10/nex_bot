@@ -12,6 +12,8 @@ private struct CliStartBody: Encodable {
     var branch: String? = nil
     /// what happens to uncommitted changes when that switch hits a dirty tree: discard, or carry them over
     var branchDirty: String? = nil
+    /// create `branch` via `git switch -c` inside `cwd` when it does not exist yet
+    var branchCreate: Bool? = nil
     var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil
     var requestId: String? = nil; var model: String? = nil; var effort: String? = nil; var createDir: Bool? = nil
     var permissions: String? = nil
@@ -107,7 +109,7 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,6 +118,7 @@ extension CoreClient {
         let inPlaceBranch = wtBranch == nil && !createDir && trimmedBranch?.isEmpty == false ? trimmedBranch : nil
         let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, branch: inPlaceBranch,
                                 branchDirty: inPlaceBranch != nil ? branchDirty : nil,
+                                branchCreate: inPlaceBranch != nil && branchCreate == true ? true : nil,
                                 worktreeBranch: wtBranch, worktreeBaseBranch: wtBase,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
@@ -132,6 +135,29 @@ extension CoreClient {
     /// `GET /api/cli-agents/branches`: local Git branches and dirty state of an absolute folder on the computer.
     public func cliBranches(deviceId: String, cwd: String) async throws -> CliGitBranches {
         try await get(Self.cliBase + "/branches", query: [("deviceId", deviceId), ("cwd", cwd)])
+    }
+
+    /// `POST /api/cli-agents/worktrees`: bind or update a user-named favorite worktree alias.
+    public func cliSaveWorktree(deviceId: String, repoRoot: String, path: String, name: String) async throws -> CliNamedWorktree {
+        struct Body: Encodable { let deviceId: String; let repoRoot: String; let path: String; let name: String }
+        struct Response: Decodable, Sendable { let worktree: CliNamedWorktree }
+        let res: Response = try await post(Self.cliBase + "/worktrees", body: Body(deviceId: deviceId, repoRoot: repoRoot, path: path, name: name))
+        return res.worktree
+    }
+
+    /// `POST /api/cli-agents/worktrees/rename`: rename an existing worktree alias.
+    public func cliRenameWorktree(id: String, name: String) async throws -> CliNamedWorktree {
+        struct Body: Encodable { let id: String; let name: String }
+        struct Response: Decodable, Sendable { let worktree: CliNamedWorktree }
+        let res: Response = try await post(Self.cliBase + "/worktrees/rename", body: Body(id: id, name: name))
+        return res.worktree
+    }
+
+    /// `POST /api/cli-agents/worktrees/delete`: remove a worktree alias mapping (does not touch disk).
+    public func cliDeleteWorktree(id: String) async throws {
+        struct Body: Encodable { let id: String }
+        struct Response: Decodable, Sendable { let ok: Bool }
+        let _: Response = try await post(Self.cliBase + "/worktrees/delete", body: Body(id: id))
     }
 
     /// `GET /api/cli-agents/models`: the rows of that CLI's own `/model` picker on the computer.
