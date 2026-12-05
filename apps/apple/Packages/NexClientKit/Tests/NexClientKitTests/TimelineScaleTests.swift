@@ -27,7 +27,7 @@ final class TimelineScaleTests: XCTestCase {
             let timeline = try JSONDecoder().decode(CliTimeline.self,from:JSONSerialization.data(withJSONObject:json))
             XCTAssertEqual(timeline.sessions.count,1)
             XCTAssertEqual(timeline.sessions.first?.state,.idle)
-            XCTAssertEqual(timeline.sessions.first?.turns?.first?.candidates,[expected])
+            XCTAssertEqual(TimelineText.sentence(timeline.sessions.first?.turns?.first?.prompt),expected)
         }
     }
 
@@ -57,7 +57,8 @@ final class TimelineScaleTests: XCTestCase {
         let hours = #"{"level":"hours","now":20,"sessions":[{"key":"d:codex:a","title":"A","state":"idle","hasLedger":true,"online":true,"turns":[{"id":"t","s":1,"e":10,"kind":"run","outcome":"end","plan":{"done":["一","二"],"doing":null},"prompt":"提问。其他","events":[]}]}]}"#
         let chart = try JSONDecoder().decode(CliTimeline.self,from:Data(hours.utf8))
         let turn = try XCTUnwrap(chart.sessions.first?.turns?.first)
-        XCTAssertEqual(turn.candidates,["一、二","一 等 2 项","一","二","提问。"])
+        let facts = TimelineRowFacts(title:"A",state:.idle,online:true)
+        XCTAssertEqual(TimelineText.barCandidates(facts,TimelineText.blocks([turn])[0]),[["一、二","一 等 2 项","一"],["提问。"]])
         let days = #"{"level":"days","now":20,"days":["2026-12-05"],"sessions":[{"key":"d:codex:a","title":"A","state":"idle","days":[{"date":"2026-12-05","turns":2,"activeMs":2500}]}]}"#
         let chartDays = try JSONDecoder().decode(CliTimeline.self,from:Data(days.utf8))
         XCTAssertEqual(chartDays.sessions.first?.days?.first?.activeMs,2500)

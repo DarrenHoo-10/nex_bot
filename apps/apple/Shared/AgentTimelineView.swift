@@ -92,7 +92,10 @@ struct AgentTimelineView: View {
                 let next = try await client.timeline(from: request.from, to: request.to)
                 guard !Task.isCancelled, request == window else { return }
                 error = ""
-                snapshot = TimelineChartData(next, window: request)
+                // The session list's names and nesting, so a worker reads as it does there and sits under its lead.
+                var names: [CliSessionKey: (title: String, parent: CliSessionKey?)] = [:]
+                for session in model.sessions { names[session.key] = (model.displayTitle(for: session), model.parentKey(of: session)) }
+                snapshot = TimelineChartData(next, window: request) { names[$0] }
             } catch {
                 guard !Task.isCancelled, request == window else { return }
                 if (error as? CoreError)?.status == 404 {
@@ -273,9 +276,11 @@ private struct FixedAxis: ViewModifier {
     func body(content: Content) -> some View { content.offset(y:offset.y) }
 }
 
-// This snapshot is replaced only when a query for its window completes.
+// This snapshot is replaced only when a query for its window completes. Rows are named and nested the way the
+// session list shows them; turns less than a quarter hour apart form one block (same rules as the web timeline).
 private struct TimelineChartData {
     static let dayWidth: CGFloat = 88
+    static let cardMin: CGFloat = 184
     let window: TimelineWindow
     let supportsSummaries: Bool
     let summaryModel: String?
@@ -291,22 +296,34 @@ private struct TimelineChartData {
     struct Row: Identifiable {
         let id: String
         let title: String
+        let depth: Int
+        let hasLedger: Bool
         let days: Set<String>
         let summary: CliSessionSummary?
-        let turns: [Bar]
+        let bars: [Bar]
+        /// List lines of the tallest expanded card.
         let lines: Int
+    }
+    struct Wait: Identifiable {
+        let id: String
+        let x: CGFloat
+        let width: CGFloat
+        let open: Bool
     }
     struct Bar: Identifiable {
         let id: String
-        let kind: String
-        let live: Bool
+        let tone: TimelineTone
         let x: CGFloat
-        let duration: CGFloat
+        /// The block's own span, and the room until the next block or a folded break.
+        let width: CGFloat
         let available: CGFloat
-        let candidates: [String]
-        let details: [String]
+        let groups: [[String]]
+        let card: TimelineCard
+        let waits: [Wait]
+        let time: String
+        let label: String
     }
-    init(_ data: CliTimeline, window: TimelineWindow) {
+    init(_ data: CliTimeline, window: TimelineWindow, name: (CliSessionKey) -> (title: String, parent: CliSessionKey?)?) {
         let now = window.live ? window.to : data.now
         let scale = TimelineScale(activity:data.sessions.flatMap { ($0.turns ?? []).map { $0.s...max($0.s,$0.e) } },
                                   from:window.from,to:window.to,now:now)
@@ -320,17 +337,73 @@ private struct TimelineChartData {
         ticks = scale.ticks
         gaps = scale.parts.filter(\.gap)
         nowX = (window.from...window.to).contains(now) ? scale.x(now) : nil
-        rows = data.sessions.map { row in
-            let turns = row.turns ?? []
-            let bars = turns.enumerated().map { index, turn in
-                let available = scale.cardWidth(start:turn.s,next:index+1 < turns.count ? turns[index+1].s : nil)
-                let x = scale.x(turn.s)
-                return Bar(id:turn.id,kind:turn.kind,live:turn.outcome == "open" && turn.e >= now-1000,x:x,
-                           duration:min(available,max(2,scale.x(turn.e)-x)),available:available,
-                           candidates:turn.candidates,details:turn.details)
+        let today = TimelineWindow.label(now)
+        rows = TimelineText.arrange(data.sessions, name: name).map { entry in
+            let row = entry.row
+            let facts = TimelineRowFacts(title: entry.title, state: row.state, online: row.online ?? false,
+                                         waitingFor: row.waitingFor, hasLedger: row.hasLedger ?? true)
+            let blocks = TimelineText.blocks(row.turns ?? [])
+            let bars = blocks.enumerated().map { index, block -> Bar in
+                let x = scale.x(block.start)
+                let available = scale.cardWidth(start:block.start,next:index+1 < blocks.count ? blocks[index+1].start : nil)
+                let tone = TimelineText.tone(facts, block)
+                let waiting = block.turns.last.map { TimelineText.tone(facts, $0) == .wait } ?? false
+                let time = Self.day(block.start, today) + TimelineText.hm(block.start) + "–" + (tone == .live || waiting ? "现在" : TimelineText.hm(block.end))
+                let onlyWaits = block.turns.allSatisfy { $0.kind == "wait" }
+                let waits = onlyWaits ? [] : block.turns.filter { $0.kind == "wait" }.map { turn in
+                    Wait(id:turn.id,x:scale.x(turn.s)-x,width:max(3,scale.x(turn.e)-scale.x(turn.s)),open:TimelineText.tone(facts, turn) == .wait)
+                }
+                return Bar(id:block.id,tone:tone,x:x,width:min(available,max(4,scale.x(block.end)-x)),available:available,
+                           groups:facts.hasLedger || onlyWaits ? TimelineText.barCandidates(facts, block) : [],
+                           card:TimelineText.card(facts, block),waits:waits,time:time,
+                           label:TimelineText.describe(facts, block, time: time))
             }
-            return Row(id:row.key,title:row.title,days:Set((row.days ?? []).map(\.date)),summary:row.summary,turns:bars,
-                       lines:bars.map { $0.details.count }.max() ?? 0)
+            let lines = bars.map { $0.card.items.count + ($0.card.now.isEmpty ? 0 : 1) + ($0.card.wait.isEmpty ? 0 : 1) }.max() ?? 0
+            return Row(id:row.key,title:entry.title,depth:entry.depth,hasLedger:facts.hasLedger,days:Set((row.days ?? []).map(\.date)),
+                       summary:row.summary,bars:bars,lines:lines)
+        }
+    }
+    /// A block on another day than the window's end carries its date.
+    static func day(_ ts: Int, _ today: String) -> String {
+        let date = TimelineWindow.label(ts)
+        return date == today ? "" : String(date.suffix(5)) + " "
+    }
+}
+
+/// Diagonal hatching for a stretch that waits for you, so it reads apart from the accent in every skin.
+private struct Stripes: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        var x = -rect.height
+        while x < rect.width {
+            path.move(to: CGPoint(x: x, y: rect.height))
+            path.addLine(to: CGPoint(x: x + rect.height, y: 0))
+            x += 9
+        }
+        return path
+    }
+}
+
+/// A bar's words: the longest of its first group that fits what shows of the bar, else that group's shortest cut short.
+/// While the bar runs under the pinned names its words keep to the visible part.
+private struct BarText: View {
+    let groups: [[String]]
+    let x: CGFloat
+    let width: CGFloat
+    let offset: TimelineOffset
+    let color: Color
+    var body: some View {
+        let hidden = min(width, max(0, offset.x - x))
+        let room = width - hidden - 16
+        if room >= 40, let group = groups.first(where: { !$0.isEmpty }), let shortest = group.last {
+            ViewThatFits(in: .horizontal) {
+                ForEach(group, id: \.self) { text in Text(text).fixedSize() }
+                Text(shortest).lineLimit(1).truncationMode(.tail)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(color)
+            .frame(width: room, alignment: .leading)
+            .offset(x: hidden + 8)
         }
     }
 }
@@ -345,7 +418,7 @@ private struct TimelineRowView: View {
     let toggle: () -> Void
     let openDay: (String) -> Void
     let select: (CliSessionKey) -> Void
-    private var height: CGFloat { chart.level == .hours && open ? CGFloat(60+min(8,row.lines)*19) : 46 }
+    private var height: CGFloat { chart.level == .hours && open ? CGFloat(62+min(5,row.lines)*17) : 46 }
 
     var body: some View {
         ZStack(alignment:.leading) {
@@ -354,7 +427,7 @@ private struct TimelineRowView: View {
                     ForEach(chart.days,id:\.self) { day in
                         Group {
                             if row.days.contains(day) {
-                                Button { openDay(day) } label: { Capsule().fill(Color.blue.opacity(0.55)).frame(width:60,height:16) }
+                                Button { openDay(day) } label: { Capsule().fill(Theme.nexAgentAccent.opacity(0.45)).frame(width:60,height:16) }
                                     .accessibilityLabel(row.title+" "+day)
                             } else { Color.clear }
                         }.frame(width:TimelineChartData.dayWidth,height:height)
@@ -374,8 +447,13 @@ private struct TimelineRowView: View {
                 if chart.level == .hours {
                     Button(action:toggle) { Label(row.title,systemImage:open ? "chevron.down" : "chevron.right") }
                 } else { Text(row.title) }
-            }.font(.caption).modifier(FixedName(offset:offset,width:nameWidth,height:nil))
-                .modifier(SummaryHint(summary:row.summary))
+            }
+            .font(.caption)
+            // A worker or fork sits under its lead, as in the session list.
+            .foregroundStyle(row.depth > 0 ? Theme.nexAgentMuted : Theme.nexAgentInk)
+            .padding(.leading,CGFloat(row.depth)*12)
+            .modifier(FixedName(offset:offset,width:nameWidth,height:nil))
+            .modifier(SummaryHint(summary:row.summary))
         }
         .frame(width:nameWidth+chart.width,alignment:.leading)
         .overlay(alignment:.bottom) { Divider() }
@@ -387,43 +465,91 @@ private struct TimelineRowView: View {
                 Rectangle().fill(Theme.nexAgentInset).frame(width:p.width,height:height).offset(x:p.x)
             }
             if let nowX = chart.nowX {
-                Rectangle().fill(Color.blue).frame(width:1,height:height).offset(x:nowX)
+                Rectangle().fill(Theme.nexAgentSolid.opacity(0.6)).frame(width:1,height:height).offset(x:nowX)
             }
-            ForEach(row.turns) { turn in
-                let width = open ? min(turn.available, max(220,turn.duration)) : turn.duration
-                if width > 0 {
-                    segment(turn,width:width).offset(x:turn.x,y:open ? 5 : 10)
-                }
+            ForEach(row.bars) { bar in
+                if open { card(bar).offset(x:bar.x,y:6) }
+                else { strip(bar).offset(x:bar.x,y:10) }
             }
         }.frame(width:scale.width,height:height,alignment:.topLeading).clipped()
     }
-    private func segment(_ turn: TimelineChartData.Bar, width: CGFloat) -> some View {
-        let live = turn.live
-        let tone = turn.kind == "wait" ? Color(red:1,green:0.86,blue:0.69) : live ? Color.blue : Color(red:0.8,green:0.89,blue:0.98)
-        return Button { select(row.id) } label: {
-            VStack(alignment:.leading,spacing:3) {
-                if open { Rectangle().fill(tone).frame(width:turn.duration,height:5) }
-                ViewThatFits(in:.horizontal) {
-                    ForEach(turn.candidates,id:\.self) { text in Text(text).fixedSize() }
-                    Color.clear.frame(width:0,height:1)
-                }.padding(.horizontal,4)
-                if open && width >= 94 {
-                    ScrollView(.vertical) {
-                        VStack(alignment:.leading,spacing:2) {
-                            ForEach(Array(turn.details.enumerated()),id:\.offset) { _, text in Text(text).lineLimit(1) }
-                        }
-                    }.padding(.horizontal,4)
-                }
-            }
-            .font(.caption).lineLimit(1)
-            .frame(width:width,height:open ? max(24,height-10) : 26,alignment:open ? .topLeading : .leading)
-            .foregroundStyle(open ? Theme.nexAgentInk : (live && turn.kind != "wait" ? Color.white : Color.black))
-            .background(open ? Theme.nexAgentSurface : tone)
-            .clipShape(RoundedRectangle(cornerRadius:4))
+    private func fill(_ tone: TimelineTone) -> Color {
+        switch tone {
+        case .live: Theme.nexAgentSolid
+        case .wait: Theme.nexAgentWarn.opacity(0.14)
+        case .waited: Theme.nexAgentWarn.opacity(0.07)
+        case .done: Theme.nexAgentSoft
         }
-        .accessibilityLabel(turn.candidates.first ?? "打开会话")
     }
-
+    private func ink(_ tone: TimelineTone) -> Color {
+        switch tone {
+        case .live: Color.white
+        case .wait: Theme.nexAgentWarn
+        case .waited: Theme.nexAgentMuted
+        case .done: Theme.nexAgentInk
+        }
+    }
+    @ViewBuilder private func waitMark(_ wait: TimelineChartData.Wait) -> some View {
+        if wait.open {
+            ZStack { Theme.nexAgentWarn.opacity(0.16); Stripes().stroke(Theme.nexAgentWarn.opacity(0.4), lineWidth: 2) }
+        } else { Theme.nexAgentWarn.opacity(0.12) }
+    }
+    private func strip(_ bar: TimelineChartData.Bar) -> some View {
+        Button { select(row.id) } label: {
+            ZStack(alignment:.leading) {
+                fill(bar.tone)
+                if bar.tone == .wait { Stripes().stroke(Theme.nexAgentWarn.opacity(0.35),lineWidth:2) }
+                ForEach(bar.waits) { wait in waitMark(wait).frame(width:wait.width).offset(x:wait.x) }
+                BarText(groups:bar.groups,x:bar.x,width:bar.width,offset:offset,color:ink(bar.tone))
+            }
+            .frame(width:bar.width,height:26,alignment:.leading)
+            .clipShape(RoundedRectangle(cornerRadius:6))
+        }
+        .help(bar.label)
+        .accessibilityLabel(bar.label.replacingOccurrences(of:"\n",with:"，"))
+    }
+    private func card(_ bar: TimelineChartData.Bar) -> some View {
+        let width = max(4, min(bar.available - 8, max(bar.width, TimelineChartData.cardMin)))
+        let title = bar.card.titles.first(where: { !$0.isEmpty })?.first ?? (row.hasLedger ? "" : "活动时段")
+        let warm = bar.tone == .wait || !bar.card.wait.isEmpty
+        return Button { select(row.id) } label: {
+            VStack(alignment:.leading,spacing:5) {
+                ZStack(alignment:.leading) {
+                    bar.tone == .live ? Theme.nexAgentSolid : bar.tone == .wait ? Theme.nexAgentWarn : Theme.nexAgentAccent.opacity(0.35)
+                    ForEach(bar.waits) { wait in
+                        (wait.open ? Theme.nexAgentWarn : Theme.nexAgentWarn.opacity(0.35)).frame(width:wait.width).offset(x:wait.x)
+                    }
+                }
+                .frame(width:min(bar.width,width),height:5)
+                .clipShape(Capsule())
+                if width >= 40 {
+                    VStack(alignment:.leading,spacing:2) {
+                        HStack(alignment:.firstTextBaseline,spacing:6) {
+                            Text(title).font(.caption.weight(.semibold)).foregroundStyle(bar.tone == .wait ? Theme.nexAgentWarn : Theme.nexAgentInk)
+                            if width >= 160 {
+                                Spacer(minLength:4)
+                                Text(bar.time).font(.caption2.monospacedDigit()).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            }
+                        }
+                        if width >= 120 {
+                            ForEach(Array(bar.card.items.enumerated()),id:\.offset) { _, item in Text("· "+item) }
+                            if !bar.card.now.isEmpty { Text("正在："+bar.card.now).foregroundStyle(Theme.nexAgentAccent) }
+                            if !bar.card.wait.isEmpty { Text("等你："+bar.card.wait).foregroundStyle(Theme.nexAgentWarn) }
+                        }
+                    }
+                    .font(.caption).lineLimit(1)
+                    .foregroundStyle(Theme.nexAgentInk.opacity(0.8))
+                    .padding(8)
+                    .frame(width:width,alignment:.topLeading)
+                    .background(warm ? Theme.nexAgentWarn.opacity(0.06) : Theme.nexAgentSurface)
+                    .overlay(RoundedRectangle(cornerRadius:9).stroke(warm ? Theme.nexAgentWarn.opacity(0.45) : Theme.nexAgentBorder))
+                    .clipShape(RoundedRectangle(cornerRadius:9))
+                }
+            }.frame(width:width,alignment:.topLeading)
+        }
+        .help(bar.label)
+        .accessibilityLabel(bar.label.replacingOccurrences(of:"\n",with:"，"))
+    }
 }
 #if os(macOS)
 import AppKit

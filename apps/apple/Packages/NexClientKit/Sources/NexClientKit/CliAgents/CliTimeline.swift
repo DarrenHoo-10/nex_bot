@@ -71,31 +71,6 @@ public struct CliTimeline: Decodable, Sendable {
         public let reply: String?
         public let plan: Plan?
         public let events: [Event]?
-
-        public var candidates: [String] {
-            let steps = plan?.done ?? []
-            var options = [steps.joined(separator: "、")]
-            if let first = steps.first, steps.count > 1 { options.append("\(first) 等 \(steps.count) 项") }
-            options += steps
-            for text in [prompt, reply].compactMap({ $0 }) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                var sentence = trimmed[...]
-                if let boundary = sentence.firstIndex(where: { $0 == "\r" || $0 == "\n" || $0 == "\r\n" || "。！？!?".contains($0) }) {
-                    sentence = sentence[..<(sentence[boundary].isNewline ? boundary : sentence.index(after: boundary))]
-                }
-                if let dot = sentence.range(of: #"\.\s"#, options: .regularExpression) {
-                    sentence = sentence[..<dot.lowerBound]
-                }
-                options.append(String(sentence))
-            }
-            var seen = Set<String>()
-            return options.filter { !$0.isEmpty && seen.insert($0).inserted }
-        }
-        public var details: [String] {
-            var values = (plan?.done ?? []) + (events ?? []).map(\.label)
-            if outcome == "open", let doing = plan?.doing { values.append("正在：" + doing) }
-            return values
-        }
     }
     public struct Plan: Decodable, Sendable { public let done: [String]; public let doing: String? }
     public struct Event: Decodable, Sendable { public let ts: Int; public let kind: String; public let label: String }
