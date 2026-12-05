@@ -1,5 +1,6 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { SessionSummaries } from "./session-summary.ts";
 import { saveTurns } from "./timeline.ts";
 import { CLI_IMAGE_PREFIX, privateCliImageLinks } from "../../../shared/cli-images.ts";
 // Agent mode hub: what Core knows about terminal coding-agent sessions on the
@@ -292,6 +293,7 @@ export class CliAgentHub {
   private readonly byDevice = new Map<string, Map<number, StreamEntry>>();
   private nextBrowserSid = 1;
   private nextDeviceSid = 1;
+  readonly summaries: SessionSummaries;
   private readonly pruneTimer: NodeJS.Timeout;
   private closed = false;
   /** Invalid `cli.*` payloads from capable devices; they are dropped, not fatal. */
@@ -305,6 +307,7 @@ export class CliAgentHub {
     readonly changed: () => void,
     tuning: Partial<CliHubTuning> = {},
   ) {
+    this.summaries = new SessionSummaries(store, () => this.emitList({ upserts: [], removes: [] }));
     this.tuning = { graceMs: 1000, streamBufferMax: CORE_STREAM_BUFFER_MAX, streamOpenMs: 15_000, requestSweepMs: 30_000, ...tuning };
     // A restart loses every in-flight answer; the device may or may not have acted.
     store.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", now());
@@ -330,6 +333,7 @@ export class CliAgentHub {
   }
 
   close() {
+    const closing = this.summaries.close();
     this.closed = true;
     clearInterval(this.pruneTimer);
     clearInterval(this.sweepTimer);
@@ -353,6 +357,7 @@ export class CliAgentHub {
     this.secretCallHandler = null;
     this.secretRequestsProvider = null;
     this.teamSnapshot = null;
+    return closing;
   }
 
   // -------------------------------------------------------------------------
@@ -451,7 +456,7 @@ export class CliAgentHub {
       case "cli.turns":
         if (this.caps.get(deviceId)?.turnLedger) {
           const key = cliKey(deviceId, message.ref);
-          if (saveTurns(this.store, key, message.turns, message.deviceNow, now())) {
+          if (saveTurns(this.store, key, message.turns, message.deviceNow, now(), () => this.summaries.enqueue(key))) {
             const view = this.viewOf(key);
             if (view) this.emitList({ upserts: [view], removes: [] });
           }

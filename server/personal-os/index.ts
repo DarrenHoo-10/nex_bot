@@ -1356,7 +1356,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1411,7 +1411,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliHub.close();
+    cliStream.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

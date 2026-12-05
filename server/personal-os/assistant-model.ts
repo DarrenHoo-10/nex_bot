@@ -1,6 +1,7 @@
 import { CoreStore, id, now } from './store.ts';
 import { toAnthropic, fromAnthropic } from './memory-gateway.ts';
 
+import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
 export { tokens } from './token-estimate.ts';
@@ -20,7 +21,12 @@ const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens
 /** Tokens an assistant's background memory work has used since local midnight (what its daily budget is counted against). */
 export function memoryUsage(store: CoreStore, botId: string): number {
   const start = new Date(); start.setHours(0, 0, 0, 0);
-  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank') AND created_at>=?`, botId, start.getTime())!.n);
+  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary') AND created_at>=?`, botId, start.getTime())!.n);
+}
+export function checkSummaryBudget(store: CoreStore, reserve: number) {
+  const usage = store.get(`SELECT count(*) calls, ${spent} n FROM assistant_usage
+    WHERE purpose='cli-session-summary' AND created_at>=?`, dayStart(shanghaiDate(now())))!;
+  if (Number(usage.calls) >= 600 || Number(usage.n) + reserve > 400_000) throw new BudgetSpent('今日会话摘要预算已用完');
 }
 /** Maintenance tokens one conversation has used since local midnight. */
 export function maintainUsage(store: CoreStore, conversationId: string): number {
@@ -49,9 +55,10 @@ export async function assistantCompletion(store: CoreStore, args: CompletionArgs
     // Memory work (task_id IS NULL) is budgeted per assistant per day; background context maintenance has no task
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
-    const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank') AND created_at>=?`, args.botId, start.getTime())!.n);
+    const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN ('maintain','embed','rerank','cli-session-summary') AND created_at>=?`, args.botId, start.getTime())!.n);
     if (args.dailyBudget !== undefined && used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
+    if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
     store.insert('assistant_usage', { id: invoice, bot_id: args.botId, task_id: args.taskId ?? null, conversation_id: args.conversationId ?? null, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
   });
   try {

@@ -11,11 +11,12 @@ export function timelineRange(params: URLSearchParams) {
   return to > from && to - from <= 7 * DAY_MS + HOUR_MS ? { from, to } : null;
 }
 
-export function saveTurns(store: CoreStore, key: string, turns: TurnDigest[], deviceNow: number, now: number) {
+export function saveTurns(store: CoreStore, key: string, turns: TurnDigest[], deviceNow: number, now: number, onClosed?: () => void) {
   if (!store.get("SELECT 1 FROM cli_agent_sessions WHERE key=?", key)) return false;
   const offset = now - deviceNow;
   const valid = (t: number) => t >= now - 8 * DAY_MS && t <= now + 300_000;
-  return store.transaction(() => {
+  let closed = false;
+  const result = store.transaction(() => {
     let changed = false;
     for (const t of turns) {
       const start = t.startedAt + offset, end = t.endedAt === null ? null : t.endedAt + offset;
@@ -27,10 +28,13 @@ export function saveTurns(store: CoreStore, key: string, turns: TurnDigest[], de
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_key,turn_id) DO UPDATE SET started_at=excluded.started_at,
         ended_at=excluded.ended_at,outcome=excluded.outcome,digest_json=excluded.digest_json,updated_at=excluded.updated_at`,
         key, t.turnId, start, end, t.outcome, store.encrypt(body), now);
+      if (end !== null && (!prior || prior.outcome === "open")) closed = true;
       changed = true;
     }
     return changed;
   });
+  if (closed) onClosed?.();
+  return result;
 }
 
 // Waits interrupt a run. Preserve its continuation in the same lane after the request is resolved.
@@ -77,10 +81,12 @@ export function readTimeline(hub: CliAgentHub, from: number, to: number, now = D
     SELECT session_key,started_at FROM cli_agent_spans WHERE ${window}
     UNION ALL SELECT session_key,started_at FROM cli_agent_turns WHERE ${window})
     GROUP BY session_key ORDER BY max(started_at) DESC,session_key LIMIT 200`, to, now, from, to, now, from);
+  const model = hub.summaries.settings();
+  const summaryModel = model.available ? model.selection!.model : null;
   for (const { session_key } of keys) {
     const key = String(session_key), session = hub.session(key);
     if (!session) continue;
-    const base = { key: session.key, title: session.title || session.nativeId, state: session.state };
+    const base = { key: session.key, title: session.title || session.nativeId, state: session.state, ...(summaryModel ? hub.summaries.detail(key, model) : {}) };
     const turns = store.all(`SELECT turn_id,started_at,ended_at,outcome${hours ? ",digest_json" : ""}
       FROM cli_agent_turns WHERE session_key=? AND ${window} ORDER BY started_at,turn_id`, key, to, now, from);
     const spans = store.all(`SELECT * FROM cli_agent_spans WHERE session_key=? AND ${window} ORDER BY started_at,id`, key, to, now, from);
@@ -144,5 +150,5 @@ export function readTimeline(hub: CliAgentHub, from: number, to: number, now = D
       dayRows.push({ ...base, days: stats });
     }
   }
-  return hours ? { level: "hours", now, sessions: hourRows } : { level: "days", now, days, sessions: dayRows };
+  return hours ? { level: "hours", summaryModel, now, sessions: hourRows } : { level: "days", summaryModel, now, days, sessions: dayRows };
 }

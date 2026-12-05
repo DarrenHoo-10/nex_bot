@@ -27,7 +27,10 @@ export interface TimelineSegment {
   reply?: string;
   events?: TurnDigest["events"];
 }
+export interface SessionSummary { goal: string; done: string[]; now: string; next: string }
+export interface SavedSessionSummary extends SessionSummary { generatedAt: number }
 export interface TimelineRow {
+  summary?: SavedSessionSummary;
   key: CliSessionKey;
   title: string;
   state: CliSessionState;
@@ -42,8 +45,8 @@ export interface DayRow extends TimelineRow {
   days: { date: string; turns: number; activeMs: number }[];
 }
 export type CliTimeline =
-  | { level: "hours"; now: number; sessions: HourRow[] }
-  | { level: "days"; now: number; days: string[]; sessions: DayRow[] };
+  | { level: "hours"; summaryModel?: string | null; now: number; sessions: HourRow[] }
+  | { level: "days"; summaryModel?: string | null; now: number; days: string[]; sessions: DayRow[] };
 
 export function shanghaiDate(ts: number) {
   return new Date(ts + 8 * HOUR_MS).toISOString().slice(0, 10);

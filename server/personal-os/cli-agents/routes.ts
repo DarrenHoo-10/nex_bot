@@ -133,6 +133,12 @@ export class CliAgentRoutes {
     try {
       if (get) {
         switch (pathname) {
+          case "/api/cli-agents/summary-settings": return { status: 200, body: this.hub.summaries.settings() };
+          case "/api/cli-agents/session-summary": {
+            const key = request.search.get("key") ?? "";
+            if (!this.hub.session(key)) return cliErrorResult("not_found");
+            return { status: 200, body: this.hub.summaries.detail(key) };
+          }
           case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.settings() };
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
@@ -170,6 +176,7 @@ export class CliAgentRoutes {
       }
       const data = request.data ?? {};
       if (put) {
+        if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
         return this.putSupervision(data);
       }
@@ -928,6 +935,8 @@ const POST_ROUTES = new Set([
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/session-summary",
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",
   "/api/cli-agents",
   "/api/cli-agents/items",
@@ -952,6 +961,7 @@ const GET_ROUTES = new Set([
 ]);
 
 const PUT_ROUTES = new Set([
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/supervision",
   "/api/cli-agents/team-settings",
 ]);

@@ -1108,6 +1108,8 @@ describe("summary", () => {
       const routes = new CliAgentRoutes(restarted,hub.store);
       const request = { method:"GET",pathname:"/api/cli-agents/timeline",owner:false,sessionId:"fixture",search:new URLSearchParams({from:"1",to:"2"}) };
       expect((await routes.handle(request))?.status).toBe(403);
+      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"]])
+        expect((await routes.handle({...request,method,pathname:"/api/cli-agents/"+path}))?.status).toBe(403);
       expect((await routes.handle({...request,owner:true}))?.status).toBe(200);
       expect((await routes.handle({...request,owner:true,search:new URLSearchParams()}))?.status).toBe(400);
     } finally { restarted.close(); }

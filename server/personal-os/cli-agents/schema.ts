@@ -12,6 +12,20 @@ CREATE INDEX cli_agent_spans_time ON cli_agent_spans(started_at);
 CREATE UNIQUE INDEX cli_agent_spans_open ON cli_agent_spans(session_key) WHERE ended_at IS NULL;
 CREATE INDEX cli_agent_spans_session_time ON cli_agent_spans(session_key,started_at);
 `;
+export const cliSummarySchema = `
+CREATE TABLE cli_summary_settings (
+  id INTEGER PRIMARY KEY CHECK(id=1), connection_id TEXT REFERENCES model_connections(id), model TEXT,
+  version INTEGER NOT NULL, CHECK((connection_id IS NULL) = (model IS NULL))
+) STRICT;
+CREATE TABLE cli_agent_summaries (
+  session_key TEXT PRIMARY KEY REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  summary_json TEXT NOT NULL, covered_until INTEGER NOT NULL, covered_turn_id TEXT NOT NULL,
+  model TEXT NOT NULL, generated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX assistant_usage_summary_day ON assistant_usage(created_at) WHERE purpose='cli-session-summary';
+ALTER TABLE cli_agent_sessions ADD COLUMN summary_attempt_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX cli_agent_turns_ended ON cli_agent_turns(session_key,ended_at,turn_id) WHERE ended_at IS NOT NULL;
+`;
 export const cliTurnSchema = `
 CREATE TABLE cli_agent_turns (
   session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
