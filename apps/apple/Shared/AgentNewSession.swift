@@ -302,6 +302,7 @@ struct AgentNewSessionPage: View {
                     composerStage
                     Spacer(minLength: 24)
                 }
+                .padding(.top, 28)
                 .frame(maxWidth: .infinity)
             }
         }
@@ -524,13 +525,13 @@ struct AgentNewSessionPage: View {
                 AgentPickChip(active: picker == .options) {
                     Image(systemName: "arrow.triangle.branch").foregroundStyle(branch != nil || switchingInPlace ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                     if let tree = branchInfo?.worktrees.first(where: { $0.path == existingPath }) {
-                        Text(tree.branch ?? "分离 HEAD").truncationMode(.middle)
+                        Text(Self.chipText(tree.branch ?? "分离 HEAD"))
                     } else if branch != nil {
                         Text("Worktree")
                     } else {
                         #if os(macOS)
                         if !selectedBranch.isEmpty {
-                            Text(selectedBranch).truncationMode(.middle)
+                            Text(Self.chipText(selectedBranch))
                         }
                         #else
                         if switchingInPlace {
@@ -544,7 +545,9 @@ struct AgentNewSessionPage: View {
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 }
                 #if os(macOS)
-                .frame(maxWidth: 210)
+                // a flexible max-width frame took the row's spare width and floated the chip
+                // away from its neighbours; the label is shortened instead and the chip hugs it
+                .fixedSize()
                 #endif
             }
             .buttonStyle(.plain)
@@ -689,6 +692,13 @@ struct AgentNewSessionPage: View {
         }
     }
 
+    /// Long branch names keep their start and end, like the web chip's ellipsis.
+    static func chipText(_ name: String, limit: Int = 24) -> String {
+        guard name.count > limit else { return name }
+        let head = (limit - 1) / 2, tail = limit - 1 - head
+        return String(name.prefix(head)) + "…" + String(name.suffix(tail))
+    }
+
     private var currentModelLabel: String {
         chosenModel.isEmpty ? (fallbackModel.isEmpty ? "默认模型" : label(fallbackModel)) : label(chosenModel)
     }
@@ -705,30 +715,39 @@ struct AgentNewSessionPage: View {
                 #endif
             AgentImageDrafts(images: $images)
             if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
-            #if os(macOS)
-            if canChoose && !effortLevels.isEmpty {
-                ChatEffortChoices(levels: effortLevels, selection: selectedEffort, label: CliLaunches.effortLabel,
-                                  tint: Theme.nexAgentAccent, choose: { effort = $0 })
-            }
-            #endif
             HStack(spacing: 8) {
                 AgentComposerAdd(images: $images, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
-                Spacer(minLength: 0)
+                #if os(macOS)
+                // one menu for model and effort beside the add button, as on the web
                 if canChoose {
-                    #if os(macOS)
-                    Menu {
-                        AgentMacModelMenuContent(catalog: catalog, selection: $chosenModel, fallback: fallbackModel)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(currentModelLabel).lineLimit(1)
+                    Button { picker = picker == .model ? nil : .model } label: {
+                        HStack(spacing: 5) {
+                            Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
+                            if !effortLevels.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            }
                             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                         }
-                        .font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentInk)
+                        .font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                        .padding(.horizontal, 8).frame(height: 30)
+                        .background(picker == .model ? Theme.nexAgentInset : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(Rectangle())
                     }
-                    .menuStyle(.button).buttonStyle(.plain)
-                    .frame(maxWidth: 220, alignment: .trailing)
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: 360, alignment: .leading)
+                    .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                        AgentMacModelPopover(catalog: catalog, selection: $chosenModel, fallback: fallbackModel,
+                                             levels: effortLevels, selectedEffort: selectedEffort,
+                                             chooseEffort: { effort = $0 }, onDismiss: { picker = nil })
+                    }
+                    .help(currentModelLabel)
                     .accessibilityLabel("模型设置")
-                    #else
+                    .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
+                }
+                #endif
+                Spacer(minLength: 0)
+                #if os(iOS)
+                if canChoose {
                     Button { picker = .model } label: {
                         HStack(spacing: 4) {
                             Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
@@ -741,8 +760,8 @@ struct AgentNewSessionPage: View {
                     .buttonStyle(.plain)
                     .frame(maxWidth: 160, alignment: .trailing)
                     .accessibilityLabel("模型设置")
-                    #endif
                 }
+                #endif
                 if let client {
                     DictationButton(client: client, draft: $message, active: $dictating, disabled: blocker != nil) { imageError = $0 }
                 }
@@ -752,8 +771,17 @@ struct AgentNewSessionPage: View {
             }
         }
         .padding(14)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(focused ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: focused ? 1.5 : 1))
+        // the soft accent glow around the box, as on the web and in a session's own box
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(colors: [Theme.nexAgentAccent.opacity(focused ? 0.16 : 0.08),
+                                              Theme.nexAgentAccent2.opacity(focused ? 0.14 : 0.06)],
+                                     startPoint: .leading, endPoint: .trailing))
+                .blur(radius: 16)
+                .padding(-6)
+        )
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(focused ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: focused ? 1.5 : 1))
         .shadow(color: focused ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: focused ? 6 : 8, y: 2)
     }
 

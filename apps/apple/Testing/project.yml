@@ -60,6 +60,7 @@ targetTemplates:
       - path: ../Shared/AgentImages.swift
       - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
+      - path: ../Shared/MessageSelection.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
       - path: ../Shared/AgentStatsView.swift
