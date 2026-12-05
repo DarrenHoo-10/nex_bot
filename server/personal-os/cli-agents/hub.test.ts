@@ -1537,7 +1537,7 @@ describe("search, launch options and attachments", () => {
     };
 
     const listed = await f.call(`cli-agents/branches?deviceId=${device.id}&cwd=${encodeURIComponent("C:\\proj")}`);
-    expect(listed).toEqual({ status: 200, data: { git: true, current: "main", dirty: true, branches: ["main", "dev"] } });
+    expect(listed).toEqual({ status: 200, data: { git: true, current: "main", dirty: true, branches: ["main", "dev"], repoRoot: "C:\\proj", namedWorktrees: [] } });
     expect(device.ops("branches").at(-1)!.args).toEqual({ cwd: "C:\\proj" });
     expect((await f.call(`cli-agents/branches?deviceId=${device.id}&cwd=relative`)).status).toBe(400);
     expect((await f.call(`cli-agents/branches?deviceId=${old.id}&cwd=${encodeURIComponent("C:\\proj")}`)).status).toBe(400);
