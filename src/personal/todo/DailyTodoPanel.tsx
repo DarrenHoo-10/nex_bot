@@ -68,7 +68,7 @@ export function DailyTodoPanel({ revision, summary, bots, close, refresh, cache,
           {rows.map(item => <TodoLine key={item.id} item={item} owner={todoOwner(item, bots)} cache={cache} openTodo={openTodo}>
             {key === "overdue" && isOverdue(item, summary.date) && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void cache.save({ ...item, date: summary.date })}>改到今天</button>}
             {key === "overdue" && item.date === summary.date && <small>已改到今天</small>}
-            {item.status === "review" && <button className="text-button" disabled={busy} onClick={() => void cache.action(item, "complete")}>验收</button>}
+            {item.status === "review" && <button className="text-button daily-accept" disabled={busy} onClick={() => void cache.action(item, "complete")}>验收</button>}
             {key === "review" && item.status === "done" && <small>已验收</small>}
           </TodoLine>)}
         </section>)}
