@@ -442,7 +442,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
-    {timeline && <button type="button" className="na-new-session" aria-pressed={timeline.selected} onClick={timeline.open}>
+    {timeline && <button type="button" className="na-timeline-entry" aria-pressed={timeline.selected} onClick={timeline.open}>
       <span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
