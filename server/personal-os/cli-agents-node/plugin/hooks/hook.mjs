@@ -118,15 +118,22 @@ function exchange(pipe, line, waitMs, parentWatch) {
       // When Claude Code ends this hook because the prompt was answered in the
       // terminal, it may kill only the shell around us. Leave when it is gone,
       // which closes the connection and tells the bridge the prompt is closed.
+      // Only a parent seen alive and then gone counts: on Windows the Electron runtime
+      // (NexBot Client.exe as node) under PowerShell gets ESRCH for a parent that is
+      // still running, and leaving on that closed every question card within a second.
       if (parentWatch) {
         const parent = process.ppid;
-        watch = setInterval(() => {
+        let seen = false;
+        const look = () => {
           try {
             process.kill(parent, 0);
+            seen = true;
           } catch {
-            finish(null);
+            if (seen) finish(null);
           }
-        }, 1000);
+        };
+        look();
+        watch = seen ? setInterval(look, 1000) : null;
       }
       socket.write(line + "\n");
     });

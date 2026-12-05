@@ -512,6 +512,24 @@ describe("hook.mjs", () => {
     expect(r.server.pendingCount).toBe(0);
   });
 
+  it("keeps waiting while its shell lives and leaves once the shell is gone, which closes the card", async () => {
+    const r = await started();
+    // a stand-in for the shell Claude Code runs the hook in: it starts hook.mjs, hands it the question and lives on
+    const shell = spawn(process.execPath, ["-e", [
+      'const { spawn } = require("node:child_process");',
+      'const hook = spawn(process.execPath, [process.argv[1], "question"], { stdio: ["pipe", "ignore", "ignore"], env: process.env });',
+      "hook.stdin.end(process.argv[2]);",
+      "setInterval(() => {}, 1000);",
+    ].join(" "), HOOK, JSON.stringify({ ...QUESTION, hook_event_name: "PreToolUse" })], { env: { PATH: process.env.PATH, ...hookEnv(r.server) }, stdio: "ignore" });
+    const request = await until(() => r.requests()[0], "question");
+    // past the first parent checks the card is still open
+    await wait(2500);
+    expect(r.messages.some((m) => m.type === "cli.request.resolved")).toBe(false);
+    shell.kill();
+    await until(() => r.messages.find((m) => m.type === "cli.request.resolved"), "resolved", 8000);
+    expect(r.messages.at(-1)).toEqual({ type: "cli.request.resolved", id: request.id, by: "terminal" });
+  });
+
   it("dismisses a pre-tool question without executing it", async () => {
     const r = await started();
     const run = runHook("question", { ...QUESTION, hook_event_name: "PreToolUse" }, hookEnv(r.server));
