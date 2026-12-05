@@ -5,7 +5,9 @@ public struct CliTimeline: Decodable, Sendable {
     public let level: Level
     public let now: Int
     public let days: [String]?
-    public let sessions: [Row]
+    private let rows: LossyList<Row>
+    public var sessions: [Row] { rows.values }
+    private enum CodingKeys: String, CodingKey { case level, now, days, rows = "sessions" }
 
     public struct Row: Decodable, Sendable, Identifiable {
         public var id: String { key }
@@ -17,6 +19,19 @@ public struct CliTimeline: Decodable, Sendable {
         public let waitingFor: String?
         public let days: [Day]?
         public let turns: [Turn]?
+
+        private enum CodingKeys: String, CodingKey { case key, title, state, online, hasLedger, waitingFor, days, turns }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = try c.decode(String.self, forKey: .key)
+            title = try c.decode(String.self, forKey: .title)
+            state = (try? c.decode(CliSessionState.self, forKey: .state)) ?? .idle
+            online = try c.decodeIfPresent(Bool.self, forKey: .online)
+            hasLedger = try c.decodeIfPresent(Bool.self, forKey: .hasLedger)
+            waitingFor = try c.decodeIfPresent(String.self, forKey: .waitingFor)
+            days = try c.decodeIfPresent([Day].self, forKey: .days)
+            turns = try c.decodeIfPresent([Turn].self, forKey: .turns)
+        }
     }
     public struct Day: Decodable, Sendable {
         public let date: String
@@ -41,9 +56,14 @@ public struct CliTimeline: Decodable, Sendable {
             options += steps
             for text in [prompt, reply].compactMap({ $0 }) {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let boundary = trimmed.firstIndex(where: { "。！？!?\n.".contains($0) }) {
-                    options.append(String(trimmed[...boundary]).trimmingCharacters(in: .whitespacesAndNewlines))
-                } else { options.append(trimmed) }
+                var sentence = trimmed[...]
+                if let boundary = sentence.firstIndex(where: { $0 == "\r" || $0 == "\n" || $0 == "\r\n" || "。！？!?".contains($0) }) {
+                    sentence = sentence[..<(sentence[boundary].isNewline ? boundary : sentence.index(after: boundary))]
+                }
+                if let dot = sentence.range(of: #"\.\s"#, options: .regularExpression) {
+                    sentence = sentence[..<dot.lowerBound]
+                }
+                options.append(String(sentence))
             }
             var seen = Set<String>()
             return options.filter { !$0.isEmpty && seen.insert($0).inserted }

@@ -123,7 +123,7 @@ struct AgentSessionsView: View {
             onSelect: { key in composing = nil; onSelect(key) },
             onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
             onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
-            onTimeline: { timelineOpen = true }
+            onTimeline: { timelineOpen = true }, timelineSelected: timelineOpen
         )
     }
     #endif
@@ -187,6 +187,9 @@ struct AgentSessionsView: View {
                 timelineOpen = false
                 DispatchQueue.main.async { pushed = key }
             }
+            .background { WorkspaceSurface(kind: .nexAgent) }
+            .navigationTitle("时间线")
+            .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $pushed) { key in
             Group {
@@ -239,6 +242,7 @@ struct AgentSessionList: View {
     let onCreate: () -> Void
     let onNew: (String, String?) -> Void
     var onTimeline: (() -> Void)? = nil
+    var timelineSelected = false
 
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
@@ -640,14 +644,21 @@ struct AgentSessionList: View {
             let _ = nexAgentSkinRaw
             LazyVStack(alignment: .leading, spacing: 10) {
                 if let onTimeline {
+                    let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
                     Button(action: onTimeline) {
                         HStack {
                             Label("时间线", systemImage: "calendar.day.timeline.left")
                             Spacer()
-                            Text("\(model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count) 个等你处理")
-                                .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                            if waiting > 0 {
+                                Text("\(waiting)").font(.caption2.weight(.semibold)).monospacedDigit()
+                                    .padding(.horizontal,6).padding(.vertical,2)
+                                    .foregroundStyle(Theme.approval).background(Theme.approval.opacity(0.16),in:Capsule())
+                                    .accessibilityLabel("\(waiting) 个等你处理")
+                            }
                         }
                         .padding(.horizontal, 8).frame(height: 34)
+                        .background(timelineSelected ? Theme.nexAgentAccent.opacity(0.15) : Color.clear,in:RoundedRectangle(cornerRadius:8))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

@@ -35,8 +35,8 @@ final class UIState {
     /// 待办 and Agent 会话 take the place of the conversation; only one of them at a time.
     var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
     var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
-    /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentTimeline = false
+    /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
     /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
     static let agentRailWidthKey = "nexagent.railWidth"

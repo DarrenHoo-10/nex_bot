@@ -9,10 +9,26 @@ final class TimelineScaleTests: XCTestCase {
         XCTAssertEqual(scale.parts.map(\.start), [h,3*h,20*h])
         XCTAssertEqual(scale.parts.map(\.end), [3*h,20*h,21*h])
         XCTAssertEqual(scale.parts[1].width,44)
-        XCTAssertEqual(scale.ticks.first(where: { $0.ts == 20*h })?.label,"01-02 04:00")
+        XCTAssertNil(scale.ticks.first(where: { $0.ts == 20*h }))
+        XCTAssertEqual(scale.ticks.first(where: { $0.ts == 21*h })?.label,"01-02 05:00")
+        let midnight = TimelineScale(activity:[(15*h)...(17*h)],from:0,to:24*h,now:nil)
+        XCTAssertEqual(midnight.ticks.first(where: { $0.ts == 16*h })?.label,"01-02")
         XCTAssertEqual(scale.cardWidth(start:h,next:nil),scale.x(3*h)-2)
         XCTAssertEqual(scale.cardWidth(start:h,next:2*h),scale.x(2*h)-2)
         XCTAssertEqual(scale.cardWidth(start:20*h,next:nil),scale.width-scale.x(20*h)-2)
+    }
+
+    func testShortTitlesAndLossyRows() throws {
+        for (prompt, expected) in [("修复 foo.ts 的类型错误。下一句","修复 foo.ts 的类型错误。"),
+                                   ("升级到 v0.9.74. Next","升级到 v0.9.74"),("第一行\r\n第二行","第一行")] {
+            let turn: [String: Any] = ["id":"t","s":1,"e":2,"kind":"run","outcome":"end","prompt":prompt]
+            let row: [String: Any] = ["key":"a","title":"A","state":"future","turns":[turn]]
+            let json: [String: Any] = ["level":"hours","now":2,"sessions":[["invalid":true],row]]
+            let timeline = try JSONDecoder().decode(CliTimeline.self,from:JSONSerialization.data(withJSONObject:json))
+            XCTAssertEqual(timeline.sessions.count,1)
+            XCTAssertEqual(timeline.sessions.first?.state,.idle)
+            XCTAssertEqual(timeline.sessions.first?.turns?.first?.candidates,[expected])
+        }
     }
 
     func testHoursAndDaysDecoding() throws {

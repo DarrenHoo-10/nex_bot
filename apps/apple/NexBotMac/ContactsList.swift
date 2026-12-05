@@ -34,7 +34,7 @@ struct ContactsList: View {
                     onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
                     onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId, cwd: agents.selected?.cwd) },
                     onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onTimeline: { ui.agentComposing = nil; ui.agentTimeline = true }
+                    onTimeline: { ui.agentComposing = nil; ui.agentTimeline = true }, timelineSelected: ui.agentTimeline && ui.agentComposing == nil
                 )
             } else {
                 searchField

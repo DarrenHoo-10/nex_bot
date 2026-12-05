@@ -66,7 +66,8 @@ public struct TimelineScale: Sendable {
         let h = Self.hour
         var result: [Tick] = []
         for (index,p) in parts.enumerated() where !p.gap {
-            let first = (p.start+h-1)/h*h
+            let aligned = (p.start+h-1)/h*h
+            let first = index > 0 && aligned == p.start ? aligned+h : aligned
             for t in stride(from: first, through: p.end, by: h) {
                 if t == p.end && index+1 < parts.count { continue }
                 let hour = (t/h+8)%24
@@ -74,7 +75,8 @@ public struct TimelineScale: Sendable {
                 var label = String(format: "%02d:00",hour)
                 if hour == 0 || newDay {
                     let components = Self.calendar.dateComponents([.month,.day], from: Date(timeIntervalSince1970: Double(t)/1000))
-                    label = String(format:"%02d-%02d ", components.month ?? 1, components.day ?? 1) + label
+                    let date = String(format:"%02d-%02d", components.month ?? 1, components.day ?? 1)
+                    label = hour == 0 ? date : date + " " + label
                 }
                 result.append(Tick(ts:t,label:label))
             }
