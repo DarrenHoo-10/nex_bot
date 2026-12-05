@@ -4,7 +4,7 @@ import type { TodoSummary } from "../../../shared/personal-todos";
 import type { RecordRow } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import { dailyGroups, isOverdue, periodTitle } from "./calendar-model";
-import { dailyPanelAction, editableDate, useTodoSnapshot } from "./todo-api";
+import { dailyPanelAction, editableDate, moveResultText, useTodoSnapshot } from "./todo-api";
 import { DailyPanelToggle, TodoError, TodoLine, todoOwner, type TodoNavigation } from "./TodoSurfaces";
 
 const sections = [["overdue", "已过期"], ["today", "今天"], ["review", "待验收"]] as const;
@@ -17,6 +17,7 @@ export function DailyTodoPanel({ revision, summary, bots, close, refresh, cache,
   const loaded = loadedRevision === revision;
   const box = useRef<HTMLDialogElement>(null);
   const acknowledged = useRef(false);
+  const [moveReport, setMoveReport] = useState("");
   const [ackError, setAckError] = useState("");
   const acknowledge = useCallback(async () => {
     if (acknowledged.current) return;
@@ -53,14 +54,19 @@ export function DailyTodoPanel({ revision, summary, bots, close, refresh, cache,
       <div className="daily-todo-body">
         {ackError && <p role="alert">{ackError} <button className="text-button" onClick={acknowledge}>重试</button></p>}
         <TodoError cache={cache} error={error}/>
+        {moveReport && <p role="status">{moveReport}</p>}
         {!snapshot && !loaded && !error && <p role="status">正在读取待办…</p>}
         {snapshot && groups.every(g => !g.remaining.length) && <p role="status">今天的事都处理完了</p>}
         {groups.map(({ key, label, rows, remaining }) => rows.length > 0 && <section key={key} aria-label={label}>
           <div className="todo-surface-heading"><h3>{label} <small>{remaining.length}</small></h3>
-            {key === "overdue" && remaining.some(editableDate) && <button className="text-button" disabled={busy} onClick={() => void cache.moveToToday(remaining, summary.date)}>全部改到今天</button>}
+            {key === "overdue" && remaining.some(editableDate) && <button className="text-button" disabled={busy} onClick={async () => {
+              setMoveReport("");
+              const result = await cache.moveToToday(remaining, summary.date);
+              if (result) setMoveReport(moveResultText(result));
+            }}>全部改到今天</button>}
           </div>
           {rows.map(item => <TodoLine key={item.id} item={item} owner={todoOwner(item, bots)} cache={cache} openTodo={openTodo}>
-            {key === "overdue" && isOverdue(item, summary.date) && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void cache.moveToToday([item], summary.date)}>改到今天</button>}
+            {key === "overdue" && isOverdue(item, summary.date) && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void cache.save({ ...item, date: summary.date })}>改到今天</button>}
             {key === "overdue" && item.date === summary.date && <small>已改到今天</small>}
             {item.status === "review" && <button className="text-button" disabled={busy} onClick={() => void cache.action(item, "complete")}>验收</button>}
             {key === "review" && item.status === "done" && <small>已验收</small>}

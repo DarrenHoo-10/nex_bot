@@ -104,17 +104,18 @@ export class TodoModule {
   summary(at = new Date()): TodoSummary {
     const date = todayForTodos(at);
     const counts = this.store.get(`
-      SELECT count(*) FILTER (WHERE status!='review' AND undated=0 AND due_date!='' AND due_date<?) overdue,
-             count(*) FILTER (WHERE status!='review' AND undated=0 AND due_date IN ('',?)) dueToday,
-             count(*) FILTER (WHERE status='review') review,
+      SELECT COALESCE(sum(version),0) rev,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date!='' AND due_date<?) overdue,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status IN ('todo','running') AND undated=0 AND due_date IN ('',?)) dueToday,
+             count(*) FILTER (WHERE deleted_at IS NULL AND status='review') review,
              (SELECT value_json FROM user_preferences WHERE key='todo.dailyPanel') preference
-      FROM todos WHERE workspace_id=? AND owner_user_id=? AND deleted_at IS NULL AND status!='done'
+      FROM todos WHERE workspace_id=? AND owner_user_id=?
     `, date, date, this.store.workspace, this.store.owner)!;
     const overdue = Number(counts.overdue), dueToday = Number(counts.dueToday), review = Number(counts.review);
     const total = overdue + dueToday + review;
     const preference = JSON.parse(String(counts.preference ?? "{}")) as { enabled?: boolean; shownOn?: string };
     const dailyPanelEnabled = preference.enabled !== false;
-    return { date, overdue, dueToday, review, total, attention: overdue + review > 0,
+    return { date, rev: Number(counts.rev), overdue, dueToday, review, total, attention: overdue + review > 0,
       dailyPanelEnabled, dailyPanel: dailyPanelEnabled && total > 0 && preference.shownOn !== date };
   }
   setDailyPanel(action: unknown) {

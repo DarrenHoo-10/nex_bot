@@ -99,6 +99,7 @@ final class TodosTests: XCTestCase {
         first.version = 4
         var stale = TodoItem(date: locked.date)
         stale.version = 7
+        let denied = TodoItem(date: locked.date)
         let untouched = TodoItem(date: locked.date)
         var updated = first
         updated.date = "2026-12-05"
@@ -117,22 +118,243 @@ final class TodosTests: XCTestCase {
             case "/api/state": return stateResponse
             case "/api/todos": return listResponse
             case "/api/todos/save":
+                if request.json["id"] as? String == denied.id { return .json(["error": "无权编辑"], status: 403) }
                 if request.json["id"] as? String == firstID { return saveResponse }
                 return .json(["error": "待办已变化"], status: 409)
             default: return .json([:], status: 404)
             }
         }
         await store.refresh()
-        do {
-            try await store.moveTodosToToday([locked, first, stale, untouched])
-            XCTFail("Expected a version conflict")
-        } catch { XCTAssertEqual(CoreError.wrap(error).status, 409) }
+        let result = try await store.moveTodosToToday([locked, denied, first, stale, untouched])
+        XCTAssertEqual(result.moved, 1)
+        XCTAssertEqual(result.failed, 2)
+        XCTAssertEqual(result.unattempted, 1)
+        XCTAssertEqual(result.lastError, "待办已变化")
+        XCTAssertTrue(result.message.contains("已改到今天 1 项，失败 2 项"))
         let writes = core.recorded("/api/todos/save")
-        XCTAssertEqual(writes.compactMap { $0.json["id"] as? String }, [first.id, stale.id])
-        XCTAssertEqual(writes.compactMap { $0.json["version"] as? Int }, [4, 7])
-        XCTAssertEqual(writes.compactMap { $0.json["date"] as? String }, [updated.date, updated.date])
+        XCTAssertEqual(writes.compactMap { $0.json["id"] as? String }, [denied.id, first.id, stale.id])
+        XCTAssertEqual(writes.compactMap { $0.json["version"] as? Int }, [0, 4, 7])
+        XCTAssertEqual(writes.compactMap { $0.json["date"] as? String }, Array(repeating: updated.date, count: 3))
         XCTAssertEqual(core.recorded("/api/todos").count, 1)
         XCTAssertEqual(store.currentTodoItems, [locked, updated, stale, untouched])
+    }
+
+    @MainActor func testBatchAbortsOnSessionExpiryAndCancellation() async throws {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        let state = snapshot(cursor: 1, rev: 4)
+        core.handle { @Sendable request in
+            if request.path == "/api/state" { return state }
+            return .json(["error": "登录已过期"], status: 401)
+        }
+        await store.refresh()
+        let items = [TodoItem(date: "2026-12-01"), TodoItem(date: "2026-12-02")]
+        let cancelled = Task { @MainActor in try await store.moveTodosToToday(items) }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertTrue(core.recorded("/api/todos/save").isEmpty)
+        do {
+            _ = try await store.moveTodosToToday(items)
+            XCTFail("Expected the expired session to abort the batch")
+        } catch { XCTAssertEqual(CoreError.wrap(error).status, 401) }
+        XCTAssertEqual(core.recorded("/api/todos/save").count, 1)
+        XCTAssertNil(store.state)
+    }
+
+    private static func waitFor(_ signal: XCTestExpectation) async {
+        let result = await XCTWaiter.fulfillment(of: [signal], timeout: 3)
+        XCTAssertEqual(result, .completed)
+    }
+
+    private func snapshot(cursor: Int, rev: Int?, date: String = "2026-12-05", epoch: Int = 0) -> StubResponse {
+        var state = stateJSON(sync: syncJSON(cursor: cursor, epoch: epoch), bots: [])
+        var summary: [String: Any] = ["date": date, "overdue": 0, "dueToday": 1, "review": 0, "total": 1,
+                                      "attention": false, "dailyPanel": true, "dailyPanelEnabled": true]
+        summary["rev"] = rev
+        state["todoSummary"] = summary
+        return .json(state)
+    }
+
+    @MainActor func testTodoRevisionIgnoresUnrelatedCursorChangesIncludingWhenZero() async throws {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        for (cursor, rev) in [(1, 0), (2, 0), (2, 1)] {
+            let state = snapshot(cursor: cursor, rev: rev)
+            core.handle { @Sendable r in r.path == "/api/state" ? state : .json(["items": []]) }
+            await store.refresh()
+            try await store.loadTodos()
+            XCTAssertEqual(core.recorded("/api/todos").count, rev + 1)
+        }
+    }
+
+    @MainActor func testCursorChurnPublishesFirstReadAndCoalescesLatestDemand() async throws {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        let first = XCTestExpectation(description: "First todo read started")
+        let latest = XCTestExpectation(description: "Latest todo read started")
+        let firstGate = AsyncStream<Void>.makeStream()
+        let latestGate = AsyncStream<Void>.makeStream()
+        defer { firstGate.continuation.finish(); latestGate.continuation.finish() }
+        func serve(_ cursor: Int, _ item: TodoItem, _ release: AsyncStream<Void>, _ started: XCTestExpectation) throws {
+            let state = snapshot(cursor: cursor, rev: nil)
+            var response = StubResponse.json(["items": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))]])
+            response.release = release
+            core.handle { @Sendable [response] request in
+                if request.path == "/api/state" { return state }
+                started.fulfill()
+                return response
+            }
+        }
+        let old = TodoItem(date: "2026-12-05"), new = TodoItem(date: "2026-12-05")
+        try serve(1, old, firstGate.stream, first)
+        await store.refresh()
+        let original = Task { try await store.loadTodos() }
+        await Self.waitFor(first)
+        try serve(2, new, latestGate.stream, latest)
+        await store.refresh()
+        let waiting = XCTestExpectation(description: "A newer read is requested while the first is pending")
+        let second = Task {
+            waiting.fulfill()
+            try await store.loadTodos()
+        }
+        await Self.waitFor(waiting)
+        try serve(3, new, latestGate.stream, latest)
+        await store.refresh()
+        let third = Task { try await store.loadTodos() }
+        firstGate.continuation.finish()
+        try await original.value
+        await Self.waitFor(latest)
+        XCTAssertEqual(store.todoItems, [old], "The panel can capture a same-day response during churn")
+        XCTAssertNil(store.currentTodoItems, "The old response cannot satisfy the new cursor")
+        latestGate.continuation.finish()
+        try await second.value
+        try await third.value
+        XCTAssertEqual(store.currentTodoItems, [new])
+        XCTAssertEqual(core.recorded("/api/todos").count, 2)
+    }
+
+    @MainActor func testCancelledDemandDoesNotStartAnotherReadAfterDateChange() async throws {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        let started = XCTestExpectation(description: "Read started before rollover")
+        let waiting = XCTestExpectation(description: "The new day has a waiting reader")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        var held = StubResponse.json(["items": []])
+        held.release = gate.stream
+        let old = snapshot(cursor: 1, rev: nil)
+        core.handle { @Sendable [held] r in
+            if r.path == "/api/state" { return old }
+            started.fulfill()
+            return held
+        }
+        await store.refresh()
+        let initial = Task { try await store.loadTodos() }
+        await Self.waitFor(started)
+        let next = snapshot(cursor: 2, rev: nil, date: "2026-12-06")
+        core.handle { @Sendable r in
+            if r.path == "/api/state" { return next }
+            XCTFail("No reader requested this follow-up")
+            return .json(["items": []])
+        }
+        await store.refresh()
+        let leaving = Task {
+            waiting.fulfill()
+            try await store.loadTodos()
+        }
+        await Self.waitFor(waiting)
+        leaving.cancel()
+        gate.continuation.finish()
+        try await initial.value
+        do { try await leaving.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        XCTAssertNil(store.todoItems, "Yesterday's response cannot populate today's panel")
+        XCTAssertEqual(core.recorded("/api/todos").count, 1)
+    }
+
+    @MainActor func testTodoMidnightGraceAndBoundedRetries() async throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-04T15:59:59Z"))
+        var waits: [TimeInterval] = []
+        var calls = 0
+        try await TodoDates.refreshAtMidnight(after: now, serverDate: { "2026-12-04" },
+            sleep: { waits.append($0) }, refresh: { calls += 1 })
+        XCTAssertEqual(waits, [4, 30, 30, 30])
+        XCTAssertEqual(calls, 4)
+
+        waits = []
+        calls = 0
+        try await TodoDates.refreshAtMidnight(after: now.addingTimeInterval(2),
+            serverDate: { calls == 1 ? "2026-12-04" : "2026-12-05" },
+            sleep: { waits.append($0) }, refresh: { calls += 1 })
+        XCTAssertEqual(waits, [2, 30])
+        XCTAssertEqual(calls, 2)
+
+        calls = 0
+        do {
+            try await TodoDates.refreshAtMidnight(after: now, serverDate: { "2026-12-04" },
+                sleep: { if $0 == 30 { throw CancellationError() } }, refresh: { calls += 1 })
+            XCTFail("Stopping the timer must cancel retries")
+        } catch is CancellationError {}
+        XCTAssertEqual(calls, 1)
+    }
+
+    @MainActor func testDraftsSurviveOfflineAndResetOnPrivacyChangeOrSessionEnd() async {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        let initial = snapshot(cursor: 1, rev: 1)
+        core.handle { @Sendable _ in initial }
+        await store.refresh()
+        store.todoSearch = "搜索"
+        store.todoQuickTitle = "草稿"
+        store.todoQuickDate = ""
+        store.offline()
+        await store.refresh()
+        XCTAssertEqual(store.todoSearch, "搜索")
+        XCTAssertEqual(store.todoQuickTitle, "草稿")
+        XCTAssertEqual(store.todoQuickDate, "")
+
+        store.offline()
+        let next = snapshot(cursor: 2, rev: 1, epoch: 2)
+        core.handle { @Sendable _ in next }
+        await store.refresh()
+        XCTAssertEqual(store.todoSearch, "")
+        XCTAssertEqual(store.todoQuickTitle, "")
+        XCTAssertNil(store.todoQuickDate)
+        store.todoQuickTitle = "仅当前账号可见"
+        let other = WorkspaceStore(client: StubCore().client())
+        XCTAssertEqual(other.todoQuickTitle, "")
+        store.endSession(SessionEnd(message: "已退出", deleteCredential: true))
+        XCTAssertEqual(store.todoQuickTitle, "")
+    }
+
+    @MainActor func testLegacySaveHasADateAndNoInboxCapability() async throws {
+        let core = StubCore()
+        let store = WorkspaceStore(client: core.client())
+        let legacy = StubResponse.json(stateJSON(bots: []))
+        let dated = TodoItem()
+        let saved = StubResponse.json(try JSONSerialization.jsonObject(with: JSONEncoder().encode(dated)))
+        core.handle { @Sendable r in
+            switch r.path {
+            case "/api/state": return legacy
+            case "/api/todos/save": return saved
+            default: return .json(["items": []])
+            }
+        }
+        await store.refresh()
+        XCTAssertFalse(store.supportsTodoInbox)
+        try await store.saveTodo(TodoItem(date: ""))
+        XCTAssertEqual(core.recorded("/api/todos/save").first?.json["date"] as? String, store.todoToday)
+    }
+
+    func testDailySnapshotSortsOverdueDatesAndKeepsReviewSeparate() {
+        let later = TodoItem(date: "2026-12-04"), earlier = TodoItem(date: "2026-12-01")
+        var review = TodoItem(date: earlier.date)
+        review.status = "review"
+        let groups = DailyTodoGroup.snapshot([later, review, earlier], on: "2026-12-05")
+        XCTAssertEqual(groups[.overdue], [earlier.id, later.id])
+        XCTAssertEqual(groups[.review], [review.id])
     }
 
     func testCalendarBoundaries() throws {

@@ -3,14 +3,15 @@ import NexClientKit
 
 struct DailyPanelToggle: View {
     let workspace: WorkspaceStore
-    var label = "每日待办面板"
+    var inSettings = true
     @State private var busy = false
     @State private var errorText = ""
 
     var body: some View {
         if let summary = workspace.state?.todoSummary {
             VStack(alignment: .leading) {
-                Toggle(label, isOn: Binding(get: { summary.dailyPanelEnabled }, set: { enabled in
+                if inSettings { Text("今日待办").font(.headline).accessibilityAddTraits(.isHeader) }
+                Toggle("每天首次打开时显示", isOn: Binding(get: { summary.dailyPanelEnabled }, set: { enabled in
                     guard !busy else { return }
                     busy = true
                     errorText = ""
@@ -103,6 +104,7 @@ private struct DailyTodoPanel: View {
     @State private var errorText = ""
     @State private var markFailed = false
     @State private var moving = false
+    @State private var moveResult: TodoMoveResult?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -137,9 +139,12 @@ private struct DailyTodoPanel: View {
             }
             .todoList(workspace)
             if !errorText.isEmpty { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
+            if let moveResult {
+                Text(moveResult.message).font(.caption).foregroundStyle(moveResult.failed == 0 ? Theme.success : Theme.danger)
+            }
             if markFailed { Button("重试记录已显示") { Task { await markShown() } } }
             Divider()
-            DailyPanelToggle(workspace: workspace, label: "每天首次打开时显示")
+            DailyPanelToggle(workspace: workspace, inSettings: false)
             HStack {
                 Spacer()
                 Button("关闭", action: close)
@@ -150,15 +155,18 @@ private struct DailyTodoPanel: View {
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 520, minHeight: 400, idealHeight: 560)
         #endif
-        .onAppear { Task { await markShown() } }
-        .onChange(of: workspace.currentTodoItems, initial: true) { _, items in
-            guard groups == nil, let items else { return }
-            var snapshot: [DailyTodoGroup: [String]] = [:]
-            for item in items {
-                if let group = item.dailyGroup(on: date) { snapshot[group, default: []].append(item.id) }
-            }
-            groups = snapshot
+        .onAppear {
+            capture(workspace.currentTodoItems)
+            Task { await markShown() }
         }
+        .onChange(of: workspace.todoPublication) { _, _ in
+            capture(workspace.todoItems)
+        }
+    }
+
+    private func capture(_ items: [TodoItem]?) {
+        guard groups == nil, workspace.todoToday == date, let items else { return }
+        groups = DailyTodoGroup.snapshot(items, on: date)
     }
 
     private func section(_ group: DailyTodoGroup, rows: [TodoItem]) -> some View {
@@ -172,7 +180,8 @@ private struct DailyTodoPanel: View {
                         moving = true
                         Task {
                             defer { moving = false }
-                            do { try await workspace.moveTodosToToday(pending) }
+                            moveResult = nil
+                            do { moveResult = try await workspace.moveTodosToToday(pending) }
                             catch { errorText = CoreError.wrap(error).message }
                         }
                     }.controlSize(.small).disabled(moving || pending.allSatisfy(\.runningAI))

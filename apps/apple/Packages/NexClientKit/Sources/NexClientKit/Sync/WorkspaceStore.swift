@@ -137,8 +137,10 @@ public final class WorkspaceStore {
     }
 
     func clearLocalAssets() {
+        cancelTodoRead()
         invalidateTodoList()
-        todoItems = nil
+        publishedTodoRevision = nil
+        publishedTodos = nil
         assetEpoch += 1
         localAssets.removeAll()
         botAvatars.removeAll()
@@ -151,55 +153,116 @@ public final class WorkspaceStore {
     public struct TodoListRevision: Equatable, Sendable {
         let sync: SyncIdentity
         let date: String
+        let todoRev: Int?
+        let invalidation: Int
+
+        func sameDay(as other: Self) -> Bool { sync.sameGeneration(as: other.sync) && date == other.date }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sameDay(as: rhs) && lhs.invalidation == rhs.invalidation && lhs.todoRev == rhs.todoRev
+                && (lhs.todoRev != nil || lhs.sync.cursor == rhs.sync.cursor)
+        }
     }
 
+    // Drafts live with this signed-in account, including while its state snapshot is offline.
+    public var todoSearch = ""
+    public var todoQuickTitle = ""
+    public var todoQuickDate: String?
+    @ObservationIgnored private var todoDraftIdentity: SyncIdentity?
+
+    func clearTodoDrafts() {
+        todoSearch = ""
+        todoQuickTitle = ""
+        todoQuickDate = nil
+        todoDraftIdentity = nil
+    }
+
+    private func scopeTodoDrafts(to next: SyncIdentity) {
+        if let old = todoDraftIdentity, old.coreId != next.coreId || old.privacyEpoch != next.privacyEpoch {
+            clearTodoDrafts()
+        }
+        todoDraftIdentity = next
+    }
+
+    public var supportsTodoInbox: Bool { state?.todoSummary != nil }
     public var todoToday: String { state?.todoSummary?.date ?? TodoDates.key(now()) }
     public var todoListRevision: TodoListRevision? {
-        sync.map { TodoListRevision(sync: $0, date: todoToday) }
+        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation) }
     }
-    public private(set) var todoItems: [TodoItem]?
+    private var publishedTodos: [TodoItem]?
+    public private(set) var todoPublication = 0
     public private(set) var todoLoadError: String?
+    private var todoInvalidation = 0
     private var loadedTodoRevision: TodoListRevision?
+    private var publishedTodoRevision: TodoListRevision?
     @ObservationIgnored private var todoLoad: (revision: TodoListRevision, task: Task<Void, Error>)?
     @ObservationIgnored private var midnightTask: Task<Void, Never>?
 
-    /// Freeze panel membership only after a successful read for this exact generation, cursor and day.
     public var currentTodoItems: [TodoItem]? {
         guard let revision = todoListRevision, loadedTodoRevision == revision else { return nil }
         return todoItems
     }
 
-    func invalidateTodoList() {
+    public var todoItems: [TodoItem]? {
+        guard let revision = todoListRevision, publishedTodoRevision?.sameDay(as: revision) == true else { return nil }
+        return publishedTodos
+    }
+
+    private func cancelTodoRead() {
         todoLoad?.task.cancel()
         todoLoad = nil
+    }
+
+    func invalidateTodoList() {
+        todoInvalidation += 1
         loadedTodoRevision = nil
         todoLoadError = nil
     }
 
-    /// Visible cards, the inspector and the todo screens share a single in-flight read.
     public func loadTodos() async throws {
-        guard let revision = todoListRevision else { throw CancellationError() }
-        if loadedTodoRevision == revision { return }
-        if let todoLoad, todoLoad.revision == revision { return try await todoLoad.task.value }
-        invalidateTodoList()
+        guard let generation = sync else { throw CancellationError() }
+        while let latest = todoListRevision, generation.sameGeneration(as: latest.sync) {
+            try Task.checkCancellation()
+            if loadedTodoRevision == latest { return }
+            guard let pending = todoLoad else { return try await startTodoRead(latest).value }
+            if pending.revision == latest { return try await pending.task.value }
+            // Only a still-interested caller starts a follow-up. Re-read the key after the await.
+            do { try await pending.task.value }
+            catch {
+                let failure = CoreError.wrap(error)
+                if failure.isCancellation || failure.endsSession || failure.status == 403 { throw error }
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func startTodoRead(_ requested: TodoListRevision) -> Task<Void, Error> {
+        todoLoadError = nil
         let task = Task { [client] in
             defer { if !Task.isCancelled { todoLoad = nil } }
             do {
                 let items = try await client.todos()
                 try Task.checkCancellation()
-                guard todoListRevision == revision else { throw CancellationError() }
-                todoItems = items
-                loadedTodoRevision = revision
+                guard let latest = todoListRevision, requested.sameDay(as: latest) else { return }
+                publishedTodos = items
+                publishedTodoRevision = requested
+                todoPublication += 1
+                loadedTodoRevision = requested == latest ? requested : nil
             } catch {
-                guard !Task.isCancelled, todoListRevision == revision else { throw CancellationError() }
+                guard !Task.isCancelled, let latest = todoListRevision,
+                      requested.sync.sameGeneration(as: latest.sync) else { throw CancellationError() }
                 let failure = report(error)
-                if failure.status == 403 { todoItems = nil }
-                if !failure.isCancellation { todoLoadError = failure.message }
+                if failure.status == 403 {
+                    publishedTodos = nil
+                    publishedTodoRevision = nil
+                    loadedTodoRevision = nil
+                }
+                if !failure.isCancellation && (latest == requested || failure.endsSession || failure.status == 403) { todoLoadError = failure.message }
                 throw failure
             }
         }
-        todoLoad = (revision, task)
-        try await task.value
+        todoLoad = (requested, task)
+        return task
     }
 
     public var bots: [Bot] { state?.bots ?? [] }
@@ -254,6 +317,8 @@ public final class WorkspaceStore {
     public init(client: CoreClient, timing: SyncTiming = SyncTiming()) {
         self.client = client; self.timing = timing
     }
+
+    deinit { midnightTask?.cancel() }
 
     public func loadFinanceAssistant() async {
         guard connection == .connected else { return }
@@ -368,14 +433,12 @@ public final class WorkspaceStore {
         if state == nil { connection = .connecting }
         openStream()
         midnightTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let now = Date()
-                guard let midnight = TodoDates.calendar.dateInterval(of: .day, for: now)?.end else { return }
-                try? await Task.sleep(for: .seconds(midnight.timeIntervalSince(now)))
-                guard !Task.isCancelled, let self else { return }
-                // Old empty dates are projected as today by Core, even when the cursor is unchanged.
-                self.invalidateTodoList()
-                await self.refresh()
+            while !Task.isCancelled, let now = self?.now() {
+                do {
+                    try await TodoDates.refreshAtMidnight(after: now, serverDate: { self?.state?.todoSummary?.date },
+                        sleep: { try await Task.sleep(for: .seconds($0)) },
+                        refresh: { await self?.refresh() })
+                } catch { return }
             }
         }
         let interval = timing.fallbackInterval
@@ -562,6 +625,7 @@ public final class WorkspaceStore {
     }
 
     func handleChange(_ change: ChangeEvent) {
+        scopeTodoDrafts(to: change.sync)
         if (change.reset && change.sync.revision == nil)
             || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
         if needsLiveCatchUp || change.sync.revision == nil || sync != change.sync { scheduleRefresh() }
@@ -597,7 +661,7 @@ public final class WorkspaceStore {
     func endSession(_ end: SessionEnd) {
         guard !ended else { return }
         ended = true
-        stop(); clearContent()
+        stop(); clearTodoDrafts(); clearContent()
         for c in conversations.values { c.discardDraft() }
         connection = .resyncing; notice = end.message
         onSessionEnded?(end)
@@ -636,6 +700,7 @@ public final class WorkspaceStore {
                 diskCacheScope = scope
             }
         }
+        scopeTodoDrafts(to: next.sync)
         let nextEpochs = Dictionary(uniqueKeysWithValues: next.bots.map { ($0.id, $0.row.int("memory_epoch") ?? 0) })
         for (id, epoch) in memoryEpochs where nextEpochs[id] != epoch {
             conversations[id]?.discardDraft()

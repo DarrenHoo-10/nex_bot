@@ -80,6 +80,7 @@ struct TodoActionRow: View {
     var open: ((String) -> Void)?
     @Environment(\.openTodo) private var openTodo
     @State private var busy = false
+    @State private var moveResult: TodoMoveResult?
     @State private var revising = false
     @State private var feedback = ""
     @State private var errorText = ""
@@ -107,7 +108,7 @@ struct TodoActionRow: View {
                 }.buttonStyle(.plain)
                 Spacer(minLength: 4)
                 if group == .overdue && item.dailyGroup(on: workspace.todoToday) == .overdue {
-                    Button("改到今天") { run { try await workspace.moveTodosToToday([item]) } }
+                    Button("改到今天") { run { moveResult = try await workspace.moveTodosToToday([item]) } }
                         .disabled(item.runningAI)
                 } else if item.status == "review" {
                     if inspector { Button("修改") { feedback = ""; revising = true } }
@@ -118,6 +119,9 @@ struct TodoActionRow: View {
                 }
             }
             .controlSize(.small)
+            if let moveResult {
+                Text(moveResult.message).font(.caption).foregroundStyle(moveResult.failed == 0 ? Theme.success : Theme.danger)
+            }
             if !errorText.isEmpty { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
         }
         .disabled(busy)

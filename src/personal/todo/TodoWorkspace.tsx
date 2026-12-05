@@ -1,5 +1,5 @@
 import { todoStatusLabels as labels } from "./TodoSurfaces";
-import { editableDate, newTodo, useTodoCache, useTodoSnapshot, type TodoCache } from "./todo-api";
+import { editableDate, moveResultText, newTodo, todoListRevision, useTodoCache, useTodoSnapshot, type TodoAction, type TodoCache } from "./todo-api";
 import {
   useEffect,
   useRef,
@@ -146,15 +146,16 @@ export function TodoWorkspace(props: WorkspaceProps) {
   return props.cache ? <TodoCalendar {...props} cache={props.cache}/> : <StandaloneWorkspace {...props}/>;
 }
 function StandaloneWorkspace(props: WorkspaceProps) {
-  const { sync, todoSummary } = props.state;
+  const { sync } = props.state;
   const scope = JSON.stringify([sync.coreId, sync.bootId, sync.privacyEpoch]);
-  const cache = useTodoCache(scope, true, JSON.stringify([sync.cursor, todoSummary?.date]));
+  const cache = useTodoCache(scope, true, todoListRevision(props.state));
   return <TodoCalendar key={scope} {...props} cache={cache}/>;
 }
 function TodoCalendar({
   state, cache, initialItem, sidebar, overlay, dark, collapsed, onNavigation, onOpenAgent,
 }: WorkspaceProps & { cache: TodoCache }) {
   const { items, busy, loaded, error } = useTodoSnapshot(cache);
+  const supportsInbox = !!state.todoSummary;
   const today = state.todoSummary?.date ?? shanghaiDate();
   const [selected, setSelected] = useState<string | null>(initialItem?.id ?? null);
   const [filter, setFilter] = useState("all"),
@@ -168,7 +169,7 @@ function TodoCalendar({
     setAnchor(current => current === previous ? today : current);
   }, [today]);
   const [quickDate, setQuickDate] = useState<string | null>();
-  const quickTarget = quickDate === undefined ? anchor : quickDate;
+  const quickTarget = quickDate === undefined || (!supportsInbox && quickDate === null) ? anchor : quickDate;
   const [quick, setQuick] = useState(""),
     [toast, setToast] = useState("");
   type ModalKind = "new" | "edit" | "result" | "revise" | "delete" | null;
@@ -200,7 +201,15 @@ function TodoCalendar({
     if (saved) setToast(message);
     return saved;
   };
-  const action = cache.action;
+  const action = async (item: Item, kind: TodoAction, feedback?: string) => {
+    const updated = await cache.action(item, kind, feedback);
+    if (updated) setToast(kind === "start" ? "已交给 AI" : kind === "stop" ? "正在停止" : "已更新待办");
+    return updated;
+  };
+  const moveOverdue = async (rows: Item[]) => {
+    const result = await cache.moveToToday(rows, today);
+    if (result) setToast(moveResultText(result));
+  };
   const update = (id: string, patch: Partial<Omit<Item, "date">> & { date?: string | null }) => {
     const item = items.find((x) => x.id === id);
     if (!item) return;
@@ -287,7 +296,7 @@ function TodoCalendar({
   const inRange = scoped.filter((x) => inPeriod(x.date, anchor, view)),
     filtered = inRange.filter((x) => matchesStatus(x.status, filter)),
     unscheduled = scoped.filter(
-      (x) => !x.date && matchesStatus(x.status, filter),
+      (x) => supportsInbox && !x.date && matchesStatus(x.status, filter),
     );
   const pinOverdue = view === "day" && anchor === today;
   const overdue = pinOverdue ? scoped.filter(item => isCalendarOverdue(item, today) && matchesStatus(item.status, filter))
@@ -303,7 +312,7 @@ function TodoCalendar({
     { id: "done", label: "已完成" },
   ].map((x) => ({
     ...x,
-    count: scoped.filter((i) => (!i.date || inPeriod(i.date, anchor, view) || (pinOverdue && isCalendarOverdue(i, today))) && matchesStatus(i.status, x.id)).length,
+    count: scoped.filter((i) => ((supportsInbox && !i.date) || inPeriod(i.date, anchor, view) || (pinOverdue && isCalendarOverdue(i, today))) && matchesStatus(i.status, x.id)).length,
   }));
   function Row({ item, moveable = false }: { item: Item; moveable?: boolean }) {
     return (
@@ -369,7 +378,7 @@ function TodoCalendar({
           <Avatar owner={item.owner} size={22} />
           <span className="todo-row-owner-name">{ownerName(item.owner)}</span>
         </button>
-        {moveable && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void cache.moveToToday([item], today)}>改到今天</button>}
+        {moveable && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void save({ ...item, date: today }, "已改到今天")}>改到今天</button>}
       </div>
     );
   }
@@ -550,7 +559,7 @@ function TodoCalendar({
             >
               {overdue.length > 0 && <section className="todo-group todo-overdue-group" aria-label="已过期">
                 <div className="todo-group-heading"><h2>已过期</h2><span>{overdue.length}</span>
-                  <button className="text-button" disabled={busy || !overdue.some(editableDate)} onClick={() => void cache.moveToToday(overdue, today)}>全部改到今天</button>
+                  <button className="text-button" disabled={busy || !overdue.some(editableDate)} onClick={() => void moveOverdue(overdue)}>全部改到今天</button>
                 </div>
                 <div className="todo-group-list">{overdue.map(item => <Row key={item.id} item={item} moveable />)}</div>
               </section>}
@@ -749,7 +758,7 @@ function TodoCalendar({
                   </div>
                 </div>
               )}
-              <details className="unscheduled-tray" open>
+              {supportsInbox && <details className="unscheduled-tray" open>
                 <summary>
                   <span>
                     <ListTodo size={14} />
@@ -763,7 +772,7 @@ function TodoCalendar({
                     <Row key={item.id} item={item} />
                   ))}
                 </div>
-              </details>
+              </details>}
             </div>
             <div className="todo-quick-wrap">
               <form
@@ -789,7 +798,7 @@ function TodoCalendar({
                   onChange={(e) => setQuick(e.target.value)}
                   maxLength={120}
                 />
-                <DatePicker label="新待办日期" today={today} value={quickTarget ?? ""} onChange={setQuickDate} />
+                <DatePicker label="新待办日期" clearable={supportsInbox} today={today} value={quickTarget ?? ""} onChange={setQuickDate} />
                 <button
                   className="todo-send"
                   type="submit"
@@ -859,6 +868,7 @@ function TodoCalendar({
                   </span>
                   <DatePicker
                     label="截止日期"
+                    clearable={supportsInbox}
                     today={today}
                     disabled={
                       busy || (task.status === "running" && !!task.taskId)
@@ -1107,7 +1117,7 @@ function TodoCalendar({
                   title: String(data.get("title")).trim(),
                   description: String(data.get("description")),
                   owner: String(data.get("owner")),
-                  date: String(data.get("date") ?? "") || null,
+                  date: String(data.get("date") ?? "") || (supportsInbox ? null : today),
                   priority: String(data.get("priority")),
                   steps: modal === "edit" ? editing!.steps : [],
                 };
@@ -1158,6 +1168,7 @@ function TodoCalendar({
                     <span>截止日期</span>
                     <DatePicker
                       label="截止日期"
+                      clearable={supportsInbox}
                       today={today}
                       name="date"
                       defaultValue={modal === "edit" ? editing?.date : anchor}

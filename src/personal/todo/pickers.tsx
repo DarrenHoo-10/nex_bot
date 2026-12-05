@@ -222,7 +222,7 @@ export function DatePicker({
   today?: string;
 }) {
   const [local, setLocal] = useState(defaultValue),
-    current = value ?? local,
+    current = (value ?? local) || (clearable ? "" : today),
     [month, setMonth] = useState(current || today),
     [focusDay, setFocusDay] = useState(current || today),
     grid = useRef<HTMLDivElement>(null);

@@ -28,8 +28,8 @@ import { AvatarPicker } from "./components/AvatarPicker";
 import { CreateBotDialog } from "./components/CreateBotDialog";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
 import type { TodoItem } from "../../shared/personal-todos";
-import { untilShanghaiMidnight } from "./todo/calendar-model";
-import { useTodoCache, type TodoVersion } from "./todo/todo-api";
+import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
+import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
@@ -371,7 +371,7 @@ export function AgentDesktop() {
   const hasCards = useMemo(() => messages.some(m => m.todo || m.todos), [messages]);
   const needsTodos = !!state && (page === "todo" || (!!summary && (dailyOpen || summary.dailyPanel ||
     (page === "agent" && ((detail && tab === "profile" && !!bot) || (chatVisible && hasCards))))));
-  const todoRevision = JSON.stringify([state?.sync.cursor, summary?.date]);
+  const todoRevision = todoListRevision(state);
   const todoCache = useTodoCache(todoScope, needsTodos, todoRevision);
   const [todoTarget, setTodoTarget] = useState<{ scope: string; id?: string; date?: string; sequence: number }>();
   const openTodo = useCallback((item?: TodoItem) => {
@@ -675,18 +675,31 @@ export function AgentDesktop() {
     }
     if (valid()) { publishedSync.current = next.sync; setState(next); setConnected(true); setError(""); setHistoryLoading(false); releaseSend(); }
   }, [chatVisible, section, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead]);
+  const midnightReload = useRef(reload);
+  useLayoutEffect(() => { midnightReload.current = reload; }, [reload]);
+  const coreDate = summary?.date;
   useEffect(() => {
-    if (!supportsTodos) return;
+    if (!coreDate) return;
+    const scope = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    const schedule = () => {
-      timer = setTimeout(() => {
-        void reload().catch((err: unknown) => setError(userErrorText(err)));
-        schedule();
-      }, untilShanghaiMidnight());
+    const scheduleMidnight = () => {
+      // Shifting the clock also catches a mount during the three seconds after midnight.
+      timer = setTimeout(() => void refresh(0), untilShanghaiMidnight(Date.now() - 3_000));
     };
-    schedule();
-    return () => clearTimeout(timer);
-  }, [supportsTodos, reload]);
+    const refresh = async (retries: number) => {
+      try { await midnightReload.current(false, scope.signal); }
+      catch (error) { if (!scope.signal.aborted) setError(userErrorText(error)); }
+      if (scope.signal.aborted) return;
+      if (coreDate < shanghaiDate() && retries < 3) {
+        timer = setTimeout(() => void refresh(retries + 1), 30_000);
+      } else {
+        scheduleMidnight();
+      }
+    };
+    scheduleMidnight();
+    // Publishing a new Core date cancels pending retries and starts the next day's schedule.
+    return () => { scope.abort(); clearTimeout(timer); };
+  }, [todoScope, coreDate]);
   useEffect(() => {
     const query = new URLSearchParams({ incremental: "1" });
     if (publishedSync.current?.cursor) query.set("after", String(publishedSync.current.cursor));

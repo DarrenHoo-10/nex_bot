@@ -1401,7 +1401,7 @@ export async function createPersonalApp(options: AppOptions) {
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
   if(!options.accountWorkspaces) feishu.start();
-  return { server, store, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliSupervisor, cliStream, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();

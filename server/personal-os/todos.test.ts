@@ -169,9 +169,25 @@ describe("durable unified todos", () => {
       const item = todos.save(f.input({ date: "2026-12-01" }));
       todos.action({ ...item, action }, f.app.store.session);
     }
-    expect(todos.summary(before)).toEqual({ date: "2026-12-05", overdue: 0, dueToday: 2, review: 1,
+    expect(todos.summary(before)).toEqual({ date: "2026-12-05", rev: 9, overdue: 0, dueToday: 2, review: 1,
       total: 3, attention: true, dailyPanel: true, dailyPanelEnabled: true });
     expect(todos.summary(after)).toMatchObject({ date: "2026-12-06", overdue: 1, dueToday: 1, review: 1, total: 3 });
+  });
+
+  it("advances the list revision on each todo write, including a soft delete, independently of the state cursor", async () => {
+    const f = await fixture(), todos = f.module();
+    expect(todos.summary().rev).toBe(0);
+    const item = todos.save(f.input());
+    expect(todos.summary().rev).toBe(1);
+    const updated = todos.save({ ...item, title: "修改标题" });
+    expect(todos.summary().rev).toBe(2);
+    todos.action({ ...updated, action: "delete" }, f.app.store.session);
+    expect(todos.summary().rev).toBe(3);
+    const cursor = () => Number(f.app.store.get("SELECT MAX(seq) AS cursor FROM sync_events")?.cursor);
+    const priorCursor = cursor();
+    todos.setDailyPanel("disable");
+    expect(cursor()).toBeGreaterThan(priorCursor);
+    expect(todos.summary().rev).toBe(3);
   });
 
   it("shares daily display and preference across sessions and Core restart", async () => {
@@ -282,7 +298,8 @@ describe("durable unified todos", () => {
     await f.restart();
     expect(f.module().tool(call, draft)).toMatchObject({ saved: true, item: { id: original.id, version: original.version } });
     expect(f.module().list()).toHaveLength(1);
-    const update = { action: "todo.save", todoId: original.id, expectedVersion: original.version, title: "更新后的界面待办", owner: f.bot, date: null };
+    const scheduled = f.module().save({ ...original, date: "2030-06-12" });
+    const update = { action: "todo.save", todoId: original.id, expectedVersion: scheduled.version, title: "更新后的界面待办", owner: f.bot };
     f.model.scripts.push(
       { kind: "openai-tool", calls: [{ id: "edit-todo", name: "broker", args: JSON.stringify(update) }] },
       { kind: "openai-text", text: "待办已更新，尚未开始。" },
@@ -290,20 +307,32 @@ describe("durable unified todos", () => {
     const editTask = f.app.agents.send(f.bot, "修改待办标题并分配给你，先不要执行", "todo-broker-edit").taskId;
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", editTask)?.status === "succeeded" && f.app.runtime.workers.size === 0);
     items = (await (await f.request("todos")).json() as { items: TodoItem[] }).items;
-    expect(items[0]).toMatchObject({ id: original.id, title: update.title, description: draft.description, steps: draft.steps, owner: f.bot, status: "todo", taskId: null, version: original.version + 1 });
+    expect(items[0]).toMatchObject({ id: original.id, title: update.title, description: draft.description, steps: draft.steps, owner: f.bot, status: "todo", taskId: null, version: scheduled.version + 1, date: scheduled.date });
     const editCall = f.app.store.get("SELECT * FROM tool_calls WHERE task_id=? AND tool_name='todo.save'", editTask)!;
-    expect(items[0].date).toBe("");
     expect(f.app.agents.messages(f.bot).find(m => m.task_id === task && m.role === "assistant")).toMatchObject({
       todo: { id: original.id, action: "save" },
       tool_steps: expect.arrayContaining([expect.objectContaining({ tool_name: "todo.save", summary: draft.title })]),
     });
-    expect(f.module().tool(editCall, update)).toMatchObject({ item: { version: original.version + 1 } });
+    expect(f.module().tool(editCall, update)).toMatchObject({ item: { version: scheduled.version + 1 } });
     expect(() => f.module().tool({ ...editCall, id: "stale-attempt" }, update)).toThrow("其他设备更新");
     expect(() => f.module().tool({ ...editCall, argument_hash: "changed" }, update)).toThrow("身份冲突");
     f.module().action({ id: original.id, version: items[0].version, action: "delete" }, f.app.store.session);
     expect(() => f.module().tool(call, draft)).toThrow("已删除");
     expect(f.module().list()).toHaveLength(0);
   });
+  it("moves a dated todo to the inbox when the model explicitly sends null", async () => {
+    const f = await fixture();
+    const item = f.module().save(f.input());
+    const args = { action: "todo.save", todoId: item.id, expectedVersion: item.version, date: null };
+    f.model.scripts.push(
+      { kind: "openai-tool", calls: [{ id: "clear-date", name: "broker", args: JSON.stringify(args) }] },
+      { kind: "openai-text", text: "已放入收件箱。" },
+    );
+    const task = f.app.agents.send(f.bot, "清除这项待办的日期", "todo-null-date").taskId;
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded" && f.app.runtime.workers.size === 0);
+    expect(f.module().get(item.id)).toMatchObject({ date: "", version: item.version + 1 });
+  });
+
   it("lets a model delete a panel todo and replay the durable receipt after restart", async () => {
     const f = await fixture();
     const item = f.module().save(f.input());
@@ -548,6 +577,12 @@ describe("durable unified todos", () => {
     ).toBe(401);
     expect(f.module().list()).toEqual([]);
     expect((await f.request("todos/daily-panel", { action: "disable" }, "synthetic-member")).ok).toBe(false);
-    expect(await (await f.request("state", undefined, "synthetic-member")).json()).not.toHaveProperty("todoSummary");
+    // Exercise the actual state projection independently of the local login gate above.
+    const memberSession = f.app.store.get("SELECT * FROM user_sessions WHERE token_hash=?", hash("synthetic-member"))!;
+    const ownerSession = f.app.store.get("SELECT * FROM user_sessions WHERE id=?", f.app.store.session)!;
+    for (const view of ["workspace", "summary", "full"] as const) {
+      expect(f.app.stateBody(ownerSession, view, f.app.origin)).toHaveProperty("todoSummary");
+      expect(f.app.stateBody(memberSession, view, f.app.origin)).not.toHaveProperty("todoSummary");
+    }
   });
 });

@@ -14,6 +14,7 @@ vi.mock("../../shared/html-preview", async (original) => {
 });
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { AgentDesktop } from "./AgentDesktop";
+import { TodoWorkspace } from "./todo/TodoWorkspace";
 
 let root: Root, container: HTMLDivElement;
 const sync = { cursor: 1, privacyEpoch: 1, coreId: "fixture", bootId: "boot" };
@@ -1022,6 +1023,12 @@ describe("Web todo surfaces", () => {
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "todo-fixture" })); });
   }
+  async function renderCalendar(next: State, initialItem?: TodoItem) {
+    await act(async () => {
+      root.render(createElement(TodoWorkspace, { state: next, initialItem, sidebar: null, dark: false,
+        collapsed: false, onNavigation: () => {}, onOpenAgent: () => {} }));
+    });
+  }
   const click = (button: HTMLButtonElement) => act(async () => { button.click(); });
   const button = (parent: ParentNode, text: string) =>
     [...parent.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === text)!;
@@ -1082,17 +1089,98 @@ describe("Web todo surfaces", () => {
     expect(fixture.api).toHaveBeenCalledWith("todos/save", expect.objectContaining({ title: "无日期", date: null, version: 0 }));
   });
 
-  it("reloads the workspace state at Shanghai midnight without a sync event", async () => {
+  it("refreshes todo details for a numeric todo revision or date change, falling back to the cursor", async () => {
+    await showTodos([]);
+    const summary = state.todoSummary!;
+    const render = (cursor: number, rev?: number, date = today) => renderCalendar({
+      ...state, sync: { ...sync, cursor }, todoSummary: { ...summary, date, rev },
+    });
+    const reads = () => fixture.api.mock.calls.filter(([route]) => route === "todos").length;
+    await render(10, 0);
+    const before = reads();
+    await render(11, 0);
+    expect(reads()).toBe(before);
+    await render(11, 1);
+    expect(reads()).toBe(before + 1);
+    await render(11, 1, "2026-12-06");
+    expect(reads()).toBe(before + 2);
+    await render(11);
+    await render(12);
+    expect(reads()).toBe(before + 4);
+  });
+
+  it("hides the inbox and every date-clearing option in a workspace from an older Core", async () => {
+    const legacy = todo("任务");
+    await showTodos([legacy]);
+    await renderCalendar({ ...state, todoSummary: undefined }, legacy);
+    expect(container.querySelector(".unscheduled-tray")).toBeNull();
+    expect(container.querySelectorAll(".picker-clear")).toHaveLength(0);
+    await click(container.querySelector<HTMLButtonElement>(".todo-edit-title")!);
+    expect(container.querySelector("dialog[open]")).toBeTruthy();
+    expect(container.querySelectorAll(".picker-clear")).toHaveLength(0);
+    expect(container.querySelector<HTMLInputElement>('dialog input[name="date"]')?.value).toBe(legacy.date);
+  });
+
+  it.each(["workspace", "daily panel"])("reports a partially successful bulk move once in the %s", async surface => {
+    const daily = surface === "daily panel";
+    await showTodos([todo("第一项", { date: "2026-12-02" }), todo("第二项", { date: "2026-12-03" })], [], daily);
+    if (!daily) await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+    const view = container.querySelector(daily ? ".daily-todo-panel" : ".todo-app")!;
+    fixture.api.mockResolvedValueOnce({}).mockRejectedValueOnce(Object.assign(new Error("保存失败"), { status: 503 }));
+    await click(button(view, "全部改到今天"));
+    const reports = [...view.querySelectorAll('[role="status"]')].filter(row => row.textContent === "已改到今天 1 项，失败 1 项");
+    expect(reports).toHaveLength(1);
+  });
+
+  it.each([
+    { status: "todo" as const, owner: "agent", action: "交给Fixture", toast: "已交给 AI" },
+    { status: "running" as const, owner: "agent", action: "停止执行", toast: "正在停止" },
+    { status: "todo" as const, owner: "me", action: "标记完成", toast: "已更新待办" },
+  ])("restores the workspace toast for $action", async ({ status, owner, action, toast }) => {
+    const row = todo("处理任务", { status, owner, taskId: status === "running" ? "task" : null });
+    await showTodos([row]);
+    await renderCalendar(state, row);
+    await click(button(container.querySelector(".todo-detail-footer")!, action));
+    expect(container.querySelector(".todo-toast")?.textContent).toBe(toast);
+  });
+
+  it.each([true, false])("refreshes three seconds after Shanghai midnight and bounds retries (Core rolls over: %s)", async rollover => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
       vi.setSystemTime(new Date("2026-12-05T15:59:59.998Z"));
       await showTodos([]);
       const reads = () => fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace")).length;
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
       const before = reads();
-      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await tick(3_001);
       expect(reads()).toBe(before);
-      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-      expect(reads()).toBeGreaterThan(before);
+      await tick(1);
+      expect(reads()).toBe(before + 1);
+      await tick(29_999);
+      expect(reads()).toBe(before + 1);
+      if (rollover) state = { ...state, todoSummary: { ...state.todoSummary!, date: "2026-12-06" } };
+      await tick(1);
+      expect(reads()).toBe(before + 2);
+      await tick(90_000);
+      expect(reads()).toBe(before + (rollover ? 2 : 4));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("aborts an in-flight midnight reload on unmount and leaves no retry behind", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-05T16:00:01.000Z"));
+      await showTodos([]);
+      let finish!: (result: State) => void;
+      fixture.api.mockImplementationOnce(() => new Promise<State>(resolve => { finish = resolve; }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      const [route, , signal] = fixture.api.mock.calls.at(-1)!;
+      expect(route).toMatch(/^state\?view=workspace/);
+      await act(async () => { root.render(null); });
+      expect(signal.aborted).toBe(true);
+      const calls = fixture.api.mock.calls.length;
+      await act(async () => { finish(state); await vi.advanceTimersByTimeAsync(120_000); });
+      expect(fixture.api.mock.calls).toHaveLength(calls);
     } finally { vi.useRealTimers(); }
   });
 
@@ -1105,6 +1193,7 @@ describe("Web todo surfaces", () => {
     expect(panel.querySelector('[aria-label="已过期"]')?.textContent).not.toContain("交付");
     expect(button(panel, "改到今天").disabled).toBe(true);
     expect(panel.textContent).not.toContain("收件箱条目");
+    expect(panel.querySelector(".todo-preference label")?.textContent).toBe("每天首次打开时显示");
     await act(async () => { panel.querySelector("input")!.click(); });
     expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "disable" });
     expect(panel.querySelector("input")!.checked).toBe(false);
@@ -1118,6 +1207,7 @@ describe("Web todo surfaces", () => {
     await click(container.querySelector<HTMLButtonElement>(".workspace-account-name")!);
     await click(button(container.querySelector(".account-menu")!, "设置"));
     const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
+    expect(preference.closest("label")?.textContent).toBe("每天首次打开时显示");
     expect(preference.checked).toBe(false);
     await act(async () => { preference.click(); });
     expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "enable" });

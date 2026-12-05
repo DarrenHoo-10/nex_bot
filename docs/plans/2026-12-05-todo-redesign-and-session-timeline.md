@@ -98,6 +98,7 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 ```ts
 {
   date: "2026-12-05",   // Asia/Shanghai 的今天，客户端统一用它判断"今天"和"已过期"
+  rev: 42,              // 全部待办（含已完成、软删除）的 version 之和；空表为 0
   overdue: 2,           // 未完成、不是待验收、有日期且早于今天
   dueToday: 3,          // 未完成、不是待验收、日期是今天（含 due_date='' 且 undated=0 的旧数据）
   review: 1,            // 待验收
@@ -109,9 +110,9 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 ```
 
 - **放进状态**：加在 `stateBody`（`index.ts:404-456`）里，挨着 `cliAgents`（`:449`）。
-- **只给主人**：`/api/todos` 只对主人开放（`index.ts:920-921`），这里也一样。`stateBody` 现在不接收会话参数，要从路由（`:965-969`）把 `session` 传进来。
-- **数字什么时候更新**：任何待办写入都会触发状态重新加载，数字随之更新。
-- **跨过午夜**：服务端在零点不会发任何事件。Web 在 `AgentDesktop` 设一个到下一个上海零点的定时器，到点调用 `reload()`；Apple 在 `WorkspaceStore` 做同样的事。
+- **只给主人**：`/api/todos` 和状态摘要都只对主人开放。状态路由把已鉴权的 `session` 传给 `stateBody`，仅在 `session.user_id === store.owner` 时加入 `todoSummary`。
+- **数字什么时候更新**：每条待办新建时版本为 1，修改、完成或软删除时递增。Web 和 Apple 用账号、`rev` 和摘要日期判断列表是否需要重读。旧 Core 缺少 `rev` 时回退到工作区游标。没有 `todoSummary` 的 Core 沿用有日期的待办界面，隐藏收件箱和「无日期」。
+- **跨过午夜**：Web 和 Apple 在上海零点后 3 秒刷新状态。若 Core 日期仍未推进，每隔 30 秒重试，最多重试 3 次。
 - **时区统一**：Web 的待办页现在用本地时间算「今天」（`TodoWorkspace.tsx:50-54`、`calendar-model.ts:1-2`），改为用 `todoSummary.date`。
 
 ### 2.4 每日面板
@@ -128,7 +129,7 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 
 - **Web**：
   - 在检查器「工作」页签（`AgentDesktop.tsx:1359-1435`）的「后台任务」（`:1374`）前加「待办」分组。
-  - 数据：打开检查器时拉 `/api/todos`，筛出 `owner === bot.id` 且未完成的项。游标变化时重新拉。
+  - 数据：打开检查器时拉 `/api/todos`，筛出 `owner === bot.id` 且未完成的项。列表按 2.3 的版本规则刷新。
   - 动作全部复用现有接口：
     - 验收：`todos/action complete`
     - 修改：`todos/action start` 带 `feedback`，复用 `AgentDesktop.tsx:1103` 的对话框
@@ -157,7 +158,7 @@ CREATE TRIGGER sync_user_preferences_UPDATE AFTER UPDATE ON user_preferences BEG
 | `AgentDesktop.tsx` | 检查器「待办」分组、对话卡片、每日面板浮层、零点定时刷新 |
 | `HomePage.tsx:35` | 宣传文案加上收件箱 |
 
-「全部改到今天」直接在客户端逐条保存，每条都带版本号。遇到 409 就重新加载。这样不需要新增批量接口。
+「全部改到今天」直接在客户端逐条保存可以改期的待办，每条都带版本号。单项保存失败时继续处理后续项；遇到版本冲突（409）时停止并重新加载。结束后汇总成功和未能修改的数量。
 
 ### 2.8 Apple 改动清单
 

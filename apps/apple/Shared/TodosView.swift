@@ -14,9 +14,10 @@ struct TodosView: View {
     @State private var unscheduledExpanded = true
     @State private var filter = "all"
     @State private var anchor = Date()
-    @State private var query = ""
-    @State private var quickText = ""
-    @State private var quickDate: String?
+    private var quickTarget: String {
+        guard let date = workspace.todoQuickDate, !date.isEmpty || workspace.supportsTodoInbox else { return anchorKey }
+        return date
+    }
     @State private var pickingQuickDate = false
     @State private var editing: TodoItem?
     @State private var errorText = ""
@@ -51,7 +52,7 @@ struct TodosView: View {
     }
 
     private var scoped: [TodoItem] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = workspace.todoSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return items }
         return items.filter {
             ($0.title + " " + $0.description + " " + ownerName($0.owner)).lowercased().contains(q)
@@ -64,7 +65,7 @@ struct TodosView: View {
         inRange.filter { $0.matches(filter) }
     }
     private var unscheduled: [TodoItem] {
-        scoped.filter { $0.date.isEmpty && $0.matches(filter) }
+        workspace.supportsTodoInbox ? scoped.filter { $0.date.isEmpty && $0.matches(filter) } : []
     }
     private func pinnedOverdue(_ item: TodoItem) -> Bool {
         period == "day" && anchorKey == todayKey && !item.date.isEmpty && item.date < todayKey && item.status != "done"
@@ -77,7 +78,7 @@ struct TodosView: View {
     private var selectedItem: TodoItem? { items.first { $0.id == selected } }
 
     private func filterCount(_ id: String) -> Int {
-        scoped.filter { ($0.date.isEmpty || dayKeys.contains($0.date) || pinnedOverdue($0)) && $0.matches(id) }.count
+        scoped.filter { (($0.date.isEmpty && workspace.supportsTodoInbox) || dayKeys.contains($0.date) || pinnedOverdue($0)) && $0.matches(id) }.count
     }
 
     private var periodTitleText: String {
@@ -148,8 +149,6 @@ struct TodosView: View {
             if let old, next?.sameGeneration(as: old) != true {
                 selected = nil
                 editing = nil
-                quickText = ""
-                query = ""
                 errorText = ""
                 toastText = ""
             }
@@ -212,17 +211,19 @@ struct TodosView: View {
                             } else {
                                 dayAgenda
                             }
-                            DisclosureGroup(isExpanded: $unscheduledExpanded) {
-                                if unscheduled.isEmpty {
-                                    Text("没有无日期的待办").font(.caption).foregroundStyle(Theme.muted)
-                                } else {
-                                    todoCardGroup(unscheduled)
+                            if workspace.supportsTodoInbox {
+                                DisclosureGroup(isExpanded: $unscheduledExpanded) {
+                                    if unscheduled.isEmpty {
+                                        Text("没有无日期的待办").font(.caption).foregroundStyle(Theme.muted)
+                                    } else {
+                                        todoCardGroup(unscheduled)
+                                    }
+                                } label: {
+                                    Label("收件箱 \(unscheduled.count) · 无日期", systemImage: "tray")
+                                        .font(.subheadline.weight(.semibold))
                                 }
-                            } label: {
-                                Label("收件箱 \(unscheduled.count) · 无日期", systemImage: "tray")
-                                    .font(.subheadline.weight(.semibold))
+                                .tint(Theme.muted)
                             }
-                            .tint(Theme.muted)
                         }
                         .frame(maxWidth: stageMaxWidth, alignment: .leading)
                         .frame(maxWidth: .infinity)
@@ -247,12 +248,12 @@ struct TodosView: View {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                TextField("搜索待办", text: $query)
+                TextField("搜索待办", text: Bindable(workspace).todoSearch)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .autocorrectionDisabled()
-                if !query.isEmpty {
-                    Button { query = "" } label: {
+                if !workspace.todoSearch.isEmpty {
+                    Button { workspace.todoSearch = "" } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     }.buttonStyle(.plain)
                 }
@@ -429,7 +430,7 @@ struct TodosView: View {
             if unscheduled.isEmpty && overdue.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "calendar").font(.system(size: 28)).foregroundStyle(Theme.muted)
-                    Text(query.isEmpty ? "这一天暂时没有匹配的待办" : "没有找到相关待办")
+                    Text(workspace.todoSearch.isEmpty ? "这一天暂时没有匹配的待办" : "没有找到相关待办")
                         .font(.subheadline).foregroundStyle(Theme.muted)
                     Button { editing = TodoItem(date: anchorKey) } label: {
                         Label("安排一件事", systemImage: "plus")
@@ -735,9 +736,9 @@ struct TodosView: View {
     }
 
     private var quickAddBar: some View {
-        let trimmed = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = workspace.todoQuickTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: 8) {
-            Button { editing = TodoItem(date: quickDate ?? anchorKey) } label: {
+            Button { editing = TodoItem(date: quickTarget) } label: {
                 Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.muted)
                     .frame(width: 30, height: 30)
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -746,7 +747,7 @@ struct TodosView: View {
             .help("填写完整待办")
             .accessibilityLabel("填写完整待办")
 
-            TextField("添加待办", text: $quickText)
+            TextField("添加待办", text: Bindable(workspace).todoQuickTitle)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
                 .onSubmit { Task { await addQuick() } }
@@ -755,12 +756,12 @@ struct TodosView: View {
             Button {
                 pickingQuickDate = true
             } label: {
-                Label(dueText(quickDate ?? anchorKey), systemImage: (quickDate ?? anchorKey).isEmpty ? "tray" : "calendar")
+                Label(dueText(quickTarget), systemImage: quickTarget.isEmpty ? "tray" : "calendar")
                     .font(.caption).padding(.horizontal, 8).padding(.vertical, 5)
                     .background(Theme.secondary, in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("新待办日期，\(dueText(quickDate ?? anchorKey))")
+            .accessibilityLabel("新待办日期，\(dueText(quickTarget))")
             .popover(isPresented: $pickingQuickDate) {
                 VStack(alignment: .leading, spacing: 12) {
                     let today = TodoDates.parse(todayKey) ?? Date()
@@ -772,9 +773,9 @@ struct TodosView: View {
                     if let monday = calendar.dateInterval(of: .weekOfYear, for: today)?.end {
                         Button("下周一") { pickQuickDate(TodoDates.key(monday)) }
                     }
-                    Button("无日期") { pickQuickDate("") }
+                    if workspace.supportsTodoInbox { Button("无日期") { pickQuickDate("") } }
                     DatePicker("选择日期", selection: Binding(
-                        get: { TodoDates.parse(quickDate ?? anchorKey) ?? anchor },
+                        get: { TodoDates.parse(quickTarget) ?? anchor },
                         set: { pickQuickDate(TodoDates.key($0)) }
                     ), displayedComponents: .date)
                 }
@@ -863,25 +864,29 @@ struct TodosView: View {
         busy = true
         errorText = ""
         defer { busy = false }
-        do { try await workspace.moveTodosToToday(items) }
+        do {
+            let result = try await workspace.moveTodosToToday(items)
+            if result.failed == 0 { showToast(result.message) }
+            else { errorText = result.message }
+        }
         catch { errorText = CoreError.wrap(error).message }
     }
 
     private func pickQuickDate(_ date: String) {
-        quickDate = date
+        workspace.todoQuickDate = date
         pickingQuickDate = false
     }
 
     private func addQuick() async {
-        let title = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = workspace.todoQuickTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !busy else { return }
         busy = true; errorText = ""
         defer { busy = false }
-        var item = TodoItem(date: quickDate ?? anchorKey)
+        var item = TodoItem(date: quickTarget)
         item.title = title
         do {
             let created: TodoItem = try await workspace.saveTodo(item)
-            quickText = ""
+            if workspace.todoQuickTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title { workspace.todoQuickTitle = "" }
             selected = created.id
             showToast("已添加待办")
         } catch {
@@ -949,11 +954,13 @@ private struct TodoEditorSheet: View {
                         ForEach(workspace.bots) { bot in Text(bot.name).tag(bot.id) }
                     }
                     .disabled(lockedOwner)
-                    Toggle("无日期", isOn: $undated)
-                        .onChange(of: undated) { _, on in
-                            draft.date = on ? "" : workspace.todoToday
-                        }
-                    if !undated {
+                    if workspace.supportsTodoInbox {
+                        Toggle("无日期", isOn: $undated)
+                            .onChange(of: undated) { _, on in
+                                draft.date = on ? "" : workspace.todoToday
+                            }
+                    }
+                    if !undated || !workspace.supportsTodoInbox {
                         DatePicker("截止日期", selection: Binding(
                             get: { TodoDates.parse(draft.date) ?? Date() },
                             set: { draft.date = TodoDates.key($0) }
@@ -994,7 +1001,7 @@ private struct TodoEditorSheet: View {
         defer { busy = false }
         var body = draft
         body.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if undated { body.date = "" }
+        if undated && workspace.supportsTodoInbox { body.date = "" }
         do {
             let updated: TodoItem = try await workspace.saveTodo(body)
             await saved(updated)
@@ -1123,13 +1130,15 @@ struct TodoDetailsPane: View {
                                     }
                                 ), displayedComponents: .date)
                                 .labelsHidden().controlSize(.small).disabled(busy || lockedByAI)
-                                Button {
-                                    var copy = item; copy.date = ""
-                                    Task { await onPatch(copy) }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(Theme.muted)
+                                if workspace.supportsTodoInbox {
+                                    Button {
+                                        var copy = item; copy.date = ""
+                                        Task { await onPatch(copy) }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(Theme.muted)
+                                    }
+                                    .buttonStyle(.plain).disabled(busy || lockedByAI).help("无日期").accessibilityLabel("无日期，放进收件箱")
                                 }
-                                .buttonStyle(.plain).disabled(busy || lockedByAI).help("无日期").accessibilityLabel("无日期，放进收件箱")
                             }
                         }
                         Divider().overlay(Theme.border)

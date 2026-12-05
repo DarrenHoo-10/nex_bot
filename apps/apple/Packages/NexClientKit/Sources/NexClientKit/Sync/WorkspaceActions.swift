@@ -741,23 +741,42 @@ extension WorkspaceStore {
 
     @discardableResult
     public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
-        try await mutateTodos { try await client.saveTodo(item) }
+        var draft = item
+        if draft.date.isEmpty && !supportsTodoInbox { draft.date = todoToday }
+        return try await mutateTodos { try await client.saveTodo(draft) }
     }
 
     public func actOnTodo(_ item: TodoItem, _ action: String, feedback: String? = nil) async throws {
         try await mutateTodos { try await client.performTodoAction(TodoAction(item, action: action, feedback: feedback)) }
     }
 
-    public func moveTodosToToday(_ items: [TodoItem]) async throws {
+    public func moveTodosToToday(_ items: [TodoItem]) async throws -> TodoMoveResult {
         guard let generation = sync else { throw CancellationError() }
         let today = todoToday
-        try await mutateTodos {
-            for var item in items where !item.runningAI {
+        let editable = items.filter { !$0.runningAI }
+        return try await mutateTodos {
+            var result = TodoMoveResult()
+            for var item in editable {
                 try Task.checkCancellation()
                 guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
                 item.date = today
-                _ = try await client.saveTodo(item)
+                do {
+                    _ = try await client.saveTodo(item)
+                    result.moved += 1
+                } catch {
+                    let failure = CoreError.wrap(error)
+                    if failure.isCancellation || failure.endsSession || failure.kind == .identityChanged || failure.code == "identity_unavailable" {
+                        throw error
+                    }
+                    result.failed += 1
+                    result.lastError = failure.message
+                    if failure.status == 409 {
+                        result.unattempted = editable.count - result.moved - result.failed
+                        break
+                    }
+                }
             }
+            return result
         }
     }
 
@@ -765,12 +784,16 @@ extension WorkspaceStore {
         guard let generation = sync else { throw CancellationError() }
         let result: Result<T, Error>
         do { result = .success(try await operation()) }
+        catch is CancellationError { result = .failure(CancellationError()) }
         catch { result = .failure(report(error)) }
         if sync?.sameGeneration(as: generation) == true {
             // Also reconcile partial bulk saves and version conflicts.
-            invalidateTodoList()
+            let previous = todoListRevision
             await refresh()
-            if sync?.sameGeneration(as: generation) == true { try? await loadTodos() }
+            if sync?.sameGeneration(as: generation) == true {
+                if previous == todoListRevision { invalidateTodoList() }
+                try? await loadTodos()
+            }
         }
         let value = try result.get()
         guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }

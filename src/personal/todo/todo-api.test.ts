@@ -11,18 +11,31 @@ const item = (id: string, version: number): TodoItem => ({
 });
 
 describe("shared workspace todo cache", () => {
-  it("moves editable rows sequentially, stops on a conflict, and reads back partial success", async () => {
+  it("continues after a server error and stops on the HTTP adapter's 409, retaining all earlier outcomes", async () => {
     const cache = new TodoCache();
-    const rows = [item("first", 1), { ...item("locked", 3), status: "running" as const, taskId: "job" }, item("changed", 4), item("last", 1)];
-    const persisted = [{ ...rows[0], date: "2026-12-05", version: 2 }, rows[1], { ...rows[2], version: 5 }, rows[3]];
-    request.mockReset().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("待办已变化，请刷新")).mockResolvedValueOnce({ items: persisted });
-    expect(await cache.moveToToday(rows, "2026-12-05")).toBe(false);
-    expect(request.mock.calls).toEqual([
-      ["todos/save", { ...rows[0], date: "2026-12-05" }],
-      ["todos/save", { ...rows[2], date: "2026-12-05" }],
-      ["todos"],
-    ]);
-    expect(cache.snapshot()).toMatchObject({ items: persisted, error: "待办已变化，请刷新", busy: false });
+    const rows = [item("first", 1), { ...item("locked", 3), status: "running" as const, taskId: "job" },
+      item("failed", 1), item("another", 2), item("conflict", 4), item("last", 1)];
+    const today = "2026-12-05";
+    const persisted = rows.map(row => ["first", "another"].includes(row.id) ? { ...row, date: today, version: row.version + 1 } : row);
+    const actual = await vi.importActual<typeof import("../api")>("../api");
+    request.mockReset().mockImplementation(actual.api);
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ error: "保存失败" }, { status: 500 }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ error: "待办已变化，请刷新" }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ items: persisted }));
+    try {
+      expect(await cache.moveToToday(rows, today)).toEqual({ moved: 2, failed: 2, unattempted: 1 });
+      expect(request.mock.calls).toEqual([
+        ["todos/save", { ...rows[0], date: today }],
+        ["todos/save", { ...rows[2], date: today }],
+        ["todos/save", { ...rows[3], date: today }],
+        ["todos/save", { ...rows[4], date: today }],
+        ["todos"],
+      ]);
+      expect(cache.snapshot()).toMatchObject({ items: persisted, error: "", busy: false });
+    } finally { fetch.mockRestore(); }
   });
   it("discards an older GET that resolves after the mutation refresh", async () => {
     const cache = new TodoCache();

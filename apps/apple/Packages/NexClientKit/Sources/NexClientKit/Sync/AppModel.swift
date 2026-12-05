@@ -120,6 +120,7 @@ public final class AppModel {
 
     /// Signs out: tells Core (best effort), deletes the credential, drops all cached content.
     public func logout() async {
+        workspace?.clearTodoDrafts()
         workspace?.clearContent(); workspace?.stop(); workspace = nil; credential = nil
         await service.logout()
         hasSavedLogin = false

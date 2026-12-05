@@ -1,6 +1,7 @@
 import Foundation
 
 public struct TodoSummary: Codable, Sendable, Equatable {
+    public let rev: Int?
     public let date: String
     public let overdue, dueToday, review, total: Int
     public let attention, dailyPanel, dailyPanelEnabled: Bool
@@ -23,6 +24,29 @@ public struct MessageTodo: Sendable, Equatable {
 
 public enum DailyTodoGroup: String, CaseIterable, Sendable {
     case overdue = "已过期", today = "今天", review = "待验收"
+
+    public static func snapshot(_ items: [TodoItem], on date: String) -> [Self: [String]] {
+        var groups: [Self: [TodoItem]] = [:]
+        for item in items {
+            if let group = item.dailyGroup(on: date) { groups[group, default: []].append(item) }
+        }
+        groups[.overdue]?.sort { $0.date < $1.date }
+        return groups.mapValues { $0.map(\.id) }
+    }
+}
+
+public struct TodoMoveResult: Sendable, Equatable {
+    public internal(set) var moved = 0
+    public internal(set) var failed = 0
+    public internal(set) var unattempted = 0
+    public internal(set) var lastError: String?
+
+    public var message: String {
+        var text = "已改到今天 \(moved) 项，失败 \(failed) 项"
+        if unattempted > 0 { text += "，未处理 \(unattempted) 项" }
+        if let lastError { text += "。\(lastError)" }
+        return text
+    }
 }
 
 public struct TodoStep: Codable, Sendable, Hashable {
@@ -101,6 +125,25 @@ public enum TodoDates {
         calendar.minimumDaysInFirstWeek = 4
         return calendar
     }
+    /// One wake-up three seconds into the Shanghai day, then at most three retries if Core still reports yesterday.
+    @MainActor static func refreshAtMidnight(after now: Date, serverDate: @MainActor () -> String?,
+                                            sleep: @MainActor (TimeInterval) async throws -> Void,
+                                            refresh: @MainActor () async -> Void) async throws {
+        let previousDay = now.addingTimeInterval(-3)
+        let midnight = calendar.dateInterval(of: .day, for: previousDay)!.end
+        let previousDate = key(previousDay)
+        try await sleep(midnight.addingTimeInterval(3).timeIntervalSince(now))
+        try Task.checkCancellation()
+        await refresh()
+        for _ in 0..<3 {
+            guard serverDate() == previousDate else { return }
+            try await sleep(30)
+            try Task.checkCancellation()
+            guard serverDate() == previousDate else { return }
+            await refresh()
+        }
+    }
+
     public static func key(_ date: Date) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
