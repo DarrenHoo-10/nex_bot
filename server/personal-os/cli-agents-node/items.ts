@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 import { isVideoFileName, videoExtension } from "../../../shared/cli-images.ts";
 import { inboxWords } from "./inbox.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
+import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
 
 /** Full device-local tool input/output requested only by the turn ledger. */
 export type LedgerToolInputs = Map<string, { input: unknown; output: unknown }>;
@@ -675,6 +676,14 @@ function norm(value: unknown): string {
 
 const CODEX_INJECTED_USER = /^\s*(<environment_context>|<user_instructions>|<turn_aborted>|<permissions instructions>|# AGENTS\.md instructions|<INSTRUCTIONS>)/;
 
+/** A Codex app answer to `request_user_input_async` (the reply envelope) as the person's message: the answers alone. */
+function codexReplyItem(id: string, ts: number, text: string): MappedRecord | null {
+  const rows = parseCodexQuestionReply(text);
+  if (!rows) return null;
+  const answers = rows.map((row) => row.answer.trim()).filter(Boolean).join("\n");
+  return { items: answers ? [{ kind: "user", id, ts, text: itemText(answers) }] : [] };
+}
+
 function codexSubagentNotification(text: string): CliTaskEnd | undefined {
   const match = /^\s*<subagent_notification>([\s\S]*?)<\/subagent_notification>\s*$/.exec(text);
   if (!match) return undefined;
@@ -826,6 +835,8 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
         const task = codexSubagentNotification(text);
         return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
       }
+      const answered = codexReplyItem(id, ts, text);
+      if (answered) return answered;
       if (text.trim() === "" && images.length === 0) return none;
       const user: CliItem = { kind: "user", id, ts, text: itemText(text) };
       if (images.length > 0) user.images = images.slice(0, 20);
@@ -918,6 +929,8 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
           return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
         }
         if (CODEX_INJECTED_USER.test(text)) return none;
+        const answered = codexReplyItem(id, ts, text);
+        if (answered) return answered;
         if (text.trim() === "" && images.length === 0) return none;
         const user: CliItem = { kind: "user", id, ts, text: itemText(text) };
         if (images.length > 0) user.images = images.slice(0, 20);
@@ -943,12 +956,13 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
         }
       }
       const name = kind === "local_shell_call" ? "shell" : (asStr(payload.name) ?? "tool");
+      const asked = name === CODEX_ASYNC_QUESTION_TOOL ? parseCodexAsyncQuestions(input) : null;
       const tool: ToolItem = {
         kind: "tool",
         id: clipId(callId ?? fallbackId(ctx)),
         ts,
         name: truncateUtf8(name, 200),
-        input: summarizeInput(input),
+        input: asked ? summary(asked.map((entry) => entry.title).join("\n")) : summarizeInput(input),
         status: "running",
       };
       registerTool(ctx, callId, tool);

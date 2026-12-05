@@ -17,6 +17,7 @@ import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
 import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
+import { parseCodexAsyncQuestions, type CodexQuestionEntry } from "./codex-questions.ts";
 
 const CONTROL_DIR = "app-server-control";
 const RPC_TIMEOUT_MS = 15_000;
@@ -401,14 +402,19 @@ interface Home {
 }
 
 type ApprovalKind = "shell" | "apply_patch" | "permissions";
+/** `request_user_input` (Codex's blocking question tool, plan mode) asks through this server request. */
+const QUESTION_METHOD = "item/tool/requestUserInput";
+const MAX_QUESTION_ID = 200;
 
 interface Tracked {
   id: string;
   home: string;
   rpcId: string | number;
   threadId: string;
-  kind: ApprovalKind;
+  kind: ApprovalKind | "question";
   params: Rec;
+  /** the questions of a `request_user_input`, each with the id its answer is filed under */
+  questions?: CodexQuestionEntry[];
   expiresAt: number;
   timer: NodeJS.Timeout;
   rpc: Rpc;
@@ -630,8 +636,9 @@ export class CodexDaemons {
   }
 
   private onRequest(home: string, rpc: Rpc, rpcId: string | number, method: string, params: Rec): void {
-    const kind = APPROVALS[method];
-    // anything else is left to the other clients of the daemon
+    const questions = method === QUESTION_METHOD ? protocolQuestions(params.questions) : undefined;
+    const kind = questions ? "question" : APPROVALS[method];
+    // anything else (and a question nothing here can answer) is left to the other clients of the daemon
     if (!kind) return;
     const threadId = str(params.threadId);
     if (!threadId || !isCliNativeId(threadId) || this.closed) return;
@@ -639,12 +646,25 @@ export class CodexDaemons {
     const ttl = this.options.ttlMs ?? REQUEST_TTL_MS;
     const timer = setTimeout(() => this.resolve(tracked, "timeout"), ttl);
     timer.unref?.();
-    const tracked: Tracked = { id, home, rpcId, threadId, kind, params, expiresAt: this.now() + ttl, timer, rpc };
+    const tracked: Tracked = { id, home, rpcId, threadId, kind, params, ...(questions ? { questions } : {}), expiresAt: this.now() + ttl, timer, rpc };
     this.requests.set(id, tracked);
     this.announce(tracked);
   }
 
   private announce(tracked: Tracked): boolean {
+    if (tracked.kind === "question") {
+      const entries = tracked.questions ?? [];
+      return this.options.emit({
+        type: "cli.request",
+        ref: cliRef("codex", tracked.threadId),
+        id: tracked.id,
+        kind: "question",
+        tool: "request_user_input",
+        summary: clipUnits(entries.map((entry) => entry.title).join("\n"), CLI_LIMITS.requestDescription),
+        questions: entries.map((entry) => entry.card),
+        expiresAt: tracked.expiresAt,
+      });
+    }
     return this.options.emit({
       type: "cli.request",
       ref: cliRef("codex", tracked.threadId),
@@ -695,7 +715,16 @@ export class CodexDaemons {
     const allow = args.decision === "allow";
     const session = allow && args.always === true;
     let result: Rec;
-    if (tracked.kind === "permissions") {
+    if (tracked.kind === "question") {
+      // each answer is filed under the id of the question it answers; a dismissed card answers none
+      const answers: Rec = Object.create(null);
+      for (const entry of tracked.questions ?? []) {
+        const value = allow ? args.answers?.[entry.card.question]?.trim() : undefined;
+        if (allow && !value) throw new DaemonError("invalid", "every question needs an answer");
+        if (value && entry.id) answers[entry.id] = { answers: [value] };
+      }
+      result = { answers };
+    } else if (tracked.kind === "permissions") {
       const asked = rec(tracked.params.permissions) ?? {};
       result = allow ? { permissions: grantedOf(asked), scope: session ? "session" : "turn" } : { permissions: {}, scope: "turn" };
     } else {
@@ -721,6 +750,18 @@ export class CodexDaemons {
     for (const state of this.homes.values()) state.rpc?.close();
     this.homes.clear();
   }
+}
+
+/** The questions of a `request_user_input`, or undefined when one lacks a usable id (two answers cannot share one). */
+function protocolQuestions(value: unknown): CodexQuestionEntry[] | undefined {
+  const entries = parseCodexAsyncQuestions({ questions: value });
+  if (!entries) return undefined;
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.id || entry.id.length > MAX_QUESTION_ID || ids.has(entry.id)) return undefined;
+    ids.add(entry.id);
+  }
+  return entries;
 }
 
 function grantedOf(asked: Rec): Rec {

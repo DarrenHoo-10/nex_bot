@@ -16,6 +16,7 @@ import {
 } from "./team-cli.ts";
 import { execCli } from "../../procs.ts";
 import { AgyAcp, AgyAcpError } from "./agy-acp.ts";
+import { ElicitationAnswerError, elicitationContent, elicitationFields, elicitationQuestions } from "./agy-elicitation.ts";
 import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
   type AgyNativeSession, type AgyRecord, type AgyWriters,
@@ -103,13 +104,6 @@ interface Request {
   reply: (result: unknown) => Promise<void>;
 }
 
-interface RequestField {
-  key: string;
-  label: string;
-  options: string[];
-  type: "string" | "boolean" | "number" | "integer";
-}
-
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   if ((error instanceof AgyAcpError && error.rpcCode === -32000 && /auth/i.test(message)) || /sign.?in|authenticat|logged in|invalid_grant|oauth/i.test(message)) {
@@ -157,23 +151,6 @@ function chosenConfig(response: AgyRecord, id: string, category: string): AgyRec
 function nativeModel(response: AgyRecord): string | undefined {
   const config = chosenConfig(response, "model", "model");
   return agyModelId(config.currentValue ?? agyRecord(response.models).currentModelId);
-}
-
-function fieldsOf(schema: AgyRecord): RequestField[] | null {
-  const entries = Object.entries(agyRecord(schema.properties));
-  if (schema.type !== "object" || !entries.length || entries.length > CLI_LIMITS.requestQuestions) return null;
-  const fields: RequestField[] = [];
-  for (const [key, value] of entries) {
-    const field = agyRecord(value);
-    const type = field.type;
-    if (!key || key === "__proto__" || (type !== "string" && type !== "boolean" && type !== "number" && type !== "integer")) return null;
-    const enumOptions = agyArray(field.enum).filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= CLI_LIMITS.requestOption);
-    if (field.enum && (!enumOptions.length || enumOptions.length !== agyArray(field.enum).length || enumOptions.length > CLI_LIMITS.requestOptions)) return null;
-    const caption = agyString(field.title ?? field.description) || key;
-    const label = clipUnits(entries.length > 1 ? `${key} · ${caption}` : caption, CLI_LIMITS.requestQuestion);
-    fields.push({ key, label, options: type === "boolean" ? ["是", "否"] : enumOptions, type });
-  }
-  return new Set(fields.map((field) => field.label)).size === fields.length ? fields : null;
 }
 
 /** Resolve only signed NexAgent media from the bound Core. Never put their ticket in AGY's transcript. */
@@ -686,7 +663,8 @@ export class AgyRuntime {
     if (rpcId === undefined) return;
     const reply = (result: unknown) => acp.respond(rpcId, result);
     if (method === "session/request_permission") this.permission(session, params, reply);
-    else if (method === "elicitation/create" && params.mode === "form") this.question(session, params, reply);
+    // a form is the default mode (MCP), so a request that names none is one
+    else if (method === "elicitation/create" && (params.mode === undefined || params.mode === "form")) this.question(session, params, reply);
     else void acp.refuse(rpcId).catch(() => {});
   }
 
@@ -782,25 +760,20 @@ export class AgyRuntime {
 
   private question(session: Session, params: AgyRecord, reply: Request["reply"]): void {
     const cancel = { action: "cancel" };
-    const fields = fieldsOf(agyRecord(params.requestedSchema));
+    const fields = elicitationFields(params.requestedSchema, agyString(params.message));
     if (session.active?.stopping || !fields) { void reply(cancel).catch(() => {}); return; }
     this.openRequest(session, {
       kind: "question", tool: "Antigravity",
-      summary: truncateUtf8(agyString(params.message), SUMMARY_MAX),
-      questions: fields.map((field) => ({ question: field.label, options: field.options.map((label) => ({ label })) })),
+      summary: truncateUtf8(agyString(params.message) || fields[0]!.label, SUMMARY_MAX),
+      questions: elicitationQuestions(fields),
     }, reply, cancel, (args) => {
       if (args.decision !== "allow") return { action: "decline" };
-      const content: Record<string, string | boolean | number> = Object.create(null);
-      for (const field of fields) {
-        const value = args.answers?.[field.label] ?? (fields.length === 1 ? args.message : undefined);
-        if (!value || (field.options.length && !field.options.includes(value))) throw new AgyError("invalid", "请选择或填写 Antigravity 提问的有效答案");
-        if (field.type === "number" || field.type === "integer") {
-          const n = Number(value);
-          if (!Number.isFinite(n) || (field.type === "integer" && !Number.isSafeInteger(n))) throw new AgyError("invalid", "Antigravity 需要数字答案");
-          content[field.key] = n;
-        } else content[field.key] = field.type === "boolean" ? value === "是" : value;
+      try {
+        return { action: "accept", content: elicitationContent(fields, args.answers, args.message) };
+      } catch (error) {
+        if (error instanceof ElicitationAnswerError) throw new AgyError("invalid", error.message);
+        throw error;
       }
-      return { action: "accept", content };
     });
   }
 
