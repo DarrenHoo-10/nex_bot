@@ -24,6 +24,24 @@ export function bridgeFromEnvironment(env: NodeJS.ProcessEnv = process.env): Bri
   } catch { return; }
 }
 
+/**
+ * Whether a project's bank stopped taking memories: of its latest operations, those of the last day mostly failed and none of
+ * them completed (on 2026-12-06 every write had failed for three weeks with a provider 401 while the hooks reported success).
+ * Undefined when the project has no bank or the service cannot be asked.
+ */
+export async function bankFailing(settings: BridgeSettings, project: string, at = Date.now()): Promise<{ failing: boolean; error?: string } | undefined> {
+  if (!PROJECT_NAME.test(project)) return;
+  const response = await fetch(`${settings.baseUrl}/v1/default/banks/${encodeURIComponent(project)}/operations?limit=20`, {
+    redirect: 'error', headers: { Authorization: `Bearer ${settings.apiKey}` }, signal: AbortSignal.timeout(BRIDGE_TIMEOUT_MS),
+  });
+  if (!response.ok) { await response.body?.cancel(); return; }
+  const body = await response.json() as { operations?: Array<{ status?: unknown; created_at?: unknown; error_message?: unknown }> };
+  const recent = (Array.isArray(body.operations) ? body.operations : []).filter((op) => typeof op.created_at === 'string' && Date.parse(op.created_at) >= at - 86_400_000);
+  const failed = recent.filter((op) => op.status === 'failed'), completed = recent.some((op) => op.status === 'completed');
+  if (recent.length < 4 || completed || failed.length / recent.length < 0.75) return { failing: false };
+  return { failing: true, ...(typeof failed[0].error_message === 'string' ? { error: failed[0].error_message.slice(0, 200) } : {}) };
+}
+
 /** What the coding agents remember about `project` for `query`, best first; empty when the project has no bank. */
 export async function projectKnowledge(settings: BridgeSettings, project: string, query: string, signal?: AbortSignal): Promise<ProjectMemoryItem[]> {
   if (!PROJECT_NAME.test(project)) throw new Error('project 须为仓库名（字母、数字、点、下划线或连字符）');

@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { id } from './store.ts';
-import { HEALTH_INTERVAL_MS, memoryAlerts } from './memory-health.ts';
+import { EXTERNAL_INTERVAL_MS, HEALTH_INTERVAL_MS, memoryAlerts } from './memory-health.ts';
 
 // Memory v2, step 3 (docs/plans/memory-v2.md section 7): conditions that need the owner are raised once as a todo.
 
@@ -90,5 +90,24 @@ describe('memory health', () => {
     app.store.run('INSERT INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,?,?,?,?,?)', bot, 'consolidate', 3, start + DAY, '主题格式无效', start);
     expect(health.check(start + 4 * HEALTH_INTERVAL_MS)).toEqual([`step:${bot}:consolidate`]);
     expect(notices()).toHaveLength(2);
+  }, 60000);
+
+  it('raises what the hourly look outside Core found (a Hindsight bank that stopped taking memories) the same way', async () => {
+    const { app } = await fixture();
+    const health = app.runtime.memory.personal.health!;
+    let asked = 0;
+    health.external = async () => { asked++; return [{ key: 'hindsight:nex_bot', title: '编码代理的记忆写不进去：nex_bot', detail: '最近一天的写入大多失败' }]; };
+    const start = Date.now();
+    await health.watch(start);
+    expect(health.check(start)).toEqual(['hindsight:nex_bot']);
+    expect(app.store.get("SELECT title FROM todos WHERE title LIKE '编码代理%'")?.title).toBe('编码代理的记忆写不进去：nex_bot');
+    // Asked at most hourly.
+    await health.watch(start + 10 * 60_000);
+    expect(asked).toBe(1);
+    health.external = async () => { asked++; return []; };
+    await health.watch(start + EXTERNAL_INTERVAL_MS);
+    expect(asked).toBe(2);
+    expect(health.check(start + EXTERNAL_INTERVAL_MS)).toEqual([]);
+    expect(app.store.get('SELECT cleared_at FROM memory_alerts WHERE key=?', 'hindsight:nex_bot')?.cleared_at).toBe(start + EXTERNAL_INTERVAL_MS);
   }, 60000);
 });

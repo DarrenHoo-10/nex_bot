@@ -47,15 +47,28 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
   return alerts;
 }
 
+/** How often conditions outside Core (the coding agents' Hindsight) are asked about. */
+export const EXTERNAL_INTERVAL_MS = 60 * 60_000;
+
 /** Raises new alerts through `raise` (which returns the todo it made) and notes the ones that cleared; at most every ten minutes. */
 export class MemoryHealth {
   private checkedAt = 0;
+  private watchedAt = 0;
+  private outside: MemoryAlert[] = [];
+  /** Conditions outside Core, asked at most hourly by `watch` (index.ts wires the Hindsight banks of the projects in use). */
+  external?: () => Promise<MemoryAlert[]>;
   constructor(readonly store: CoreStore, readonly raise: (alert: MemoryAlert) => string | undefined) {}
+  /** Asks the outside conditions again, at most hourly; the next `check` raises what they found. */
+  async watch(at = now()): Promise<void> {
+    if (!this.external || at - this.watchedAt < EXTERNAL_INTERVAL_MS) return;
+    this.watchedAt = at;
+    try { this.outside = await this.external(); } catch { /* the last answer stands until the next hour */ }
+  }
   /** The keys raised by this check. */
   check(at = now()): string[] {
     if (at - this.checkedAt < HEALTH_INTERVAL_MS) return [];
     this.checkedAt = at;
-    const alerts = memoryAlerts(this.store, at), raised: string[] = [];
+    const alerts = [...memoryAlerts(this.store, at), ...this.outside], raised: string[] = [];
     for (const alert of alerts) {
       if (this.store.get('SELECT 1 n FROM memory_alerts WHERE key=? AND cleared_at IS NULL', alert.key)) continue;
       const todo = this.raise(alert);

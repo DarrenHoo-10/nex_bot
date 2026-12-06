@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
-import { BRIDGE_ITEM_CHARS, bridgeFromEnvironment, projectKnowledge } from './hindsight-bridge.ts';
+import { BRIDGE_ITEM_CHARS, bankFailing, bridgeFromEnvironment, projectKnowledge } from './hindsight-bridge.ts';
 
 // Memory v2, the user's decision 4 (docs/plans/memory-v2.md section 8): in a private chat an assistant may read what the coding
 // agents remember about one repository; never in a group chat, and nothing is written either way.
@@ -14,12 +14,13 @@ import { BRIDGE_ITEM_CHARS, bridgeFromEnvironment, projectKnowledge } from './hi
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closers.splice(0).reverse()) await close(); });
 
-async function fakeHindsight(results: unknown[], status = 200) {
+async function fakeHindsight(results: unknown[], status = 200, operations: unknown[] = []) {
   const requests: Array<{ url: string; auth: string; body: Record<string, unknown> }> = [];
   const server = createServer(async (request: IncomingMessage, response) => {
     let raw = ''; for await (const chunk of request) raw += chunk;
     requests.push({ url: String(request.url), auth: String(request.headers.authorization ?? ''), body: raw ? JSON.parse(raw) : {} });
     if (String(request.url).includes('/banks/missing/')) { response.writeHead(404).end('{}'); return; }
+    if (String(request.url).includes('/operations')) { response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ operations })); return; }
     response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({ results }));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -54,6 +55,19 @@ describe('the read-only bridge to the coding agents\' memory', () => {
     await expect(projectKnowledge(settings, '../etc', '发版')).rejects.toThrow(/仓库名/);
     const broken = await fakeHindsight([], 500);
     await expect(projectKnowledge({ baseUrl: broken.origin, apiKey: 'k' }, 'nex_bot', '发版')).rejects.toThrow(/500/);
+  }, 30000);
+
+  it('tells a bank that stopped taking memories from one that works, and knows nothing of a project without a bank', async () => {
+    const at = Date.parse('2026-12-06T10:00:00Z'), recent = (status: string, hours = 1) => ({ status, created_at: new Date(at - hours * 3_600_000).toISOString(), error_message: status === 'failed' ? "AuthenticationError: Error code: 401 - {'error': 'Invalid API key'}" : null });
+    const broken = await fakeHindsight([], 200, [recent('failed'), recent('failed'), recent('failed'), recent('failed'), recent('failed', 30)]);
+    expect(await bankFailing({ baseUrl: broken.origin, apiKey: 'k' }, 'nex_bot', at)).toEqual({ failing: true, error: "AuthenticationError: Error code: 401 - {'error': 'Invalid API key'}" });
+    const working = await fakeHindsight([], 200, [recent('failed'), recent('failed'), recent('failed'), recent('completed'), recent('failed')]);
+    expect(await bankFailing({ baseUrl: working.origin, apiKey: 'k' }, 'nex_bot', at)).toEqual({ failing: false });
+    // Too few writes in the last day to judge.
+    const quiet = await fakeHindsight([], 200, [recent('failed'), recent('failed', 30), recent('failed', 40), recent('failed', 50)]);
+    expect(await bankFailing({ baseUrl: quiet.origin, apiKey: 'k' }, 'nex_bot', at)).toEqual({ failing: false });
+    expect(await bankFailing({ baseUrl: broken.origin, apiKey: 'k' }, 'missing', at)).toBeUndefined();
+    expect(await bankFailing({ baseUrl: broken.origin, apiKey: 'k' }, '未知项目', at)).toBeUndefined();
   }, 30000);
 
   it('answers memory.search with `project` in a private chat, and refuses it in a group chat', async () => {

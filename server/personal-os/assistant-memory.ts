@@ -231,6 +231,7 @@ export class AssistantMemory {
   flush() {
     // Memory health (memory-health.ts) is checked from the pump; it is a notice to the owner, never a failure of the pump.
     try { this.health?.check(); } catch { /* checked again on a later tick */ }
+    void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
     this.pending = this.pump().catch(() => {}).finally(() => { this.pending = undefined; if (!this.closing) this.changed(); });
     return this.pending;
