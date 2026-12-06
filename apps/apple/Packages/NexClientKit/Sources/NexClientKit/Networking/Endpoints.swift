@@ -95,15 +95,6 @@ public struct MemoryDraft: Sendable, Hashable, Encodable {
     }
 }
 
-/// Body of `plugins/memory` and `plugins/memory/test`.
-public struct MemoryPluginSettings: Sendable, Hashable, Encodable {
-    public var provider = "hindsight"
-    public var enabled: Bool
-    public var endpoint: String?
-    public var token: String?
-    public init(enabled: Bool, endpoint: String? = nil, token: String? = nil) { self.enabled = enabled; self.endpoint = endpoint; self.token = token }
-}
-
 /// Body of `config`. A blank `apiKey` keeps the stored one.
 /// `POST /api/models/list`: query a provider's model catalog. An empty `apiKey` reuses the saved key
 /// only when provider and endpoint match the saved configuration. Listing never saves anything.
@@ -378,10 +369,6 @@ struct MarkedResult: Decodable, Sendable {
     let marked: Bool
     init(from decoder: Decoder) throws { marked = try decoder.container(keyedBy: AnyKey.self).lenient(.init("marked"))?.boolValue ?? false }
 }
-struct ProviderResult: Decodable, Sendable {
-    let provider: String
-    init(from decoder: Decoder) throws { provider = try decoder.container(keyedBy: AnyKey.self).lenient(.init("provider"))?.stringValue ?? "" }
-}
 
 // MARK: - Client calls
 
@@ -643,14 +630,6 @@ extension CoreClient {
         catch let error as CoreError where error.status == 404 {
             throw CoreError(kind: .unsupported, message: "当前服务暂不支持获取模型列表，请手动填写模型 ID", status: 404)
         }
-    }
-    /// `POST /api/plugins/memory`. Owner only; takes effect after the Core restarts.
-    public func saveMemoryPlugin(_ settings: MemoryPluginSettings) async throws -> MemoryPluginState {
-        try await post("/api/plugins/memory", settings, timeout: 40)
-    }
-    /// `POST /api/plugins/memory/test`. Returns the provider id.
-    public func testMemoryPlugin(_ settings: MemoryPluginSettings) async throws -> String {
-        try await post("/api/plugins/memory/test", settings, timeout: 40, as: ProviderResult.self).provider
     }
 
     // Memory

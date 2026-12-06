@@ -318,69 +318,6 @@ public struct ModelConfig: RowBacked {
     public var configured: Bool { row.bool("configured") ?? true }
 }
 
-/// `memoryEngine`: the semantic memory engine (Hindsight) health.
-public struct MemoryEngineStatus: RowBacked {
-    public let row: Row
-    public init(row: Row) { self.row = row }
-    public var provider: String { row.string("provider") ?? "" }
-    public var release: String { row.string("release") ?? "" }
-    /// `not_installed`, `unavailable` or `connected`.
-    public var status: String { row.string("status") ?? "" }
-    /// Changes whenever memory content changes; the workbench resets on it.
-    public var revision: String { row.string("revision") ?? "" }
-    public var forgetting: Int { row.int("forgetting") ?? 0 }
-    public var pending: Int { row.int("pending") ?? 0 }
-    public var failed: Int { row.int("failed") ?? 0 }
-    public var quarantined: Int { row.int("quarantined") ?? 0 }
-    public var error: String? { row.string("error") }
-    /// The plugin service status, e.g. `starting`.
-    public var service: String? { row.string("service") }
-    /// The footnote under the memory workbench.
-    public var footnote: String {
-        var text: String
-        if service == "starting" { text = "正在启动语义记忆服务。" }
-        else if status == "connected" { text = "Hindsight 语义记忆已连接。" }
-        else if status == "not_installed" { text = "未启用记忆插件，可在主设备设置中连接外部服务；目前使用原始记录检索。" }
-        else { text = "语义记忆暂不可用，目前使用原始记录检索。" }
-        if pending > 0 { text += " \(pending) 项待同步。" }
-        if quarantined > 0 { text += " 部分记忆正在清理或更新，旧的派生结果已暂停读取。" }
-        return text
-    }
-}
-
-/// A memory provider available to the plugin (`memoryPlugin.providers[]`).
-public struct MemoryProvider: Sendable, Hashable, Codable {
-    public var id: String
-    public var name: String
-    public var protocolName: String
-    public init(id: String, name: String, protocolName: String) { self.id = id; self.name = name; self.protocolName = protocolName }
-}
-
-/// `memoryPlugin` (also the response of `plugins/memory`). Changes apply after the Core restarts.
-public struct MemoryPluginState: RowBacked {
-    public let row: Row
-    public init(row: Row) { self.row = row }
-    public var id: String { provider }
-    public var providers: [MemoryProvider] {
-        row["providers"]?.arrayValue?.compactMap(\.objectValue).map {
-            MemoryProvider(id: $0.string("id") ?? "", name: $0.string("name") ?? "", protocolName: $0.string("protocol") ?? "")
-        } ?? []
-    }
-    public var provider: String { row.string("provider") ?? "hindsight" }
-    public var enabled: Bool { row.bool("enabled") ?? false }
-    public var endpoint: String { row.string("endpoint") ?? "" }
-    public var hasToken: Bool { row.bool("hasToken") ?? false }
-    public var restartRequired: Bool { row.bool("restartRequired") ?? false }
-    /// `disabled`, `connecting`, `ready` or `unavailable`.
-    public var status: String { row.string("status") ?? "" }
-    public var error: String? { row.string("error").flatMap { $0.isEmpty ? nil : $0 } }
-    /// 未启用 / 连接中 / 已连接 / 连接异常 / 状态未知.
-    public var statusLabel: String {
-        switch status { case "disabled": "未启用"; case "connecting": "连接中"; case "ready": "已连接"; case "unavailable": "连接异常"; default: "状态未知" }
-    }
-    /// "HTTP API v1 · 0.10.3" for the current provider.
-    public var protocolName: String { providers.first { $0.id == provider }?.protocolName ?? "" }
-}
 
 // MARK: - Memory, journal, usage, delegation
 

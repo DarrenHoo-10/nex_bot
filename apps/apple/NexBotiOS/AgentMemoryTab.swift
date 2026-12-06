@@ -34,9 +34,9 @@ struct AgentMemoryTab: View {
             }
             longTerm
             records
-            if let engine = workspace.state?.memoryEngine, let sync = workspace.sync {
-                MemoryWorkbench(workspace: workspace, botID: botID, engine: engine)
-                    .id("\(botID)|\(engine.revision)|\(sync.bootId)|\(sync.privacyEpoch)")
+            if let sync = workspace.sync {
+                MemoryWorkbench(workspace: workspace, botID: botID)
+                    .id("\(botID)|\(sync.bootId)|\(sync.privacyEpoch)")
             }
         }
         .sheet(item: $editor) { target in MemoryEditorSheet(workspace: workspace, botID: botID, existing: target.memory) }
@@ -171,7 +171,6 @@ struct PreviewCard: View {
 struct MemoryWorkbench: View {
     let workspace: WorkspaceStore
     let botID: String
-    let engine: MemoryEngineStatus
     @State private var query = ""
     @State private var status: String?
     @State private var facts: [MemoryFact] = []
@@ -213,7 +212,6 @@ struct MemoryWorkbench: View {
                     .buttonStyle(PillButtonStyle(danger: true)).disabled(trimmed.isEmpty || busy)
             }
             .padding(.top, 6)
-            Text(engine.footnote).font(.footnote).foregroundStyle(Theme.muted)
         }
         .alert("确认遗忘这些记录？", isPresented: Binding(get: { pendingForget != nil }, set: { if !$0 { pendingForget = nil } }), presenting: pendingForget) { preview in
             Button("确认", role: .destructive) { Task { await forget(preview) } }
