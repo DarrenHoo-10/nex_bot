@@ -14,7 +14,7 @@ import { evaluateTool } from './policy.ts';
 import { CORE_MEMORY_TOKENS } from './core-memory.ts';
 import { dropVectors, storeVector, unpackVector, vectorRows } from './retrieval-index.ts';
 import { VectorCache, vectorCache } from './vector-cache.ts';
-import { CONTAINER_LIMIT, PENDING_TITLE, normalizeTerm, recurs } from './topic-tree.ts';
+import { CONTAINER_LIMIT, PENDING_TITLE, TOPIC_TREE_FROZEN, normalizeTerm, recurs } from './topic-tree.ts';
 import { CORE_PATCH_FACTS } from './topic-memory.ts';
 
 // The two-level structure of assistant topics, phase 1 (docs/plans/user-topics.md sections 4, 8, 9, 12 and 15.1).
@@ -451,22 +451,21 @@ describe('overviews', () => {
     expect(await organize(f)).toBe(0); expect(chat.requests.length).toBe(before);
   }, 90000);
 
-  it('runs as a step of the background pass, between the merge and the index, and waits for the migration', async () => {
+  it('is frozen as a step of the background pass (memory v2), while a direct call still organizes', async () => {
     const f = await fixture(), { app, bot, chat } = f;
+    expect(TOPIC_TREE_FROZEN).toBe(true);
     enable(app, bot);
     // A topic written while the migration is not done: organize does nothing.
     expect(await organize(f)).toBe(0);
     await pump(app); clock();
     project(f);
-    await pump(app);
+    // The background pass leaves the topics alone: no judgement, no container, no step of its own.
+    await pump(app, 2);
+    expect(containers(app, bot)).toHaveLength(0); expect(calls(chat, CREATE)).toHaveLength(0);
+    expect(app.store.get("SELECT 1 n FROM assistant_memory_steps WHERE bot_id=? AND step='organize'", bot)).toBeUndefined();
+    // Called directly, as the tests above do, it still builds the container.
+    expect(await organize(f)).toBe(1);
     expect(containers(app, bot)).toHaveLength(1); expect(calls(chat, CREATE)).toHaveLength(1);
-    // Its failures back off like those of any step, and are named after it.
-    f.script.rewrite = () => ({ name: '' });
-    leaf(app, bot, '甲项目新增一'); vi.setSystemTime(Date.now() + 2 * DAY);
-    await pump(app);
-    expect(app.store.get("SELECT failures FROM assistant_memory_steps WHERE bot_id=? AND step='organize'", bot)).toMatchObject({ failures: 1 });
-    expect(String(personal(app).settings(bot).last_error)).toContain('organize');
-    const requests = chat.requests.length; await pump(app); expect(chat.requests.length).toBe(requests);
   }, 90000);
 });
 

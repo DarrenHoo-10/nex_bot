@@ -8,7 +8,7 @@ import { CoreStore, hash } from "../store.ts";
 import { BudgetSpent, checkSummaryBudget, memoryUsage } from "../assistant-model.ts";
 import { saveTurns } from "./timeline.ts";
 import { DAY_MS, type TurnDigest } from "../../../shared/cli-timeline.ts";
-import { parseSessionSummary, SessionSummaries } from "./session-summary.ts";
+import { parseSessionSummary, SessionSummaries, SUMMARY_MAX_OUTPUT } from "./session-summary.ts";
 
 const sample = {goal:"发布预览",done:["完成审查"],now:"等待确认",next:""};
 const cleanups: (() => Promise<void>)[] = [];
@@ -30,7 +30,8 @@ function fixture() {
   const requests: {title:string; previous:unknown; turns:unknown[]}[] = [];
   const service = () => new SessionSummaries(store,() => {},async (_,args) => {
     requests.push(JSON.parse(args.content));
-    expect(args).toMatchObject({model:"small",connectionId,purpose:"cli-session-summary",maxOutput:400});
+    expect(args).toMatchObject({model:"small",connectionId,purpose:"cli-session-summary",maxOutput:SUMMARY_MAX_OUTPUT});
+    expect(SUMMARY_MAX_OUTPUT).toBeGreaterThanOrEqual(1500);
     peak = Math.max(peak,++inFlight);
     await new Promise(resolve => setTimeout(resolve,5));
     inFlight--;

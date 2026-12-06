@@ -4,9 +4,9 @@ import { policyTools } from './policy.ts';
 import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
 import { dropVectors, indexBody } from './retrieval-index.ts';
-import { EMBED_BATCH } from './embeddings.ts';
+import { EMBED_BATCH, embedRequests } from './embeddings.ts';
 import { TopicMemory, sourceRefs, type Source } from './topic-memory.ts';
-import { TopicTree, leaveContainers } from './topic-tree.ts';
+import { TOPIC_TREE_FROZEN, TopicTree, leaveContainers } from './topic-tree.ts';
 import { TopicAccess } from './topic-access.ts';
 import { vectorCache } from './vector-cache.ts';
 import { looksSecret } from '../../shared/secrets.ts';
@@ -371,8 +371,8 @@ export class AssistantMemory {
    * any step can run (30 s), or when the earliest backoff ends if every step is waiting.
    */
   finish(settings: Row) {
-    // `organize` only runs once the assistant's topics are migrated; before that it is no step to wait for.
-    const botId = String(settings.bot_id), at = now(), active = steps.filter(step => step !== 'organize' || this.topics.migrated(botId)), rows = this.store.all('SELECT step,next_at,error FROM assistant_memory_steps WHERE bot_id=? ORDER BY updated_at DESC', botId).filter(row => (active as readonly string[]).includes(String(row.step)));
+    // `organize` only runs once the assistant's topics are migrated (and not while the topic tree is frozen); otherwise it is no step to wait for.
+    const botId = String(settings.bot_id), at = now(), active = steps.filter(step => step !== 'organize' || (!TOPIC_TREE_FROZEN && this.topics.migrated(botId))), rows = this.store.all('SELECT step,next_at,error FROM assistant_memory_steps WHERE bot_id=? ORDER BY updated_at DESC', botId).filter(row => (active as readonly string[]).includes(String(row.step)));
     const waiting = rows.map(row => Number(row.next_at)).filter(next => next > at);
     const next = waiting.length >= active.length ? Math.min(...waiting) : at + 30000;
     const error = rows.find(row => row.error)?.error ?? null;
@@ -388,7 +388,7 @@ export class AssistantMemory {
     // The regular merge waits for the assistant's one-time migration.
     if (this.topics.migrated(botId)) {
       await this.step(settings, 'consolidate', signal, () => this.topics.merge(settings, signal).then(() => {}));
-      await this.step(settings, 'organize', signal, () => this.tree.organize(settings, signal).then(() => {}));
+      if (!TOPIC_TREE_FROZEN) await this.step(settings, 'organize', signal, () => this.tree.organize(settings, signal).then(() => {}));
       try { this.topics.indexTopics(botId); } catch { /* the core memory index follows the topics on a later pass */ }
       try { this.tree.fitResidents(botId); } catch { /* a resident topic is fitted on a later pass */ }
     }
@@ -407,11 +407,11 @@ export class AssistantMemory {
     const botId = String(settings.bot_id), embedding = this.retrieval.config.embedding();
     if (!embedding) return;
     const pending = this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
-    for (let i = 0; i < pending.length; i += EMBED_BATCH) {
+    for (const request of embedRequests(pending)) {
       this.check(settings, signal);
       if (this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
       const controller = new AbortController();
-      const job = this.retrieval.embed(botId, embedding, pending.slice(i, i + EMBED_BATCH), AbortSignal.any([signal, controller.signal]));
+      const job = this.retrieval.embed(botId, embedding, request, AbortSignal.any([signal, controller.signal]));
       this.requests.set(controller, { botId, job });
       try { await job; } finally { this.requests.delete(controller); }
       if (controller.signal.aborted) throw new Error('记忆请求已取消');
@@ -500,7 +500,8 @@ export class AssistantMemory {
     const totals=this.store.get('SELECT SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens,SUM(cache_read) cache_read,SUM(cache_write) cache_write,COUNT(*) calls,SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) unknown_calls FROM assistant_usage WHERE bot_id=? AND created_at>=?',botId,start.getTime());
     const groups=this.store.all('SELECT purpose,COUNT(*) calls,SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens FROM assistant_usage WHERE bot_id=? AND created_at>=? GROUP BY purpose',botId,start.getTime());
     const counts=this.store.all("SELECT kind,COUNT(*) count FROM assistant_memories WHERE bot_id=? AND status='active' GROUP BY kind",botId);
-    const pending=settings.version?Number(this.store.get("SELECT COUNT(*) n FROM visible_agent_messages WHERE bot_id=? AND seq>? AND role IN ('user','assistant','peer')",botId,settings.cursor_seq)!.n)+(settings.cursor_offset?1:0):0;
+    // Imported stock history is not read by the regular extraction (retainPending), so it is not waiting either.
+    const pending=settings.version?Number(this.store.get("SELECT COUNT(*) n FROM visible_agent_messages WHERE bot_id=? AND seq>? AND role IN ('user','assistant','peer') AND source_key NOT LIKE 'stock-history:%'",botId,settings.cursor_seq)!.n)+(settings.cursor_offset?1:0):0;
     const injected=this.store.get('SELECT SUM(m.memory_tokens) tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE r.bot_id=? AND m.created_at>=?',botId,start.getTime());
     const trend=this.store.all("SELECT date(created_at/1000,'unixepoch','localtime') day,SUM(input_tokens+output_tokens) tokens,COUNT(*) calls FROM assistant_usage WHERE bot_id=? AND created_at>=? GROUP BY day ORDER BY day",botId,start.getTime());
     const compression=this.store.get('SELECT COUNT(*) count,MAX(tokens_before) largest FROM context_checkpoints WHERE bot_id=?',botId);

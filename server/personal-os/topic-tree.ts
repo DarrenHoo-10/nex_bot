@@ -18,6 +18,12 @@ import { vectorCache } from './vector-cache.ts';
 //   moves      every change is a row of assistant_topic_moves that can be reverted; the owner's placement is never undone
 // Everything here prefers not grouping over grouping wrongly; the thresholds are first values to be tuned on production data.
 
+/**
+ * The background `organize` step is frozen (2026-12-06): in production it never built a container (the recurrence rule
+ * needs evidence 14 days apart) and the entity pages of memory v2 replace containers. Explicit `memory.topic` requests,
+ * routing and the code itself stay until those pages land; `organize()` still works when called directly.
+ */
+export const TOPIC_TREE_FROZEN = true;
 /** Containers one assistant may have; at the limit they can only be merged. */
 export const CONTAINER_LIMIT = 10;
 /** A container is created with at least this many children and dissolved below DISSOLVE_BELOW. */
