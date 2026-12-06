@@ -53,3 +53,21 @@ body:not(:has(.workspace-stage))::before {
   -webkit-app-region: drag;
 }
 body:not(:has(.workspace-stage)) .login-screen { padding-top: 80px; }
+/* NexAgent chat: the conversation header shares the sidebar brand's top row
+   (same height and color) and drags like it. Its buttons stay clickable. */
+.rk-workspace.cli-app .cli-main {
+  margin-top: 0 !important;
+  border-top: 0 !important;
+  border-radius: 0 0 15px 15px !important;
+}
+.rk-workspace.cli-app .cli-pane-head {
+  -webkit-app-region: drag;
+  user-select: none;
+  height: 59px !important;
+  min-height: 59px !important;
+  background: var(--na-nav) !important;
+  padding-right: calc(var(--window-caption-width) + 4px) !important;
+}
+.rk-workspace.cli-app .cli-pane-head :is(button, a, input, select, textarea, label, [role="tab"]) {
+  -webkit-app-region: no-drag;
+}
