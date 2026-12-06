@@ -141,7 +141,25 @@ ALTER TABLE assistant_memories ADD COLUMN valid_to INTEGER;
   - 受限类别：按类别或关键词标记，受限事实只进受限主题；受限的用户主题只有制作者和被授权的助手可读（`visibility`）。
   - 群聊隔离（`memory-scope.ts`）：公开受众（飞书群话题、从中派出的后台任务与委派）的任务里，召回、`memory.search`、精确引用展开、原文搜索和核心记忆只用公开对话里说过的内容；`memory.read` 不读私人文档；`memory.topic` 与“关于用户”的共享行不可在群聊里调整；同伴目录不带主题名。
   - 现状说明：11-27 起所有助手已能读全部用户主题，所以“默认共享”的读取一侧早已生效；第 1 步补上的是受限门槛和群聊隔离。
-- 实体与实体页仍按第 3 节做；实现时实体直接用 `assistant_topics`（已有 `aliases_json`、`parent_id`），不再另建 `memory_entities`。
+- **第 1 期第 2 步**（分支 `memory/v2-cleanup`，迁移 82）：已有安装的一次性清理，新装没有可清理的。
+  - `classes-v1`：迁移前的事实与经验按新规则重读，依据变成事实的助手主题在同一轮合并时升为用户主题。
+  - `dedupe-v1`：相似度 ≥ 0.82 或标题规范化后相同的主题对，由模型判断是否同一件事，是则并入较早的一个，记一次可撤销的合并；受限与普通主题不合并。
+  - 调整：独立的实体表与“实体页”放到第 3 期做可视化时再加。线上测出的重复（4 对相似度 ≥ 0.85）和隔离，由重新分类加去重解决，不依赖实体。
+- **第 1 期第 3 步**（分支 `memory/v2-health`，迁移 83）：健康检查每十分钟一次，需要处理的情况作为高优先级待办发到收件箱，恢复后再出现才再提醒。
+  - 后台整理某一步连续失败 3 次。
+  - 一小时内召回的查询向量或重排失败超过 20%。
+  - 记忆提取停滞超过一天。
+  - 一天内会话摘要多数无效。
+  - 配置了只读桥接时，每小时检查本周用过的仓库在 Hindsight 的写入是否多数失败。
+- **决定 3、4**（同一分支，迁移 84）：
+  - NexAgent 轮次中用户的决定按项目写入共享文档“NexAgent 决定 · <项目>”。
+  - `memory.search` 的查询写成 `project:<仓库名> <问题>` 时，只读查询编码代理在该仓库的记忆，仅私聊，由 `NEX_HINDSIGHT_URL`、`NEX_HINDSIGHT_API_KEY` 配置。用前缀而不加 broker 字段，每次模型调用携带的声明不变大。
+- **决定 5（删除 Hindsight 适配代码）**：单独的跨端 PR，在以上合入后做。
+  - 先把 `memory-gateway.ts` 里的 `toAnthropic`/`fromAnthropic` 移出（`assistant-model.ts`、`cli-agents/translation.ts` 在用）。
+  - 再去掉 `memory-service.ts`、`hindsight.ts`、`hindsight-service.py`、记忆运行时脚本、外部记忆插件（`memory-plugin.ts` 与设置接口）。
+  - 状态里的 `memoryEngine`/`memoryPlugin` 字段，同步改 Web 与 Apple 客户端。
+  - 最后把 `memory.ts` 的遗忘、引用展开、综合等路径从 ledger 上拆下来，并清掉 `memory_bank_bindings` 的遗留行。
+- **第 3 期**：记忆图谱（实体、属于、取代与导致关系的可视化，Web 与 Apple 同步）。
 
 ## 12. 验证
 

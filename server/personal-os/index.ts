@@ -43,6 +43,9 @@ import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
+import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
+import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
@@ -218,6 +221,28 @@ export async function createPersonalApp(options: AppOptions) {
   const leases = new DeviceLeases(store);
   const jobs = new JobModule(store, agents, leases);
   const todos = new TodoModule(store, agents, jobs);
+  // Memory health: a condition that needs the owner becomes a todo in their inbox, raised again only after it cleared.
+  const health = new MemoryHealth(store, (alert) => todos.notice(alert.title, alert.detail));
+  runtime.memory.personal.health = health;
+  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
+  const nexagentMemory = new NexAgentMemory(store, runtime.memory);
+  runtime.memory.personal.external = () => nexagentMemory.process();
+  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
+  const bridge = bridgeFromEnvironment();
+  if (bridge) {
+    runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
+    // The banks of the projects the user worked on in NexAgent this week are watched too: a bank that stopped taking
+    // memories becomes a todo, as Core's own conditions do (memory-health.ts).
+    health.external = async () => {
+      const projects = [...new Set(store.all("SELECT cwd FROM cli_agent_sessions WHERE last_activity_at>=?", Date.now() - 7 * 86_400_000).map((row) => projectOf(row.cwd)))].slice(0, 8);
+      const alerts: MemoryAlert[] = [];
+      for (const project of projects) {
+        const health = await bankFailing(bridge, project).catch(() => undefined);
+        if (health?.failing) alerts.push({ key: `hindsight:${project}`, title: `编码代理的记忆写不进去：${project}`, detail: `Hindsight 里「${project}」最近一天的写入大多失败${health.error ? `：${health.error}` : ''}。请检查 Mac 上 Hindsight 的模型密钥与服务。` });
+      }
+      return alerts;
+    };
+  }
   runtime.jobExecutor = (call, args) => jobs.tool(call, args);
   runtime.todoExecutor = (call, args) => todos.tool(call, args);
   runtime.routineExecutor = (call, args) => routines.tool(call, args);

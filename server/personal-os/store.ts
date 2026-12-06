@@ -15,7 +15,7 @@ import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
-import { memoryClassSchema, memoryCleanupSchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
@@ -822,7 +822,7 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(todoInboxSchema);
       this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
     });
-    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema]] as const) {
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema]] as const) {
       if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
         this.db.exec(schema);
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });

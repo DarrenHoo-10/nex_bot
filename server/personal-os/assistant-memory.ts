@@ -13,6 +13,7 @@ import { looksSecret } from '../../shared/secrets.ts';
 import { publicItem } from './memory-scope.ts';
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
+import type { MemoryHealth } from './memory-health.ts';
 
 /** Text that must never reach the memory model, whatever its origin (message, episode archive). */
 const secret = { test: looksSecret };
@@ -54,6 +55,10 @@ export class AssistantMemory {
   readonly access: TopicAccess;
   /** The one-time cleanup of rows written before memory v2 (memory-cleanup.ts). */
   readonly cleanup: MemoryCleanup;
+  /** Memory health, wired by the app with the owner's todo inbox (memory-health.ts). */
+  health?: MemoryHealth;
+  /** Workspace-wide upkeep that is not one assistant's, run from the pump while memory is on and nothing runs: the NexAgent decisions (nexagent-memory.ts). */
+  external?: () => Promise<unknown>;
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
@@ -224,6 +229,9 @@ export class AssistantMemory {
   }
   start() { if (!this.timer) this.timer = setInterval(() => { void this.flush(); }, 5000); }
   flush() {
+    // Memory health (memory-health.ts) is checked from the pump; it is a notice to the owner, never a failure of the pump.
+    try { this.health?.check(); } catch { /* checked again on a later tick */ }
+    void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
     this.pending = this.pump().catch(() => {}).finally(() => { this.pending = undefined; if (!this.closing) this.changed(); });
     return this.pending;
@@ -233,6 +241,8 @@ export class AssistantMemory {
     if ((this.authorize && !await this.authorize()) || this.closing) return;
     await this.reviewDeletion();
     if (this.closing || !this.globalSettings().enabled || this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL")) return;
+    try { await this.external?.(); } catch { /* it keeps its own backoff */ }
+    if (this.closing) return;
     for (const candidate of this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' AND s.next_attempt<=? ORDER BY COALESCE(s.last_success,0)", now())) {
       const settings = this.settings(String(candidate.bot_id));
       const botId = String(settings.bot_id);
