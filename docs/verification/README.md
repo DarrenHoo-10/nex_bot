@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 文件预览与 HTML 原型 · 0.9.81 四端发布记录（2026-12-06）](nexagent-file-preview-0981-release-20261206.md)
 - [记忆排查与第 0 期修复：Hindsight 密钥、本机向量与 Core 切换（2026-12-06）](memory-audit-20261206.md)
 - [时间线按工作段重做、提问卡片与工作树命名 · 0.9.80 四端发布记录（2026-12-06）](timeline-0980-release-20261206.md)
 - [待办收件箱、会话时间线与会话摘要 · 0.9.79 四端发布记录（2026-12-05）](todo-timeline-0979-release-20261205.md)
