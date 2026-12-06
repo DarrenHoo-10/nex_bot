@@ -283,7 +283,8 @@ struct AgentNewSessionPage: View {
     @State private var branchListExpanded = false
     /// the user's choice for uncommitted changes on a blocked dirty switch
     @State private var dirtyAction: String?
-    @State private var dictating = false
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     @State private var message = ""
     @State private var chosenModel = ""
     @State private var effort = ""
@@ -1367,70 +1368,72 @@ struct AgentNewSessionPage: View {
     }
 
     private var box: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("要做什么？", text: $message, axis: .vertical)
-                .lineLimit(3...8).textFieldStyle(.plain).font(.system(size: 15))
-                .focused($focused)
-                .disabled(blocker != nil)
-                .onSubmit(start)
-                #if os(macOS)
-                .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError)
-                #endif
-            AgentImageDrafts(images: $images)
-            if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
-            HStack(spacing: 8) {
-                AgentComposerAdd(images: $images, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
-                #if os(macOS)
-                // one menu for model and effort beside the add button, as on the web
-                if canChoose {
-                    Button { picker = picker == .model ? nil : .model } label: {
-                        HStack(spacing: 5) {
-                            Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                            if !effortLevels.isEmpty {
-                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+        DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: ready) {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("要做什么？", text: $message, axis: .vertical)
+                    .lineLimit(3...8).textFieldStyle(.plain).font(.system(size: 15))
+                    .focused($focused)
+                    .disabled(blocker != nil)
+                    .onSubmit(start)
+                    #if os(macOS)
+                    .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError)
+                    #endif
+                AgentImageDrafts(images: $images)
+                if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
+                HStack(spacing: 8) {
+                    AgentComposerAdd(images: $images, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
+                    #if os(macOS)
+                    // one menu for model and effort beside the add button, as on the web
+                    if canChoose {
+                        Button { picker = picker == .model ? nil : .model } label: {
+                            HStack(spacing: 5) {
+                                Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
+                                if !effortLevels.isEmpty {
+                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                                }
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            .font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                            .padding(.horizontal, 8).frame(height: 30)
+                            .background(picker == .model ? Theme.nexAgentInset : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(Rectangle())
                         }
-                        .font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
-                        .padding(.horizontal, 8).frame(height: 30)
-                        .background(picker == .model ? Theme.nexAgentInset : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: 360, alignment: .leading)
-                    .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
-                        AgentMacModelPopover(catalog: catalog, selection: $chosenModel, fallback: fallbackModel,
-                                             levels: effortLevels, selectedEffort: selectedEffort,
-                                             chooseEffort: { effort = $0 }, onDismiss: { picker = nil })
-                    }
-                    .help(currentModelLabel)
-                    .accessibilityLabel("模型设置")
-                    .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
-                }
-                #endif
-                Spacer(minLength: 0)
-                #if os(iOS)
-                if canChoose {
-                    Button { picker = .model } label: {
-                        HStack(spacing: 4) {
-                            Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: 360, alignment: .leading)
+                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                            AgentMacModelPopover(catalog: catalog, selection: $chosenModel, fallback: fallbackModel,
+                                                 levels: effortLevels, selectedEffort: selectedEffort,
+                                                 chooseEffort: { effort = $0 }, onDismiss: { picker = nil })
                         }
-                        .font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 8).frame(height: 30)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .help(currentModelLabel)
+                        .accessibilityLabel("模型设置")
+                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
                     }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: 160, alignment: .trailing)
-                    .accessibilityLabel("模型设置")
+                    #endif
+                    Spacer(minLength: 0)
+                    #if os(iOS)
+                    if canChoose {
+                        Button { picker = .model } label: {
+                            HStack(spacing: 4) {
+                                Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                            }
+                            .font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted)
+                            .padding(.horizontal, 8).frame(height: 30)
+                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: 160, alignment: .trailing)
+                        .accessibilityLabel("模型设置")
+                    }
+                    #endif
+                    if let client {
+                        DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start) { imageError = $0 }
+                    }
+                    Button(action: start) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)) }
+                        .buttonStyle(.plain).foregroundStyle(ready ? Theme.nexAgentSolid : Theme.offline)
+                        .fixedSize().disabled(dictating || !ready).accessibilityLabel("开始会话")
                 }
-                #endif
-                if let client {
-                    DictationButton(client: client, draft: $message, active: $dictating, disabled: blocker != nil) { imageError = $0 }
-                }
-                Button(action: start) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)) }
-                    .buttonStyle(.plain).foregroundStyle(ready ? Theme.nexAgentSolid : Theme.offline)
-                    .fixedSize().disabled(dictating || !ready).accessibilityLabel("开始会话")
             }
         }
         .padding(14)
@@ -1444,8 +1447,9 @@ struct AgentNewSessionPage: View {
                 .padding(-6)
         )
         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(focused ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: focused ? 1.5 : 1))
-        .shadow(color: focused ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: focused ? 6 : 8, y: 2)
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: focused && !dictating ? 1.5 : 1))
+        .shadow(color: focused && !dictating ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: focused && !dictating ? 6 : 8, y: 2)
+        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 20)
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(catalog.models, id: id) }

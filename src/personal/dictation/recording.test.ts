@@ -57,9 +57,11 @@ function fixture(permission = Promise.resolve(), processor = Promise.resolve()) 
   cleanups.push(() => { for (const hold of holds) hold.cancel(); cache.clear(); });
   function hold() {
     const done = vi.fn();
-    const recording = new DictationRecording({ done, level: vi.fn() }, cache);
+    const ready = vi.fn();
+    const preview = vi.fn();
+    const recording = new DictationRecording({ done, ready, preview, level: vi.fn() }, cache);
     holds.push(recording);
-    return { recording, done };
+    return { recording, done, ready, preview };
   }
   return { hold, contexts, nodes, sockets, stopTrack, addModule, cache };
 }
@@ -92,9 +94,13 @@ it("flushes a short hold before the socket opens and reuses only the suspended c
   const socket = f.sockets[0];
   socket.open();
   socket.emit({ type: "ready" });
+  expect(first.ready).toHaveBeenCalledOnce();
   expect(socket.send.mock.calls.map(([message]) => message)).toEqual([
     JSON.stringify({ type: "start", version: 1 }), new Uint8Array(pcm.buffer), JSON.stringify({ type: "stop" }),
   ]);
+  socket.emit({ type: "transcript", text: "草", final: false });
+  expect(first.preview).toHaveBeenCalledExactlyOnceWith("草");
+  expect(first.done).not.toHaveBeenCalled();
   socket.emit({ type: "transcript", text: "草稿", final: true });
   expect(first.done).toHaveBeenCalledWith("草稿", undefined);
 

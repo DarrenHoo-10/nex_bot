@@ -128,7 +128,8 @@ struct FinanceTopicsView: View {
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @State private var drafts: [String: String] = [:]
     @State private var pending: TopicInput?
-    @State private var dictating = false
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     @State private var sending = false
     @State private var errorText: String?
     @State private var generation = 0
@@ -607,51 +608,56 @@ struct FinanceTopicsView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    current.map { "回复「\($0.title)」…" } ?? "开始新话题…",
-                    text: draft,
-                    axis: .vertical
-                )
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .disabled(sending || pending != nil)
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .onSubmit {
-                    #if os(macOS)
-                    if canSend { Task { await send() } }
-                    #endif
-                }
-                DictationButton(client: workspace.client, draft: draft, active: $dictating,
-                                disabled: sending || pending != nil || workspace.connection != .connected) { errorText = $0 }
-                    .id([botID, selected ?? "", editingMessageID ?? ""])
-                if let current, current.activeTask != nil {
-                    Button { Task { await stop(current.id) } } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .frame(width: 34, height: 34)
-                            .background(Theme.danger, in: Circle())
+            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && pending == nil && workspace.connection == .connected) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(
+                        current.map { "回复「\($0.title)」…" } ?? "开始新话题…",
+                        text: draft,
+                        axis: .vertical
+                    )
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .disabled(sending || pending != nil)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .onSubmit {
+                        #if os(macOS)
+                        if canSend { Task { await send() } }
+                        #endif
+                    }
+                    DictationButton(controller: dictation, client: workspace.client, draft: draft,
+                                    disabled: sending || pending != nil || workspace.connection != .connected,
+                                    onSend: { Task { await send() } }) { errorText = $0 }
+                        .id([botID, selected ?? "", editingMessageID ?? ""])
+                    if let current, current.activeTask != nil {
+                        Button { Task { await stop(current.id) } } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Theme.primaryForeground)
+                                .frame(width: 34, height: 34)
+                                .background(Theme.danger, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("停止本题").accessibilityLabel("停止本题")
+                    }
+                    Button { Task { await send() } } label: {
+                        Group {
+                            if sending { ProgressView().controlSize(.small) }
+                            else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
+                        }
+                        .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
+                        .frame(width: 34, height: 34)
+                        .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("停止本题").accessibilityLabel("停止本题")
+                    .disabled(!canSend)
+                    .help(pending == nil ? "发送" : "重试原消息")
+                    .accessibilityLabel(pending == nil ? "发送" : "重试原消息")
                 }
-                Button { Task { await send() } } label: {
-                    Group {
-                        if sending { ProgressView().controlSize(.small) }
-                        else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
-                    }
-                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 34, height: 34)
-                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .help(pending == nil ? "发送" : "重试原消息")
-                .accessibilityLabel(pending == nil ? "发送" : "重试原消息")
             }
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
             .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+            .onChange(of: [botID, selected ?? "", editingMessageID ?? ""]) { dictation.cancel() }
         }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)

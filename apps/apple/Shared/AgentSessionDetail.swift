@@ -2578,7 +2578,8 @@ struct AgentRequestCard: View {
 
 private struct AgentComposer: View {
     let client: CoreClient
-    @State private var dictating = false
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     let model: CliAgentsModel
     let session: CliSession
     let telemetry: AgentComposerTelemetrySnapshot?
@@ -2894,60 +2895,66 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 12).padding(.top, 8)
             }
 
-            // 5. Text input
-            TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 使用技能", text: $draft, axis: .vertical)
-                .lineLimit(2...6)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .focused($composerFocused)
-                .frame(minHeight: 34, alignment: .topLeading)
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
-                .onSubmit { if canSend { Task { await send() } } }
-                #if os(macOS)
-                .agentImagePaste(active: composerFocused, images: $images, error: $error)
-                #endif
+            // 5. Text input + 6. Action bar (morphs inline during voice dictation)
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !clearingNotes && !tooLong) {
+                VStack(spacing: 0) {
+                    TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 使用技能", text: $draft, axis: .vertical)
+                        .lineLimit(2...6)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .focused($composerFocused)
+                        .frame(minHeight: 34, alignment: .topLeading)
+                        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+                        .onSubmit { if canSend { Task { await send() } } }
+                        #if os(macOS)
+                        .agentImagePaste(active: composerFocused, images: $images, error: $error)
+                        #endif
 
-            // 6. Action bar
-            HStack(spacing: 8) {
-                AgentComposerAdd(
-                    images: $images,
-                    files: $files,
-                    error: $error,
-                    openSkills: canListSkills ? { skillQuery = ""; showingSkills = true } : nil,
-                    goalActive: goal != nil,
-                    onToggleGoal: { goal = (goal == nil ? "" : nil) },
-                    permissions: permissionChoice
-                )
-                if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
-                Spacer(minLength: 8)
-                modelChip
-                #if os(macOS)
-                if (canSetOnSend || canConfigureProtocol || (stopped && canSetOnResume)) && !effortLevels.isEmpty && catalog.models.count <= 8 {
-                    effortButton
-                }
-                #endif
-                AgentTelemetryControl(
-                    usage: session.context,
-                    modelName: chosenModel.isEmpty ? session.model : chosenModel,
-                    telemetry: telemetry,
-                    onPulse: { localCelebrate += 1 }
-                )
-                DictationButton(client: client, draft: $draft, active: $dictating, disabled: sending) { error = $0 }
-                    .id([session.key, revision?.messageId ?? ""])
-                if running && !sending && !hasPayload {
-                    Button { Task { await interrupt() } } label: {
-                        Image(systemName: "stop.circle.fill").font(.system(size: 26))
+                    HStack(spacing: 8) {
+                        AgentComposerAdd(
+                            images: $images,
+                            files: $files,
+                            error: $error,
+                            openSkills: canListSkills ? { skillQuery = ""; showingSkills = true } : nil,
+                            goalActive: goal != nil,
+                            onToggleGoal: { goal = (goal == nil ? "" : nil) },
+                            permissions: permissionChoice
+                        )
+                        if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
+                        Spacer(minLength: 8)
+                        modelChip
+                        #if os(macOS)
+                        if (canSetOnSend || canConfigureProtocol || (stopped && canSetOnResume)) && !effortLevels.isEmpty && catalog.models.count <= 8 {
+                            effortButton
+                        }
+                        #endif
+                        AgentTelemetryControl(
+                            usage: session.context,
+                            modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                            telemetry: telemetry,
+                            onPulse: { localCelebrate += 1 }
+                        )
+                        DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending,
+                                        onSend: { Task { await send() } }) { error = $0 }
+                            .id([session.key, revision?.messageId ?? ""])
+                        if running && !sending && !hasPayload {
+                            Button { Task { await interrupt() } } label: {
+                                Image(systemName: "stop.circle.fill").font(.system(size: 26))
+                            }
+                            .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk).accessibilityLabel("停止")
+                        } else {
+                            Button { Task { await send() } } label: {
+                                Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
+                            }
+                            .buttonStyle(.plain).foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
+                            .disabled(!canSend || clearingNotes).accessibilityLabel("发送")
+                        }
                     }
-                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk).accessibilityLabel("停止")
-                } else {
-                    Button { Task { await send() } } label: {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
-                    .disabled(!canSend || clearingNotes).accessibilityLabel("发送")
+                    .padding(.horizontal, 10).padding(.bottom, 8)
                 }
             }
-            .padding(.horizontal, 10).padding(.bottom, 8)
+            .padding(.horizontal, dictating ? 10 : 0)
+            .padding(.vertical, dictating ? 8 : 0)
         }
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -2965,15 +2972,17 @@ private struct AgentComposer: View {
         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(composerFocused ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: composerFocused ? 1.5 : 1)
+                .strokeBorder(composerFocused && !dictating ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: composerFocused && !dictating ? 1.5 : 1)
         )
+        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 16)
+        .onChange(of: [session.key, revision?.messageId ?? ""]) { dictation.cancel() }
         .overlay(alignment: .topTrailing) {
             if companionsEnabled {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
                     .offset(x: -16, y: -22)
             }
         }
-        .shadow(color: composerFocused ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: composerFocused ? 6 : 8, y: 2)
+        .shadow(color: composerFocused && !dictating ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: composerFocused && !dictating ? 6 : 8, y: 2)
     }
 
     private var composerNotesPopover: some View {

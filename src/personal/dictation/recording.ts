@@ -5,6 +5,8 @@ import type { SocketLike } from "../cli-agents/stream";
 
 interface Callbacks {
   level(value: number): void;
+  ready?(): void;
+  preview?(text: string): void;
   done(text: string, error?: string): void;
 }
 
@@ -123,12 +125,15 @@ export class DictationRecording {
         clearTimeout(this.timer);
         this.ready = true;
         console.debug("[dictation] press-to-service-ready", Math.round(performance.now() - this.pressedAt), "ms");
+        this.events.ready?.();
         if (this.stopRequested) this.waitForFinal();
         this.writePending();
       } else if (!this.ready) {
         this.finish("", dictationErrors.invalid);
       } else if (event.final) {
         this.finish(event.text);
+      } else {
+        this.events.preview?.(event.text);
       }
     };
     socket.onerror = () => this.finish("", dictationErrors.failed);

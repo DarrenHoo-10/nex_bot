@@ -592,7 +592,8 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
         </>
         <DictationButton key={JSON.stringify([key, revisionId])} field={draftRef} change={change} error={setError}
-          disabled={busy || sending || !!draft?.busy} activeChange={setDictating}/>
+          disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
+          canSend={(!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
         {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}

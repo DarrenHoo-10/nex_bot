@@ -788,7 +788,8 @@ function GroupChat({
                 </button>
               </>
             )}
-            {!assign && <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={busy} activeChange={setDictating}/>}
+            {!assign && <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={busy} activeChange={setDictating}
+              send={send} canSend={!discuss || Boolean(summary && targets.length)}/>}
             <button
               className="group-primary"
               aria-label="发送"
