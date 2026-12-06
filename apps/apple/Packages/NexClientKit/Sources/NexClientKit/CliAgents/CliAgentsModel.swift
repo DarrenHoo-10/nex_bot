@@ -123,7 +123,15 @@ public final class CliAgentsModel {
     /// The launch the selection points at, while it is being started.
     public var selectedLaunch: CliLaunch? { launches.first { $0.key == selectedKey } }
 
-    public var pendingCounts: [CliSessionKey: Int] { requests.counts(now: now) }
+    public var pendingCounts: [CliSessionKey: Int] {
+        var counts = requests.counts(now: now)
+        for launch in launches {
+            if let target = launch.target, let count = counts[target], count > 0 {
+                counts[launch.key] = count
+            }
+        }
+        return counts
+    }
 
     private func setWorkbench(_ rows: [CliWorkbenchSession]) {
         workbench = rows
@@ -640,8 +648,23 @@ public final class CliAgentsModel {
         return entry.key
     }
 
-    /// Tries a failed launch again; the worktree request and a started session are reused.
-    public func retryLaunch(_ id: String) { runLaunch(id) }
+    /// Tries a failed launch again; the worktree request and a started session are reused unless the previous target never appeared.
+    public func retryLaunch(_ id: String) {
+        if let entry = launches.first(where: { $0.id == id }),
+           let target = entry.target,
+           entry.errorCode == "not_found",
+           !sessions.contains(where: { $0.key == target }),
+           (requests.counts(now: now)[target] ?? 0) == 0 {
+            updateLaunch(id) {
+                $0.target = nil
+                $0.errorCode = nil
+                $0.preparedMessage = nil
+                if $0.request.branch == nil { $0.requestId = UUID().uuidString.lowercased() }
+                $0.sendId = UUID().uuidString.lowercased()
+            }
+        }
+        runLaunch(id)
+    }
 
     /// Drops a failed launch. A session it did start stays in the list.
     public func dismissLaunch(_ id: String) {
@@ -668,7 +691,8 @@ public final class CliAgentsModel {
         guard let entry = launches.first(where: { $0.id == id }) else { return }
         let request = entry.request
         var target = entry.target
-        updateLaunch(id) { $0.phase = .starting }
+        let sendId = entry.sendId ?? id
+        updateLaunch(id) { $0.phase = .starting; $0.errorCode = nil }
         do {
             if target == nil {
                 let key = try await clientProvider().cliStart(deviceId: request.deviceId, engine: request.engine, cwd: request.cwd, worktreeBranch: request.branch,
@@ -686,6 +710,7 @@ public final class CliAgentsModel {
                                                localImages: request.images.filter { !$0.isVideo })
                 var outgoing = entry.preparedMessage
                 var tries = 0
+                var promptWaits = 0
                 while true {
                     do {
                         if outgoing == nil {
@@ -693,24 +718,32 @@ public final class CliAgentsModel {
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         echoes[target] = CliLaunchEcho(text: outgoing ?? text)
-                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: id)
+                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: sendId)
                         if receipt.dispatched { echoes[target]?.nativeQueued = receipt.nativeQueued == true }
                         else { echoes[target] = nil }
                         break
                     } catch {
-                        // the computer lists a just-started session once the CLI is up
-                        if tries < 30, CoreError.wrap(error).code == "not_found" { tries += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue }
+                        // the computer lists a just-started session once the CLI is up; while a startup approval
+                        // card (e.g. workspace trust) is open, keep waiting instead of burning through retries
+                        if CoreError.wrap(error).code == "not_found" {
+                            if (requests.counts(now: now)[target] ?? 0) > 0 {
+                                if promptWaits < 1200 { promptWaits += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue }
+                            } else if tries < 60 {
+                                tries += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue
+                            }
+                        }
                         throw error
                     }
                 }
             }
-            updateLaunch(id) { $0.phase = .sent }
+            updateLaunch(id) { $0.phase = .sent; $0.errorCode = nil }
             await refresh()
             settleLaunches()
         } catch {
             if let target { echoes[target] = nil }
+            let code = CoreError.wrap(error).code
             let text = CliErrorText.text(for: error, fallback: target == nil ? "没能启动" : "消息没有发出")
-            updateLaunch(id) { $0.phase = .failed(text) }
+            updateLaunch(id) { $0.phase = .failed(text); $0.errorCode = code }
         }
     }
 

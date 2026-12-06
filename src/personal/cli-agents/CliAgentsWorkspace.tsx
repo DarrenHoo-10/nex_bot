@@ -16,7 +16,7 @@ import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
-import { pendingCounts, pendingViews } from "./requests";
+import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
 import { useWorkbenchTree } from "./use-workbench";
 import { useCliTeams } from "./use-teams";
@@ -239,7 +239,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   }, [reload]);
   const [selection, setSelectedKey] = useState<Selection>(readSelected);
   const selectedKey = selection === "timeline" ? null : selection;
-  const launcher = useLaunches(sessions, () => { setReloadToken(token => token + 1); void reload(); });
+  const requestsRef = useRef(requests);
+  requestsRef.current = requests;
+  const launcher = useLaunches(
+    sessions,
+    () => { setReloadToken(token => token + 1); void reload(); },
+    (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
+  );
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -325,7 +331,14 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     setRailWidth(width);try{localStorage.setItem("nexagent.railWidth",String(width))}catch{}
   }
 
-  const pending = useMemo(() => pendingCounts(requests.store, requests.now), [requests.store, requests.now]);
+  const pending = useMemo(() => {
+    const counts = pendingCounts(requests.store, requests.now);
+    for (const launch of launcher.launches) {
+      const count = launch.target ? counts.get(launch.target) : undefined;
+      if (count) counts.set(launch.key, count);
+    }
+    return counts;
+  }, [requests.store, requests.now, launcher.launches]);
 
   // one notification per new request, and per session that starts waiting, while the page is hidden
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
@@ -517,9 +530,9 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onBack={() => setMobileView("list")}
                   back={paneBack}
-                  requests={requests.store.get(paneSession.key)}
+                  requests={requests.store.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
-                  onAnswer={(id, decision, answers, always) => answer(paneSession.key, id, decision, answers, always)}
+                  onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
                   onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
                   features={devices.find(d => d.id===paneSession.deviceId)?.cliAgents?.features}

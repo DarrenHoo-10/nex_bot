@@ -51,7 +51,18 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
-import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../../shared/cli-images.ts";
+import {
+  CLI_IMAGE_MAX_BYTES,
+  CLI_IMAGE_PREFIX,
+  CLI_VIDEO_MAX_BYTES,
+  cliVideoMime,
+  imageExtensionForMime,
+  isVideoFileName,
+  isVideoMime,
+  localizeCliImageReferences,
+  mapCliImageLinks,
+  videoExtensionForMime,
+} from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
@@ -215,6 +226,8 @@ export interface CliAgentBridgeOptions {
   housekeeping?: boolean;
   /** Test seam: ends a terminal's process tree (default: taskkill /T on Windows, SIGTERM elsewhere). */
   endProcess?: (pid: number) => Promise<boolean>;
+  /** Test seam: HTTP fetch used when downloading signed Core media to local temp files for Claude/Codex. */
+  fetch?: typeof fetch;
 }
 
 const HIBERNATE_IDLE_MS = 2 * 3_600_000;
@@ -439,14 +452,19 @@ export class CliAgentBridge {
       reported: (ref) => (this.hooks?.pendingFor(ref) ?? 0) > 0 || (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
       maybeWaiting: (terminal) => this.maybeWaiting(terminal),
       read: async (address) => (await this.requireHc()).read(address, { lines: 60 }).then((result) => result.text),
-      press: async (address, key) => {
+      press: async (address, keys) => {
         const hc = await this.requireHc();
         if (!hc.keys) throw new OpFailure("not_found");
-        await hc.keys(address, [key]);
+        await hc.keys(address, keys);
       },
       emit: (message) => this.sendJson(message),
       linked: () => this.link_ !== null && !this.detached,
-      ...(options.screenPromptGraceMs === undefined ? {} : { graceMs: () => options.screenPromptGraceMs as number }),
+      graceMs: (engine, ref) =>
+        options.screenPromptGraceMs !== undefined
+          ? options.screenPromptGraceMs
+          : engine === "claude"
+            ? !this.discovery.get(ref) ? 1000 : 4000
+            : 1000,
       log: (message) => this.log("debug", message),
     });
     this.discovery = new SessionDiscovery({
@@ -1081,13 +1099,16 @@ export class CliAgentBridge {
     return out;
   }
 
-  /** The CLI says it waits (Claude's status file) or herdr-core sees the agent blocked on the user. */
+  /** The CLI says it waits (Claude's status file), has not finished booting into discovery yet
+   * (so it may sit on a workspace-trust or bypass-permissions prompt), or herdr-core sees it blocked. */
   private async maybeWaiting(terminal: ScreenTerminal): Promise<boolean> {
-    if (this.discovery.get(terminal.ref)?.state === "waiting") return true;
+    const row = this.discovery.get(terminal.ref);
+    if (!row || row.state === "waiting") return true;
     const hc = this.hc;
     if (!hc) return false;
     try {
-      return (await hc.get(terminal.address)).status === "blocked";
+      const status = (await hc.get(terminal.address)).status;
+      return (status && typeof status === "object" && "state" in status ? (status as { state?: unknown }).state : status) === "blocked";
     } catch {
       return false;
     }
@@ -2075,14 +2096,40 @@ export class CliAgentBridge {
     return info;
   }
 
-  /** Waits (bounded) until the new session appears in the list, so Core knows it before the reply. */
-  private async awaitRow(ref: CliSessionRef, budget: number): Promise<void> {
+  /** Waits (bounded) until the new session appears in the list, so Core knows it before the reply.
+   * When a managed terminal exits during startup, fail immediately instead of returning a dead ref. */
+  private async awaitRow(ref: CliSessionRef, budget: number, terminalAddress?: string): Promise<void> {
     const end = Date.now() + Math.max(0, Math.min(this.options.rowWaitMs ?? 5000, budget));
     this.discovery.reapply({ flush: true });
     while (!this.discovery.get(ref) && Date.now() < end && !this.detached) {
+      if (terminalAddress && this.hc) {
+        let finished = false;
+        try {
+          finished = (await this.hc.get(terminalAddress)).state !== "live";
+        } catch (error) {
+          finished = hcErrorCode(error) === "stopped";
+        }
+        if (finished) {
+          let detail = "";
+          try {
+            const text = (await this.hc.read(terminalAddress, { lines: 20 })).text;
+            const last = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
+            if (last) detail = `：${clipUnits(last, 160)}`;
+          } catch {
+            // a finished terminal's screen may already be gone
+          }
+          this.terminals.delete(terminalAddress);
+          this.store.endTerminal(terminalAddress);
+          this.discovery.reapply({ flush: true });
+          throw new OpFailure("stopped", `会话启动后立即退出${detail}`);
+        }
+      }
       await this.discovery.refresh({ flush: true });
       if (this.discovery.get(ref)) break;
       await sleep(Math.min(500, Math.max(0, end - Date.now())));
+    }
+    if (!this.discovery.get(ref) && terminalAddress && this.terminals.has(terminalAddress) && !this.detached) {
+      this.track(this.screens.scan());
     }
   }
 
@@ -2113,7 +2160,8 @@ export class CliAgentBridge {
       if (
         parsed &&
         (!parsed.ref.startsWith("agy:") || this.agy.rows().some((row) => cliRef("agy", row.nativeId) === parsed.ref)) &&
-        (!parsed.ref.startsWith("zcode:") || this.zcode.rows().some((row) => cliRef("zcode", row.nativeId) === parsed.ref))
+        (!parsed.ref.startsWith("zcode:") || this.zcode.rows().some((row) => cliRef("zcode", row.nativeId) === parsed.ref)) &&
+        (parsed.ref.startsWith("agy:") || parsed.ref.startsWith("zcode:") || !!this.discovery.get(parsed.ref) || !!this.addressFor(parsed.ref))
       ) {
         return parsed;
       }
@@ -2272,7 +2320,7 @@ export class CliAgentBridge {
     this.discovery.reapply({ flush: true });
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
-      await this.awaitRow(ref, budget - 1000);
+      await this.awaitRow(ref, budget - 1000, terminal.address);
       return { ref, terminal: terminal.address, cwd: plan.cwd };
     }
     const claim: PendingClaim = { address: terminal.address, cwd: plan.cwd, launchedAt, known };
@@ -2354,7 +2402,7 @@ export class CliAgentBridge {
     const terminal = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows));
     this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd);
     if (features?.unknownWriterCheck && writer === "unknown") await this.checkEarlyExit(hc, terminal.address);
-    await this.awaitRow(args.ref, budget - 1000);
+    await this.awaitRow(args.ref, budget - 1000, terminal.address);
     this.discovery.reapply({ flush: true });
     return { ref: args.ref, terminal: terminal.address };
   }
@@ -2536,16 +2584,82 @@ export class CliAgentBridge {
     return null;
   }
 
+  /** Downloads signed Core media links (from our bound Core origin only) into `<attachDir>/<engine>-<nativeId>`
+   * so terminal CLIs (Claude Code, Codex) receive readable local paths instead of remote `?ticket=` URLs. */
+  private async localizeCliMedia(ref: CliSessionRef, text: string): Promise<string> {
+    if (!text.includes(CLI_IMAGE_PREFIX) || !text.includes("ticket=")) return text;
+    const parsed = parseCliRef(ref);
+    if (!parsed) return text;
+    const boundOrigin = URL.canParse(this.scope.origin) ? new URL(this.scope.origin).origin : "";
+    if (!boundOrigin) return text;
+    const media = new Map<string, URL>();
+    mapCliImageLinks(text, (id, original) => {
+      const url = URL.canParse(original) ? new URL(original) : null;
+      if (url?.origin === boundOrigin && !url.username && !url.password && url.searchParams.has("ticket")) {
+        media.set(id, url);
+      }
+      return original;
+    });
+    if (media.size === 0) return text;
+    if (media.size > 5) throw new OpFailure("too_large", "最多添加 5 个图片或视频");
+    const fetchImpl = this.options.fetch ?? fetch;
+    const dir = path.join(this.options.attachDir ?? path.join(os.tmpdir(), "nexbot-attachments"), `${parsed.engine}-${parsed.nativeId}`);
+    const downloaded = new Map<string, { kind: "image" | "video"; path: string }>();
+    for (const [id, url] of media.entries()) {
+      let response: Response;
+      try {
+        response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+      } catch {
+        throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
+      }
+      const mimeType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
+      const isVideo = isVideoMime(mimeType);
+      if (!response.ok || (!isImage && !isVideo)) {
+        await response.body?.cancel();
+        throw new OpFailure("invalid", "无法下载媒体文件到电脑，请重新上传");
+      }
+      const maxBytes = isVideo ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES;
+      const reader = response.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        while (reader) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > maxBytes) {
+            await reader.cancel();
+            throw new Error("media_too_large");
+          }
+          chunks.push(value);
+        }
+        if (!size) throw new Error("empty_media");
+      } catch {
+        throw new OpFailure("invalid", isVideo ? "无法下载视频到电脑，请重新上传" : "无法下载图片到电脑，请重新上传");
+      }
+      await mkdir(dir, { recursive: true });
+      const ext = isVideo ? videoExtensionForMime(mimeType) : imageExtensionForMime(mimeType);
+      const target = path.join(dir, `${id}.${ext}`);
+      await writeFile(target, Buffer.concat(chunks), { mode: 0o600 });
+      downloaded.set(id, { kind: isVideo ? "video" : "image", path: path.resolve(target) });
+    }
+    return localizeCliImageReferences(text, (id) => downloaded.get(id));
+  }
+
   private async opSend(args: CliOpArgs["send"], deadline: number, steer = false): Promise<CliOpResult["send"]> {
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
-    if (!this.addressFor(args.ref)) {
-      const row = this.discovery.get(args.ref);
-      if (row) {
-        const sent = await this.driver(row.engine)?.sendOutside?.(args, row);
-        if (sent) return sent;
-        if (row.sendVia === "inbox" || row.sendVia === "daemon" || row.sendVia === "host") return this.sendOutside(args, row);
-      }
+    const managedAddress = this.addressFor(args.ref);
+    const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
+    if ((args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
+      const localized = await this.localizeCliMedia(args.ref, args.text);
+      if (localized !== args.text) args = { ...args, text: localized };
+    }
+    if (!managedAddress && outsideRow) {
+      const sent = await this.driver(outsideRow.engine)?.sendOutside?.(args, outsideRow);
+      if (sent) return sent;
+      if (outsideRow.sendVia === "inbox" || outsideRow.sendVia === "daemon" || outsideRow.sendVia === "host") return this.sendOutside(args, outsideRow);
     }
     const address = this.terminalOf(args.ref);
     // Managed Claude sessions with a live native inbox can receive multiline/team messages directly without PTY paste (Phase 0 verified).
@@ -2602,6 +2716,10 @@ export class CliAgentBridge {
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
     const row = this.discovery.get(args.ref);
     const managedAddress = this.addressFor(args.ref);
+    if ((args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (row && row.state === "running"))) {
+      const localized = await this.localizeCliMedia(args.ref, args.text);
+      if (localized !== args.text) args = { ...args, text: localized };
+    }
     if (row) {
       const steered = await this.driver(row.engine)?.steer?.(args, row, managedAddress, deadline);
       if (steered) return steered;

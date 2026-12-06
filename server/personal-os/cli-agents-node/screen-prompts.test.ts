@@ -107,6 +107,46 @@ describe("parsePromptScreen", () => {
     expect(promptCard(parsePromptScreen(CODEX_QUESTION_LAST)!, "codex").summary).toBe("git init probe2");
   });
 
+  it("reads Claude's workspace trust dialog and bypass permissions warning", () => {
+    const trust = [
+      " Accessing workspace:",
+      "   D:\\projects\\nexbotcode",
+      " Quick safety check: Is this a project you created or one you trust? (Like your own code,",
+      " a well-known open source project, or work from your team). If not, review this folder first.",
+      " ❯ 1. Yes, I trust this folder",
+      "   2. No, exit",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    const parsedTrust = parsePromptScreen(trust)!;
+    expect(parsedTrust).not.toBeNull();
+    expect(parsedTrust.allow).toMatchObject({ key: "1", keys: ["enter"], label: "Yes, I trust this folder" });
+    expect(parsedTrust.deny).toMatchObject({ key: "2", keys: ["down", "enter"], label: "No, exit" });
+
+    const bypass = [
+      " WARNING: Claude Code running in Bypass Permissions mode",
+      " In Bypass Permissions mode, Claude Code will not ask for your approval before running commands.",
+      " ❯ 1. No, exit",
+      "   2. Yes, I accept",
+      " Enter to confirm",
+    ].join("\n");
+    const parsedBypass = parsePromptScreen(bypass)!;
+    expect(parsedBypass).not.toBeNull();
+    expect(parsedBypass.allow).toMatchObject({ key: "2", keys: ["down", "enter"], label: "Yes, I accept" });
+    expect(parsedBypass.deny).toMatchObject({ key: "1", keys: ["enter"], label: "No, exit" });
+
+    const unnumberedBypass = [
+      " WARNING: Claude Code running in Bypass Permissions mode",
+      " In Bypass Permissions mode, Claude Code will not ask for your approval before running commands.",
+      " > No, exit",
+      "   Yes, I accept",
+      " Enter to confirm",
+    ].join("\n");
+    const parsedUnnumbered = parsePromptScreen(unnumberedBypass)!;
+    expect(parsedUnnumbered).not.toBeNull();
+    expect(parsedUnnumbered.allow).toMatchObject({ keys: ["down", "enter"], label: "Yes, I accept" });
+    expect(parsedUnnumbered.deny).toMatchObject({ keys: ["enter"], label: "No, exit" });
+  });
+
   it("ignores screens that are no approval dialog", () => {
     const cases = [
       "",
@@ -142,7 +182,7 @@ describe("ScreenPrompts", () => {
       reported: () => state.reported,
       maybeWaiting: async () => state.waiting,
       read: async () => state.screen,
-      press: async (_address, key) => void pressed.push(key),
+      press: async (_address, keys) => void pressed.push(...keys),
       emit: (message) => (state.linked ? (messages.push(message), true) : false),
       linked: () => state.linked,
       now: () => state.now,

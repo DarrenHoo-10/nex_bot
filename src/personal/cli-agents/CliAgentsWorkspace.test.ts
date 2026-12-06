@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CliApiError } from "./api";
-import { assistantItem, device, session, toolItem } from "./fixtures";
+import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
@@ -1356,6 +1356,74 @@ describe("new session", () => {
     const [first, second] = fixture.startSession.mock.calls.map((call) => call[3]);
     expect(second.requestId).toBe(first.requestId);
     expect(second.worktreeBranch).toBe(first.worktreeBranch);
+  });
+
+  it("shows startup approval cards on the launching pane and clears working dots on send failure", async () => {
+    let sendResolve!: (value: { status: string }) => void;
+    let sendReject!: (cause: unknown) => void;
+    fixture.startSession.mockResolvedValueOnce({ key: "dev1:claude:new-trust" });
+    fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve, reject) => { sendResolve = resolve; sendReject = reject; }));
+    await mount({ devices: [capable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await typeInto(page.querySelector("textarea")!, "克隆这个仓库");
+    await click(page.querySelector('button[type="submit"]'));
+    await flush();
+
+    // approval card keyed to launch.target surfaces directly on the launching pane
+    await act(async () => {
+      socket.open();
+      socket.push({
+        type: "requests",
+        key: "dev1:claude:new-trust",
+        requests: [permissionRequest({ id: "r-trust", key: "dev1:claude:new-trust", tool: "Claude Code", summary: "Is this a project you created or one you trust?" })],
+      });
+    });
+    await flush();
+    expect(container.querySelector("section.cli-pane .cli-request")?.textContent).toContain("Is this a project you created or one you trust?");
+    expect(container.querySelector(".cli-side .cli-waiting-tag")?.textContent).toBe("等你处理");
+
+    // when the send fails, the working dots clear alongside the launch error banner
+    void sendResolve;
+    await act(async () => { sendReject(new CliApiError("会话已停止", "stopped", 409, "会话已停止")); });
+    await flush();
+    expect(container.querySelector("section.cli-pane [role=alert]")?.textContent).toContain("会话已停止");
+    expect(container.querySelector("section.cli-pane [data-testid=cli-working]")).toBeNull();
+  });
+
+  it("keeps an unsettled user message above the new assistant reply instead of dropping it to the bottom", async () => {
+    fixture.fetchItems.mockResolvedValue({
+      more: false,
+      items: [
+        userItem("u1", 1000, "hi"),
+        assistantItem("a1", 2000, "Hi! What can I help you with?"),
+      ],
+    });
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    await act(async () => socket.open());
+    const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(box, "看下为什么");
+    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    await flush();
+
+    // simulate a new assistant reply arriving before (or without) a recorded user item
+    await act(async () => {
+      socket.push({
+        type: "items",
+        key: "dev1:claude:s1",
+        items: [assistantItem("a2", 3000, "我这边无法直接看到这张截图")],
+      });
+    });
+    await flush();
+
+    const messages = [...container.querySelectorAll(".cli-transcript-list .cli-msg")];
+    const order = messages.map((node) => node.textContent ?? "");
+    const secondUserIdx = order.findIndex((entry) => entry.includes("看下为什么"));
+    const secondReplyIdx = order.findIndex((entry) => entry.includes("我这边无法直接看到这张截图"));
+    expect(secondUserIdx).toBeGreaterThan(0);
+    expect(secondReplyIdx).toBeGreaterThan(secondUserIdx);
+    // both replies keep their own byline instead of merging into one turn
+    expect(container.querySelectorAll(".cli-transcript-list .na-byline")).toHaveLength(2);
   });
 
   it("accepts images, videos and files from one + menu picker and sends them to the new session", async () => {

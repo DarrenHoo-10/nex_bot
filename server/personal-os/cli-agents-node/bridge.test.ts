@@ -5,7 +5,7 @@ import path from "node:path";
 import { imageDimensions } from "../../../shared/provider-icon.ts";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CliOp, CliOpArgs, DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import type { CliOp, CliOpArgs, CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
 import { FakeHc } from "./fake-hc.ts";
@@ -1305,7 +1305,7 @@ describe("launch options, search and attachments", () => {
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });
     await t.start();
     const started = await t.call("start", { engine: "claude", cwd: workDir, permissions: "ask" });
-    const { ref, terminal } = started.result as { ref: string; terminal: string };
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
     const fake = hc.terminals.get(terminal)!;
     fake.status = "blocked";
     fake.screen = [
@@ -1514,5 +1514,83 @@ describe("idle hibernation", () => {
     await t.start();
     await resumed(t, 1);
     expect(await t.bridge.sweepIdleSessions(Date.now() + 100 * HOUR)).toEqual([]);
+  });
+});
+
+describe("media localization and startup prompts", () => {
+  it("downloads Core signed images locally for Claude and drops the ticket before sending to the terminal", async () => {
+    claudeWritesTranscript();
+    const imageId = "12345678-0000-4000-8000-000000000001";
+    const foreignId = "12345678-0000-4000-8000-000000000002";
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const fetched: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetched.push(url);
+      return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } });
+    }) as typeof fetch;
+
+    const t = setup({ fetch: fakeFetch, attachDir: path.join(root, "attachments") });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+
+    const ticket = `1799999999999.${"a".repeat(64)}`;
+    const foreignTicket = `1799999999999.${"b".repeat(64)}`;
+    const message = [
+      `![shot.png](https://core.test/api/cli-agents/images/${imageId}?ticket=${ticket})`,
+      `![foreign.png](https://evil.test/api/cli-agents/images/${foreignId}?ticket=${foreignTicket})`,
+      "看下为什么",
+    ].join("\n\n");
+    const sent = await t.call("send", { ref, text: message });
+    expect(sent.ok).toBe(true);
+    expect(fetched).toEqual([`https://core.test/api/cli-agents/images/${imageId}?ticket=${ticket}`]);
+
+    const delivered = hc.terminals.get(terminal)!.sent.at(-1)!.text;
+    expect(delivered).toContain(`![shot.png](/api/cli-agents/images/${imageId})\n本地图片：`);
+    expect(delivered).not.toContain("core.test/api/cli-agents/images");
+    const match = /\n本地图片：([^\r\n]+)/.exec(delivered);
+    expect(match).not.toBeNull();
+    const savedPath = match![1]!;
+    expect(existsSync(savedPath)).toBe(true);
+    expect(new Uint8Array(readFileSync(savedPath))).toEqual(pngBytes);
+  });
+
+  it("fails start immediately when the managed terminal exits before the session is discovered", async () => {
+    hc.onRun = (terminal) => { hc.exit(terminal.address, 1, "startup crash"); };
+    const t = setup({ rowWaitMs: 500 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started).toMatchObject({ ok: false, error: { code: "stopped" } });
+  });
+
+  it("surfaces a Claude workspace-trust startup prompt even before discovery finds a transcript", async () => {
+    hc.onRun = (terminal) => {
+      terminal.screen = [
+        "Accessing workspace:",
+        "",
+        "D:\\projects\\nexbotcode",
+        "",
+        "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).",
+        "",
+        "❯ 1. Yes, I trust this folder",
+        "  2. No, exit",
+        "",
+        "Enter to confirm · Esc to cancel",
+      ].join("\n");
+    };
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, rowWaitMs: 60 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    await until(() => t.messages.some((m) => m.type === "cli.request" && m.ref === ref));
+    const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref)!;
+    expect(card.kind).toBe("permission");
+    const fake = hc.terminals.get(terminal)!;
+    hc.onKeys = (term) => { term.screen = "❯ "; };
+    expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    expect(fake.pressed).toEqual(["enter"]);
   });
 });

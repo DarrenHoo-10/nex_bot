@@ -248,13 +248,13 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   };
   // From a send until the session answers: a resumed CLI can take a while to
   // print anything, and without this the page looks like nothing happened.
-  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean; unconfirmed?: boolean; fresh?: boolean } | null>(() => echo ? { known: new Set(), resuming: false, fresh: true } : null);
+  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean; unconfirmed?: boolean; fresh?: boolean } | null>(() => echo && !startFailure ? { known: new Set(), resuming: false, fresh: true } : null);
   useEffect(() => {
     if (!awaiting) return;
-    if (session.state === "waiting" || !session.online) { setAwaiting(null); return; }
+    if (startFailure || session.state === "waiting" || !session.online) { setAwaiting(null); return; }
     // the device clock may differ from this one: a reply is an item that was not there at send time
     if (items.some((item) => isNewAgentItem(item, awaiting.known))) setAwaiting(null);
-  }, [awaiting, items, session.state, session.online]);
+  }, [awaiting, items, session.state, session.online, startFailure]);
   // Messages sent from this page show at once, before the session's records hold them.
   const [echoes, setEchoes] = useState<PendingSend[]>([]);
   useEffect(() => { setEchoes((list) => settlePending(list, items)); }, [items]);
@@ -276,7 +276,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     return () => clearTimeout(timer);
   }, [receiptId]);
   const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? (lateReceipt === receiptId ? "已排队但尚未开始，请查看终端，不要重发" : NATIVE_QUEUED_NOTE) : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
-  const progress = deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
+  const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
   const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {

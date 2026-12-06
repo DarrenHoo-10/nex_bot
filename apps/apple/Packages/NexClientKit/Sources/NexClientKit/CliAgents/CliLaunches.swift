@@ -146,9 +146,11 @@ public struct CliLaunch: Sendable, Hashable, Identifiable {
     public let createdAt: Int
     public var phase: CliLaunchPhase = .starting
     public var target: CliSessionKey?
+    public var errorCode: String? = nil
     var preparedMessage: String? = nil
+    var sendId: String? = nil
     /// one id per launch, so a retried worktree start reuses the tree it built
-    public let requestId: String
+    public var requestId: String
 }
 
 public enum CliLaunches {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ITEM_TEXT_MAX, SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItem, utf8ByteLength, type CliItem } from "../../../shared/cli-agents.ts";
 import { REMOTE_STOP_TEXT, claudeRecordToItems, codexRecordToItems, summarizeInput, type ItemContext } from "./items.ts";
-import { INBOX_STOP, inboxMessageText } from "./inbox.ts";
+import { INBOX_STOP, inboxEnvelope, inboxMessageText } from "./inbox.ts";
 
 const TS = "2026-11-15T10:00:00.000Z";
 const MS = Date.parse(TS);
@@ -61,6 +61,52 @@ describe("claude: user records", () => {
     expect(claude(peer("a teammate's own message")).items).toEqual([
       { kind: "tool", id: "p1", ts: MS, name: "AgentMessage", input: "其他会话", status: "ok", output: "a teammate's own message" },
     ]);
+  });
+
+  it("recovers NexBot inbox messages wrapped in cross-session envelopes or missing origin.body", () => {
+    const wrapped = inboxEnvelope(inboxMessageText("看下为什么"), "bypass");
+    expect(claude({
+      type: "user", uuid: "p-env", timestamp: TS, isMeta: true,
+      origin: { kind: "peer", body: wrapped },
+      message: { content: wrapped },
+    }).items).toEqual([{ kind: "user", id: "p-env", ts: MS, text: "看下为什么" }]);
+
+    expect(claude({
+      type: "user", uuid: "p-nobody", timestamp: TS, isMeta: true,
+      origin: { kind: "peer" },
+      message: { content: "Another Claude session sent a message:\n" + wrapped },
+    }).items).toEqual([{ kind: "user", id: "p-nobody", ts: MS, text: "看下为什么" }]);
+
+    expect(claude({
+      type: "user", uuid: "p-meta", timestamp: TS, isMeta: true,
+      message: { content: [{ type: "text", text: "<system-reminder>ctx</system-reminder>" }, { type: "text", text: wrapped }] },
+    }).items).toEqual([{ kind: "user", id: "p-meta", ts: MS, text: "看下为什么" }]);
+
+    expect(claude({
+      type: "attachment", uuid: "p-queued", timestamp: TS,
+      attachment: { type: "queued_command", commandMode: "prompt", isMeta: true, prompt: wrapped },
+    }).items).toEqual([{ kind: "user", id: "p-queued", ts: MS, text: "看下为什么" }]);
+  });
+
+  it("strips device-local media path hints added for Claude and Codex while preserving the media markdown link", () => {
+    const imageId = "12345678-0000-4000-8000-000000000001";
+    const videoId = "12345678-0000-4000-8000-000000000002";
+    const claudeText = `![shot.png](/api/cli-agents/images/${imageId})\n本地图片：C:\\data\\cli-attachments\\claude-1\\${imageId}.png\n\n看下为什么`;
+    expect(claude({ type: "user", uuid: "u-media", timestamp: TS, message: { content: claudeText } }).items)
+      .toEqual([{ kind: "user", id: "u-media", ts: MS, text: `![shot.png](/api/cli-agents/images/${imageId})\n\n看下为什么` }]);
+
+    expect(claude({
+      type: "user", uuid: "p-media", timestamp: TS, isMeta: true,
+      origin: { kind: "peer", body: inboxMessageText(claudeText) },
+      message: { content: inboxMessageText(claudeText) },
+    }).items).toEqual([{ kind: "user", id: "p-media", ts: MS, text: `![shot.png](/api/cli-agents/images/${imageId})\n\n看下为什么` }]);
+
+    const codexText = `![demo.mp4](/api/cli-agents/images/${videoId})\n本地视频：/tmp/cli-attachments/codex-1/${videoId}.mp4\n本地图片：/unrelated/keep.png`;
+    expect(codex({
+      timestamp: TS,
+      type: "response_item",
+      payload: { type: "message", id: "m-media", role: "user", content: [{ type: "input_text", text: codexText }] },
+    }).items).toEqual([{ kind: "user", id: "m-media", ts: MS, text: `![demo.mp4](/api/cli-agents/images/${videoId})\n本地图片：/unrelated/keep.png` }]);
   });
 
   it("leaves out the desktop app's reminder blocks and keeps the user's words", () => {

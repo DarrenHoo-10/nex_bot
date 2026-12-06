@@ -630,7 +630,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string; at?:number; known?:ReadonlySet<string>})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -958,7 +958,27 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [items, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
-  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, items) : items, guides ?? []), [items, details?.history, guides]);
+  const { itemsWithPending, tailPending } = useMemo(() => {
+    const inline: Array<MessageEcho & { id: string; at?: number; known: ReadonlySet<string> }> = [];
+    const tail: Array<MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> }> = [];
+    for (const entry of pending) {
+      if (entry.known && !entry.images?.length && items.some((item) => !entry.known!.has(item.id))) {
+        inline.push(entry as MessageEcho & { id: string; at?: number; known: ReadonlySet<string> });
+      } else {
+        tail.push(entry);
+      }
+    }
+    if (!inline.length) return { itemsWithPending: items, tailPending: tail };
+    const merged: CliItem[] = [...items];
+    for (const entry of inline) {
+      const insertAt = merged.findIndex((item) => !item.id.startsWith("pending:") && !entry.known.has(item.id));
+      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text };
+      if (insertAt < 0) merged.push(synthetic);
+      else merged.splice(insertAt, 0, synthetic);
+    }
+    return { itemsWithPending: merged, tailPending: tail };
+  }, [items, pending]);
+  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
   const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
   useEffect(() => {
@@ -970,8 +990,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
-  const completed = useMemo(() => completedCliReplies(items, active), [items, active]);
-  const translatable = useMemo(() => translatableCliReplies(items, running), [items, running]);
+  const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
+  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
   const echoShown = !!echo && !items.some((item) => item.kind === "user");
   // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
   const [now, setNow] = useState(() => Date.now());
@@ -1147,7 +1167,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce]);
 
   function renderBlock(block: Block, folded: boolean, progress?: ReactNode) {
-          const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:");
+          const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
           const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
           const complete = sameSource && completed.has(block.id);
           const settled = sameSource && translatable.has(block.id);
@@ -1219,9 +1239,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
           {renderedRows}
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
-          {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
+          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || pending.length > 0 || !replying}/> : null}
+          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || tailPending.length > 0 || !replying}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
           {!loading && !error && !items.length && !echo && !pending.length ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}

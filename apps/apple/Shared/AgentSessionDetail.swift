@@ -171,6 +171,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     var localImages: [CliImageUpload] = []
     var uploading = false
     var nativeQueued = false
+    var at: Int = Int(Date().timeIntervalSince1970 * 1000)
     /// the items the transcript held when it was sent
     let known: Set<String>
 
@@ -183,6 +184,18 @@ struct AgentPendingSend: Identifiable, Equatable {
             if item.kind == .user { return item.text.trimmingCharacters(in: .whitespacesAndNewlines) == plain }
             return Self.isAgentRecord(item)
         }
+    }
+
+    /// Answered before any new user record appeared: show inline right before the new agent items.
+    func inlineIn(_ items: [CliItem]) -> Bool {
+        guard !uploading, localImages.isEmpty else { return false }
+        var hasNewUser = false
+        var hasNewAgent = false
+        for item in items where !known.contains(item.id) {
+            if item.kind == .user { hasNewUser = true; break }
+            if Self.isAgentRecord(item) { hasNewAgent = true }
+        }
+        return !hasNewUser && hasNewAgent
     }
 
     fileprivate static func isAgentRecord(_ item: CliItem) -> Bool {
@@ -357,18 +370,18 @@ struct AgentSessionDetail: View {
 
     private func content(_ session: CliSession) -> some View {
         let attach = CliSessions.canAttach(session)
-        let cards = model.shownCards(key)
+        let launch = self.launch
+        let launchFailure: String? = {
+            guard let launch, case .failed(let reason) = launch.phase else { return nil }
+            return reason
+        }()
+        let cards = model.shownCards(launch?.target ?? key)
         let teamRuns = model.teamIndex.runsByLead[key] ?? []
         let workerBinding = model.teamIndex.workerBySession[key]
         let leadTitle: String = workerBinding.flatMap { b in
             model.sessions.first(where: { $0.key == b.run.leadKey }).map { model.displayTitle(for: $0) } ?? b.run.title
         } ?? ""
         let sideCount = model.sideSessions(of: key).count
-        let launch = self.launch
-        let launchFailure: String? = {
-            guard let launch, case .failed(let reason) = launch.phase else { return nil }
-            return reason
-        }()
 
         let conversationColumn = VStack(spacing: 0) {
             #if os(macOS)
@@ -391,7 +404,8 @@ struct AgentSessionDetail: View {
                 engine: session.engine,
                 active: session.state == .running || session.state == .waiting,
                 running: session.state == .running,
-                working: session.online && session.state == .running ? "执行中" : nil,
+                working: launchFailure == nil && session.online && session.state == .running ? "执行中" : nil,
+                suppressWaiting: launchFailure != nil,
                 pending: pending,
                 hiddenIds: hiddenMessageIds,
                 onSelectSession: { onKeyChange($0) },
@@ -1404,6 +1418,7 @@ private struct AgentTranscript: View {
     var active = false
     var running = false
     var working: String?
+    var suppressWaiting = false
     var pending: [AgentPendingSend] = []
     var hiddenIds: Set<String> = []
     var onSelectSession: ((CliSessionKey) -> Void)?
@@ -1462,13 +1477,27 @@ private struct AgentTranscript: View {
         } else {
             nil
         }
-        let working = delivery == nil ? (self.working ?? (sent.isEmpty && echo == nil ? nil : "等待回复")) : nil
-        let timeline = AgentGuide.timeline(t.items, guides).filter { !hiddenIds.contains($0.id) }
+        let working = suppressWaiting || delivery != nil ? nil : (self.working ?? (sent.isEmpty && echo == nil ? nil : "等待回复"))
+        let baseItems: [CliItem] = {
+            let inline = pending.filter { $0.inlineIn(t.items) }
+            guard !inline.isEmpty else { return t.items }
+            var merged = t.items
+            for entry in inline {
+                let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
+                if let index = merged.firstIndex(where: { !$0.id.hasPrefix("pending:") && !entry.known.contains($0.id) }) {
+                    merged.insert(synthetic, at: index)
+                } else {
+                    merged.append(synthetic)
+                }
+            }
+            return merged
+        }()
+        let timeline = AgentGuide.timeline(baseItems, guides).filter { !hiddenIds.contains($0.id) }
         let blocks = CliTranscript.group(timeline)
         let rows = CliTranscript.rows(timeline, active: active)
         let timelineTurns = AgentTimelineBuilder.turns(from: blocks)
-        let completed = CliTranscript.completedReplies(t.items, active: active)
-        let translatable = CliTranscript.translatableReplies(t.items, running: running)
+        let completed = CliTranscript.completedReplies(baseItems, active: active)
+        let translatable = CliTranscript.translatableReplies(baseItems, running: running)
         let tails = CliTranscript.replyTails(blocks)
         let conclusions = tails.intersection(completed)
         let turnPages = AgentFileTools.pagesByReply(blocks, tails: tails)
@@ -1848,7 +1877,7 @@ private struct AgentTranscript: View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let state = guide.flatMap { guide in model.queues[key]?.entries.first { $0.id == guide.id }?.status }
         let canEditUser: Bool = {
-            guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued, !item.id.hasPrefix("guide:") else { return false }
+            guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued, !item.id.hasPrefix("guide:"), !item.id.hasPrefix("pending:") else { return false }
             _ = onEdit
             let ageMs = model.now - item.ts
             return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 20_000)
