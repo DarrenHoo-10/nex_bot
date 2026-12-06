@@ -64,12 +64,10 @@ struct SettingsDevicesPane: View {
                             devices: devices,
                             localDeviceID: local.deviceID,
                             hostDeviceID: state?.hostDeviceID,
-                            localPaused: local.paused,
                             now: clock,
                             pendingDeleteID: pendingDeleteID,
                             cleaning: cleaning,
-                            onDelete: { deleteTarget = $0 },
-                            onResumePause: local.available && local.authorized ? { resumeControl() } : nil
+                            onDelete: { deleteTarget = $0 }
                         )
                     }
 
@@ -100,7 +98,7 @@ struct SettingsDevicesPane: View {
     // MARK: macOS TCC Permissions (only shown when missing or restart needed)
 
     private var needsPermissionAttention: Bool {
-        guard local.available && local.authorized && local.computerSupported && local.computer && !local.paused else {
+        guard local.available && local.authorized && local.computerSupported && local.computer else {
             return false
         }
         return !device.permissions.allGranted || device.permissionsNeedRestart
@@ -257,15 +255,6 @@ struct SettingsDevicesPane: View {
             } catch {
                 actionError = mbFallbackMessage(error)
             }
-        }
-    }
-
-    private func resumeControl() {
-        localPending = true
-        actionError = nil
-        Task {
-            defer { localPending = false }
-            do { try await device.setPaused(false) } catch { actionError = mbFallbackMessage(error) }
         }
     }
 

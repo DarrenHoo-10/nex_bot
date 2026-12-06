@@ -8,11 +8,6 @@ export interface ClientTrayWindowLike {
   setSkipTaskbar?(skip: boolean): void;
 }
 
-export interface ClientTrayDeviceState {
-  available?: boolean;
-  paused?: boolean;
-}
-
 export interface ClientTrayHandle {
   show(): boolean;
   refresh(): void;
@@ -34,8 +29,6 @@ export function createClientTray(options: {
   nativeImage: { createFromPath(path: string): { resize(options: { width: number; height: number }): unknown } };
   iconPath: string;
   getWindow(): ClientTrayWindowLike | null | undefined;
-  getDeviceState?(): ClientTrayDeviceState | null | undefined;
-  onTogglePause?(paused: boolean): unknown;
   onQuit?(): void;
   platform?: string;
 }): ClientTrayHandle;

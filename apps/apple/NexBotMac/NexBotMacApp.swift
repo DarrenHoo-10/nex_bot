@@ -168,7 +168,7 @@ struct NexBotMacApp: App {
                 .environment(ui)
                 .environment(device)
         } label: {
-            MenuBarLabel(count: model.workspace?.pendingApprovalCount ?? 0, paused: device.state.paused == true)
+            MenuBarLabel(count: model.workspace?.pendingApprovalCount ?? 0)
         }
     }
 

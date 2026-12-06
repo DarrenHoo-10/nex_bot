@@ -268,12 +268,10 @@ struct DeviceComputerCard: View {
     let device: ManagedDevice
     let isCurrent: Bool
     let isHost: Bool
-    let isPaused: Bool
     let now: Date
     let deleting: Bool
     let busy: Bool
     let onDelete: () -> Void
-    var onResumePause: (() -> Void)? = nil
 
     private var canDelete: Bool { !isCurrent && !isHost }
     private var subtitle: String { DevicePresentation.hardwareSubtitle(device) }
@@ -337,15 +335,15 @@ struct DeviceComputerCard: View {
                 HStack(spacing: 6) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(isPaused ? Theme.approval : Theme.success)
+                            .fill(Theme.success)
                             .frame(width: 6, height: 6)
-                        Text(isPaused ? "已暂停" : "在线")
+                        Text("在线")
                             .font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundStyle(isPaused ? Theme.approval : Theme.success)
+                    .foregroundStyle(Theme.success)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(isPaused ? Theme.approvalSoft : Theme.successSoft, in: Capsule())
+                    .background(Theme.successSoft, in: Capsule())
 
                     if canDelete {
                         Button(action: onDelete) {
@@ -402,23 +400,6 @@ struct DeviceComputerCard: View {
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
                 }
-            }
-
-            if isCurrent && isPaused, let onResumePause {
-                HStack {
-                    Text("设备控制当前已暂停")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.approval)
-                    Spacer()
-                    Button("恢复控制", action: onResumePause)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.brandInk)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .buttonStyle(.plain)
-                }
-                .padding(.top, 2)
             }
         }
         .padding(15)
@@ -654,12 +635,10 @@ struct DevicesUnifiedList: View {
     let devices: [ManagedDevice]
     let localDeviceID: String?
     let hostDeviceID: String?
-    let localPaused: Bool
     let now: Date
     let pendingDeleteID: String?
     let cleaning: Bool
     let onDelete: (ManagedDevice) -> Void
-    var onResumePause: (() -> Void)? = nil
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -693,12 +672,10 @@ struct DevicesUnifiedList: View {
                             device: device,
                             isCurrent: isCurrent,
                             isHost: isHost,
-                            isPaused: isCurrent && localPaused,
                             now: now,
                             deleting: pendingDeleteID == device.id,
                             busy: cleaning || pendingDeleteID != nil,
-                            onDelete: { onDelete(device) },
-                            onResumePause: onResumePause
+                            onDelete: { onDelete(device) }
                         )
                     }
                 }

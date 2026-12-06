@@ -48,7 +48,6 @@ struct DevicesView: View {
                     devices: devices,
                     localDeviceID: nil,
                     hostDeviceID: workspace.state?.hostDeviceID,
-                    localPaused: false,
                     now: clock,
                     pendingDeleteID: pendingDeleteID,
                     cleaning: cleaning,

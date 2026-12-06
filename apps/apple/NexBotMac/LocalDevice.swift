@@ -22,7 +22,6 @@ struct LocalDeviceState: Equatable, Sendable {
     var status = ""
     var connected = false
     var authorized = false
-    var paused = false
     var computer = false
     var computerSupported = false
     var deviceID = ""
@@ -60,7 +59,6 @@ struct LocalDeviceState: Equatable, Sendable {
         status = row.string("status") ?? ""
         connected = row.bool("connected") ?? false
         authorized = row.bool("authorized") ?? false
-        paused = row.bool("paused") ?? false
         computer = row.bool("computer") ?? false
         computerSupported = row.bool("computerSupported") ?? false
         deviceID = row.string("deviceId") ?? ""
@@ -70,8 +68,8 @@ struct LocalDeviceState: Equatable, Sendable {
 }
 
 /// Owns the bundled Node executor for the signed-in session. Login starts it, logout stops it and revokes
-/// the device, quitting only stops it. Credentials never leave this object; views read `state` and call
-/// `setPaused` / `reconcile`.
+/// the device, quitting only stops it; control follows the login, with no pause. Credentials never leave
+/// this object; views read `state` and call `reconcile`.
 ///
 /// The executor is `Contents/Resources/Executor/node executor-host.mjs <dataDir>` (see `Executor/executor-host.mjs`
 /// for the newline-delimited JSON protocol). It is the same `ClientDevice` lifecycle and `DeviceNode` as the
@@ -140,13 +138,7 @@ final class LocalDeviceController {
         state = LocalDeviceState()
     }
 
-    /// Pause stops immediately, including a running command; resume reconnects. Returns Core/executor errors.
-    func setPaused(_ paused: Bool) async throws {
-        guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
-        apply(try await call(["op": "pause", "paused": paused], timeout: 60))
-    }
-
-    /// The "Agent 会话" switch: starts or stops Agent sessions on this Mac. Works while control is paused.
+    /// The "Agent 会话" switch: starts or stops Agent sessions on this Mac.
     func setAgentSessions(enabled: Bool) async throws {
         guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
         apply(try await call(["op": "cliAgents", "enabled": enabled], timeout: 60))

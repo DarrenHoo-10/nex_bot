@@ -4,13 +4,10 @@ import NexClientKit
 
 struct MenuBarLabel: View {
     let count: Int
-    var paused: Bool = false
 
     var body: some View {
         if count > 0 {
             Label("\(count)", systemImage: "bell.badge.fill")
-        } else if paused {
-            Label("NexBot · 已暂停", systemImage: "pause.circle")
         } else {
             Label("NexBot", systemImage: "bubble.left.and.bubble.right")
         }
@@ -37,11 +34,8 @@ struct MenuBarContent: View {
             }
             if device.state.available && device.state.authorized {
                 Divider()
-                let paused = device.state.paused
-                Text(paused ? "本机控制 · 已暂停" : (device.state.connected ? "本机控制 · 在线" : "本机控制 · 连接中"))
-                Button(paused ? "恢复本机控制" : "暂停本机控制") {
-                    Task { try? await device.setPaused(!paused) }
-                }
+                // Control of this Mac follows the login; there is no pause.
+                Text(device.state.connected ? "本机控制 · 在线" : "本机控制 · 连接中")
             }
         } else {
             Text("未连接")

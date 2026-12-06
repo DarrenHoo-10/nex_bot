@@ -193,12 +193,6 @@ else {
         nativeImage,
         iconPath: path.join(root, "electron", "client", "nexbot-icon.png"),
         getWindow: () => window,
-        getDeviceState: () => (saved && origin && device ? device.state() : { available: false }),
-        onTogglePause: async (paused) => {
-          if (!saved || !origin || !device) return;
-          await device.setPaused(paused).catch(() => {});
-          tray?.refresh();
-        },
         onQuit: quitApp,
       });
     } catch {
@@ -248,11 +242,6 @@ else {
       if (result.canceled || !result.filePath) return false;
       await writeFile(result.filePath, bytes);
       return true;
-    });
-    ipcMain.handle("client:device-paused", async (event, paused) => {
-      const target = requireDevice(event);
-      if (typeof paused !== "boolean") throw new Error("无效的设备状态");
-      return target.setPaused(paused);
     });
     ipcMain.handle("client:cli-agents-enabled", async (event, enabled) => {
       const target = requireDevice(event);

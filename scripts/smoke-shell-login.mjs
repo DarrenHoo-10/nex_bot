@@ -143,19 +143,16 @@ try {
   await second.evaluate("[...document.querySelectorAll('.account-menu button')].find(button=>button.textContent.includes('设置')).click();true");
   await until(() => second.evaluate("!!document.querySelector('[data-memory-dashboard]')"));
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='设备').click();true");
-  await until(() => second.evaluate("document.querySelector('.local-device')?.textContent.includes('在线')"));
+  await until(() => second.evaluate("[...document.querySelectorAll('.nb-dev-card')].some(c=>c.textContent.includes('本机')&&c.textContent.includes('在线'))"));
   if (await second.evaluate("/生成配对令牌|文件读取|选择文件夹|终端与文件操作|开启所需能力/.test(document.querySelector('.ds-settings-page').textContent)")) throw new Error("Removed device controls remain");
-  await second.evaluate("document.querySelector('.local-device button').click();true");
-  await until(() => second.evaluate("document.querySelector('.local-device')?.textContent.includes('已暂停')"));
-  await second.evaluate("document.querySelector('.local-device button').click();true");
-  await until(() => second.evaluate("document.querySelector('.local-device')?.textContent.includes('在线')"));
+  if (await second.evaluate("/暂停本机控制|恢复控制|已暂停/.test(document.querySelector('.ds-settings-page').textContent)")) throw new Error("Device pause controls remain");
   for (const [name, age] of [["示例笔记本", 0], ["示例 Mac", 180_000]]) {
     const transaction = core.identity.start({ account: "owner@example.test", name }, operator);
     const session = await core.identity.respond({ ...transaction, password: " synthetic password " }, operator);
     core.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", Date.now() - age, session.sessionId);
   }
-  await until(() => second.evaluate("document.querySelector('.signed-in-devices')?.textContent.includes('示例 Mac')"));
-  if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.signed-in-device')];return rows.length===3&&rows.filter(r=>r.textContent.includes('当前设备')).length===1&&rows.find(r=>r.textContent.includes('示例 Mac')).textContent.includes('离线')&&rows.find(r=>r.textContent.includes('示例笔记本')).textContent.includes('在线')})()")) throw new Error("Login device list/presence/current marker mismatch");
+  await until(() => second.evaluate("document.querySelector('.nb-client-list')?.textContent.includes('示例 Mac')"));
+  if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.nb-client-row')];const mac=rows.find(r=>r.textContent.includes('示例 Mac')),book=rows.find(r=>r.textContent.includes('示例笔记本'));const current=[...document.querySelectorAll('.nb-dev-tag.is-brand')].filter(t=>t.textContent==='本机'||t.textContent==='当前设备').length;return rows.length===2&&!!mac&&!!book&&mac.textContent.includes('离线')&&book.textContent.includes('在线')&&current===1})()")) throw new Error("Login device list/presence/current marker mismatch");
   cases.push("login-device-list-presence-without-executor-records");
   mkdirSync(path.resolve("release/client-executor-verification"), { recursive: true });
   await second.evaluate("document.activeElement?.blur();new Promise(resolve=>setTimeout(resolve,250))");

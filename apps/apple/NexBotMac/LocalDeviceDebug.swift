@@ -25,18 +25,15 @@ import NexClientKit
                 try? "".write(toFile: path, atomically: true, encoding: .utf8)
                 for line in text.split(separator: "\n") {
                     let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
-                    do {
-                        switch parts.first {
-                        case "devicepause": try await device.setPaused(parts.last == "on"); log("paused=\(device.state.paused) connected=\(device.state.connected)")
-                        case "devicestate":
-                            let s = device.state
-                            log("state available=\(s.available) connected=\(s.connected) paused=\(s.paused) device=\(s.deviceID) status=\(s.status)")
-                        case "devicekill": device.debugKillHost(); log("killed host")
-                        case "devicequit": RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } } // from the run loop (not a main-actor job or queue block), as a real Cmd-Q is
-                        case "devicelogout": await device.stop(revoke: true); await model.logout(); log("logged out")
-                        default: break
-                        }
-                    } catch { log("ERR \(line): \(message(of: error))") }
+                    switch parts.first {
+                    case "devicestate":
+                        let s = device.state
+                        log("state available=\(s.available) connected=\(s.connected) device=\(s.deviceID) status=\(s.status)")
+                    case "devicekill": device.debugKillHost(); log("killed host")
+                    case "devicequit": RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } } // from the run loop (not a main-actor job or queue block), as a real Cmd-Q is
+                    case "devicelogout": await device.stop(revoke: true); await model.logout(); log("logged out")
+                    default: break
+                    }
                 }
             }
         }

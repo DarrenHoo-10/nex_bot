@@ -372,19 +372,6 @@ export function Devices({
     }
   };
 
-  const resumePausedLocal = async () => {
-    if (!desktop?.setDevicePaused) return;
-    setReconciling(true);
-    setError("");
-    try {
-      setLocal(await desktop.setDevicePaused(false));
-    } catch (e) {
-      setError(userErrorText(e, "恢复控制失败").replace(/^Error invoking remote method '[^']+': Error: /, ""));
-    } finally {
-      setReconciling(false);
-    }
-  };
-
   return (
     <div className="content-page ds-settings-page nb-devices-page">
       <div className="preferences-panel-heading nb-devices-header">
@@ -490,7 +477,6 @@ export function Devices({
             const memTone = loadTone(memPct);
             const diskTone = loadTone(diskPct);
             const highLoad = Boolean(t && (cpuPct >= 85 || memPct >= 88));
-            const isPaused = Boolean(device.isCurrent && local?.paused);
             const engineNames = device.engines.map((e) => ENGINE_LABELS[e] ?? e);
 
             return (
@@ -513,9 +499,9 @@ export function Devices({
                     </div>
                   </div>
                   <div className="nb-dev-head-actions">
-                    <span className="nb-dev-status" data-state={isPaused ? "paused" : "online"}>
-                      <i className="nb-dev-dot" data-state={isPaused ? "paused" : "online"} aria-hidden="true" />
-                      <span>{isPaused ? "已暂停" : "在线"}</span>
+                    <span className="nb-dev-status" data-state="online">
+                      <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                      <span>在线</span>
                     </span>
                     {canDelete && (
                       <button
@@ -599,14 +585,6 @@ export function Devices({
                   </div>
                   {t && <span className="nb-dev-uptime">{formatUptime(t.uptimeSec)}</span>}
                 </div>
-                {isPaused && desktop?.setDevicePaused && (
-                  <div className="nb-dev-paused-bar">
-                    <span>设备控制当前已暂停</span>
-                    <button type="button" disabled={reconciling} onClick={() => void resumePausedLocal()}>
-                      {reconciling ? "恢复中…" : "恢复控制"}
-                    </button>
-                  </div>
-                )}
               </article>
             );
           })}

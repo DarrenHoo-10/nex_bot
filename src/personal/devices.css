@@ -56,10 +56,6 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
 }
 
-.nb-dev-dot[data-state="paused"] {
-  background: var(--warning);
-}
-
 .nb-dev-dot[data-state="offline"] {
   background: var(--muted-foreground);
   opacity: 0.7;
@@ -252,11 +248,6 @@
   width: 6px;
   height: 6px;
   box-shadow: none;
-}
-
-.nb-dev-status[data-state="paused"] {
-  background: color-mix(in srgb, var(--warning) 14%, transparent);
-  color: var(--warning-ink);
 }
 
 .nb-devices-page .nb-dev-delete-icon {
@@ -485,29 +476,6 @@
 .nb-dev-uptime {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.nb-dev-paused-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-  font-size: 11.5px;
-  color: var(--warning-ink);
-}
-
-.nb-devices-page .nb-dev-paused-bar button {
-  min-height: 26px;
-  padding: 3px 10px;
-  border: 0;
-  border-radius: 7px;
-  background: var(--brand-soft);
-  color: var(--brand-ink);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
 }
 
 .nb-dev-offline-foot {
