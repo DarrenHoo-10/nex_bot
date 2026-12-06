@@ -50,6 +50,7 @@
 
 - **GitHub：** 发布标签指向 9585ebdd，于 18:41 发布。五个安装文件、SHA256SUMS.txt 和 SOURCE_COMMIT.txt 的大小及 SHA-256 均与本地文件一致。
 - **OSS 更新清单：** 写入前在 Core 主机私下备份了旧清单（0.9.80），预演结果与四个安装包逐项一致、其他条目不变，写入后回读与预演一致。发布脚本使用发布提交里的 `publish-client-update.mjs`（828a22b1 起支持 `--app-store-url`）；本次没有传 App Store 链接，iPhone 条目仍只给 TestFlight，与上一版清单一致。
+- **App Store 链接（发布后补充）：** 按用户决定，同日给更新清单的 iPhone 条目加上 `appStoreUrl`（https://apps.apple.com/app/id6842043105）。沿用本次发布的文件、标签、说明和时间重新生成清单，预演确认只多了这一个字段后写入；四个安装包在 OSS 上均已存在且一致，没有覆盖。写入前私下备份了当时的清单。官网 iPhone 卡片变为「App Store 下载」，说明为「非中国大陆区可通过 App Store 下载；中国大陆区请使用下方 TestFlight 链接」，下方另有中国大陆区 TestFlight 链接；iPhone 更新查询的结果不变。
 - **更新通道：** 从公网查询，Windows 0.9.80、Android 0.2.79、Mac 和 iOS 0.2.73 都能拿到本次更新；更新下载地址返回的文件大小和 SHA-256 都与清单一致。
 - **官网：** 用全新的浏览器配置核对了四个版本、安装说明和实际链接。README 的下载表在版本号提交中同步更新。
 - **CI：** 发布提交的类型检查、lint 和 Kotlin 测试通过；Core 测试有两项失败，都不是本版文件预览的改动：
