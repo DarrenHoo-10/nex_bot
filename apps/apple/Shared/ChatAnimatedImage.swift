@@ -2,6 +2,13 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The size a chat picture shows at: the whole picture, scaled into 240×160 (web `.message-image.is-fitted`).
+func chatImageSize(_ size: CGSize, in bounds: CGSize = CGSize(width: 240, height: 160)) -> CGSize {
+    guard size.width > 0, size.height > 0 else { return bounds }
+    let scale = min(bounds.width / size.width, bounds.height / size.height)
+    return CGSize(width: size.width * scale, height: size.height * scale)
+}
+
 /// Displays the usual still image immediately, then plays the original GIF when available.
 struct ChatAnimatedImage: View {
     let still: Image

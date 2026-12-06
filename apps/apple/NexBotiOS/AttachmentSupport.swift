@@ -232,8 +232,9 @@ struct ImageThumbnail: View {
         Button { if let image { onOpen(image, animationData) } } label: {
             Group {
                 if let image {
-                    ChatAnimatedImage(still: Image(uiImage: image), data: animationData, contentMode: .fill, maxPixels: 480)
-                        .frame(width: 240, height: 160)
+                    let size = chatImageSize(image.size)
+                    ChatAnimatedImage(still: Image(uiImage: image), data: animationData, contentMode: .fit, maxPixels: 480)
+                        .frame(width: size.width, height: size.height)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
