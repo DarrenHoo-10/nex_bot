@@ -277,20 +277,7 @@ struct DictationButton: View {
         .frame(width: 34, height: 34)
         .foregroundStyle(controller.isActive ? Theme.brand : Theme.muted)
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-            .updating($dragging) { _, state, _ in state = true }
-            .onChanged { value in
-                if !pointerStarted {
-                    pointerStarted = true
-                    begin(.hold)
-                }
-                controller.updateDrag(translation: value.translation)
-            }
-            .onEnded { value in
-                pointerStarted = false
-                controller.endHold(translation: value.translation)
-            })
-        .focusable()
+        .modifier(pointerInput)
         .focused($focused)
         .onChange(of: focused) { _, value in
             if !value && controller.isActive && controller.inputMode == .keyboard && !controller.isFinishing {
@@ -332,6 +319,29 @@ struct DictationButton: View {
         .onDisappear { controller.cancel() }
     }
 
+    private var pointerInput: some ViewModifier {
+        #if os(macOS)
+        MacHoldToTalk(press: { begin(.hold) },
+                      drag: { controller.updateDrag(translation: $0) },
+                      release: { controller.endHold(translation: $0) },
+                      escape: { if controller.isActive && controller.inputMode == .hold { controller.cancel() } })
+        #else
+        TouchHoldToTalk(gesture: DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = true }
+            .onChanged { value in
+                if !pointerStarted {
+                    pointerStarted = true
+                    begin(.hold)
+                }
+                controller.updateDrag(translation: value.translation)
+            }
+            .onEnded { value in
+                pointerStarted = false
+                controller.endHold(translation: value.translation)
+            })
+        #endif
+    }
+
     private func begin(_ mode: DictationController.InputMode) {
         guard !disabled, !controller.isActive else { return }
         controller.begin(
@@ -350,3 +360,108 @@ struct DictationButton: View {
         )
     }
 }
+
+#if os(macOS)
+import AppKit
+
+/// AppKit sends a held button's drags and release to the view that took the press, even after the
+/// dictation overlay covers the window. A click never takes keyboard focus from the composer;
+/// the key is focusable only through keyboard navigation.
+private struct MacHoldToTalk: ViewModifier {
+    let press: @MainActor () -> Void
+    /// Travel since the press, in SwiftUI's orientation (up is negative).
+    let drag: @MainActor (CGSize) -> Void
+    let release: @MainActor (CGSize) -> Void
+    let escape: @MainActor () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .overlay { MacPressSurface(press: press, drag: drag, release: release, escape: escape) }
+            .focusable(interactions: .activate)
+    }
+}
+
+private struct MacPressSurface: NSViewRepresentable {
+    let press: @MainActor () -> Void
+    let drag: @MainActor (CGSize) -> Void
+    let release: @MainActor (CGSize) -> Void
+    let escape: @MainActor () -> Void
+
+    final class Surface: NSView {
+        var press: @MainActor () -> Void = {}
+        var drag: @MainActor (CGSize) -> Void = { _ in }
+        var release: @MainActor (CGSize) -> Void = { _ in }
+        var escape: @MainActor () -> Void = {}
+        private var origin: NSPoint?
+        private var monitor: Any?
+
+        override var acceptsFirstResponder: Bool { false }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        private func travel(_ event: NSEvent) -> CGSize? {
+            guard let origin else { return nil }
+            // Window coordinates grow upward; SwiftUI's drag translation grows downward.
+            return CGSize(width: event.locationInWindow.x - origin.x, height: origin.y - event.locationInWindow.y)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard origin == nil else { return }
+            origin = event.locationInWindow
+            // The composer keeps keyboard focus during a hold, so Escape is taken here.
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == 53 else { return event }
+                let handled = MainActor.assumeIsolated { () -> Bool in
+                    guard let self, self.origin != nil else { return false }
+                    self.endHold()
+                    self.escape()
+                    return true
+                }
+                return handled ? nil : event
+            }
+            press()
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            if let moved = travel(event) { drag(moved) }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard let moved = travel(event) else { return }
+            endHold()
+            release(moved)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { endHold() }
+        }
+
+        func endHold() {
+            origin = nil
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
+
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.toolTip = "语音输入" // The surface covers the key, so it carries the hover hint.
+        return view
+    }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        view.press = press
+        view.drag = drag
+        view.release = release
+        view.escape = escape
+    }
+
+    static func dismantleNSView(_ view: Surface, coordinator: ()) { view.endHold() }
+}
+#else
+private struct TouchHoldToTalk<Hold: Gesture>: ViewModifier {
+    let gesture: Hold
+    func body(content: Content) -> some View { content.gesture(gesture).focusable() }
+}
+#endif
