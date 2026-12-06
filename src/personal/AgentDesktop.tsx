@@ -247,6 +247,10 @@ export function AgentDesktop() {
     setPage(settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage);
     setSidebarOpen(false);
   }, [settingsReturnPage]);
+  const exitAgentSettings = useCallback(() => {
+    setPage((current) => (current === "settings" ? "cli" : current));
+    setSidebarOpen(false);
+  }, []);
   const selectSettingsCategory = (category: SettingsCategory) => {
     setSettingsCategory(category);
     setSettingsDetailOpen(true);
@@ -1478,7 +1482,8 @@ export function AgentDesktop() {
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const accountFooter = <WorkspaceAccount userName={userDisplayName} connected={connected} dark={dark} settingsSelected={page === "settings"}
     onSettings={() => navigate("settings")} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>;
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={page === "cli" && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={showingAgentWorkspace && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
     {dialog === "create-bot" ? <CreateBotDialog onClose={closeDialog} onCreated={id => {
@@ -1487,7 +1492,20 @@ export function AgentDesktop() {
     select(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  const settingsMain = page === "settings" ? <>
+    <header>
+      <div className="header-side">{!wide && settingsDetailOpen
+        ? <button type="button" className="icon-button mobile-menu settings-back-button" aria-label="返回设置" onClick={() => setSettingsDetailOpen(false)}><ChevronLeft size={20}/></button>
+        : <button type="button" className="settings-exit-button" aria-label={settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"} onClick={closeSettings}><ChevronLeft size={18}/><span>{settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"}</span></button>}</div>
+      <div className="contact-heading who"><strong>{!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置"}</strong></div>
+      <div className="header-actions"/>
+    </header>
+    {update?.status === "ready" && updater.installUpdate && !(settingsCategory === "about" && (wide || settingsDetailOpen)) ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" onClick={() => void updater.installUpdate?.().catch((e: Error) => setError(userErrorText(e)))}>{desktop ? "立即更新" : "刷新页面"}</button></div> : null}
+    {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
+    <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+  </> : undefined;
+
+  if (showingAgentWorkspace) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
   if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
@@ -1497,18 +1515,15 @@ export function AgentDesktop() {
     {sidebarNode}
 
     <main inert={!!preview && !wide}>
+      {page === "settings" ? settingsMain : <>
       <header>
-        <div className="header-side">{page === "settings"
-          ? (!wide && settingsDetailOpen
-            ? <button type="button" className="icon-button mobile-menu settings-back-button" aria-label="返回设置" onClick={() => setSettingsDetailOpen(false)}><ChevronLeft size={20}/></button>
-            : <button type="button" className="settings-exit-button" aria-label={settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"} onClick={closeSettings}><ChevronLeft size={18}/><span>{settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"}</span></button>)
-          : <button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button>}</div>
+        <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
         {page === "agent" && bot
           ? <AssistantSwitcher key={botId} assistants={state.bots} activeId={botId} onSelect={select}>
               <Avatar bot={bot} allBots={state.bots} size={30}/>
               <strong>{bot.name}</strong>
             </AssistantSwitcher>
-          : <div className="contact-heading who"><strong>{page === "settings" ? (!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置") : "你的 Agent"}</strong></div>}
+          : <div className="contact-heading who"><strong>你的 Agent</strong></div>}
         <div className="header-actions">
           {page === "agent" && bot && memoryNotice ? <span className="memory-pill" role="status"><Sparkles size={13}/>已更新记忆：{memoryNotice}</span> : null}
           {page === "agent" && bot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
@@ -1518,10 +1533,10 @@ export function AgentDesktop() {
         </div>
       </header>
 
-      {update?.status === "ready" && updater.installUpdate && !(page === "settings" && settingsCategory === "about" && (wide || settingsDetailOpen)) ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" onClick={() => void updater.installUpdate?.().catch((e: Error) => setError(userErrorText(e)))}>{desktop ? "立即更新" : "刷新页面"}</button></div> : null}
+      {update?.status === "ready" && updater.installUpdate ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" onClick={() => void updater.installUpdate?.().catch((e: Error) => setError(userErrorText(e)))}>{desktop ? "立即更新" : "刷新页面"}</button></div> : null}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
-      {!state.config && page !== "settings" ? <div className="notice model-chooser-notice"><div>连接模型后，Agent 就能开始工作。<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>选择模型</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
+      {!state.config ? <div className="notice model-chooser-notice"><div>连接模型后，Agent 就能开始工作。<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>选择模型</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
 
       {page === "agent" && !bot ? <div className="welcome">
         <BrandMark size={64}/>
@@ -1651,7 +1666,8 @@ export function AgentDesktop() {
           </form>
         </div>}
         </div>
-      </> : <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/> }
+      </> : null }
+      </>}
     </main>
 
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} path={preview} mobile={!wide} close={closeFilePreview}

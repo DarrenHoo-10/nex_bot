@@ -38,7 +38,7 @@ export function ContactSidebar(props: Props) {
   const contacts = state.bots;
   const summary = state.todoSummary;
   const waiting = state.cliAgents?.waiting ?? 0;
-  const agentMode = modes && page === "cli";
+  const agentMode = modes && (page === "cli" || Boolean(props.agent));
   const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateGroup ? "添加联系人" : "添加 Agent", run: props.onCreateGroup ? () => setCreateOpen(v => !v) : props.onCreate };
   const groups = [{ title: "置顶", items: contacts.filter((bot) => pinned.includes(str(bot.id))) }, { title: "我的 Agent", items: contacts.filter((bot) => !pinned.includes(str(bot.id))) }];
   return <>

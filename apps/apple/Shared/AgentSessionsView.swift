@@ -184,7 +184,10 @@ struct AgentSessionsView: View {
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .navigationDestination(isPresented: $timelineOpen) {
-            AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
+            AgentTimelineView(model: model, client: workspace.client, openModelSettings: {
+                timelineOpen = false
+                DispatchQueue.main.async { openModelSettings() }
+            }) { key in
                 model.select(key)
                 timelineOpen = false
                 DispatchQueue.main.async { pushed = key }

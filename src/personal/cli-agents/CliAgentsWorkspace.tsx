@@ -144,6 +144,10 @@ export interface CliAgentsWorkspaceProps {
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
+  /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
+  settingsView?: ReactNode;
+  /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
+  onExitSettings?(): void;
   /** tests pass their own stream */
   stream?: CliStream;
 }
@@ -151,7 +155,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -255,7 +259,8 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     setCreating(null);
     setSelectedKey(key);
     if (key) setMobileView("pane");
-  }, []);
+    onExitSettings?.();
+  }, [onExitSettings]);
 
   useEffect(() => {
     if (!isLaunchKey(selection)) writeSelected(selection);
@@ -277,7 +282,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); }, []);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -289,7 +294,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   // a session being started opens as itself; the computer starts it in the background
   const paneSession = launching ? launchRow(launching) : selected;
   const openComposer = () => {
-    if (!sidebarList && creating) setMobileView("pane");
+    if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected?.cwd });
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: () => { setReloadToken(token => token + 1); void reload(); } }, [review, listMeta, reload]);
@@ -407,10 +412,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   // first (the app-wide handler does that), then the side panel, the page's own panel, the open page back to the
   // list, the list's search or archive, and last the app goes to the background.
   const listBack = useRef<(() => boolean) | null>(null) as BackStep, paneBack = useRef<(() => boolean) | null>(null) as BackStep;
+  const showingSettings = Boolean(settingsView);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
-    // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture
+    // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
+    // while Settings is open on top of NexAgent, AgentDesktop owns back navigation through Settings.
     const back = () => {
+      if (showingSettings) return;
       if (closeTopLayer()) return;
       if (forking) { setForking(null); return; }
       if (sideChats.selected) { sideChats.select(null); return; }
@@ -421,7 +429,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [forking, sideChats, sidebarList, mobileView]);
+  }, [showingSettings, forking, sideChats, sidebarList, mobileView]);
 
   const list = (
     <>
@@ -430,9 +438,9 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
       <SessionList
         back={listBack}
         groups={groups}
-        selectedKey={selectedKey}
-        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); },
-          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: selection === "timeline" && !creating }}
+        selectedKey={showingSettings ? null : selectedKey}
+        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
+          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
@@ -475,13 +483,14 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
   const linkText = status === "connecting" ? "正在连接" : status === "reconnecting" ? "正在重新连接" : status === "closed" ? "连接已断开" : "";
-  const showDirectoryHeader = !sidebarList && mobileView === "list";
+  const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   return (
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
-      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page="cli" data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
+      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page={showingSettings ? "settings" : "cli"} data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
         {sidebarNode}
         {!collapsed&&slotted?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(e.clientX)}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();resize(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
         <main className="cli-main">
+          {showingSettings ? settingsView : <>
           {(showDirectoryHeader || linkText) && <header className="na-workspace-status">
             {showDirectoryHeader && <button type="button" className="na-directory-brand" aria-label="切换到 NexBot" title="切换到 NexBot" onClick={onSwitchMode}><BrandMark agent size={23}/><strong>NexAgent</strong></button>}
             {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
@@ -603,9 +612,10 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
           </div>
           </CliFileOpenContext.Provider>
           {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
+          </>}
         </main>
       </div>
-      {forking && bots && onOpenTopic ? (
+      {!showingSettings && forking && bots && onOpenTopic ? (
         <ForkDialog
           session={forking.session}
           itemId={forking.itemId}

@@ -55,7 +55,7 @@
 .na-stage .cli-app .na-sort-menu button[aria-checked="true"]{background:var(--na-soft);color:var(--na-accent);font-weight:550}
 .na-stage .cli-app .na-sort-menu button:focus-visible{outline:1px solid var(--na-accent);outline-offset:-1px}
 @media(pointer:coarse){.na-stage .cli-app .na-sort-menu button{min-height:42px}}
-.na-stage .cli-app select{background:var(--na-paper);border:1px solid var(--na-line);border-radius:5px;color:var(--na-ink);font-size:12px;padding:3px}
+.na-stage .cli-app:not([data-page="settings"]) select{background:var(--na-paper);border:1px solid var(--na-line);border-radius:5px;color:var(--na-ink);font-size:12px;padding:3px}
 .na-stage .cli-app .cli-device>header{min-height:32px;padding:2px 3px;gap:6px}
 .na-stage .cli-app .cli-device>header strong{font-size:13px;font-weight:640}
 .na-stage .cli-app .cli-device>header small{font-size:11px;display:flex;align-items:center;gap:4px}

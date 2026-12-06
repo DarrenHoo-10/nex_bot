@@ -14,6 +14,7 @@ vi.mock("../../shared/html-preview", async (original) => {
 });
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { AgentDesktop } from "./AgentDesktop";
+import { device as cliDevice, session as cliSession } from "./cli-agents/fixtures";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
 
 let root: Root, container: HTMLDivElement;
@@ -955,6 +956,8 @@ it("scrolls to the latest message by default when there are no unread messages, 
     const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
     await act(async () => { settingsBtn.click(); });
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBeNull();
 
     transcriptScrolls.length = 0;
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
@@ -966,7 +969,7 @@ it("scrolls to the latest message by default when there are no unread messages, 
   }
 });
 
-it("returns to NexAgent when closing settings opened from NexAgent", async () => {
+it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
   class FakeWebSocket {
     static OPEN = 1;
     readyState = 1;
@@ -976,12 +979,32 @@ it("returns to NexAgent when closing settings opened from NexAgent", async () =>
     close() {}
   }
   vi.stubGlobal("WebSocket", FakeWebSocket);
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(JSON.stringify({ devices: [], sessions: [], requests: [], runs: [] }), {
+  const sampleSession = cliSession({ nativeId: "s1", title: "修复登录", lastActivityAt: Date.now() });
+  const payload = {
+    devices: [cliDevice()],
+    sessions: [sampleSession],
+    requests: [],
+    runs: [],
+    workbench: [],
+    queues: [],
+    items: [],
+    more: false,
+    source: "none",
+    queue: { key: sampleSession.key, paused: false, pauseReason: null, items: [] },
+    notes: [],
+    available: false,
+  };
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    new Response(JSON.stringify(payload), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
   );
+  const openSettingsFromMenu = async () => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+    await act(async () => { openSettingsBtn.click(); });
+  };
   try {
     await import("./cli-agents/CliAgentsWorkspace");
     fixture.api.mockImplementation(async (route: string) => {
@@ -992,20 +1015,40 @@ it("returns to NexAgent when closing settings opened from NexAgent", async () =>
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "nexagent-settings-return" })); });
 
-    // Switch into NexAgent mode.
+    // Switch into NexAgent mode and let the session snapshot populate the left sidebar.
     await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
 
-    // Open Settings from NexAgent's account menu.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
-    await act(async () => { openSettingsBtn.click(); });
+    // Open Settings from NexAgent's account menu: left sidebar must remain NexAgent's session list.
+    await openSettingsFromMenu();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector(".preferences-page")).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
+    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeNull();
+    expect(container.querySelector(".mode-switcher-button")?.getAttribute("aria-label")).toBe("切换到 NexBot");
+    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")).toBeNull();
     const exitBtn = container.querySelector<HTMLButtonElement>(".settings-exit-button")!;
     expect(exitBtn.getAttribute("aria-label")).toBe("返回 NexAgent");
 
-    // Returning from Settings restores NexAgent instead of falling back to NexBot.
-    await act(async () => { exitBtn.click(); });
+    // Picking a session from the left NexAgent list leaves Settings and opens that session.
+    const sessionBtn = [...container.querySelectorAll<HTMLButtonElement>(".agent-session-groups .cli-row-main")].find((el) => el.textContent?.includes("修复登录"))!;
+    await act(async () => { sessionBtn.click(); });
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".preferences-page")).toBeNull();
+    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")?.textContent).toContain("修复登录");
+
+    // Clicking 新建会话 from the left NexAgent list while Settings is open leaves Settings and opens the composer.
+    await openSettingsFromMenu();
+    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".agent-session-groups .na-new-session")!.click(); });
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".na-new")).toBeTruthy();
+
+    // Returning from Settings via 返回 NexAgent restores NexAgent instead of falling back to NexBot.
+    await openSettingsFromMenu();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector('[data-page="agent"]')).toBeNull();
   } finally {

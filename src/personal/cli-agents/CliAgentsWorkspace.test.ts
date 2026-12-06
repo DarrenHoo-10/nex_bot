@@ -1658,4 +1658,36 @@ describe("side chats from Core", () => {
     await mount({ devices: [device({ online: false })], sessions: [session({ online: false })] }, "dev1:claude:s1");
     expect(container.querySelector('button[aria-label="新建侧边聊天"]')).toBeNull();
   });
+
+  it("renders settingsView inside the main pane while keeping the slotted NexAgent sidebar interactive", async () => {
+    const rows = { devices: [device()], sessions: [session({ title: "修复登录", lastActivityAt: Date.now() })] };
+    fixture.fetchSnapshot.mockResolvedValue(rows);
+    fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: [], queues: [] });
+    const onExitSettings = vi.fn();
+    await act(async () => {
+      root.render(createElement(CliAgentsWorkspace, {
+        sidebar: (slot) => createElement("aside", { className: "test-sidebar" }, slot.list),
+        sidebarList: true,
+        dark: false,
+        collapsed: false,
+        onSwitchMode: () => {},
+        settingsView: createElement("div", { "data-testid": "embedded-settings" }, "设置内容"),
+        onExitSettings,
+        stream,
+      }));
+    });
+    await flush();
+
+    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="embedded-settings"]')?.textContent).toBe("设置内容");
+    expect(container.querySelector(".cli-body")).toBeNull();
+    expect(container.querySelector(".test-sidebar")?.textContent).toContain("修复登录");
+    expect(container.querySelector(".test-sidebar .cli-row.is-selected")).toBeNull();
+
+    await click(container.querySelector(".test-sidebar .cli-row-main"));
+    expect(onExitSettings).toHaveBeenCalledTimes(1);
+
+    await click(container.querySelector(".test-sidebar .na-new-session"));
+    expect(onExitSettings).toHaveBeenCalledTimes(2);
+  });
 });
