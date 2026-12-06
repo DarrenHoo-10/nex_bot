@@ -141,13 +141,16 @@ struct ContactsView: View {
             if workspace.pendingApprovalCount > 0 {
                 approvalBanner.listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)).plainRow()
             }
-            HStack {
-                Text("对话").font(.footnote).foregroundStyle(Theme.muted)
-                Spacer()
-                Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+            // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("对话").font(.footnote).foregroundStyle(Theme.muted)
+                    Spacer()
+                    Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+                }
+                NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
-            NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
