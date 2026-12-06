@@ -54,6 +54,11 @@ export const memoryAlertSchema = `
 CREATE TABLE IF NOT EXISTS memory_alerts(key TEXT PRIMARY KEY,todo_id TEXT,raised_at INTEGER NOT NULL,cleared_at INTEGER) STRICT;
 `;
 
+/** Migration 84 (memory v2, decision 3): how far the NexAgent turns have been read for the user's decisions (nexagent-memory.ts). */
+export const nexagentMemorySchema = `
+CREATE TABLE IF NOT EXISTS cli_memory_state(id INTEGER PRIMARY KEY CHECK(id=1),covered_until INTEGER NOT NULL DEFAULT 0,covered_turn TEXT NOT NULL DEFAULT '',failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0) STRICT;
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;

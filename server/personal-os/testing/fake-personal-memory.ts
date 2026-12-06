@@ -44,6 +44,10 @@ export async function startFakePersonalMemory() {
         const lines=[...(data.topic?.body.split('\n')??[]),...data.facts.map(fact=>fact.content)].filter((line,index,all)=>all.indexOf(line)===index);
         while(lines.length>1&&tokens(lines.join('\n'))>380)lines.shift();
         answer=JSON.stringify({topics:[{...(data.topic?{id:data.topic.id}:{}),title:data.topic?.title??data.facts[0].content.slice(0,12),summary:data.facts.at(-1)!.content.slice(0,40),body:lines.join('\n'),facts:data.facts.map(fact=>fact.id)}]});
+      }else if(instruction.includes('从编码会话的轮次里提取')){
+        // NexAgent decisions: a prompt that sets something for the future ("以后…") is a decision, the rest are requests.
+        const data=JSON.parse(input) as {turns:Array<{ref:string;prompt:string}>};
+        answer=JSON.stringify({items:data.turns.filter(turn=>turn.prompt.includes('以后')).map(turn=>({ref:turn.ref,statement:turn.prompt}))});
       }else if(instruction.includes('重新判断已有记忆的归类')){
         // Memory v2 cleanup (classes-v1): an item that cites the user is the user's word; a lesson or way of working is about the
         // assistant itself, everything else about the world; health words make it restricted.

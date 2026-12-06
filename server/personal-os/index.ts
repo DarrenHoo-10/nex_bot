@@ -44,6 +44,7 @@ import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth } from "./memory-health.ts";
+import { NexAgentMemory } from "./nexagent-memory.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
@@ -221,6 +222,9 @@ export async function createPersonalApp(options: AppOptions) {
   const todos = new TodoModule(store, agents, jobs);
   // Memory health: a condition that needs the owner becomes a todo in their inbox, raised again only after it cleared.
   runtime.memory.personal.health = new MemoryHealth(store, (alert) => todos.notice(alert.title, alert.detail));
+  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
+  const nexagentMemory = new NexAgentMemory(store, runtime.memory);
+  runtime.memory.personal.external = () => nexagentMemory.process();
   runtime.jobExecutor = (call, args) => jobs.tool(call, args);
   runtime.todoExecutor = (call, args) => todos.tool(call, args);
   runtime.routineExecutor = (call, args) => routines.tool(call, args);
