@@ -14,7 +14,6 @@ export const RECALL_ITEM_TOKENS = 400;
 export const RECALL_MIN_CHARS = 4;
 /** Whatever the retrieval does, a request waits no longer than this for the recall; the task goes on without it. */
 export const RECALL_GUARD_MS = 6000;
-const LEGACY_TIMEOUT_MS = 4000;
 const KEEP_MS = 7 * 24 * 60 * 60_000;
 /** Blocks kept in memory; the rows in the database are the durable copy. */
 const CACHE_TASKS = 200;
@@ -154,15 +153,14 @@ export class TaskRecall {
   }
   /** The recall itself, then the bookkeeping the privacy closure needs: which sources this task has seen. */
   private async compute(task: Row, source: { query: string; seq: number }, signal?: AbortSignal): Promise<RecalledBlock> {
-    const used = { documents: [] as string[], legacy: [] as string[] };
-    const value = await this.recall(task, source, used, signal);
-    try { this.memory.consume(String(task.id), used.legacy, used.documents); } catch { /* the task may be gone */ }
+    const value = await this.recall(task, source, signal);
+    try { this.memory.consume(String(task.id)); } catch { /* the task may be gone */ }
     return value;
   }
-  private async recall(task: Row, source: { query: string; seq: number }, used: { documents: string[]; legacy: string[] }, signal?: AbortSignal): Promise<RecalledBlock> {
+  private async recall(task: Row, source: { query: string; seq: number }, signal?: AbortSignal): Promise<RecalledBlock> {
     const taskId = String(task.id), botId = String(task.bot_id);
     const empty = (status: RecallStatus): RecalledBlock => ({ block: '', tokens: 0, status, refs: [], inputSeq: source.seq });
-    let items: RecallItem[] = [], budget = 0;
+    let budget = 0;
     try {
       if (!worthRecalling(source.query)) return empty('skipped');
       const personal = this.memory.personal;
@@ -178,7 +176,6 @@ export class TaskRecall {
         const taken = kept.filter((item) => shown.has(item.ref));
         personal.use(botId, taskId, taken.filter((item) => item.kind === 'memory').map((item) => item.row));
         for (const item of taken) if (item.kind === 'episode') this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', taskId, item.ref);
-        used.documents = taken.filter((item) => item.kind === 'document').map((item) => item.refId);
         // A question about a topic the assistant may not read: one line per topic, naming the steward, in the same stored block.
         const hints = this.hints(found.blocked ?? []);
         if (hints.length) {
@@ -187,21 +184,9 @@ export class TaskRecall {
         }
         return { ...result, status: result.block ? 'recalled' : 'empty', inputSeq: source.seq, ...(found.routed ? { topicIds: found.routed } : {}) };
       }
-      if (this.memory.ledger.client) {
-        const control = new AbortController(), timer = setTimeout(() => control.abort(), LEGACY_TIMEOUT_MS);
-        try {
-          const outcome = await Promise.race([this.memory.ledger.recall(botId, source.query.slice(-2000)), new Promise<never>((_, reject) => control.signal.addEventListener('abort', () => reject(new Error('召回超时'))))]);
-          items = outcome.facts.map((fact) => ({ ref: fact.ref, title: fact.scope === 'workspace' ? '共享' : '私有', text: fact.text }));
-          used.legacy = outcome.facts.flatMap((fact) => fact.refs);
-        } finally { clearTimeout(timer); }
-        budget = 2000;
-        const result = renderRecall(items, budget);
-        return { ...result, status: result.block ? 'recalled' : 'empty', inputSeq: source.seq };
-      }
       return empty('skipped');
     } catch {
       // Whatever went wrong, the task continues without recalled memory.
-      used.documents = []; used.legacy = [];
       return empty('failed');
     }
   }

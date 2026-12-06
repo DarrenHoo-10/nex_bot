@@ -154,11 +154,14 @@ ALTER TABLE assistant_memories ADD COLUMN valid_to INTEGER;
 - **决定 3、4**（同一分支，迁移 84）：
   - NexAgent 轮次中用户的决定按项目写入共享文档“NexAgent 决定 · <项目>”。
   - `memory.search` 的查询写成 `project:<仓库名> <问题>` 时，只读查询编码代理在该仓库的记忆，仅私聊，由 `NEX_HINDSIGHT_URL`、`NEX_HINDSIGHT_API_KEY` 配置。用前缀而不加 broker 字段，每次模型调用携带的声明不变大。
-- **决定 5（删除 Hindsight 适配代码）**：单独的跨端 PR，在以上合入后做。
-  - 先把 `memory-gateway.ts` 里的 `toAnthropic`/`fromAnthropic` 移出（`assistant-model.ts`、`cli-agents/translation.ts` 在用）。
-  - 再去掉 `memory-service.ts`、`hindsight.ts`、`hindsight-service.py`、记忆运行时脚本、外部记忆插件（`memory-plugin.ts` 与设置接口）。
-  - 状态里的 `memoryEngine`/`memoryPlugin` 字段，同步改 Web 与 Apple 客户端。
-  - 最后把 `memory.ts` 的遗忘、引用展开、综合等路径从 ledger 上拆下来，并清掉 `memory_bank_bindings` 的遗留行。
+- **决定 5（删除 Hindsight 适配代码，分支 `memory/drop-adapter`，迁移 85）**：
+  - `toAnthropic`/`fromAnthropic` 移到 `anthropic-messages.ts`。
+  - 删除 `memory-service.ts`、`memory-gateway.ts`、`memory-plugin.ts`、`memory-ledger.ts`、`hindsight.ts`、`hindsight-service.py`、记忆运行时脚本，以及插件设置接口和 `/api/memory/publish`。
+  - `memory.ts`、遗忘、助手删除、删消息复核与任务召回只走 Core 自己的记忆。没有记忆设置的助手，召回与综合返回 disabled。
+  - 迁移 85 按外键顺序删掉适配器的表（含 `memory_bank_bindings` 的遗留行），把等待引擎的遗忘规则标为完成，删掉插件的密钥行。
+  - 遗忘指定文档（用户 2026-12-06 决定）：只清文档本身和由它派生的记忆，读过它的对话保留。原来经由共享库会停掉所有助手的任务、清掉所有会话归档，范围过宽。按关键词遗忘不变。
+  - `/api/state` 仍带 `memoryEngine`（`status: not_installed`），让 0.9.81 及以前的 Mac/iOS 照旧显示查找与遗忘；新版 Apple 不再依赖它，也不再显示插件说明。`memoryPlugin` 字段已去掉。
+  - `memoryRuntime` 选项保留为空操作，避免改动上百处测试调用。
 - **第 3 期**：记忆图谱（实体、属于、取代与导致关系的可视化，Web 与 Apple 同步）。
 
 ## 12. 验证

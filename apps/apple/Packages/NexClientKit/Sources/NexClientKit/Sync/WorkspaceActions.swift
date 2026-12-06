@@ -419,15 +419,6 @@ extension WorkspaceStore {
     public func listModels(provider: String, endpoint: String, apiKey: String = "") async throws -> ModelCatalog {
         try await act(refresh: false) { try await client.listModels(ModelCatalogQuery(provider: provider, endpoint: endpoint, apiKey: apiKey)) }
     }
-    /// Saves the memory plugin. Returns the new plugin state (check `restartRequired`).
-    @discardableResult
-    public func saveMemoryPlugin(enabled: Bool, endpoint: String = "", token: String = "") async throws -> MemoryPluginState {
-        try await act { try await client.saveMemoryPlugin(MemoryPluginSettings(enabled: enabled, endpoint: endpoint.isEmpty ? nil : endpoint, token: token.isEmpty ? nil : token)) }
-    }
-    /// Tests a configuration without saving it. Returns the provider id.
-    public func testMemoryPlugin(endpoint: String, token: String = "") async throws -> String {
-        try await act(refresh: false) { try await client.testMemoryPlugin(MemoryPluginSettings(enabled: true, endpoint: endpoint, token: token.isEmpty ? nil : token)) }
-    }
 
     // MARK: Memory
 

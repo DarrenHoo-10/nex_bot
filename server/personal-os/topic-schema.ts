@@ -59,6 +59,29 @@ export const nexagentMemorySchema = `
 CREATE TABLE IF NOT EXISTS cli_memory_state(id INTEGER PRIMARY KEY CHECK(id=1),covered_until INTEGER NOT NULL DEFAULT 0,covered_turn TEXT NOT NULL DEFAULT '',failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0) STRICT;
 `;
 
+/**
+ * Migration 85 (memory v2, decision 5): the external memory engine (Hindsight) is gone. Production never ran it: its banks
+ * never left provisioning. Its tables go, children first (foreign keys are on), and so do the plugin's sealed settings.
+ * Forget rules that waited on its banks are complete: Core's own memory was redacted when they were made.
+ */
+export const dropAdapterSchema = `
+DROP TABLE IF EXISTS memory_publications;
+DROP TABLE IF EXISTS memory_source_edges;
+DROP TABLE IF EXISTS memory_task_sources;
+DROP TABLE IF EXISTS memory_provider_documents;
+DROP TABLE IF EXISTS memory_transfer_receipts;
+DROP TABLE IF EXISTS memory_transfers;
+DROP TABLE IF EXISTS memory_bank_retirements;
+DROP TABLE IF EXISTS memory_model_invocations;
+DROP TABLE IF EXISTS memory_syntheses;
+DROP TABLE IF EXISTS memory_tombstones;
+DROP TABLE IF EXISTS bot_lifecycle_banks;
+DROP TABLE IF EXISTS memory_source_registry;
+DROP TABLE IF EXISTS memory_bank_bindings;
+UPDATE memory_forget_rules SET status='completed',completed_at=COALESCE(completed_at,CAST(strftime('%s','now') AS INTEGER)*1000) WHERE status='cleaning';
+DELETE FROM secrets WHERE id IN ('memory-plugin-settings','memory-plugin-origin','memory-pg-key');
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;

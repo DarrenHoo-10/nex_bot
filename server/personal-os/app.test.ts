@@ -609,7 +609,9 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded"); await wait(() => !f.app.runtime.workers.size);
     const link = f.app.store.get("SELECT * FROM a2a_messages")!;
     const old = path.join(f.root, "before-forget.db"); f.app.store.db.exec(`VACUUM INTO '${old.replace(/'/g, "''")}'`);
-    const selector = { documentId: note.documentId }, plan = memory.privacy.preview(sender, selector);
+    // A keyword forget takes the matching answer's task along, and with it the delegated copy (causal closure).
+    const selector = { query: "雪鹭" }, plan = memory.privacy.preview(sender, selector);
+    expect(plan.documents).toContain(note.documentId);
     expect(plan.tasks).toContain(link.child_task_id); expect(plan.bots).toContain(peer);
     memory.forget(sender, selector, plan.revision);
     expect(f.app.agents.search(peer, "雪鹭")).toEqual([]);
@@ -629,6 +631,21 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(restored.store.all("SELECT * FROM memory_forgotten_tasks").length).toBeGreaterThan(1);
     expect(restored.store.all("PRAGMA foreign_key_check")).toEqual([]);
     expect(f.fake.requests).toHaveLength(3);
+  }, 60_000);
+  it("forgets a document from memory only: the conversations that read it stay", async () => {
+    const f = await fixture(), bot = String(f.bots[0].id);
+    const memory = f.app.runtime.memory;
+    const doc = memory.write(bot, { title: "合成清单", content: "青鸾清单放在第三个抽屉" });
+    f.fake.scripts.push({ kind: "openai-text", text: "好的" });
+    const task = sendJob(f.app, bot, "看看清单在哪", "forget-document-only").taskId;
+    await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded"); await wait(() => !f.app.runtime.workers.size);
+    const selector = { documentId: doc.documentId }, plan = memory.privacy.preview(bot, selector);
+    expect(plan).toMatchObject({ documents: [doc.documentId], messages: [], tasks: [], bots: [] });
+    expect(memory.forget(bot, selector, plan.revision)).toMatchObject({ status: "completed", documents: 1, messages: 0 });
+    expect(memory.list(bot).some((row) => row.id === doc.documentId)).toBe(false);
+    expect(f.app.store.get("SELECT content FROM memory_content WHERE document_id=?", doc.documentId)?.content).toBe("");
+    expect(f.app.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", task)).toBeUndefined();
+    expect(f.app.store.get("SELECT status FROM memory_forget_rules")?.status).toBe("completed");
   }, 60_000);
   it("starts empty, creates arbitrary Agent instances explicitly and never reseeds after archiving the last one", async () => {
     const f = await fixture();

@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-/// Inspector 资料 tab: preview card, long-term memory, work records, memory workbench and the engine footnote.
+/// Inspector 资料 tab: preview card, long-term memory, work records and the memory workbench.
 struct InspectorMemoryTab: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -44,10 +44,9 @@ struct InspectorMemoryTab: View {
                 ForEach(state?.journal(botID: botID) ?? []) { entry in JournalRow(entry: entry) }
             }
 
-            if let engine = state?.memoryEngine, let sync = state?.sync {
+            if let sync = state?.sync {
                 MemoryWorkbench(workspace: workspace, botID: botID, forgotten: $forgotten)
-                    .id("\(botID)|\(engine.revision)|\(sync.bootId)|\(sync.privacyEpoch)")
-                Text(engine.footnote).font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    .id("\(botID)|\(sync.bootId)|\(sync.privacyEpoch)")
             }
         }
         .alert("撤回这条记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -194,7 +193,7 @@ struct PreviewCard: View {
 
 // MARK: - Workbench
 
-/// 查找与综合 and 彻底遗忘. Re-created (via `.id`) whenever the memory engine revision or the sync generation changes.
+/// 查找与综合 and 彻底遗忘. Re-created (via `.id`) whenever the sync generation changes.
 private struct MemoryWorkbench: View {
     let workspace: WorkspaceStore
     let botID: String

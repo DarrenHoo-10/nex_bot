@@ -27,8 +27,6 @@ nonisolated(unsafe) private let fullState: [String: Any] = [
     "config": ["id": "default", "provider_id": "openai", "endpoint": "https://api.example.com/v1", "default_model": "m", "configured": true],
     "node": ["status": "ready", "origin": "http://x", "root": "/tmp/r", "exec": true, "computer": false, "computerSupported": false, "deviceId": "d1", "connected": true,
              "unknownCalls": [["call_id": "k1", "capability": "device.exec", "arguments_json": "{\"command\":\"ls\"}", "version": 9]], "hosted": false],
-    "memoryEngine": ["provider": "hindsight", "release": "0.10", "status": "connected", "revision": "rev1", "forgetting": 0, "pending": 2, "failed": 0, "quarantined": 1, "error": NSNull(), "service": "ready"],
-    "memoryPlugin": ["providers": [["id": "hindsight", "name": "Hindsight", "protocol": "HTTP API v1 · 0.10.3"]], "provider": "hindsight", "enabled": true, "endpoint": "https://m.example", "hasToken": true, "restartRequired": true, "status": "ready", "error": NSNull()],
     "directory": [["id": "x"]], "hostDeviceId": "d1", "address": "http://127.0.0.1:1", "dataDir": "/data", "runtime": "Pi 1.0.4", "lanEnabled": true,
     "delegations": [["id": "g1", "call_id": "c", "parent_task_id": "t1", "sender_bot_id": "b1", "receiver_bot_id": "b2", "child_task_id": "t2", "depth": 1, "status": "running"]],
 ]
@@ -141,8 +139,6 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(s.config?.defaultModel, "m"); XCTAssertEqual(s.config?.providerID, "openai")
         XCTAssertEqual(s.node?.unknownCalls.first?.version, 9); XCTAssertEqual(s.node?.root, "/tmp/r"); XCTAssertFalse(s.node?.hosted ?? true)
         XCTAssertEqual(s.node?.summary, "连接状态：ready · 终端可用 · 窗口控制暂不支持")
-        XCTAssertEqual(s.memoryEngine?.footnote, "Hindsight 语义记忆已连接。 2 项待同步。 部分记忆正在清理或更新，旧的派生结果已暂停读取。")
-        XCTAssertEqual(s.memoryPlugin?.statusLabel, "已连接"); XCTAssertEqual(s.memoryPlugin?.providers.first?.protocolName, "HTTP API v1 · 0.10.3"); XCTAssertTrue(s.memoryPlugin?.restartRequired ?? false)
         XCTAssertEqual(s.hostDeviceID, "d1"); XCTAssertEqual(s.address, "http://127.0.0.1:1"); XCTAssertEqual(s.dataDir, "/data"); XCTAssertEqual(s.runtime, "Pi 1.0.4"); XCTAssertTrue(s.lanEnabled)
         XCTAssertEqual(s.directory.count, 1); XCTAssertEqual(s.delegations[0].receiverBotID, "b2")
     }
@@ -151,7 +147,7 @@ final class ActionsTests: XCTestCase {
         let core = StubCore(); core.handle { _ in .json(stateJSON()) }
         let store = makeStore(core); await store.refresh()
         let s = try XCTUnwrap(store.state)
-        XCTAssertNil(s.config); XCTAssertNil(s.node); XCTAssertNil(s.memoryPlugin); XCTAssertTrue(s.connectors.isEmpty); XCTAssertEqual(s.bots[0].version, 1)
+        XCTAssertNil(s.config); XCTAssertNil(s.node); XCTAssertTrue(s.connectors.isEmpty); XCTAssertEqual(s.bots[0].version, 1)
     }
 
     func testPeersAwaitingApproval() {
@@ -440,8 +436,6 @@ final class ActionsTests: XCTestCase {
             switch r.path {
             case "/api/devices": .json(["deviceId": "d9", "token": "tkn"])
             case "/api/node": .json(["status": "ready", "root": "/x"])
-            case "/api/plugins/memory": .json(["provider": "hindsight", "enabled": true, "restartRequired": true, "providers": [], "status": "connecting"])
-            case "/api/plugins/memory/test": .json(["ok": true, "provider": "hindsight"])
             default: .json(["ok": true])
             }
         }
@@ -456,14 +450,6 @@ final class ActionsTests: XCTestCase {
         var c = core.recorded("/api/config")[0].json; XCTAssertEqual(c["provider"] as? String, "anthropic"); XCTAssertNil(c["apiKey"])
         try await store.saveModel(provider: "openai", model: "m", endpoint: "e", apiKey: "k")
         c = core.recorded("/api/config")[1].json; XCTAssertEqual(c["apiKey"] as? String, "k")
-        let plugin = try await store.saveMemoryPlugin(enabled: true, endpoint: "https://m.example", token: "t")
-        XCTAssertTrue(plugin.restartRequired); XCTAssertEqual(plugin.statusLabel, "连接中")
-        var p = core.recorded("/api/plugins/memory")[0].json
-        XCTAssertEqual(p["provider"] as? String, "hindsight"); XCTAssertEqual(p["enabled"] as? Bool, true); XCTAssertEqual(p["endpoint"] as? String, "https://m.example"); XCTAssertEqual(p["token"] as? String, "t")
-        _ = try await store.saveMemoryPlugin(enabled: false)
-        p = core.recorded("/api/plugins/memory")[1].json; XCTAssertNil(p["endpoint"]); XCTAssertNil(p["token"])
-        let provider = try await store.testMemoryPlugin(endpoint: "https://m.example"); XCTAssertEqual(provider, "hindsight")
-        XCTAssertEqual(core.recorded("/api/plugins/memory/test")[0].json["enabled"] as? Bool, true)
     }
 
     func testModelCatalog() async throws {

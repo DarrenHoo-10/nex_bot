@@ -6,8 +6,12 @@ import { CoreMemory } from "./core-memory.ts";
 import { dropVectors } from "./retrieval-index.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
 
-/** `memories`: topic entries whose own text matches the selector (a plan journaled before topics existed has none). */
-export interface ForgetPlan { sources: string[]; documents: string[]; messages: string[]; tasks: string[]; bots: string[]; banks: string[]; hashes: string[]; memories?: string[]; selectorHash: string; revision: string }
+/**
+ * `memories`: topic entries whose own text matches the selector (a plan journaled before topics existed has none).
+ * `sources`, `banks` and `hashes` belonged to the external memory engine, removed in memory v2 (decision 5): plans journaled
+ * before still carry them, and nothing reads them.
+ */
+export interface ForgetPlan { documents: string[]; messages: string[]; tasks: string[]; bots: string[]; memories?: string[]; selectorHash: string; revision: string; sources?: string[]; banks?: string[]; hashes?: string[] }
 const redacted = "[已遗忘]";
 export class MemoryPrivacy {
   readonly episodes: Episodes;
@@ -37,55 +41,34 @@ export class MemoryPrivacy {
       if(memory.kind==='topic'){topics.add(String(memory.id));continue;}
       for(const ref of JSON.parse(String(memory.refs_json)))(String(ref.id).startsWith('episode:')?hitEpisodes:messageIds).add(String(ref.id));
     }
-    const sources = new Set<string>(), tasks = new Set<string>(), banks = new Set<string>(), bots = new Set<string>();
+    // A document is forgotten with what derives from it in memory (redact); the conversations that read it are the
+    // user's history and stay. Matching messages take every task that may have seen them along (causal closure).
+    const tasks = new Set<string>(), bots = new Set<string>();
     if (messageIds.size || hitEpisodes.size) bots.add(botId);
     for(const use of this.store.all('SELECT * FROM assistant_memory_uses'))if(messageIds.has(String(use.message_id))||hitEpisodes.has(String(use.message_id)))tasks.add(String(use.task_id));
-    const all = this.store.all("SELECT * FROM memory_source_registry"), edges = this.store.all("SELECT * FROM memory_source_edges"), uses = this.store.all("SELECT * FROM memory_task_sources");
     const allTasks = this.store.all("SELECT id,bot_id,ended_at FROM tasks"), dependencies = this.store.all("SELECT * FROM memory_task_dependencies");
     const jobs = this.store.all("SELECT id,origin_task_id,conversation_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
-    for (const source of all) if ((source.source_kind === "document" && documents.has(String(source.original_id))) || (source.source_kind === "message" && messageIds.has(String(source.original_id)))) sources.add(String(source.id));
     for (const message of messages) if (messageIds.has(String(message.id)) && message.task_id) tasks.add(String(message.task_id));
     // Conservative causal closure: a mixed-source answer is removed whole.
     let changed = true;
     while (changed) {
-      const before = sources.size + tasks.size;
-      for (const use of uses) if (sources.has(String(use.source_id))) tasks.add(String(use.task_id));
+      const before = tasks.size;
       for (const dependency of dependencies) if (tasks.has(String(dependency.parent_task_id))) tasks.add(String(dependency.task_id));
       for (const origin of this.store.all("SELECT o.task_id parent_task_id,c.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id WHERE c.task_id IS NOT NULL")) if (tasks.has(String(origin.parent_task_id))) tasks.add(String(origin.task_id));
       // A background job is one context over its rounds, and it was dispatched with the dispatching turn's words.
       for (const job of jobs) if ((job.origin_task_id && tasks.has(String(job.origin_task_id))) || job.tasks.some((task) => tasks.has(task))) for (const task of job.tasks) tasks.add(task);
-      for (const edge of edges) if (sources.has(String(edge.parent_id))) sources.add(String(edge.source_id));
-      const sameHashes = new Set(all.filter((s) => sources.has(String(s.id))).map((s) => s.content_hash));
-      for (const source of all) if (sameHashes.has(source.content_hash)) sources.add(String(source.id));
-      for (const source of all) if (source.task_id && tasks.has(String(source.task_id))) sources.add(String(source.id));
       for (const link of this.store.all("SELECT parent_task_id,child_task_id,root_task_id FROM a2a_messages")) if ([link.parent_task_id, link.child_task_id, link.root_task_id].some((t) => tasks.has(String(t)))) for (const t of [link.parent_task_id, link.child_task_id, link.root_task_id]) tasks.add(String(t));
-      for (const source of all) if (sources.has(String(source.id))) {
-        const bank = this.store.get("SELECT * FROM memory_bank_bindings WHERE id=?", source.bank_id)!;
-        if (bank.bot_id) bots.add(String(bank.bot_id));
-        else for (const bot of this.store.all("SELECT id FROM bots")) bots.add(String(bot.id));
-      }
-      // Legacy messages can select a task with no registry entry. Its Bot and
-      // current work still belong inside the causal fixed point.
       for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
       for (const task of allTasks) if (task.ended_at === null && bots.has(String(task.bot_id))) tasks.add(String(task.id));
-      changed = before !== sources.size + tasks.size;
-    }
-    for (const source of all) if (sources.has(String(source.id))) {
-      banks.add(String(source.bank_id));
-      (source.source_kind === "document" ? documents : messageIds).add(String(source.original_id));
+      changed = before !== tasks.size;
     }
     for (const message of this.store.all("SELECT id,bot_id,task_id FROM agent_messages")) if (tasks.has(String(message.task_id))) { messageIds.add(String(message.id)); bots.add(String(message.bot_id)); }
-    for (const task of this.store.all("SELECT id,bot_id FROM tasks")) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
-    for (const bank of this.store.all("SELECT * FROM memory_bank_bindings")) if (banks.has(String(bank.id))) { if (bank.bot_id) bots.add(String(bank.bot_id)); else for (const bot of this.store.all("SELECT id FROM bots")) bots.add(String(bot.id)); }
+    for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
     // Stop current work of affected contacts: its live Pi context may contain
     // raw history even if it hasn't reached a model-request boundary yet.
     for (const task of this.store.all("SELECT id,bot_id FROM tasks WHERE ended_at IS NULL")) if (bots.has(String(task.bot_id))) tasks.add(String(task.id));
-    for (const source of all) if (tasks.has(String(source.task_id))) { sources.add(String(source.id)); banks.add(String(source.bank_id)); (source.source_kind === "document" ? documents : messageIds).add(String(source.original_id)); }
-    const hashes = new Set(all.filter((s) => sources.has(String(s.id))).map((s) => String(s.content_hash)));
-    for (const doc of docs) if (documents.has(String(doc.id))) hashes.add(hash(String(doc.content)));
-    for (const message of this.store.all("SELECT id,content FROM agent_messages")) if (messageIds.has(String(message.id))) hashes.add(hash(String(message.content)));
-    const result = { sources: [...sources].sort(), documents: [...documents].sort(), messages: [...messageIds].sort(), tasks: [...tasks].sort(), banks: [...banks].sort(), bots: [...bots].sort(), hashes: [...hashes].sort(), memories: [...topics].sort(), selectorHash: hash(canonical({ botId, document, query })) };
-    const revision = hash(canonical({ ...result, sources: all.filter((s) => sources.has(String(s.id))), docs: this.store.all("SELECT id,version,content_hash FROM memory_documents"), seqs: this.store.all("SELECT bot_id,next_seq FROM agent_inboxes") }));
+    const result = { documents: [...documents].sort(), messages: [...messageIds].sort(), tasks: [...tasks].sort(), bots: [...bots].sort(), memories: [...topics].sort(), selectorHash: hash(canonical({ botId, document, query })) };
+    const revision = hash(canonical({ ...result, docs: this.store.all("SELECT id,version,content_hash FROM memory_documents"), seqs: this.store.all("SELECT bot_id,next_seq FROM agent_inboxes") }));
     return { ...result, revision };
   }
   persist(plan: ForgetPlan) {
@@ -124,8 +107,6 @@ export class MemoryPrivacy {
   redact(plan: ForgetPlan, ruleId: string, assistantLifecycle = false) {
     this.store.transaction(() => {
       this.store.run("UPDATE memory_privacy_maintenance SET active=1 WHERE id=1");
-      for (const digest of plan.hashes) this.store.run("INSERT OR IGNORE INTO memory_tombstones VALUES(?)", digest);
-      for (const source of plan.sources) this.store.run("UPDATE memory_source_registry SET status='retracted' WHERE id=?", source);
       for (const document of plan.documents) {
         this.store.run("UPDATE memory_documents SET version=version+CASE WHEN status='active' THEN 1 ELSE 0 END,status='deleted',title=?,updated_at=? WHERE id=?", redacted, now(), document);
         this.store.run("UPDATE memory_content SET content='' WHERE document_id=?", document);
@@ -134,7 +115,6 @@ export class MemoryPrivacy {
         dropVectors(this.store, "document", document);
         this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", document);
-        this.store.run("UPDATE memory_publications SET revoked_at=? WHERE document_id=? OR source_id IN (SELECT id FROM memory_source_registry WHERE source_kind='document' AND original_id=?)", now(), document, document);
       }
       for (const message of plan.messages) this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
       for (const task of plan.tasks) {
@@ -174,7 +154,6 @@ export class MemoryPrivacy {
       // Topic lines of core memory that point at something forgotten go with it.
       const forgotten = new Set<string>(plan.documents.map((document) => `memory:${document}`)), erased = new Set<string>(plan.messages);
       for (const bot of plan.bots) {
-        this.store.run("DELETE FROM memory_syntheses WHERE bot_id=?", bot);
         this.store.run('DELETE FROM context_checkpoints WHERE bot_id=?',bot);
         this.store.run('DELETE FROM assistant_working_notes WHERE bot_id=?',bot);
         this.store.run('DELETE FROM conversation_working_notes WHERE bot_id=?',bot);
@@ -209,9 +188,9 @@ export class MemoryPrivacy {
       // Its grants go and the user topics it looked after pass to another steward; they are the user's, not the assistant's.
       if (!assistantLifecycle) for(const bot of plan.bots)forgetBotAccess(this.store,bot);
       new CoreMemory(this.store).dropRefs(forgotten);
-      if (!assistantLifecycle) this.store.run("INSERT INTO memory_forget_rules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at", ruleId, plan.selectorHash, JSON.stringify(plan), plan.banks.length ? "cleaning" : "completed", now(), plan.banks.length ? null : now());
+      if (!assistantLifecycle) this.store.run("INSERT INTO memory_forget_rules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at", ruleId, plan.selectorHash, JSON.stringify(plan), "completed", now(), now());
       this.store.run("UPDATE memory_privacy_maintenance SET active=0 WHERE id=1");
-      if (!assistantLifecycle) this.store.audit("memory.forget", "forget", ruleId, { documents: plan.documents.length, messages: plan.messages.length, banks: plan.banks.length });
+      if (!assistantLifecycle) this.store.audit("memory.forget", "forget", ruleId, { documents: plan.documents.length, messages: plan.messages.length });
     });
   }
 }

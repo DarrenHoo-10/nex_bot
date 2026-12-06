@@ -1723,13 +1723,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
           // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
           const plain = !/^(entry|message|episode):/.test(query);
           result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
-          this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
+          this.memory.consume(String(call.task_id));
         }
       }
       else if (call.tool_name === "memory.read") {
         const documentId = text(args.documentId, 100);
         if (taskAudience(this.store, String(call.task_id)) === "public" && !publicItem(this.store, "document", this.store.get("SELECT source_json FROM memory_documents WHERE id=?", documentId) ?? {})) throw new Error("群聊中不能读取私人记忆");
-        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [], [documentId]);
+        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id));
       }
       else if (call.tool_name === "memory.reflect") result = await this.memory.reflect(String(call.bot_id), text(args.query, 1000), String(call.task_id));
       else if (call.tool_name === "memory.write" && args.scope==='context') {

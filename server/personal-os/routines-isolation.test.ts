@@ -11,7 +11,7 @@ const fixtures: Array<{ store: CoreStore; runtime: TaskRuntime; dir: string }> =
 function fixture() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "nex-routine-isolation-"));
   const store = new CoreStore(dir, Buffer.alloc(32, 7), "synthetic-token");
-  const runtime = { closing: false, changed() {}, startRecovered() {}, workers: new Map(), memory: { ledger: { message() {} } }, taskRoot(taskId: string) { return taskId; } } as unknown as TaskRuntime;
+  const runtime = { closing: false, changed() {}, startRecovered() {}, workers: new Map(), memory: {}, taskRoot(taskId: string) { return taskId; } } as unknown as TaskRuntime;
   const agents = new AgentModule(store, runtime), routines = new RoutineModule(store, agents);
   store.saveConfig({ provider: "openai", endpoint: "http://127.0.0.1:1/v1", model: "fake", apiKey: "synthetic" });
   const bot = store.createBot("Synthetic A"), other = store.createBot("Synthetic B");

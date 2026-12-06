@@ -232,7 +232,6 @@ export class AgentModule {
       if(taskId && conversationId) conversationId=String(this.store.get('SELECT root_conversation_id FROM agent_topic_children WHERE conversation_id=?',conversationId)?.root_conversation_id??conversationId);
       if (conversationId && this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", conversationId)) return;
       this.store.insert("agent_messages", { id: messageId, bot_id: botId, ...this.store.scope(), seq: inbox.next_seq, role, kind, sender_bot_id: sender, task_id: taskId, content, source_key: source, created_at: timestamp, conversation_id: conversationId });
-      this.runtime.memory.ledger.message(this.store.get("SELECT * FROM agent_messages WHERE id=?", messageId)!);
       this.store.run("UPDATE agent_inboxes SET next_seq=next_seq+1 WHERE bot_id=?", botId);
       if (role !== "user") queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
       return messageId;

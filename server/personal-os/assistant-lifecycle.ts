@@ -127,7 +127,7 @@ export class AssistantLifecycle {
     const s=this.store, bot=String(job.bot_id), request=String(job.id);
     const next=(phase:string)=>s.run("UPDATE bot_lifecycle_operations SET phase=?,page_cursor='' WHERE id=?",phase,request);
     const cursor=(value:string)=>s.run("UPDATE bot_lifecycle_operations SET page_cursor=? WHERE id=?",value,request);
-    const plan:ForgetPlan={bots:[],documents:[],memories:[],messages:[],sources:[],tasks:[],banks:[],hashes:[],revision:request,selectorHash:request};
+    const plan:ForgetPlan={bots:[],documents:[],memories:[],messages:[],tasks:[],revision:request,selectorHash:request};
     const redact=()=>this.runtime.memory.privacy.redact(plan,request,true);
     switch(job.phase){
       case "references":
@@ -213,16 +213,6 @@ export class AssistantLifecycle {
       case "finish": {
         plan.bots=[bot];
         redact();
-        for(const bank of s.all("SELECT id,provider_bank_id FROM memory_bank_bindings WHERE scope='bot' AND bot_id=?",bot)){
-          if(this.runtime.memory.ledger.client || s.get("SELECT 1 FROM memory_transfers WHERE bank_id=? AND (attempts>0 OR status NOT IN ('queued','cancelled'))",bank.id)){
-            s.run("INSERT OR IGNORE INTO bot_lifecycle_banks VALUES(?,?)",request,bank.provider_bank_id);
-            s.run("INSERT OR IGNORE INTO memory_bank_retirements VALUES(?,?,'queued',?)",bank.provider_bank_id,bank.id,now());
-          }
-          s.run("UPDATE memory_source_registry SET status='retracted' WHERE bank_id=?",bank.id);
-          s.run("UPDATE memory_transfers SET status='cancelled' WHERE bank_id=?",bank.id);
-          s.run("DELETE FROM memory_transfer_receipts WHERE transfer_id IN (SELECT id FROM memory_transfers WHERE bank_id=?)",bank.id);
-          s.run("UPDATE memory_bank_bindings SET provider_bank_id=?,state='deleted' WHERE id=?",id(),bank.id);
-        }
         s.run("DELETE FROM assistant_topic_member_scan WHERE bot_id=?",bot);
         s.run("DELETE FROM assistant_topic_moves WHERE bot_id=? AND topic_id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')",bot);
         s.run("DELETE FROM assistant_topic_organize WHERE bot_id=?",bot);
@@ -281,15 +271,13 @@ export class AssistantLifecycle {
     }
     s.run("DELETE FROM user_topic_access WHERE principal=?",bot);
     s.run("DELETE FROM topic_delegations WHERE target_bot_id=? OR task_id IN (SELECT id FROM tasks WHERE bot_id=?)",bot,bot);
-    s.run("UPDATE memory_bank_bindings SET state='deleted' WHERE scope='bot' AND bot_id=?",bot);
     s.run("UPDATE bots SET status='deleted',name='',instructions='',model_connection_id=NULL,model_id=NULL WHERE id=?",bot);
     return [...connectors, ...wecom].map(row=>String(row.connector_id));
   }
   status(request:string){
     const job=this.store.get("SELECT replacement_id,phase,retry_at FROM bot_lifecycle_operations WHERE id=?",request);
     if(!job)throw new IdentityError(404,"操作不存在");
-    const pending=job.phase!=="done" || this.store.get("SELECT 1 FROM bot_lifecycle_objects WHERE operation_id=?",request)
-      ||this.store.get("SELECT 1 FROM bot_lifecycle_banks b JOIN memory_bank_retirements r USING(provider_bank_id) WHERE operation_id=? AND r.status!='succeeded'",request);
+    const pending=job.phase!=="done" || this.store.get("SELECT 1 FROM bot_lifecycle_objects WHERE operation_id=?",request);
     return {operationId:request,replacementId:job.replacement_id,status:pending?(job.retry_at || this.failedObjects.has(request)?"needs_retry":"cleaning"):"completed"};
   }
   private local?:Promise<void>;
@@ -310,7 +298,7 @@ export class AssistantLifecycle {
           return this.cleanPage(job);
         });
         if(disconnected.length)this.disconnect(disconnected);
-        if(job.phase==="finish"){this.runtime.changed();void this.runtime.memory.ledger.flush();this.sweep();}
+        if(job.phase==="finish"){this.runtime.changed();this.sweep();}
       }catch(error){
         this.store.run("UPDATE bot_lifecycle_operations SET retry_at=? WHERE id=?",now()+15_000,job.id);
         console.warn("Assistant cleanup will retry",job.id,job.phase,error instanceof Error ? error.name : "error");

@@ -61,49 +61,6 @@ async function startEchoServer(canaryToEcho?: string) {
   };
 }
 
-async function startFakeHindsight() {
-  const requests: Array<{ method: string; path: string; body: string }> = [];
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      const body = Buffer.concat(chunks).toString("utf8");
-      const urlPath = req.url ?? "/";
-      requests.push({ method: req.method ?? "GET", path: urlPath, body });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      if (urlPath === "/v1/default/banks") {
-        res.end(JSON.stringify({ banks: [] }));
-        return;
-      }
-      if (urlPath.endsWith("/memories") && req.method === "POST") {
-        let operationId = "op-unknown";
-        try {
-          const parsed = JSON.parse(body) as { operation_id?: string };
-          if (parsed.operation_id) operationId = parsed.operation_id;
-        } catch { /* ignore */ }
-        res.end(JSON.stringify({ operation_id: operationId }));
-        return;
-      }
-      if (urlPath.includes("/operations/")) {
-        res.end(JSON.stringify({ status: "completed" }));
-        return;
-      }
-      if (urlPath.endsWith("/memories/recall")) {
-        res.end(JSON.stringify({ results: [] }));
-        return;
-      }
-      res.end(JSON.stringify({ ok: true }));
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  return {
-    origin: `http://127.0.0.1:${port}`,
-    requests,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
-}
-
 function runNode(
   scriptPath: string,
   args: string[],
@@ -218,13 +175,11 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
 
     const echoSame = await startEchoServer(canary);
     const echoOther = await startEchoServer();
-    const fakeHindsight = await startFakeHindsight();
     const fakeFeishu = await startFakeFeishu();
     const fakeModel = await startFakeModel();
     cleanup.push(
       () => echoSame.close(),
       () => echoOther.close(),
-      () => fakeHindsight.close(),
       () => fakeFeishu.close(),
       () => fakeModel.close(),
     );
@@ -247,7 +202,6 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
       identity: false,
       memoryRuntime: false,
       hostDevice: false,
-      hindsight: { endpoint: fakeHindsight.origin, token: "fake-hs-tok" },
       feishu: { registerApp: fakeFeishu.registerApp, transport: fakeFeishu.createTransport, fetchImpl: proxyFetch },
     });
     let appClosed = false;
@@ -848,7 +802,6 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     // =========================================================================
     // 6. Canary Forensic Full-Text & Binary Scan across ALL storage, WAL, wire & log artifacts
     // =========================================================================
-    await app.runtime.memory.ledger.flush();
     const stateSnapshot = await (await fetch(`${app.origin}/api/state`, { headers: { Authorization: `Bearer ${token}` } })).text();
     const msgBot1 = await (await fetch(`${app.origin}/api/agents/messages?bot=${bot1}`, { headers: { Authorization: `Bearer ${token}` } })).text();
     const msgBot2 = await (await fetch(`${app.origin}/api/agents/messages?bot=${bot2}`, { headers: { Authorization: `Bearer ${token}` } })).text();
@@ -900,10 +853,6 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     }
 
     // Assert every single scanned wire/state/log sink actually had non-empty samples!
-    // Hindsight saw bank setup and recall queries; this flow triggers no retain write (POST …/memories), so
-    // memory writes stay uncovered. The recall queries must carry this run's business text to count as samples.
-    const recallQueries = fakeHindsight.requests.filter((r) => r.method === "POST" && r.path.split("?")[0].endsWith("/memories/recall"));
-    expect(recallQueries.some((r) => r.body.includes("Echo API"))).toBe(true);
     expect(sseFrames.length).toBeGreaterThan(0);
     expect(sseFrames.join("\n").length).toBeGreaterThan(0);
     expect(stateSnapshot.length).toBeGreaterThan(0);
@@ -924,7 +873,6 @@ describe("M8: Isolated E2E Secrets Verification & Canary Forensic Scan", () => {
     // Core and the device node print nothing in this flow (0 captured lines on 2026-12-01). The scan below
     // therefore proves only that the flow emits no log output, not that a logging path masks values.
 
-    assertNoCanaryInText("fakeHindsight payloads", JSON.stringify(fakeHindsight.requests), canaries);
     assertNoCanaryInText("SSE /api/events stream", sseFrames.join("\n"), canaries);
     assertNoCanaryInText("GET /api/state", stateSnapshot, canaries);
     assertNoCanaryInText("GET /api/agents/messages bot1", msgBot1, canaries);

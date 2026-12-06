@@ -2,7 +2,7 @@ import SwiftUI
 import NexClientKit
 
 /// Settings 长期记忆 category (web `MemoryDashboard.tsx`): one account-wide switch, one memory model (empty follows the
-/// account default model) and lifetime memory token usage. External Hindsight settings and per-assistant statistics are hidden.
+/// account default model) and lifetime memory token usage. Per-assistant statistics are hidden.
 struct SettingsMemoryView: View {
     let workspace: WorkspaceStore
 
