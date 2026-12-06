@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
-import { BRIDGE_ITEM_CHARS, bankFailing, bridgeFromEnvironment, projectKnowledge } from './hindsight-bridge.ts';
+import { BRIDGE_ITEM_CHARS, bankFailing, bridgeFromEnvironment, projectKnowledge, projectQuery } from './hindsight-bridge.ts';
 
 // Memory v2, the user's decision 4 (docs/plans/memory-v2.md section 8): in a private chat an assistant may read what the coding
 // agents remember about one repository; never in a group chat, and nothing is written either way.
@@ -70,7 +70,15 @@ describe('the read-only bridge to the coding agents\' memory', () => {
     expect(await bankFailing({ baseUrl: broken.origin, apiKey: 'k' }, '未知项目', at)).toBeUndefined();
   }, 30000);
 
-  it('answers memory.search with `project` in a private chat, and refuses it in a group chat', async () => {
+  it('reads `project:<仓库名> <问题>` and leaves every other query alone', () => {
+    expect(projectQuery('发版流程')).toBeUndefined();
+    expect(projectQuery('entry:abc')).toBeUndefined();
+    expect(projectQuery('project:nex_bot 发版 流程')).toEqual({ project: 'nex_bot', question: '发版 流程' });
+    for (const query of ['project:nex_bot', 'project:nex_bot ', 'project: 发版', 'project:../etc 发版', 'project:仓库 发版'])
+      expect(() => projectQuery(query), query).toThrow(/仓库名/);
+  });
+
+  it('answers a `project:` query in a private chat from the project bank only, and refuses it in a group chat', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'nex-bridge-')), chat = await startFakePersonalMemory();
     const app = await createPersonalApp({ dir: root, key: randomBytes(32), token: 'synthetic-token', identity: false, memoryRuntime: false, hostDevice: false });
     closers.push(async () => { await app.close(); await chat.close(); if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith('nex-bridge-')) throw new Error('Unsafe cleanup'); rmSync(root, { recursive: true, force: true }); });
@@ -81,11 +89,11 @@ describe('the read-only bridge to the coding agents\' memory', () => {
     app.runtime.projectMemory = async (project, query) => { asked.push(`${project}:${query}`); return [{ text: '编码代理记得：发版前先预演迁移', type: 'world' }]; };
     const bot = app.store.createBot('合成助手');
     const finished = async (task: string) => { const until = Date.now() + 25000; while (app.store.get('SELECT status FROM tasks WHERE id=?', task)?.status !== 'succeeded') { if (Date.now() > until) throw new Error('Fixture timeout'); await new Promise((resolve) => setTimeout(resolve, 30)); } };
-    chat.scripts.push({ action: 'memory.search', args: { query: '发版流程', project: 'nex_bot' } }, '好的');
+    chat.scripts.push({ action: 'memory.search', args: { query: 'project:nex_bot 发版流程' } }, '好的');
     await finished(String(app.agents.send(bot, '查一下发版流程', 'private-1').taskId));
     expect(asked).toEqual(['nex_bot:发版流程']);
     expect(JSON.stringify(chat.requests)).toContain('编码代理记得：发版前先预演迁移');
-    chat.scripts.push({ action: 'memory.search', args: { query: '发版流程', project: 'nex_bot' } }, '好的');
+    chat.scripts.push({ action: 'memory.search', args: { query: 'project:nex_bot 发版流程' } }, '好的');
     const group = app.agents.send(bot, '群里问发版流程', 'public-1', undefined, { newConversation: true, audience: 'public' });
     await finished(String(group.taskId));
     expect(asked).toHaveLength(1);

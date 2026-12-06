@@ -59,6 +59,8 @@ describe('memory health', () => {
 
   it('raises an extraction that has stalled for a day while memory is on', async () => {
     const { app, bot } = await fixture();
+    // Turning memory on needs a model; nothing here calls it.
+    app.store.saveConfig({ provider: 'openai', endpoint: 'http://127.0.0.1:9/v1', model: 'fixture-chat', apiKey: 'synthetic-only', contextWindow: 64000, maxOutputTokens: 4096 });
     const settings = app.runtime.memory.personal.settings(bot);
     app.runtime.memory.personal.save(bot, { version: settings.version, enabled: true, model: 'fixture-memory', dailyBudget: 100000 });
     app.agents.publish(bot, 'user', 'message', '两天前说的话', 'old-' + id(), null, null, Date.now() - 2 * DAY);

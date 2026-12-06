@@ -27,7 +27,7 @@ import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletio
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, taskAudience, type Audience } from './memory-scope.ts';
-import type { ProjectMemoryItem } from './hindsight-bridge.ts';
+import { projectQuery, type ProjectMemoryItem } from './hindsight-bridge.ts';
 import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
 import { MAINTAIN_IDLE_MS, OUTPUT_TRUNCATED, entryTarget, maintenanceWork, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
@@ -1699,28 +1699,32 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       }
       else if (call.tool_name === "memory.search") {
         const query = text(args.query, 200);
-        // One hybrid retrieval (BM25 + vectors + rerank, with graceful degradation) serves the memories, documents and
-        // archives of a text query; entry:/message:/episode:/memory: name a single record and skip ranking.
-        // A group chat (public audience) only finds what was said in public conversations (memory-scope.ts).
-        const audience = taskAudience(this.store, String(call.task_id));
-        const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
-        const semantic = await this.memory.recall(String(call.bot_id), query, undefined, found);
-        // Authorization is rechecked after the asynchronous provider boundary.
-        if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
-        const page = args.offset !== undefined || args.limit !== undefined ? { offset: args.offset as number | undefined, limit: args.limit as number | undefined } : undefined;
-        if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
-        // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
-        const plain = !/^(entry|message|episode):/.test(query);
-        // With `project`, what the coding agents know about that repository is asked as well (read-only; never in a group chat).
-        let project: Record<string, unknown> | undefined;
-        if (typeof args.project === "string") {
+        const audience = taskAudience(this.store, String(call.task_id)), asked = projectQuery(query);
+        // `project:<仓库名> <问题>` asks only what the coding agents know about that repository (read-only, never in a group chat).
+        if (asked) {
           if (audience === "public") throw new Error("群聊中不能查询项目记忆");
-          const name = args.project;
-          try { project = this.projectMemory ? { name, source: "编码代理的项目记忆（只读）", items: await this.projectMemory(name, query) } : { name, status: "项目记忆未配置" }; }
-          catch { project = { name, status: "项目记忆暂时不可用" }; }
+          if (args.offset !== undefined || args.limit !== undefined) throw new Error('分页仅支持 entry:<id> 原文查询');
+          let project: Record<string, unknown>;
+          try { project = this.projectMemory ? { name: asked.project, source: "编码代理的项目记忆（只读）", items: await this.projectMemory(asked.project, asked.question) } : { name: asked.project, status: "项目记忆未配置" }; }
+          catch { project = { name: asked.project, status: "项目记忆暂时不可用" }; }
+          if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
+          result = { project };
         }
-        result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic, ...(project ? { project } : {}) };
-        this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
+        else {
+          // One hybrid retrieval (BM25 + vectors + rerank, with graceful degradation) serves the memories, documents and
+          // archives of a text query; entry:/message:/episode:/memory: name a single record and skip ranking.
+          // A group chat (public audience) only finds what was said in public conversations (memory-scope.ts).
+          const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
+          const semantic = await this.memory.recall(String(call.bot_id), query, undefined, found);
+          // Authorization is rechecked after the asynchronous provider boundary.
+          if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
+          const page = args.offset !== undefined || args.limit !== undefined ? { offset: args.offset as number | undefined, limit: args.limit as number | undefined } : undefined;
+          if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
+          // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
+          const plain = !/^(entry|message|episode):/.test(query);
+          result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
+          this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
+        }
       }
       else if (call.tool_name === "memory.read") {
         const documentId = text(args.documentId, 100);

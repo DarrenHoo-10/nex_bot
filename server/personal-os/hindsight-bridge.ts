@@ -1,6 +1,7 @@
 // The read-only bridge to the coding agents' memory (docs/plans/memory-v2.md section 8, the user's decision 4). Claude Code,
 // Codex and the other coding agents keep what they learn about a repository in Hindsight, one bank per repository. In a private
-// chat an assistant may ask what they know about one project: memory.search with `project` set. Nothing is written to Hindsight,
+// chat an assistant may ask what they know about one project: memory.search with the query `project:<仓库名> <问题>`. A prefix
+// rather than another broker field, so the declaration every model call carries does not grow. Nothing is written to Hindsight,
 // and nothing it returns becomes the assistant's own memory. A group chat cannot ask (runtime.ts).
 // Configured by NEX_HINDSIGHT_URL (the server's root, e.g. http://127.0.0.1:28731) and NEX_HINDSIGHT_API_KEY; without them the
 // bridge is off and the tool says so.
@@ -13,6 +14,17 @@ export const BRIDGE_ITEMS = 8;
 export const BRIDGE_ITEM_CHARS = 600;
 /** A project is named the way the coding agents name their banks: the repository's folder name. */
 export const PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * The project and the question of a memory.search query `project:<仓库名> <问题>`; undefined for any other query.
+ * Throws when the query starts with the prefix but names no valid repository or asks nothing.
+ */
+export function projectQuery(query: string): { project: string; question: string } | undefined {
+  if (!query.startsWith('project:')) return;
+  const match = /^project:(\S+)\s+(\S[\s\S]*)$/.exec(query.trim());
+  if (!match || !PROJECT_NAME.test(match[1])) throw new Error('项目记忆查询须写成 project:<仓库名> <问题>，仓库名只含字母、数字、点、下划线或连字符');
+  return { project: match[1], question: match[2].trim() };
+}
 
 export function bridgeFromEnvironment(env: NodeJS.ProcessEnv = process.env): BridgeSettings | undefined {
   const raw = env.NEX_HINDSIGHT_URL?.trim(), apiKey = env.NEX_HINDSIGHT_API_KEY?.trim();

@@ -153,7 +153,7 @@ ALTER TABLE assistant_memories ADD COLUMN valid_to INTEGER;
   - 配置了只读桥接时，每小时检查本周用过的仓库在 Hindsight 的写入是否多数失败。
 - **决定 3、4**（同一分支，迁移 84）：
   - NexAgent 轮次中用户的决定按项目写入共享文档“NexAgent 决定 · <项目>”。
-  - `memory.search` 带 `project` 只读查询编码代理在该仓库的记忆，仅私聊，由 `NEX_HINDSIGHT_URL`、`NEX_HINDSIGHT_API_KEY` 配置。
+  - `memory.search` 的查询写成 `project:<仓库名> <问题>` 时，只读查询编码代理在该仓库的记忆，仅私聊，由 `NEX_HINDSIGHT_URL`、`NEX_HINDSIGHT_API_KEY` 配置。用前缀而不加 broker 字段，每次模型调用携带的声明不变大。
 - **决定 5（删除 Hindsight 适配代码）**：单独的跨端 PR，在以上合入后做。
   - 先把 `memory-gateway.ts` 里的 `toAnthropic`/`fromAnthropic` 移出（`assistant-model.ts`、`cli-agents/translation.ts` 在用）。
   - 再去掉 `memory-service.ts`、`hindsight.ts`、`hindsight-service.py`、记忆运行时脚本、外部记忆插件（`memory-plugin.ts` 与设置接口）。

@@ -1,5 +1,5 @@
 import { canonical, hash, optionalText, text, type CoreStore, type Row } from "./store.ts";
-import { PROJECT_NAME } from "./hindsight-bridge.ts";
+import { projectQuery } from "./hindsight-bridge.ts";
 import { checkSkillVersion } from "./skills.ts";
 import { computerOperations } from "./computer.ts";
 import { dangerousEffect } from "./risk.ts";
@@ -111,8 +111,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (!Number.isSafeInteger(args.expectedVersion) || doc.version !== args.expectedVersion) throw new Error("记忆版本已变化");
   }
   else if (action === "memory.search" || action === "memory.reflect") {
-    text(args.query, action === "memory.reflect" ? 1000 : 200);
-    if (action === "memory.search" && args.project !== undefined && (typeof args.project !== "string" || !PROJECT_NAME.test(args.project))) throw new Error("project 须为仓库名（字母、数字、点、下划线或连字符）");
+    const query = text(args.query, action === "memory.reflect" ? 1000 : 200);
+    if (action === "memory.search") projectQuery(query);
   }
   else if (action === 'image.generate') {
     text(args.prompt, 16000);
