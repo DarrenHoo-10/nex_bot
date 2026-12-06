@@ -27,6 +27,7 @@ import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletio
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, taskAudience, type Audience } from './memory-scope.ts';
+import type { ProjectMemoryItem } from './hindsight-bridge.ts';
 import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
 import { MAINTAIN_IDLE_MS, OUTPUT_TRUNCATED, entryTarget, maintenanceWork, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
@@ -273,6 +274,8 @@ export class TaskRuntime {
   prepareConversation?: (conversationId:string)=>void;
   agentHistory?: (botId: string, taskId: string) => string;
   historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }, audience?: Audience) => unknown[];
+  /** The read-only bridge to the coding agents' memory of one repository (hindsight-bridge.ts); absent when not configured. */
+  projectMemory?: (project: string, query: string) => Promise<ProjectMemoryItem[]>;
   authorizeTask?: (task: Row) => Promise<boolean>;
   localTaskAllowed?: (task: Row) => boolean;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
@@ -1708,7 +1711,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
         // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
         const plain = !/^(entry|message|episode):/.test(query);
-        result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
+        // With `project`, what the coding agents know about that repository is asked as well (read-only; never in a group chat).
+        let project: Record<string, unknown> | undefined;
+        if (typeof args.project === "string") {
+          if (audience === "public") throw new Error("群聊中不能查询项目记忆");
+          const name = args.project;
+          try { project = this.projectMemory ? { name, source: "编码代理的项目记忆（只读）", items: await this.projectMemory(name, query) } : { name, status: "项目记忆未配置" }; }
+          catch { project = { name, status: "项目记忆暂时不可用" }; }
+        }
+        result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic, ...(project ? { project } : {}) };
         this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
       }
       else if (call.tool_name === "memory.read") {

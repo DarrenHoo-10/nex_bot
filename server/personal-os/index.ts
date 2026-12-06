@@ -45,6 +45,7 @@ import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth } from "./memory-health.ts";
 import { NexAgentMemory } from "./nexagent-memory.ts";
+import { bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
@@ -225,6 +226,9 @@ export async function createPersonalApp(options: AppOptions) {
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
   runtime.memory.personal.external = () => nexagentMemory.process();
+  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
+  const bridge = bridgeFromEnvironment();
+  if (bridge) runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
   runtime.jobExecutor = (call, args) => jobs.tool(call, args);
   runtime.todoExecutor = (call, args) => todos.tool(call, args);
   runtime.routineExecutor = (call, args) => routines.tool(call, args);
