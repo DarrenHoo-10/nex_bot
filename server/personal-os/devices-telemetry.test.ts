@@ -66,6 +66,8 @@ describe("device telemetry protocol & host sampling", () => {
     expect(inferClientPlatform("Chrome 浏览器")).toBe("web");
     expect(inferClientPlatform("MacBook Pro")).toBe("macos");
     expect(inferClientPlatform("Win11 Dev")).toBe("windows");
+    expect(inferClientPlatform("Windows 11 台式机")).toBe("windows");
+    expect(inferClientPlatform("Winner Box")).toBe("unknown");
     expect(inferClientPlatform("Ubuntu Build Server")).toBe("linux");
     expect(inferClientPlatform("Custom Box")).toBe("unknown");
   });
