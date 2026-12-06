@@ -354,6 +354,8 @@ describe('joining and inheriting', () => {
     f.script.merge = (input) => { const ids = input.facts.map((fact) => fact.id); return { topics: [{ id: input.topic!.id, title: input.topic!.title, summary: '主', body, facts: [ids[0]] }, { title: '拆出的子主题', summary: '子', body: '子正文', facts: ids.slice(1) }] }; };
     app.agents.publish(bot, 'user', 'message', '记住：' + body, 'a-' + id()); app.agents.publish(bot, 'user', 'message', '记住：' + body + '。', 'b-' + id());
     await pump(app);
+    // The background pass no longer organizes (TOPIC_TREE_FROZEN); a direct call still places the split-off topic.
+    await organize(f);
     const sub = app.store.get("SELECT id FROM assistant_memories WHERE title='拆出的子主题'")!;
     expect(sub).toBeTruthy();
     // The merge ran with the origin by BM25; if it joined another topic of the group, inheritance still follows that topic.
