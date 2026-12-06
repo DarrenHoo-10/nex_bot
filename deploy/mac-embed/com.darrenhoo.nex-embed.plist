@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>EMBED_MAX_TOKENS</key>
+		<string>1024</string>
+		<key>HF_HUB_OFFLINE</key>
+		<string>1</string>
+		<key>PYTORCH_ENABLE_MPS_FALLBACK</key>
+		<string>1</string>
+		<key>TOKENIZERS_PARALLELISM</key>
+		<string>false</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.darrenhoo.nex-embed</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/darrenhoo/Services/nex-rerank/.venv/bin/uvicorn</string>
+		<string>server:app</string>
+		<string>--host</string>
+		<string>127.0.0.1</string>
+		<string>--port</string>
+		<string>8082</string>
+		<string>--workers</string>
+		<string>1</string>
+		<string>--no-access-log</string>
+		<string>--timeout-keep-alive</string>
+		<string>30</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/darrenhoo/Services/nex-embed/logs/embed.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/darrenhoo/Services/nex-embed/logs/embed.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/darrenhoo/Services/nex-embed</string>
+</dict>
+</plist>
