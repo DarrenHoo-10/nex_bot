@@ -534,7 +534,8 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         if lower.range(of: #"\b(mac|macos|darwin|macbook|imac)\b"#, options: .regularExpression) != nil {
             return "macos"
         }
-        if lower.range(of: #"\b(win|windows)\b"#, options: .regularExpression) != nil {
+        // "Win11 Dev", "Windows 11": a version number may follow without a word boundary (same rule as shared/device-telemetry.ts)
+        if lower.range(of: #"\bwin(?:dows)?(?:\s?\d{1,2})?\b"#, options: .regularExpression) != nil {
             return "windows"
         }
         if lower.range(of: #"\b(linux|ubuntu|debian|centos|fedora|arch|alpine)\b"#, options: .regularExpression) != nil {
