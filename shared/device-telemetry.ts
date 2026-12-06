@@ -114,7 +114,8 @@ export function inferClientPlatform(name: string): ManagedDevicePlatform {
     return "web";
   }
   if (/\b(mac|macos|darwin|macbook|imac)\b/.test(lower)) return "macos";
-  if (/\b(win|windows)\b/.test(lower)) return "windows";
+  // "Win11 Dev", "Windows 11": a version number may follow without a word boundary
+  if (/\bwin(?:dows)?(?:\s?\d{1,2})?\b/.test(lower)) return "windows";
   if (/\b(linux|ubuntu|debian|centos|fedora|arch|alpine)\b/.test(lower)) return "linux";
   return "unknown";
 }
