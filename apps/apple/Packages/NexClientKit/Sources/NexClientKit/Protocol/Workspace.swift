@@ -547,7 +547,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     /// Fallback when talking to an older Core that returns only `sessions` from `/api/clients`.
     public static func synthesize(from sessions: [ClientSession], currentSessionID: String, now: Date = Date()) -> [ManagedDevice] {
         let active = sessions.filter { $0.row.double("revoked_at") == nil && ($0.expiresAt.map { $0 > now } ?? true) }
-        return active.map { session in
+        let entries: [(device: ManagedDevice, createdAt: Double)] = active.map { session in
             let displayName = session.name.isEmpty ? "未命名设备" : session.name
             let platform = inferPlatform(from: displayName)
             let isComputer = platform == "macos" || platform == "windows" || platform == "linux"
@@ -558,7 +558,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
             case "linux": "Linux"
             default: nil
             }
-            return ManagedDevice(
+            let device = ManagedDevice(
                 id: "session:\(session.sessionID)",
                 kind: isComputer ? "computer" : "client",
                 sessionId: session.sessionID,
@@ -569,13 +569,18 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
                 isCurrent: session.sessionID == currentSessionID,
                 lastSeenAt: session.row.double("last_seen_at")
             )
+            let createdAt = session.row.double("created_at") ?? Double.greatestFiniteMagnitude
+            return (device, createdAt)
         }
-        .sorted { a, b in
-            if a.isCurrent != b.isCurrent { return a.isCurrent }
-            if a.isComputer != b.isComputer { return a.isComputer }
-            if a.online != b.online { return a.online }
-            return (a.lastSeenAt ?? 0) > (b.lastSeenAt ?? 0)
-        }
+        return entries
+            .sorted { a, b in
+                if a.device.isComputer != b.device.isComputer { return a.device.isComputer }
+                if a.device.online != b.device.online { return a.device.online }
+                if a.device.isCurrent != b.device.isCurrent { return a.device.isCurrent }
+                if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+                return a.device.id < b.device.id
+            }
+            .map(\.device)
     }
 }
 

@@ -151,8 +151,8 @@ try {
     const session = await core.identity.respond({ ...transaction, password: " synthetic password " }, operator);
     core.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", Date.now() - age, session.sessionId);
   }
-  await until(() => second.evaluate("document.querySelector('.nb-client-list')?.textContent.includes('示例 Mac')"));
-  if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.nb-client-row')];const mac=rows.find(r=>r.textContent.includes('示例 Mac')),book=rows.find(r=>r.textContent.includes('示例笔记本'));const current=[...document.querySelectorAll('.nb-dev-tag.is-brand')].filter(t=>t.textContent==='本机'||t.textContent==='当前设备').length;return rows.length===2&&!!mac&&!!book&&mac.textContent.includes('离线')&&book.textContent.includes('在线')&&current===1})()")) throw new Error("Login device list/presence/current marker mismatch");
+  await until(() => second.evaluate("document.querySelector('.nb-client-list')?.textContent.includes('示例笔记本')"));
+  if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.nb-client-row')];const mac=rows.find(r=>r.textContent.includes('示例 Mac')),book=rows.find(r=>r.textContent.includes('示例笔记本'));const current=[...document.querySelectorAll('.nb-dev-tag.is-brand')].filter(t=>t.textContent==='本机'||t.textContent==='当前设备').length;return rows.length===1&&!mac&&!!book&&book.textContent.includes('在线')&&current===1})()")) throw new Error("Login device list/presence/current marker mismatch");
   cases.push("login-device-list-presence-without-executor-records");
   mkdirSync(path.resolve("release/client-executor-verification"), { recursive: true });
   await second.evaluate("document.activeElement?.blur();new Promise(resolve=>setTimeout(resolve,250))");

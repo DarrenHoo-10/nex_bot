@@ -80,10 +80,10 @@ export class DeviceGateway {
     const sessionById = new Map<string, Row>();
     for (const row of sessions) sessionById.set(String(row.session_id), row);
     const claimedSessions = new Set<string>();
-    const items: ManagedDeviceView[] = [];
+    const entries: Array<{ item: ManagedDeviceView; createdAt: number }> = [];
 
     const rows = this.store.all(
-      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at DESC,d.id",
+      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
       this.store.workspace,
       this.store.owner,
     );
@@ -110,30 +110,34 @@ export class DeviceGateway {
       const online = this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
       const metrics = this.telemetry.get(deviceId);
       const workload = workloads.get(deviceId);
+      const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
       const lastSeenCandidates = [
         typeof metrics?.sampledAt === "number" ? metrics.sampledAt : 0,
         typeof row.last_seen_at === "number" ? row.last_seen_at : 0,
         typeof linkedSession?.last_seen_at === "number" ? linkedSession.last_seen_at : 0,
-        typeof row.created_at === "number" ? row.created_at : 0,
+        createdAt,
       ].filter((v) => v > 0);
       const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
       const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
-      items.push({
-        id: deviceId,
-        kind: "computer",
-        deviceId,
-        ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
-        name: displayName,
-        platform,
-        osLabel: formatOsLabel(platform, scope.identity),
-        ...(hostname ? { hostname } : {}),
-        online,
-        isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
-        ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
-        ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
-        activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
-        engines: online ? (workload?.engines ?? []) : [],
-        ...(metrics ? { telemetry: metrics } : {}),
+      entries.push({
+        createdAt,
+        item: {
+          id: deviceId,
+          kind: "computer",
+          deviceId,
+          ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
+          name: displayName,
+          platform,
+          osLabel: formatOsLabel(platform, scope.identity),
+          ...(hostname ? { hostname } : {}),
+          online,
+          isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
+          ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
+          ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
+          activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
+          engines: online ? (workload?.engines ?? []) : [],
+          ...(metrics ? { telemetry: metrics } : {}),
+        },
       });
     }
 
@@ -141,30 +145,37 @@ export class DeviceGateway {
       const sessionId = String(row.session_id);
       if (claimedSessions.has(sessionId)) continue;
       const name = String(row.name || "未命名设备");
+      const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
       const lastSeenAt = typeof row.last_seen_at === "number" ? row.last_seen_at : undefined;
       const online = lastSeenAt !== undefined && currentNow - lastSeenAt < 90_000;
       const platform = inferClientPlatform(name);
-      items.push({
-        id: `session:${sessionId}`,
-        kind: "client",
-        sessionId,
-        name,
-        platform,
-        online,
-        isCurrent: sessionId === currentSessionId,
-        ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
-        activeSessions: 0,
-        engines: [],
+      entries.push({
+        createdAt,
+        item: {
+          id: `session:${sessionId}`,
+          kind: "client",
+          sessionId,
+          name,
+          platform,
+          online,
+          isCurrent: sessionId === currentSessionId,
+          ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+          activeSessions: 0,
+          engines: [],
+        },
       });
     }
 
-    items.sort((a, b) => {
-      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-      if (a.kind !== b.kind) return a.kind === "computer" ? -1 : 1;
-      if (a.online !== b.online) return a.online ? -1 : 1;
-      return (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0);
+    // Keep ordering deterministic and independent of volatile heartbeat/telemetry timestamps
+    // so online device cards never jump positions across polling ticks.
+    entries.sort((a, b) => {
+      if (a.item.kind !== b.item.kind) return a.item.kind === "computer" ? -1 : 1;
+      if (a.item.online !== b.item.online) return a.item.online ? -1 : 1;
+      if (a.item.isCurrent !== b.item.isCurrent) return a.item.isCurrent ? -1 : 1;
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.item.id.localeCompare(b.item.id);
     });
-    return items;
+    return entries.map((entry) => entry.item);
   }
   inventory() {
     return this.store.all("SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at,d.id", this.store.workspace, this.store.owner).map((device) => {

@@ -518,10 +518,12 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                 const selectedLead = selectedWorker ? sessions.find((entry) => entry.key === selectedWorker.run.leadKey) : undefined;
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
                 const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
+                const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
                 return (
                 <SessionPane
                   key={paneSession.key}
                   session={paneSession}
+                  device={selectedDevice}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
@@ -535,7 +537,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
                   onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
-                  features={devices.find(d => d.id===paneSession.deviceId)?.cliAgents?.features}
+                  features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
                   status={launching ? launchStatus(launching) : undefined}
                   startFailure={launching?.phase === "failed" ? {

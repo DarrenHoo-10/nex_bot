@@ -15,6 +15,7 @@ it("shows the weekly quota once and rounds both context TPS readings to the same
   const quotaOnly = render(telemetry);
   expect(quotaOnly).toContain("周额度");
   expect(quotaOnly.replace(/<[^>]*>/g, "").match(/77%/g)).toHaveLength(1);
+  expect(quotaOnly).not.toContain("6d21h");
   expect(quotaOnly).not.toContain("na-ctx-rows");
   expect(quotaOnly).not.toContain("tok/s");
   expect(quotaOnly).not.toContain("na-tube-foot");

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, statfsSync, openSync, fstatSync, closeSync } from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { isIP } from "node:net";
@@ -50,7 +50,69 @@ function linuxAvailableMemBytes(): number | undefined {
   return undefined;
 }
 
-export function collectHostTelemetry(prevCpu?: CpuSnapshot, rootDir?: string): { metrics: DeviceTelemetry; cpu: CpuSnapshot } {
+/**
+ * Parses macOS `vm_stat` output using Activity Monitor's "Memory Used" formula:
+ *   App Memory (max(0, Anonymous - Purgeable)) + Wired + Occupied by Compressor.
+ * Excludes reclaimable file-backed cache and purgeable pages so a healthy Mac
+ * with large Cached Files is not misreported at 95%+ memory usage.
+ */
+export function parseMacosVmStatUsedBytes(raw: string, memTotalBytes: number): number | undefined {
+  const pageMatch = /page size of (\d+) bytes/i.exec(raw);
+  const pageSize = pageMatch ? Number(pageMatch[1]) : 0;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return undefined;
+
+  const readPages = (label: string): number | undefined => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = new RegExp(`^${escaped}:\\s+(\\d+)\\.?\\s*$`, "m").exec(raw);
+    if (!match) return undefined;
+    const value = Number(match[1]);
+    return Number.isFinite(value) && value >= 0 ? value : undefined;
+  };
+
+  const wired = readPages("Pages wired down");
+  const compressed = readPages("Pages occupied by compressor") ?? 0;
+  const anonymous = readPages("Anonymous pages");
+  const purgeable = readPages("Pages purgeable") ?? 0;
+
+  let usedPages: number | undefined;
+  if (anonymous !== undefined && wired !== undefined) {
+    usedPages = Math.max(0, anonymous - purgeable) + wired + compressed;
+  } else {
+    const active = readPages("Pages active");
+    if (active !== undefined && wired !== undefined) {
+      usedPages = active + wired + compressed;
+    }
+  }
+  if (usedPages === undefined) return undefined;
+  return Math.max(0, Math.min(memTotalBytes, Math.round(usedPages * pageSize)));
+}
+
+const MACOS_VM_STAT_OPTS = { encoding: "utf8" as const, timeout: 1000, env: { ...process.env, LC_ALL: "C" } };
+
+function macosUsedMemBytesSync(memTotalBytes: number): number | undefined {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const raw = execFileSync("/usr/bin/vm_stat", [], { ...MACOS_VM_STAT_OPTS, stdio: ["ignore", "pipe", "ignore"] });
+    return parseMacosVmStatUsedBytes(raw, memTotalBytes);
+  } catch { /* fallback to os.freemem */ }
+  return undefined;
+}
+
+function macosUsedMemBytesAsync(memTotalBytes: number): Promise<number | undefined> {
+  if (process.platform !== "darwin") return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    execFile("/usr/bin/vm_stat", [], MACOS_VM_STAT_OPTS, (err, stdout) => {
+      if (err || typeof stdout !== "string") { resolve(undefined); return; }
+      resolve(parseMacosVmStatUsedBytes(stdout, memTotalBytes));
+    });
+  });
+}
+
+export function collectHostTelemetry(
+  prevCpu?: CpuSnapshot,
+  rootDir?: string,
+  overrides?: { memUsedBytes?: number; skipMacosVmStat?: boolean },
+): { metrics: DeviceTelemetry; cpu: CpuSnapshot } {
   const cpus = os.cpus();
   const cpu = snapshotCpu();
   let cpuPercent = 0;
@@ -61,8 +123,18 @@ export function collectHostTelemetry(prevCpu?: CpuSnapshot, rootDir?: string): {
   }
 
   const memTotalBytes = os.totalmem();
-  const availBytes = linuxAvailableMemBytes() ?? os.freemem();
-  const memUsedBytes = Math.max(0, Math.min(memTotalBytes, memTotalBytes - availBytes));
+  let memUsedBytes: number;
+  if (typeof overrides?.memUsedBytes === "number" && Number.isFinite(overrides.memUsedBytes)) {
+    memUsedBytes = Math.max(0, Math.min(memTotalBytes, Math.round(overrides.memUsedBytes)));
+  } else {
+    const darwinUsed = overrides?.skipMacosVmStat ? undefined : macosUsedMemBytesSync(memTotalBytes);
+    if (darwinUsed !== undefined) {
+      memUsedBytes = darwinUsed;
+    } else {
+      const availBytes = linuxAvailableMemBytes() ?? os.freemem();
+      memUsedBytes = Math.max(0, Math.min(memTotalBytes, memTotalBytes - availBytes));
+    }
+  }
 
   let diskTotalBytes: number | undefined;
   let diskUsedBytes: number | undefined;
@@ -311,30 +383,41 @@ export class DeviceNode {
   private lastReportedCollectorIdentity = "";
   private telemetryInitTimer?: NodeJS.Timeout;
   private telemetryTimer?: NodeJS.Timeout;
+  private telemetryInFlight = false;
+  private telemetryRunId = 0;
   private prevCpuSample?: CpuSnapshot;
   bridge?: CliAgentBridge;
   private stopTelemetry() {
     clearTimeout(this.telemetryInitTimer); this.telemetryInitTimer = undefined;
     clearInterval(this.telemetryTimer); this.telemetryTimer = undefined;
+    this.telemetryRunId++;
+    this.telemetryInFlight = false;
     this.prevCpuSample = undefined;
   }
-  private sendTelemetry(ws: WebSocket) {
-    if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+  private async sendTelemetry(ws: WebSocket) {
+    if (this.telemetryInFlight || !ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+    const runId = this.telemetryRunId;
+    this.telemetryInFlight = true;
     try {
-      const { metrics, cpu } = collectHostTelemetry(this.prevCpuSample, this.config?.root);
+      const memUsedBytes = await macosUsedMemBytesAsync(os.totalmem());
+      if (this.telemetryRunId !== runId || !ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+      const { metrics, cpu } = collectHostTelemetry(this.prevCpuSample, this.config?.root, { memUsedBytes, skipMacosVmStat: true });
       this.prevCpuSample = cpu;
       ws.send(JSON.stringify({ type: "telemetry", metrics }));
     } catch { /* ignore telemetry errors */ }
+    finally {
+      if (this.telemetryRunId === runId) this.telemetryInFlight = false;
+    }
   }
   private startTelemetry(ws: WebSocket) {
     this.stopTelemetry();
     this.prevCpuSample = snapshotCpu();
     this.telemetryInitTimer = setTimeout(() => {
       this.telemetryInitTimer = undefined;
-      this.sendTelemetry(ws);
+      void this.sendTelemetry(ws);
     }, 450);
     this.telemetryInitTimer.unref();
-    this.telemetryTimer = setInterval(() => this.sendTelemetry(ws), 10_000);
+    this.telemetryTimer = setInterval(() => { void this.sendTelemetry(ws); }, 10_000);
     this.telemetryTimer.unref();
   }
   private sendHello(ws = this.socket) {

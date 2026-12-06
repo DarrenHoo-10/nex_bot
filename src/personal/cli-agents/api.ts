@@ -245,7 +245,7 @@ export const startSession = (
   deviceId: string,
   engine: CliEngine,
   cwd: string,
-  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
+  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
 ) =>
   call<{ key: CliSessionKey; cwd?: string }>("/start", {
     deviceId, engine, cwd,
@@ -255,6 +255,7 @@ export const startSession = (
     ...(options.branch && options.branchCreate ? { branchCreate: true } : {}),
     ...(options.worktreeBranch ? { worktreeBranch: options.worktreeBranch } : {}),
     ...(options.worktreeBaseBranch ? { worktreeBaseBranch: options.worktreeBaseBranch } : {}),
+    ...(options.worktreeName ? { worktreeName: options.worktreeName } : {}),
     ...(options.requestId ? { requestId: options.requestId } : {}),
     ...(options.parentId ? { parentId: options.parentId } : {}),
     ...(options.forkFrom ? { forkFrom: options.forkFrom } : {}),

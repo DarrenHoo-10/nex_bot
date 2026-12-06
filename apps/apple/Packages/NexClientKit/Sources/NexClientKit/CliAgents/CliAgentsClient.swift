@@ -14,7 +14,7 @@ private struct CliStartBody: Encodable {
     var branchDirty: String? = nil
     /// create `branch` via `git switch -c` inside `cwd` when it does not exist yet
     var branchCreate: Bool? = nil
-    var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil
+    var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil; var worktreeName: String? = nil
     var requestId: String? = nil; var model: String? = nil; var effort: String? = nil; var createDir: Bool? = nil
     var permissions: String? = nil
     var parentId: String? = nil
@@ -119,17 +119,19 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBase = wtBranch != nil && trimmedBase?.isEmpty == false ? trimmedBase : nil
+        let trimmedWorktreeName = worktreeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wtName = wtBranch != nil && trimmedWorktreeName?.isEmpty == false ? String(trimmedWorktreeName!.prefix(CliWorktrees.nameMaxLength)) : nil
         let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inPlaceBranch = wtBranch == nil && !createDir && trimmedBranch?.isEmpty == false ? trimmedBranch : nil
         let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, branch: inPlaceBranch,
                                 branchDirty: inPlaceBranch != nil ? branchDirty : nil,
                                 branchCreate: inPlaceBranch != nil && branchCreate == true ? true : nil,
-                                worktreeBranch: wtBranch, worktreeBaseBranch: wtBase,
+                                worktreeBranch: wtBranch, worktreeBaseBranch: wtBase, worktreeName: wtName,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
                                 permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom)

@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-/// Settings 设备 category: unified dev machine load cards, companion clients, offline deletion and unresolved device calls.
+/// Settings 设备 category: online dev machine load cards, companion clients and unresolved device calls.
 struct SettingsDevicesPane: View {
     let workspace: WorkspaceStore
     @Environment(LocalDeviceController.self) private var device
@@ -9,31 +9,22 @@ struct SettingsDevicesPane: View {
     @State private var reconcileTarget: UnknownCall?
     @State private var localReconcile: UnknownCall?
     @State private var deleteTarget: ManagedDevice?
-    @State private var confirmCleanOffline = false
+    @State private var displayedDevices: [ManagedDevice] = []
     @State private var busy = false
     @State private var localPending = false
     @State private var computerPending = false
     @State private var pendingDeleteID: String?
-    @State private var cleaning = false
     @State private var nodeError: String?
     @State private var listError = false
     @State private var actionError: String?
     @State private var loaded = false
-    @State private var clock = Date()
 
     private var state: WorkspaceState? { workspace.state }
     private var local: LocalDeviceState { device.state }
-    private var devices: [ManagedDevice] { workspace.managedDevices }
-    private var onlineCount: Int { devices.filter(\.online).count }
+    private var devices: [ManagedDevice] { displayedDevices }
+    private var onlineCount: Int { devices.count }
     private var activeAgentCount: Int {
-        devices.filter { $0.isComputer && $0.online }.reduce(0) { $0 + $1.activeSessions }
-    }
-    private var removableOfflineCount: Int {
-        devices.filter { item in
-            let isCurrent = item.isCurrent || (!local.deviceID.isEmpty && item.deviceId == local.deviceID)
-            let isHost = item.isHost || (state?.hostDeviceID?.isEmpty == false && item.deviceId == state?.hostDeviceID)
-            return !item.online && !isCurrent && !isHost
-        }.count
+        devices.filter(\.isComputer).reduce(0) { $0 + $1.activeSessions }
     }
 
     var body: some View {
@@ -42,15 +33,10 @@ struct SettingsDevicesPane: View {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
                         paneHeader("设备")
-                        if loaded && !listError && (!devices.isEmpty || removableOfflineCount > 0) {
+                        if loaded && !listError && !devices.isEmpty {
                             DeviceSummaryBar(
                                 onlineCount: onlineCount,
-                                totalCount: devices.count,
-                                activeAgentCount: activeAgentCount,
-                                removableOfflineCount: removableOfflineCount,
-                                cleaning: cleaning,
-                                disabled: pendingDeleteID != nil,
-                                onCleanOffline: { confirmCleanOffline = true }
+                                activeAgentCount: activeAgentCount
                             )
                         }
                     }
@@ -64,16 +50,14 @@ struct SettingsDevicesPane: View {
                             devices: devices,
                             localDeviceID: local.deviceID,
                             hostDeviceID: state?.hostDeviceID,
-                            now: clock,
                             pendingDeleteID: pendingDeleteID,
-                            cleaning: cleaning,
                             onDelete: { deleteTarget = $0 }
                         )
                     }
 
                     VStack(alignment: .leading, spacing: 14) {
                         if !loaded { Text("正在加载…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                        else if !listError && devices.isEmpty { Text("暂无设备").font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                        else if !listError && devices.isEmpty { Text("暂无在线设备").font(.system(size: 12)).foregroundStyle(Theme.muted) }
                         if listError { Text("设备列表加载失败").font(.system(size: 12)).foregroundStyle(Theme.danger) }
                         if let actionError { Text(actionError).font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                         ForEach(local.unknownCalls) { localUnknownCard($0) }
@@ -84,10 +68,10 @@ struct SettingsDevicesPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let target = deleteTarget { deleteDialog(target) }
-            if confirmCleanOffline { cleanOfflineDialog }
             if let call = reconcileTarget { reconcileDialog(call) }
             if let call = localReconcile { localReconcileDialog(call) }
         }
+        .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
         .task { await poll() }
         #if DEBUG
         .task { MBDebug.start() }
@@ -178,20 +162,6 @@ struct SettingsDevicesPane: View {
         }
     }
 
-    private var cleanOfflineDialog: some View {
-        MBModal(title: "清理全部离线设备？", width: 400, canClose: !cleaning, close: { confirmCleanOffline = false }) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("将移除当前列表中 \(removableOfflineCount) 台离线设备记录，不影响在线设备。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.muted)
-                HStack(spacing: 8) {
-                    MBButton(title: "确认清理", kind: .danger, busy: cleaning) { performCleanOffline() }
-                    MBButton(title: "取消", enabled: !cleaning) { confirmCleanOffline = false }
-                }
-            }
-        }
-    }
-
     private func reconcileDialog(_ call: UnknownCall) -> some View {
         MBModal(title: "确认该调用已停止？", width: 400, canClose: !busy, close: { reconcileTarget = nil }) {
             VStack(alignment: .leading, spacing: 16) {
@@ -219,13 +189,21 @@ struct SettingsDevicesPane: View {
 
     // MARK: Actions
 
+    private func syncDevices() {
+        displayedDevices = DevicePresentation.stabilizeOnlineDevices(
+            workspace.managedDevices,
+            previousIDs: displayedDevices.map(\.id),
+            localDeviceID: local.deviceID
+        )
+    }
+
     /// Refreshes devices and live load telemetry every 2 s while the pane is on screen (like the web).
     private func poll() async {
         while !Task.isCancelled {
             device.refreshPermissions()
-            do { try await workspace.loadSessions(); listError = false }
+            do { try await workspace.loadSessions(); listError = false; syncDevices() }
             catch { listError = true }
-            loaded = true; clock = Date()
+            loaded = true
             try? await Task.sleep(for: .seconds(2))
         }
     }
@@ -237,21 +215,7 @@ struct SettingsDevicesPane: View {
             defer { pendingDeleteID = nil; deleteTarget = nil }
             do {
                 try await workspace.deleteDevice(target)
-                clock = Date()
-            } catch {
-                actionError = mbFallbackMessage(error)
-            }
-        }
-    }
-
-    private func performCleanOffline() {
-        cleaning = true
-        actionError = nil
-        Task {
-            defer { cleaning = false; confirmCleanOffline = false }
-            do {
-                _ = try await workspace.cleanOfflineDevices()
-                clock = Date()
+                syncDevices()
             } catch {
                 actionError = mbFallbackMessage(error)
             }
@@ -288,7 +252,7 @@ struct SettingsDevicesPane: View {
     private func handleDebug(_ note: Notification) {
         guard let cmd = note.mbCommand, cmd.prefix == "dv" else { return }
         switch cmd.verb {
-        case "cancel": reconcileTarget = nil; localReconcile = nil; deleteTarget = nil; confirmCleanOffline = false
+        case "cancel": reconcileTarget = nil; localReconcile = nil; deleteTarget = nil
         case "reconcile": reconcileTarget = state?.node?.unknownCalls.first
         case "confirmreconcile": if let c = reconcileTarget { reconcile(c) }
         default: break

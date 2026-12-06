@@ -20,6 +20,8 @@ export interface LaunchRequest {
   branch?: string;
   /** base branch to create the new worktree from (only with `branch`) */
   baseBranch?: string;
+  /** optional user-defined display name for the new worktree (blank triggers a random name on Core) */
+  worktreeName?: string;
   /** switch `cwd` to this local branch before launching (only without `branch`) */
   switchBranch?: string;
   /** what happens to uncommitted changes when that switch hits a dirty tree: discard them, or let git carry them over */
@@ -146,6 +148,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
               ? {
                   worktreeBranch: launch.branch,
                   ...(launch.baseBranch ? { worktreeBaseBranch: launch.baseBranch } : {}),
+                  ...(launch.worktreeName ? { worktreeName: launch.worktreeName } : {}),
                   requestId: attempt.requestId,
                   ...options,
                 }

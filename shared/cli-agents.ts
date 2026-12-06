@@ -1133,6 +1133,18 @@ export function suggestWorktreeAlias(tree: { path: string; branch?: string }): s
   return (raw || folder).slice(0, CLI_WORKTREE_NAME_MAX);
 }
 
+/** Default display name for a newly created worktree when the user leaves the name blank. */
+export function randomWorktreeName(): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return `工作树-${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("")}`;
+}
+
 export interface CliGitBranches {
   /** false when `cwd` is outside a Git repository */
   git: boolean;

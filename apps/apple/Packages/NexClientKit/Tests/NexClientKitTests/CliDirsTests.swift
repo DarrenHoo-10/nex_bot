@@ -87,6 +87,10 @@ final class CliPathsTests: XCTestCase {
         XCTAssertEqual(CliWorktrees.occupiedBranchLabel(branch: "main", activePath: "/work/wt1", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named), "主工作树占用")
         XCTAssertEqual(CliWorktrees.occupiedBranchLabel(branch: "feat/opt", activePath: "/work/repo", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named), "长期优化工作树占用")
         XCTAssertNil(CliWorktrees.occupiedBranchLabel(branch: "feat/opt", activePath: "/work/wt1", worktrees: trees, repoRoot: "/work/repo", namedWorktrees: named))
+
+        let older = CliNamedWorktree(id: "w1", deviceId: "d1", repoRoot: "/work/repo", path: "/work/wt1", name: "旧工作树", lastUsedAt: 1000, createdAt: 1000, updatedAt: 5000)
+        let newer = CliNamedWorktree(id: "w2", deviceId: "d1", repoRoot: "/work/repo", path: "/work/wt2", name: "新工作树", lastUsedAt: 3000, createdAt: 2000, updatedAt: 2000)
+        XCTAssertEqual(CliWorktrees.sortByRecency([older, newer]).map(\.id), ["w2", "w1"])
     }
 
     func testActiveSessionsAndWorktreesUnderTheirRepository() {
@@ -145,9 +149,10 @@ final class CliDirsModelTests: XCTestCase {
         XCTAssertTrue(unknown.exists)
         _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/new", createDir: true)
         XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["createDir"] as? Bool, true)
-        _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/new", worktreeBranch: "nexagent/x", requestId: "r", createDir: true, worktreeBaseBranch: "dev")
+        _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/new", worktreeBranch: "nexagent/x", requestId: "r", createDir: true, worktreeBaseBranch: "dev", worktreeName: "支付重构")
         XCTAssertNil(stub.recorded("/api/cli-agents/start").last?.json["createDir"], "no new folder together with a worktree")
         XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["worktreeBaseBranch"] as? String, "dev")
+        XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["worktreeName"] as? String, "支付重构")
         XCTAssertNil(stub.recorded("/api/cli-agents/start").last?.json["branch"])
         _ = try await client.cliStart(deviceId: "d1", engine: .claude, cwd: "/work/app", branch: "dev", branchCreate: true)
         XCTAssertEqual(stub.recorded("/api/cli-agents/start").last?.json["branch"] as? String, "dev")

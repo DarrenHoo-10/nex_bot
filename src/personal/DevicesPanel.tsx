@@ -8,6 +8,7 @@ import { api, desktop, str, type LocalDeviceState, type State } from "./api";
 interface DeviceSession {
   session_id: string;
   name: string;
+  created_at?: number;
   last_seen_at?: number;
   expires_at: number;
   revoked_at: number | null;
@@ -95,15 +96,6 @@ export function formatUptime(sec: number): string {
   return `已运行 ${Math.max(1, mins)}分钟`;
 }
 
-export function formatOfflineSince(lastSeenAt: number | undefined, nowMs: number): string {
-  if (!lastSeenAt || lastSeenAt <= 0) return "离线";
-  const diff = Math.max(0, nowMs - lastSeenAt);
-  if (diff < 60_000) return "离线 · 刚刚";
-  if (diff < 3_600_000) return `离线 · ${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `离线 · ${Math.floor(diff / 3_600_000)} 小时前`;
-  return `离线 · ${Math.floor(diff / 86_400_000)} 天前`;
-}
-
 function loadTone(pct: number): "ok" | "warn" | "danger" {
   if (pct >= 88) return "danger";
   if (pct >= 72) return "warn";
@@ -126,11 +118,11 @@ function synthesizeDevicesFromSessions(
 ): ManagedDeviceView[] {
   return sessions
     .filter((s) => !s.revoked_at && s.expires_at > clock)
-    .map((s): ManagedDeviceView => {
+    .map((s) => {
       const platform = inferClientPlatform(s.name || "");
       const isComputer = platform === "linux" || platform === "windows" || platform === "macos";
       const online = typeof s.last_seen_at === "number" && clock - s.last_seen_at < 90_000;
-      return {
+      const item: ManagedDeviceView = {
         id: `session:${s.session_id}`,
         kind: isComputer ? "computer" : "client",
         sessionId: s.session_id,
@@ -143,18 +135,66 @@ function synthesizeDevicesFromSessions(
         activeSessions: 0,
         engines: [],
       };
+      return {
+        item,
+        createdAt: typeof s.created_at === "number" ? s.created_at : Number.MAX_SAFE_INTEGER,
+      };
     })
     .sort((a, b) =>
-      Number(b.isCurrent) - Number(a.isCurrent)
-      || Number(b.kind === "computer") - Number(a.kind === "computer")
-      || Number(b.online) - Number(a.online)
-      || (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0),
-    );
+      Number(b.item.kind === "computer") - Number(a.item.kind === "computer")
+      || Number(b.item.online) - Number(a.item.online)
+      || Number(b.item.isCurrent) - Number(a.item.isCurrent)
+      || a.createdAt - b.createdAt
+      || a.item.id.localeCompare(b.item.id),
+    )
+    .map((entry) => entry.item);
+}
+
+/**
+ * Keeps only online devices and preserves the order of already-visible devices across polls,
+ * so cards never jump positions while online (and disappear immediately when offline).
+ */
+export function stabilizeOnlineDevices(
+  incoming: readonly ManagedDeviceView[],
+  previousIds: readonly string[],
+  localDeviceId?: string,
+): ManagedDeviceView[] {
+  const online = incoming.filter((device) => device.online);
+  const byId = new Map<string, ManagedDeviceView>();
+  for (const device of online) {
+    if (!byId.has(device.id)) byId.set(device.id, device);
+  }
+
+  const ordered: ManagedDeviceView[] = [];
+  const seen = new Set<string>();
+  for (const deviceId of previousIds) {
+    const existing = byId.get(deviceId);
+    if (existing) {
+      ordered.push(existing);
+      seen.add(deviceId);
+    }
+  }
+
+  const isEffectiveCurrent = (device: ManagedDeviceView) =>
+    device.isCurrent || (Boolean(localDeviceId) && device.deviceId === localDeviceId);
+
+  const newcomers = online
+    .filter((device) => !seen.has(device.id))
+    .map((device, index) => ({ device, index }))
+    .sort((a, b) =>
+      Number(b.device.kind === "computer") - Number(a.device.kind === "computer")
+      || Number(isEffectiveCurrent(b.device)) - Number(isEffectiveCurrent(a.device))
+      || a.index - b.index,
+    )
+    .map((entry) => entry.device);
+
+  ordered.push(...newcomers);
+  return ordered;
 }
 
 function CpuSparkline({ values, tone }: { values: readonly number[]; tone: "ok" | "warn" | "danger" }) {
   if (values.length < 2) return null;
-  const width = 68;
+  const width = 84;
   const height = 18;
   const pad = 2;
   const step = (width - pad * 2) / (values.length - 1);
@@ -228,9 +268,7 @@ export function Devices({
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [pendingId, setPendingId] = useState<string>();
-  const [cleaning, setCleaning] = useState(false);
   const [reconciling, setReconciling] = useState(false);
-  const [clock, setClock] = useState(() => Date.now());
 
   const fetchDevices = useCallback(async () => {
     const results = await Promise.allSettled([
@@ -239,21 +277,21 @@ export function Devices({
     ]);
     const [clients, device] = results;
     const nowMs = Date.now();
-    setClock(nowMs);
+    const localState = device.status === "fulfilled" ? device.value : undefined;
     setLoaded(true);
+    if (device.status === "fulfilled") {
+      setLocal(localState);
+    }
     if (clients.status === "fulfilled") {
       const payload = clients.value;
       const currentSessionId = payload.currentSessionId ?? status?.sessionId;
       const list = Array.isArray(payload.devices)
         ? payload.devices
         : synthesizeDevicesFromSessions(payload.sessions ?? [], currentSessionId, nowMs);
-      setDevices(list);
+      setDevices((prev) => stabilizeOnlineDevices(list, prev.map((d) => d.id), localState?.deviceId));
       setError("");
     } else {
       setError("设备列表加载失败");
-    }
-    if (device.status === "fulfilled") {
-      setLocal(device.value);
     }
   }, [status?.sessionId]);
 
@@ -273,18 +311,18 @@ export function Devices({
     };
   }, [active, fetchDevices]);
 
-  const effectiveDevices = devices.map((device) => {
-    const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
-    const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
-    return { ...device, isCurrent, isHost };
-  });
+  const effectiveDevices = devices
+    .filter((device) => device.online)
+    .map((device) => {
+      const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
+      const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
+      return { ...device, isCurrent, isHost };
+    });
 
   const computers = effectiveDevices.filter((d) => d.kind === "computer");
   const clients = effectiveDevices.filter((d) => d.kind === "client");
-  const totalCount = effectiveDevices.length;
-  const onlineCount = effectiveDevices.filter((d) => d.online).length;
-  const activeAgentCount = computers.reduce((sum, d) => sum + (d.online ? d.activeSessions : 0), 0);
-  const removableOffline = effectiveDevices.filter((d) => !d.online && !d.isCurrent && !d.isHost);
+  const onlineCount = effectiveDevices.length;
+  const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
 
   const deleteDevice = async (device: ManagedDeviceView) => {
     setPendingId(device.id);
@@ -309,26 +347,11 @@ export function Devices({
     }
   };
 
-  const cleanOffline = async () => {
-    setCleaning(true);
-    setError("");
-    try {
-      await api("devices/clean-offline", {});
-      await fetchDevices();
-    } catch (e) {
-      setError(userErrorText(e, "清理离线设备失败"));
-    } finally {
-      setCleaning(false);
-    }
-  };
-
   const promptDelete = (device: ManagedDeviceView) => {
-    const title = device.online && device.kind === "computer" ? "断开并删除设备？" : "删除设备？";
-    const detail = !device.online
-      ? `将移除离线设备「${device.name}」的记录与凭据。`
-      : device.kind === "computer"
-        ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
-        : `删除后「${device.name}」需要重新登录。`;
+    const title = device.kind === "computer" ? "断开并删除设备？" : "删除设备？";
+    const detail = device.kind === "computer"
+      ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+      : `删除后「${device.name}」需要重新登录。`;
     setDialog(
       <ConfirmBody
         title={title}
@@ -337,23 +360,6 @@ export function Devices({
         onConfirm={async () => {
           closeDialog();
           await deleteDevice(device);
-        }}
-      />,
-    );
-  };
-
-  const promptCleanOffline = () => {
-    const count = removableOffline.length;
-    if (!count) return;
-    setDialog(
-      <ConfirmBody
-        title="清理全部离线设备？"
-        detail={`将移除当前列表中 ${count} 台离线设备记录，不影响在线设备。`}
-        confirmLabel="确认清理"
-        onClose={closeDialog}
-        onConfirm={async () => {
-          closeDialog();
-          await cleanOffline();
         }}
       />,
     );
@@ -377,11 +383,11 @@ export function Devices({
       <div className="preferences-panel-heading nb-devices-header">
         <div className="nb-devices-heading-text">
           <h2>设备</h2>
-          {loaded && !error && totalCount > 0 && (
+          {loaded && !error && onlineCount > 0 && (
             <div className="nb-devices-summary">
               <span className="nb-devices-summary-online">
                 <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-                {onlineCount}/{totalCount} 在线
+                {onlineCount} 台在线
               </span>
               {activeAgentCount > 0 && (
                 <>
@@ -392,21 +398,10 @@ export function Devices({
             </div>
           )}
         </div>
-        {removableOffline.length > 0 && (
-          <button
-            type="button"
-            className="nb-dev-clean-btn"
-            disabled={cleaning || Boolean(pendingId)}
-            onClick={promptCleanOffline}
-          >
-            <Trash2 size={13} aria-hidden="true" />
-            <span>{cleaning ? "清理中…" : `清理离线 (${removableOffline.length})`}</span>
-          </button>
-        )}
       </div>
 
       {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
-      {loaded && !error && totalCount === 0 && <p className="preferences-description">暂无设备</p>}
+      {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}
       {error && <p role="alert" className="model-error nb-devices-error">{error}</p>}
 
       {computers.length > 0 && (
@@ -414,54 +409,8 @@ export function Devices({
           {computers.map((device) => {
             const Icon = platformIcon(device.platform);
             const canDelete = !device.isCurrent && !device.isHost;
-            const busy = pendingId === device.id || cleaning;
+            const busy = pendingId === device.id;
             const subtitle = hardwareSubtitle(device);
-
-            if (!device.online) {
-              const diskTotal = device.telemetry?.diskTotalBytes;
-              const diskUsed = device.telemetry?.diskUsedBytes;
-              return (
-                <article className="nb-dev-card is-offline" key={device.id}>
-                  <div className="nb-dev-card-head">
-                    <div className="nb-dev-identity">
-                      <span className="nb-dev-icon is-muted" aria-hidden="true">
-                        <Icon size={18} />
-                      </span>
-                      <div className="nb-dev-title-col">
-                        <div className="nb-dev-name-row">
-                          <strong>{device.name}</strong>
-                          <span className="nb-dev-tag is-muted">{platformTag(device.platform)}</span>
-                        </div>
-                        {subtitle && <span className="nb-dev-sub">{subtitle}</span>}
-                      </div>
-                    </div>
-                    {canDelete && (
-                      <button
-                        type="button"
-                        className="nb-dev-delete-pill"
-                        disabled={busy}
-                        onClick={() => promptDelete(device)}
-                        title="删除此离线设备"
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                        <span>{pendingId === device.id ? "删除中…" : "删除"}</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="nb-dev-offline-foot">
-                    <span className="nb-dev-offline-time">
-                      <i className="nb-dev-dot" data-state="offline" aria-hidden="true" />
-                      <span>{formatOfflineSince(device.lastSeenAt, clock)}</span>
-                    </span>
-                    {diskTotal && diskUsed !== undefined && (
-                      <span className="nb-dev-mono">
-                        磁盘上次 {formatMemPair(diskUsed, diskTotal)}
-                      </span>
-                    )}
-                  </div>
-                </article>
-              );
-            }
 
             const t = device.telemetry;
             const cpuPct = t ? t.cpuPercent : 0;
@@ -595,10 +544,10 @@ export function Devices({
         <div className="nb-client-list">
           {clients.map((client) => {
             const Icon = platformIcon(client.platform);
-            const busy = pendingId === client.id || cleaning;
+            const busy = pendingId === client.id;
             return (
-              <div className={`nb-client-row ${client.online ? "" : "is-offline"}`} key={client.id}>
-                <span className={`nb-dev-icon is-compact ${client.online ? "" : "is-muted"}`} aria-hidden="true">
+              <div className="nb-client-row" key={client.id}>
+                <span className="nb-dev-icon is-compact" aria-hidden="true">
                   <Icon size={16} />
                 </span>
                 <div className="nb-client-meta">
@@ -607,8 +556,8 @@ export function Devices({
                     {client.isCurrent && <span className="nb-dev-tag is-brand">当前设备</span>}
                   </div>
                   <div className="nb-client-presence">
-                    <i className="nb-dev-dot" data-state={client.online ? "online" : "offline"} aria-hidden="true" />
-                    <span>{client.online ? "在线" : formatOfflineSince(client.lastSeenAt, clock)}</span>
+                    <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                    <span>在线</span>
                   </div>
                 </div>
                 {!client.isCurrent && (

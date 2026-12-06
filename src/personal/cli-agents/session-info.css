@@ -19,7 +19,11 @@
 .na-info-card small,.na-info-card svg,.na-info-card code{color:var(--na-muted)}
 .na-info-card header button{display:grid;place-items:center;background:transparent;border:0;color:inherit;padding:4px}
 .na-info-row,.na-info-card summary{min-height:31px}
+.na-info-row>svg,.na-info-row>span{flex:none}
 .na-info-row>span,.na-diff summary>span{margin-right:auto}.na-info-row b,.na-diff b{font-weight:550;overflow-wrap:anywhere}.na-info-row code{font-size:11px}
+.na-info-device{display:inline-flex;align-items:center;gap:6px;min-width:0}.na-info-device b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.na-info-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.65}
+.na-info-dot[data-online="true"]{background:var(--success,#16a34a);opacity:1}
 .na-info-card summary{list-style:none}.na-info-card summary::-webkit-details-marker{display:none}
 .na-diff em{font-style:normal;font-variant-numeric:tabular-nums;color:#32834b}.na-diff em:last-child{color:#b25750}
 .na-info-activity,.na-info-card footer{border-top:1px solid var(--na-line);margin-top:8px;padding-top:7px}

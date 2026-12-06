@@ -1,10 +1,9 @@
 // Searchable branch picker & named-worktree selector for NexAgent's new-session options panel.
-// Separates daily selection (user-named aliases, zero raw paths) from one-time worktree binding.
+// Shows only user-created named worktrees ordered by most recently used descending.
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   GitBranch,
   Pencil,
@@ -14,14 +13,20 @@ import {
 } from "lucide-react";
 import {
   CLI_WORKTREE_NAME_MAX,
-  classifyWorktreePath,
   normalizeWorktreePathKey,
-  suggestWorktreeAlias,
   type CliGitWorktree,
   type CliNamedWorktree,
 } from "../../../shared/cli-agents";
-import { cliErrorText, deleteNamedWorktree, renameNamedWorktree, saveNamedWorktree } from "./api";
+import { cliErrorText, deleteNamedWorktree, renameNamedWorktree } from "./api";
 import { branchProblem } from "./use-launches";
+
+export function sortNamedWorktreesByRecency(items: readonly CliNamedWorktree[]): CliNamedWorktree[] {
+  return [...items].sort((a, b) =>
+    (b.lastUsedAt ?? b.createdAt ?? 0) - (a.lastUsedAt ?? a.createdAt ?? 0)
+    || b.updatedAt - a.updatedAt
+    || b.id.localeCompare(a.id),
+  );
+}
 
 export interface BranchOption {
   value: string;
@@ -189,16 +194,14 @@ export function BranchPickerField({
   </div>;
 }
 
-export type WorktreeSubview = "main" | "bind" | "naming";
-
 export interface NamedWorktreeSectionProps {
-  deviceId: string;
   repoRoot: string;
   rawWorktrees: readonly CliGitWorktree[];
   namedWorktrees: readonly CliNamedWorktree[];
   onNamedWorktreesChange(next: CliNamedWorktree[]): void;
   selectedId: string;
   onSelect(item: CliNamedWorktree | null): void;
+  onSwitchToNew(): void;
   /** Live branches & dirty state of the selected worktree */
   worktreeBranches: readonly string[];
   worktreeCurrentBranch?: string;
@@ -210,19 +213,17 @@ export interface NamedWorktreeSectionProps {
   onWorktreeDirtyAction(next: "discard" | "keep" | undefined): void;
   branchPickerOpen: boolean;
   onBranchPickerOpen(next: boolean): void;
-  subview: WorktreeSubview;
-  onSubview(next: WorktreeSubview): void;
   compact: boolean;
 }
 
 export function NamedWorktreePanel({
-  deviceId,
   repoRoot,
   rawWorktrees,
   namedWorktrees,
   onNamedWorktreesChange,
   selectedId,
   onSelect,
+  onSwitchToNew,
   worktreeBranches,
   worktreeCurrentBranch,
   worktreeDirty,
@@ -233,27 +234,25 @@ export function NamedWorktreePanel({
   onWorktreeDirtyAction,
   branchPickerOpen,
   onBranchPickerOpen,
-  subview,
-  onSubview,
   compact,
 }: NamedWorktreeSectionProps) {
   const [namedQuery, setNamedQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [showStale, setShowStale] = useState(false);
-
-  const [bindQuery, setBindQuery] = useState("");
-  const [showTools, setShowTools] = useState(false);
-  const [namingTarget, setNamingTarget] = useState<CliGitWorktree | null>(null);
-  const [namingInput, setNamingInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const namingInputRef = useRef<HTMLInputElement>(null);
 
-  const activeNamed = useMemo(() => namedWorktrees.filter((entry) => !entry.stale), [namedWorktrees]);
-  const staleNamed = useMemo(() => namedWorktrees.filter((entry) => entry.stale), [namedWorktrees]);
+  const activeNamed = useMemo(
+    () => sortNamedWorktreesByRecency(namedWorktrees.filter((entry) => !entry.stale)),
+    [namedWorktrees],
+  );
+  const staleNamed = useMemo(
+    () => sortNamedWorktreesByRecency(namedWorktrees.filter((entry) => entry.stale)),
+    [namedWorktrees],
+  );
   const selected = useMemo(() => activeNamed.find((entry) => entry.id === selectedId) ?? null, [activeNamed, selectedId]);
 
   useEffect(() => {
@@ -264,15 +263,6 @@ export function NamedWorktreePanel({
       });
     }
   }, [editingId]);
-
-  useEffect(() => {
-    if (subview === "naming") {
-      requestAnimationFrame(() => {
-        namingInputRef.current?.focus();
-        namingInputRef.current?.select();
-      });
-    }
-  }, [subview]);
 
   const handleSaveRename = async (item: CliNamedWorktree) => {
     const trimmed = editingName.trim();
@@ -301,7 +291,7 @@ export function NamedWorktreePanel({
       const next = namedWorktrees.filter((entry) => entry.id !== item.id);
       onNamedWorktreesChange(next);
       if (selectedId === item.id) {
-        const fallback = next.find((entry) => !entry.stale) ?? null;
+        const fallback = sortNamedWorktreesByRecency(next.filter((entry) => !entry.stale))[0] ?? null;
         onSelect(fallback);
       }
       if (editingId === item.id) setEditingId(null);
@@ -311,146 +301,6 @@ export function NamedWorktreePanel({
       setBusy(false);
     }
   };
-
-  const handleSaveBind = async () => {
-    if (!namingTarget || busy) return;
-    const trimmed = namingInput.trim();
-    if (!trimmed) {
-      setActionError("请输入显示名称");
-      return;
-    }
-    setBusy(true);
-    setActionError("");
-    try {
-      const saved = await saveNamedWorktree({
-        deviceId,
-        repoRoot,
-        path: namingTarget.path,
-        name: trimmed,
-      });
-      const merged: CliNamedWorktree = {
-        ...saved,
-        ...(namingTarget.branch ? { branch: namingTarget.branch } : {}),
-      };
-      const next = [merged, ...namedWorktrees.filter((entry) => entry.id !== merged.id && normalizeWorktreePathKey(entry.path) !== normalizeWorktreePathKey(merged.path))];
-      onNamedWorktreesChange(next);
-      onSelect(merged);
-      setNamingTarget(null);
-      setNamingInput("");
-      onSubview("main");
-    } catch (cause) {
-      setActionError(cliErrorText(cause, "保存失败"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (subview === "bind") {
-    const mainKey = normalizeWorktreePathKey(repoRoot || rawWorktrees[0]?.path || "");
-    const boundKeys = new Set(namedWorktrees.map((entry) => normalizeWorktreePathKey(entry.path)));
-    const candidates = rawWorktrees.filter((entry) => {
-      const key = normalizeWorktreePathKey(entry.path);
-      return key !== mainKey && !boundKeys.has(key);
-    });
-    const q = bindQuery.trim().toLocaleLowerCase();
-    const annotated = candidates.map((entry) => ({
-      entry,
-      info: classifyWorktreePath(entry.path),
-    }));
-    const matches = (item: { entry: CliGitWorktree; info: ReturnType<typeof classifyWorktreePath> }) =>
-      !q
-      || (item.entry.branch ?? "").toLocaleLowerCase().includes(q)
-      || item.info.folder.toLocaleLowerCase().includes(q)
-      || (item.info.tool ?? "").toLocaleLowerCase().includes(q);
-    const locals = annotated.filter((item) => item.info.kind === "local" && matches(item));
-    const tools = annotated.filter((item) => item.info.kind === "tool" && matches(item));
-    const toolsExpanded = showTools || !!q;
-
-    return <div className="na-wt-subview">
-      <div className="na-subhead">
-        <button type="button" className="na-back-btn" onClick={() => { setActionError(""); onSubview("main"); }}>
-          <ChevronLeft size={14} aria-hidden="true"/><span>返回</span>
-        </button>
-        <strong>添加常用工作树</strong>
-      </div>
-      <div className="model-menu-search na-branch-search">
-        <Search size={14} aria-hidden="true"/>
-        <input type="text" value={bindQuery} placeholder="搜索分支或目录名…" aria-label="搜索工作树"
-          spellCheck={false} autoComplete="off" onChange={(event) => setBindQuery(event.target.value)}/>
-        {bindQuery ? <button type="button" className="na-branch-clear" aria-label="清空搜索" onClick={() => setBindQuery("")}><X size={13}/></button> : null}
-      </div>
-      <div className="na-bind-list">
-        {locals.length ? <div className="na-bind-sec">本地工作树 ({locals.length})</div> : null}
-        {locals.map(({ entry, info }) => <button key={entry.path} type="button" className="na-bind-item"
-          title={entry.path} onClick={() => {
-            setActionError("");
-            setNamingTarget(entry);
-            setNamingInput(suggestWorktreeAlias(entry));
-            onSubview("naming");
-          }}>
-          <div className="na-bind-top">
-            <span className="na-bind-branch">{entry.branch || "分离 HEAD"}</span>
-          </div>
-          <span className="na-bind-folder">{info.folder}</span>
-        </button>)}
-        {tools.length ? <>
-          <button type="button" className="na-collapse-toggle" onClick={() => setShowTools((current) => !current)}>
-            <span>{toolsExpanded ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}其他工具工作树 ({tools.length})</span>
-            <small>{toolsExpanded ? "收起" : "展开"}</small>
-          </button>
-          {toolsExpanded ? tools.map(({ entry, info }) => <button key={entry.path} type="button" className="na-bind-item"
-            title={entry.path} onClick={() => {
-              setActionError("");
-              setNamingTarget(entry);
-              setNamingInput(suggestWorktreeAlias(entry));
-              onSubview("naming");
-            }}>
-            <div className="na-bind-top">
-              <span className="na-bind-branch">{entry.branch || "分离 HEAD"}</span>
-              {info.tool ? <span className="na-tool-tag">{info.tool}</span> : null}
-            </div>
-            <span className="na-bind-folder">{info.folder}</span>
-          </button>) : null}
-        </> : null}
-        {!locals.length && !tools.length ? <div className="na-branch-empty">
-          {candidates.length === 0 ? "所有工作树都已添加" : "没有匹配的工作树"}
-        </div> : null}
-      </div>
-    </div>;
-  }
-
-  if (subview === "naming" && namingTarget) {
-    const info = classifyWorktreePath(namingTarget.path);
-    return <div className="na-wt-subview">
-      <div className="na-subhead">
-        <button type="button" className="na-back-btn" onClick={() => { setActionError(""); onSubview("bind"); }}>
-          <ChevronLeft size={14} aria-hidden="true"/><span>返回</span>
-        </button>
-        <strong>命名常用工作树</strong>
-      </div>
-      <div className="na-name-card">
-        <div className="na-name-target" title={namingTarget.path}>
-          <code>{namingTarget.branch || "分离 HEAD"}</code>
-          <small>{info.folder}</small>
-        </div>
-        <label className="na-option-field">
-          <span>显示名称</span>
-          <input ref={namingInputRef} type="text" className="na-wt-name-input" value={namingInput}
-            placeholder="例如：长期优化工作树" maxLength={CLI_WORKTREE_NAME_MAX} aria-label="工作树显示名称"
-            onChange={(event) => setNamingInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") { event.preventDefault(); void handleSaveBind(); }
-              else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onSubview("bind"); }
-            }}/>
-        </label>
-        {actionError ? <div className="na-option-alert" role="alert"><span>{actionError}</span></div> : null}
-        <div className="na-name-actions">
-          <button type="button" className="na-mini-btn ghost" disabled={busy} onClick={() => onSubview("bind")}>取消</button>
-          <button type="button" className="na-mini-btn" disabled={busy || !namingInput.trim()} onClick={() => void handleSaveBind()}>保存并选中</button>
-        </div>
-      </div>
-    </div>;
-  }
 
   const q = namedQuery.trim().toLocaleLowerCase();
   const visibleNamed = activeNamed.filter((entry) => !q
@@ -473,55 +323,50 @@ export function NamedWorktreePanel({
 
       {activeNamed.length === 0 ? <div className="na-wt-empty">
         <p>还没有常用工作树</p>
-        <button type="button" className="na-wt-add-btn" onClick={() => { setBindQuery(""); setShowTools(false); setActionError(""); onSubview("bind"); }}>
-          <Plus size={14} aria-hidden="true"/><span>添加常用工作树</span>
+        <button type="button" className="na-wt-add-btn" onClick={onSwitchToNew}>
+          <Plus size={14} aria-hidden="true"/><span>去新建工作树</span>
         </button>
-      </div> : <>
-        <div className="na-wt-list" role="listbox" aria-label="常用工作树">
-          {visibleNamed.map((item) => {
-            const isSelected = item.id === selected?.id;
-            const isEditing = editingId === item.id;
-            if (isEditing) {
-              return <div key={item.id} className="na-wt-row" data-selected={isSelected || undefined}>
-                <div className="na-wt-rename">
-                  <input ref={renameInputRef} type="text" value={editingName} maxLength={CLI_WORKTREE_NAME_MAX}
-                    aria-label="重命名工作树" onChange={(event) => setEditingName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") { event.preventDefault(); void handleSaveRename(item); }
-                      else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setEditingId(null); }
-                    }}/>
-                  <button type="button" className="na-mini-btn" disabled={busy || !editingName.trim()} onClick={() => void handleSaveRename(item)}>保存</button>
-                  <button type="button" className="na-mini-btn ghost" disabled={busy} onClick={() => setEditingId(null)}>取消</button>
-                </div>
-              </div>;
-            }
-            const liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch;
+      </div> : <div className="na-wt-list" role="listbox" aria-label="常用工作树">
+        {visibleNamed.map((item) => {
+          const isSelected = item.id === selected?.id;
+          const isEditing = editingId === item.id;
+          if (isEditing) {
             return <div key={item.id} className="na-wt-row" data-selected={isSelected || undefined}>
-              <button type="button" role="option" aria-selected={isSelected} className="na-wt-main"
-                title={item.path} onClick={() => { setActionError(""); onSelect(item); }}>
-                {isSelected ? <Check size={14} className="na-wt-check" aria-hidden="true"/> : null}
-                <span className="na-wt-name">{item.name}</span>
-                {isSelected && worktreeDirty ? <span className="na-wt-dirty-dot" title="有未提交改动" aria-label="有未提交改动"/> : null}
-                <span className="na-wt-branch">{liveBranch || "分离 HEAD"}</span>
-              </button>
-              <div className="na-wt-actions">
-                <button type="button" className="na-wt-icon-btn" aria-label={`重命名 ${item.name}`} title="重命名"
-                  disabled={busy} onClick={() => { setActionError(""); setEditingId(item.id); setEditingName(item.name); }}>
-                  <Pencil size={12}/>
-                </button>
-                <button type="button" className="na-wt-icon-btn" aria-label={`移除 ${item.name}`} title="移除映射（不删目录）"
-                  disabled={busy} onClick={() => void handleRemove(item)}>
-                  <X size={13}/>
-                </button>
+              <div className="na-wt-rename">
+                <input ref={renameInputRef} type="text" value={editingName} maxLength={CLI_WORKTREE_NAME_MAX}
+                  aria-label="重命名工作树" onChange={(event) => setEditingName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") { event.preventDefault(); void handleSaveRename(item); }
+                    else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setEditingId(null); }
+                  }}/>
+                <button type="button" className="na-mini-btn" disabled={busy || !editingName.trim()} onClick={() => void handleSaveRename(item)}>保存</button>
+                <button type="button" className="na-mini-btn ghost" disabled={busy} onClick={() => setEditingId(null)}>取消</button>
               </div>
             </div>;
-          })}
-          {!visibleNamed.length ? <div className="na-branch-empty">没有匹配的常用工作树</div> : null}
-        </div>
-        <button type="button" className="na-wt-add-btn" onClick={() => { setBindQuery(""); setShowTools(false); setActionError(""); onSubview("bind"); }}>
-          <Plus size={14} aria-hidden="true"/><span>添加常用工作树</span>
-        </button>
-      </>}
+          }
+          const liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch;
+          return <div key={item.id} className="na-wt-row" data-selected={isSelected || undefined}>
+            <button type="button" role="option" aria-selected={isSelected} className="na-wt-main"
+              title={item.path} onClick={() => { setActionError(""); onSelect(item); }}>
+              {isSelected ? <Check size={14} className="na-wt-check" aria-hidden="true"/> : null}
+              <span className="na-wt-name">{item.name}</span>
+              {isSelected && worktreeDirty ? <span className="na-wt-dirty-dot" title="有未提交改动" aria-label="有未提交改动"/> : null}
+              <span className="na-wt-branch">{liveBranch || "分离 HEAD"}</span>
+            </button>
+            <div className="na-wt-actions">
+              <button type="button" className="na-wt-icon-btn" aria-label={`重命名 ${item.name}`} title="重命名"
+                disabled={busy} onClick={() => { setActionError(""); setEditingId(item.id); setEditingName(item.name); }}>
+                <Pencil size={12}/>
+              </button>
+              <button type="button" className="na-wt-icon-btn" aria-label={`移除 ${item.name}`} title="移除记录（不删目录）"
+                disabled={busy} onClick={() => void handleRemove(item)}>
+                <X size={13}/>
+              </button>
+            </div>
+          </div>;
+        })}
+        {!visibleNamed.length ? <div className="na-branch-empty">没有匹配的常用工作树</div> : null}
+      </div>}
 
       {staleNamed.length > 0 ? <div className="na-wt-stale">
         <button type="button" className="na-collapse-toggle" onClick={() => setShowStale((current) => !current)}>

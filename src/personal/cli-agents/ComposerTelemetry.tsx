@@ -134,6 +134,7 @@ function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "hig
 
 export function ContextTelemetryPopover({ usage, modelName, telemetry }: ContextTelemetryPopoverProps) {
   const [providerId, setProviderId] = useState<string>(telemetry?.preferredProviderId ?? telemetry?.providers[0]?.id ?? "");
+  const [hoveredWindow, setHoveredWindow] = useState<string | null>(null);
 
   useEffect(() => {
     if (!telemetry?.providers.length) return;
@@ -283,7 +284,10 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
                       type="button"
                       role="tab"
                       aria-selected={provider.id === activeProvider.id}
-                      onClick={() => setProviderId(provider.id)}
+                      onClick={() => {
+                        setHoveredWindow(null);
+                        setProviderId(provider.id);
+                      }}
                     >
                       {provider.label}
                     </button>
@@ -292,21 +296,36 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
               ) : null}
             </div>
             <div className="na-ctx-quota-bars">
-              {activeProvider.windows.map((win) => (
-                <div key={win.label} className="na-ctx-qbar-row">
-                  <span className="na-ctx-qbar-label">{win.label}</span>
-                  <div className="na-ctx-qbar-track">
-                    <span
-                      className="na-ctx-qbar-fill"
-                      data-tone={quotaTone(win)}
-                      style={{ width: `${win.remainingPercent}%` }}
-                    />
+              {activeProvider.windows.map((win) => {
+                const hasReset = Boolean(win.resetsIn);
+                const showReset = hasReset && hoveredWindow === win.label;
+                return (
+                  <div
+                    key={win.label}
+                    className={`na-ctx-qbar-row${hasReset ? " has-reset" : ""}`}
+                    tabIndex={hasReset ? 0 : undefined}
+                    onMouseEnter={hasReset ? () => setHoveredWindow(win.label) : undefined}
+                    onMouseLeave={hasReset ? () => setHoveredWindow((cur) => (cur === win.label ? null : cur)) : undefined}
+                    onFocus={hasReset ? () => setHoveredWindow(win.label) : undefined}
+                    onBlur={hasReset ? () => setHoveredWindow((cur) => (cur === win.label ? null : cur)) : undefined}
+                  >
+                    <span className="na-ctx-qbar-label">{win.label}</span>
+                    <span className="na-ctx-qbar-val">剩余 {win.remainingPercent}%</span>
+                    <div className="na-ctx-qbar-track">
+                      <span
+                        className="na-ctx-qbar-fill"
+                        data-tone={quotaTone(win)}
+                        style={{ width: `${Math.max(0, Math.min(100, win.remainingPercent))}%` }}
+                      />
+                    </div>
+                    {showReset ? (
+                      <div className="na-qbar-tip" role="tooltip">
+                        {win.resetsIn} 后重置
+                      </div>
+                    ) : null}
                   </div>
-                  <span className="na-ctx-qbar-val">
-                    剩余 {win.remainingPercent}%{win.resetsIn ? ` · ${win.resetsIn}` : ""}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : null}

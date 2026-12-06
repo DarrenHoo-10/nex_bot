@@ -441,6 +441,7 @@ struct AgentTelemetryPopover: View {
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var selectedProviderId = ""
+    @State private var hoveredWindowId: String?
 
     private var share: Double? { CliContext.share(usage) }
     private var pct: Int { share.map { Int(($0 * 100).rounded()) } ?? 0 }
@@ -678,7 +679,10 @@ struct AgentTelemetryPopover: View {
                         if let providers = telemetry?.providers, providers.count > 1 {
                             HStack(spacing: 2) {
                                 ForEach(providers) { p in
-                                    Button { selectedProviderId = p.id } label: {
+                                    Button {
+                                        hoveredWindowId = nil
+                                        selectedProviderId = p.id
+                                    } label: {
                                         Text(p.label)
                                             .font(.system(size: 10.5, weight: p.id == activeProvider.id ? .semibold : .regular))
                                             .foregroundStyle(p.id == activeProvider.id ? Theme.nexAgentAccent : Theme.nexAgentMuted)
@@ -693,29 +697,93 @@ struct AgentTelemetryPopover: View {
                         }
                     }
 
-                    ForEach(activeProvider.windows) { win in
-                        HStack(spacing: 8) {
-                            Text(win.label)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: win.scope == nil ? 40 : 105, alignment: .leading)
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Theme.nexAgentInset)
-                                    Capsule()
-                                        .fill(LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing))
-                                        .frame(width: geo.size.width * CGFloat(win.remainingPercent) / 100.0)
-                                }
-                            }
-                            .frame(height: 6)
-                            Text("剩余 \(win.remainingText)\(win.resetsIn.map { " · \($0)" } ?? "")")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(Theme.nexAgentInk)
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(activeProvider.windows) { win in
+                            quotaWindowRow(win)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func quotaWindowRow(_ win: AgentQuotaWindowInfo) -> some View {
+        let hasReset = win.resetsIn != nil
+        let showReset = hasReset && hoveredWindowId == win.id
+        let clamped = max(0, min(100, win.remainingPercent))
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(win.label)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                Text("剩余 \(win.remainingText)")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .fixedSize()
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.nexAgentInset)
+                    Capsule()
+                        .fill(quotaBarGradient(remaining: clamped))
+                        .frame(width: geo.size.width * CGFloat(clamped) / 100.0)
+                }
+            }
+            .frame(height: 6)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            showReset ? Theme.nexAgentInset.opacity(0.75) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .padding(.horizontal, -6)
+        .contentShape(Rectangle())
+        .overlay(alignment: .topTrailing) {
+            if showReset, let resetsIn = win.resetsIn {
+                Text("\(resetsIn) 后重置")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    .fixedSize()
+                    .offset(y: -26)
+                    .allowsHitTesting(false)
+            }
+        }
+        .zIndex(showReset ? 10 : 0)
+        .onHover { hovering in
+            guard hasReset else { return }
+            if hovering {
+                hoveredWindowId = win.id
+            } else if hoveredWindowId == win.id {
+                hoveredWindowId = nil
+            }
+        }
+        #if os(iOS)
+        .onTapGesture {
+            guard hasReset else { return }
+            hoveredWindowId = (hoveredWindowId == win.id) ? nil : win.id
+        }
+        #endif
+    }
+
+    private func quotaBarGradient(remaining: Double) -> LinearGradient {
+        if remaining <= 5 {
+            return LinearGradient(colors: [Color(hex: 0xF87171), Color(hex: 0xDC2626)], startPoint: .leading, endPoint: .trailing)
+        }
+        if remaining <= 25 {
+            return LinearGradient(colors: [Color(hex: 0xF59E0B), Color(hex: 0xD97706)], startPoint: .leading, endPoint: .trailing)
+        }
+        return LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing)
     }
 
     private func metricRow(_ title: String, _ value: String) -> some View {

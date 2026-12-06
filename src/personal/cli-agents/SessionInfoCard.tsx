@@ -1,6 +1,6 @@
 import {useContext,useEffect,useMemo,useState} from "react";
-import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Network,RefreshCw,SquareTerminal} from "lucide-react";
-import type {CliItem,CliSessionView} from "../../../shared/cli-agents";
+import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
+import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
 import {sessionActivity,type ActivityEntry} from "./session-activity";
 import {useReview} from "./WorkbenchReview";
@@ -20,7 +20,7 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
+export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
   const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
@@ -105,11 +105,22 @@ export function SessionInfoCard({session,items,open,onTerminalOpen,stream}:{stre
     ? (mainRoot && samePath(mainRoot,git.worktree) ? "主工作树" : folderLabel(git.worktree))
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
+  const deviceName = device?.name?.trim() || session.deviceId;
+  const deviceOnline = device ? device.online : session.online;
   return <aside className="na-info" aria-label="工作区信息">
     {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
       <header><GitBranch size={15}/><strong>Git 工作区</strong><small>{AGENT_LABEL[session.engine]}</small>
         {open && <button disabled={reading} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>
+      <div className="na-info-row">
+        <Monitor size={15}/>
+        <span>设备</span>
+        <div className="na-info-device" title={deviceName || undefined}>
+          <i className="na-info-dot" data-online={deviceOnline ? "true" : "false"} aria-hidden="true"/>
+          <b>{deviceName || "—"}</b>
+        </div>
+        {!deviceOnline ? <small>离线</small> : null}
+      </div>
       <div className="na-info-row"><GitBranch size={15}/><span>分支</span><b>{branch || "—"}</b>{git?.head ? <code>{git.head}</code> : null}</div>
       <div className="na-info-row"><Layers size={15}/><span>工作树</span><b title={git?.worktree || linked || undefined}>{worktree || "—"}</b></div>
       {git ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b><em>+{git.added}</em><em>−{git.removed}</em></summary>

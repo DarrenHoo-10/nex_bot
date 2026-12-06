@@ -5045,21 +5045,35 @@
   }
   .na-stage .cli-app .na-ctx-quota-bars {
     display: grid;
-    gap: 6px;
+    gap: 2px;
   }
   .na-stage .cli-app .na-ctx-qbar-row {
+    position: relative;
     display: grid;
-    grid-template-columns: fit-content(40%) minmax(20px, 1fr) auto;
-    align-items: center;
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    column-gap: 10px;
+    row-gap: 5px;
+    padding: 4px 6px;
+    margin: 0 -6px;
+    border-radius: 8px;
     font-size: 11.5px;
+    line-height: 1.35;
     font-variant-numeric: tabular-nums;
+    transition: background-color 0.14s ease;
+  }
+  .na-stage .cli-app .na-ctx-qbar-row.has-reset:hover,
+  .na-stage .cli-app .na-ctx-qbar-row.has-reset:focus-visible {
+    background: color-mix(in srgb, var(--na-inset) 75%, transparent);
+    outline: none;
   }
   .na-stage .cli-app .na-ctx-qbar-label {
     color: var(--na-muted);
+    min-width: 0;
     overflow-wrap: anywhere;
   }
   .na-stage .cli-app .na-ctx-qbar-track {
+    grid-column: 1 / -1;
     height: 6px;
     border-radius: 999px;
     overflow: hidden;
@@ -5082,6 +5096,27 @@
     color: var(--na-ink);
     font-weight: 580;
     white-space: nowrap;
+    text-align: right;
+  }
+  .na-stage .cli-app .na-qbar-tip {
+    position: absolute;
+    right: 6px;
+    bottom: calc(100% + 4px);
+    z-index: 32;
+    padding: 4px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--na-line-strong);
+    background: color-mix(in srgb, var(--na-paper) 96%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: var(--na-ink);
+    box-shadow: var(--na-shadow-float);
+    font-size: 11px;
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+    animation: na-action-appear 120ms ease-out;
   }
 
   @media (min-width: 620px) and (max-height: 500px) {
@@ -5117,14 +5152,6 @@
     .na-stage .cli-app .na-tube-col {
       align-self: start;
       padding-inline: 6px;
-    }
-    .na-stage .cli-app .na-ctx-qbar-row {
-      grid-template-columns: minmax(0, 1fr) auto;
-      row-gap: 3px;
-    }
-    .na-stage .cli-app .na-ctx-qbar-track {
-      grid-column: 1 / -1;
-      grid-row: 2;
     }
   }
   @media (prefers-reduced-motion: reduce) {

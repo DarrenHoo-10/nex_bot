@@ -194,4 +194,158 @@ describe("CliWorktreeAliasStore & routes", () => {
       true,
     );
   });
+
+  it("auto-saves new worktrees with custom or random names and orders by last_used_at descending", async () => {
+    const store = tempStore();
+    const repo = "/work/repo";
+    const wtCustom = "/work/.nexbot-worktrees/repo/feat-pay-11111111";
+    const wtRandom = "/work/.nexbot-worktrees/repo/feat-rnd-22222222";
+    const startWorktree = vi.fn()
+      .mockResolvedValueOnce({ key: "dev1:claude:s-custom", cwd: wtCustom })
+      .mockResolvedValueOnce({ key: "dev1:claude:s-random", cwd: wtRandom })
+      .mockResolvedValueOnce({ key: "dev1:claude:s-random", cwd: wtRandom });
+    const hub = {
+      branches: vi.fn().mockResolvedValue({
+        git: true,
+        current: "main",
+        branches: ["main", "feat/pay", "feat/rnd"],
+        worktrees: [
+          { path: repo, branch: "main" },
+          { path: wtCustom, branch: "feat/pay" },
+          { path: wtRandom, branch: "feat/rnd" },
+        ],
+      }),
+      session: vi.fn((key: string) => {
+        if (key === "dev1:claude:s-custom") return { deviceId: "dev1", cwd: wtCustom, repoRoot: repo };
+        if (key === "dev1:claude:s-random") return { deviceId: "dev1", cwd: wtRandom, repoRoot: repo };
+        return undefined;
+      }),
+      startWorktree,
+      send: vi.fn().mockResolvedValue({ turn: 1, started: true }),
+    } as unknown as CliAgentHub;
+    const routes = new CliAgentRoutes(hub, store);
+
+    // 1. Custom worktreeName is persisted automatically
+    const customStart = await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/start",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: {
+        deviceId: "dev1",
+        engine: "claude",
+        cwd: repo,
+        worktreeBranch: "feat/pay",
+        worktreeName: "支付重构",
+        requestId: "req-custom-1",
+      },
+    });
+    expect(customStart?.status).toBe(200);
+
+    // 2. Omitting worktreeName auto-generates a random name and persists it
+    const randomStart = await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/start",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: {
+        deviceId: "dev1",
+        engine: "claude",
+        cwd: repo,
+        worktreeBranch: "feat/rnd",
+        requestId: "req-random-1",
+      },
+    });
+    expect(randomStart?.status).toBe(200);
+
+    const list1 = parseCliGitBranches((await routes.handle({
+      method: "GET",
+      pathname: "/api/cli-agents/branches",
+      search: new URLSearchParams({ deviceId: "dev1", cwd: repo }),
+      sessionId: "sess1",
+      owner: true,
+    }))?.body);
+    expect(list1?.namedWorktrees).toHaveLength(2);
+    const randomEntry = list1?.namedWorktrees?.find((entry) => entry.path === wtRandom);
+    expect(randomEntry?.name).toMatch(/^工作树-[a-z0-9]{6}$/);
+
+    // Retry of the random worktree without a custom name preserves its generated name
+    await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/start",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: {
+        deviceId: "dev1",
+        engine: "claude",
+        cwd: repo,
+        worktreeBranch: "feat/rnd",
+        requestId: "req-random-1",
+      },
+    });
+    const afterRetry = parseCliGitBranches((await routes.handle({
+      method: "GET",
+      pathname: "/api/cli-agents/branches",
+      search: new URLSearchParams({ deviceId: "dev1", cwd: repo }),
+      sessionId: "sess1",
+      owner: true,
+    }))?.body);
+    expect(afterRetry?.namedWorktrees?.find((entry) => entry.path === wtRandom)?.name).toBe(randomEntry?.name);
+
+    // 3. Explicit recency check: make custom older, then send a message in custom -> moves back to #1
+    store.run("UPDATE cli_worktree_aliases SET last_used_at = 1000, updated_at = 1000 WHERE path = ?", wtCustom);
+    store.run("UPDATE cli_worktree_aliases SET last_used_at = 2000, updated_at = 2000 WHERE path = ?", wtRandom);
+
+    // Renaming the older worktree does not disturb last_used_at recency ordering
+    const customId = afterRetry!.namedWorktrees!.find((entry) => entry.path === wtCustom)!.id;
+    await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/worktrees/rename",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: { id: customId, name: "支付核心重构" },
+    });
+    const afterRename = parseCliGitBranches((await routes.handle({
+      method: "GET",
+      pathname: "/api/cli-agents/branches",
+      search: new URLSearchParams({ deviceId: "dev1", cwd: repo }),
+      sessionId: "sess1",
+      owner: true,
+    }))?.body);
+    expect(afterRename?.namedWorktrees?.map((entry) => entry.path)).toEqual([wtRandom, wtCustom]);
+
+    // Sending a message to the session inside wtCustom updates last_used_at and moves it to the top
+    const sendRes = await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/send",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: { key: "dev1:claude:s-custom", text: "继续" },
+    });
+    expect(sendRes?.status).toBe(200);
+    const afterSend = parseCliGitBranches((await routes.handle({
+      method: "GET",
+      pathname: "/api/cli-agents/branches",
+      search: new URLSearchParams({ deviceId: "dev1", cwd: repo }),
+      sessionId: "sess1",
+      owner: true,
+    }))?.body);
+    expect(afterSend?.namedWorktrees?.map((entry) => entry.name)).toEqual(["支付核心重构", randomEntry!.name]);
+
+    // Rejects worktreeName without worktreeBranch
+    const badName = await routes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/start",
+      search: new URLSearchParams(),
+      sessionId: "sess1",
+      owner: true,
+      data: { deviceId: "dev1", engine: "claude", cwd: repo, worktreeName: "孤立名称" },
+    });
+    expect(badName?.status).toBe(400);
+  });
 });

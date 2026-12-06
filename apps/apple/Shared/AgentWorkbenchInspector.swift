@@ -100,6 +100,19 @@ private struct AgentGitInfoPane: View {
         CliSessionActivity.extract(items: model.transcript(session.key).items, state: session.state, online: session.online)
     }
 
+    private var device: CliDevice? {
+        model.devices.first { $0.id == session.deviceId }
+    }
+
+    private var deviceName: String {
+        let name = (device?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? session.deviceId : name
+    }
+
+    private var deviceOnline: Bool {
+        device?.online ?? session.online
+    }
+
     private var branchName: String {
         let b = (git?.branch ?? session.gitBranch ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return b.isEmpty ? "—" : b
@@ -169,6 +182,24 @@ private struct AgentGitInfoPane: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("设备").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
+                        Circle()
+                            .fill(deviceOnline ? Theme.success : Theme.offline)
+                            .frame(width: 7, height: 7)
+                        Text(deviceName.isEmpty ? "—" : deviceName)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(deviceName)
+                        if !deviceOnline {
+                            Text("离线")
+                                .font(.caption)
+                                .foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        Spacer(minLength: 0)
+                    }
                     infoRow(label: "运行工具", value: agentName(session.engine))
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {

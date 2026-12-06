@@ -38,7 +38,7 @@ export class CliWorktreeAliasStore {
       `SELECT id, device_id, repo_root, path, path_key, name, last_used_at, created_at, updated_at
        FROM cli_worktree_aliases
        WHERE device_id = ? AND repo_root_key = ?
-       ORDER BY COALESCE(last_used_at, 0) DESC, updated_at DESC
+       ORDER BY COALESCE(last_used_at, created_at, 0) DESC, updated_at DESC, id DESC
        LIMIT ?`,
       deviceId,
       repoRootKey,
@@ -62,7 +62,7 @@ export class CliWorktreeAliasStore {
           `SELECT id, device_id, repo_root, path, path_key, name, last_used_at, created_at, updated_at
            FROM cli_worktree_aliases
            WHERE device_id = ?
-           ORDER BY COALESCE(last_used_at, 0) DESC, updated_at DESC
+           ORDER BY COALESCE(last_used_at, created_at, 0) DESC, updated_at DESC, id DESC
            LIMIT ?`,
           deviceId,
           CLI_NAMED_WORKTREES_LIMIT,
@@ -70,7 +70,7 @@ export class CliWorktreeAliasStore {
       : this.store.all(
           `SELECT id, device_id, repo_root, path, path_key, name, last_used_at, created_at, updated_at
            FROM cli_worktree_aliases
-           ORDER BY COALESCE(last_used_at, 0) DESC, updated_at DESC
+           ORDER BY COALESCE(last_used_at, created_at, 0) DESC, updated_at DESC, id DESC
            LIMIT ?`,
           CLI_NAMED_WORKTREES_LIMIT,
         );

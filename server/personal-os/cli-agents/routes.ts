@@ -21,6 +21,7 @@ import {
   isCliEngine,
   isCliModel,
   parseCliKey,
+  randomWorktreeName,
   utf8ByteLength,
   type CliDeliveryAction,
   type CliEngine,
@@ -726,6 +727,7 @@ export class CliAgentRoutes {
     if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
     const worktreeBranch = data.worktreeBranch;
     const worktreeBaseBranch = data.worktreeBaseBranch;
+    const worktreeNameRaw = data.worktreeName;
     const requestId = data.requestId;
     const switchBranch = data.branch;
     const branchDirtyRaw = data.branchDirty;
@@ -733,7 +735,15 @@ export class CliAgentRoutes {
     const branchCreate = data.branchCreate === true;
     if (data.createDir !== undefined && typeof data.createDir !== "boolean") return cliErrorResult("invalid");
     const createDir = data.createDir === true;
-    const withWorktree = worktreeBranch !== undefined || requestId !== undefined || worktreeBaseBranch !== undefined;
+    if (worktreeNameRaw !== undefined) {
+      if (typeof worktreeNameRaw !== "string" || worktreeNameRaw.trim().length > CLI_WORKTREE_NAME_MAX) {
+        return cliErrorResult("invalid", "工作树名称不能超过 60 个字");
+      }
+    }
+    const worktreeName = typeof worktreeNameRaw === "string" && worktreeNameRaw.trim()
+      ? worktreeNameRaw.trim()
+      : undefined;
+    const withWorktree = worktreeBranch !== undefined || requestId !== undefined || worktreeBaseBranch !== undefined || worktreeNameRaw !== undefined;
     if (withWorktree) {
       if (!isCliBranchName(worktreeBranch)) return cliErrorResult("invalid");
       if (worktreeBaseBranch !== undefined && !isCliBranchName(worktreeBaseBranch)) return cliErrorResult("invalid");
@@ -767,10 +777,31 @@ export class CliAgentRoutes {
       ...(forkRef ? { forkFrom: forkRef } : {}),
       ...launch, sessionId: request.sessionId,
     });
-    const started = withWorktree && this.extras.workbench
+    const started = withWorktree && (this.extras.workbench || typeof this.hub.startWorktree === "function")
       ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined)
       : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate);
-    if (!withWorktree) {
+    if (withWorktree) {
+      if (started.cwd) {
+        try {
+          const existing = this.worktreeAliases.findByPath(deviceId, started.cwd);
+          if (existing && !worktreeName) {
+            this.worktreeAliases.touchPath(deviceId, started.cwd);
+          } else {
+            const aliasRepoRoot = this.hub.session?.(started.key)?.repoRoot
+              ?? this.worktreeAliases.findByPath(deviceId, cwd)?.repoRoot
+              ?? cwd;
+            this.worktreeAliases.upsert({
+              deviceId,
+              repoRoot: aliasRepoRoot,
+              path: started.cwd,
+              name: worktreeName ?? randomWorktreeName(),
+            });
+          }
+        } catch {
+          // Non-fatal: the worktree session has already started.
+        }
+      }
+    } else {
       try {
         this.worktreeAliases.touchPath(deviceId, cwd);
       } catch {
@@ -790,6 +821,17 @@ export class CliAgentRoutes {
     return { status: 200, body: { key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) } };
   }
 
+  private touchWorktreeForSession(key: string): void {
+    try {
+      const session = this.hub.session?.(key);
+      if (session?.deviceId && session.cwd) {
+        this.worktreeAliases.touchPath(session.deviceId, session.cwd);
+      }
+    } catch {
+      // Non-fatal: recency ordering is best-effort.
+    }
+  }
+
   private async continueSession(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const key = this.key(data.key);
     if (!key) return cliErrorResult("invalid");
@@ -797,6 +839,7 @@ export class CliAgentRoutes {
     if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
     this.store.audit("cli.continue", "cli_session", key, { sessionId: request.sessionId, ...launch });
     const continued = await this.hub.continueSession(request.sessionId, key, launch);
+    this.touchWorktreeForSession(continued.key);
     return { status: 200, body: { key: continued.key } };
   }
 
@@ -846,11 +889,13 @@ export class CliAgentRoutes {
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
       });
+      this.touchWorktreeForSession(key);
       return { status: 200, body: { ...result, messageId: result.messageId } };
     }
     const deviceId = parseCliKey(key)!.deviceId;
     this.extras.images?.publish(text, deviceId);
     const result = await this.hub.send(request.sessionId, key, this.extras.images?.delivery(text, deviceId) ?? text);
+    this.touchWorktreeForSession(key);
     return {
       status: 200,
       body: {

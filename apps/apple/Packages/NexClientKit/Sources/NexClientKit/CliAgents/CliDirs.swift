@@ -197,6 +197,16 @@ public enum CliWorktrees {
         }
         return "其他工作树占用"
     }
+
+    public static func sortByRecency(_ items: [CliNamedWorktree]) -> [CliNamedWorktree] {
+        items.sorted { a, b in
+            let aTime = a.lastUsedAt ?? a.createdAt
+            let bTime = b.lastUsedAt ?? b.createdAt
+            if aTime != bTime { return aTime > bTime }
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.id > b.id
+        }
+    }
 }
 
 /// Branches, registered checkouts and dirty state reported by the device.

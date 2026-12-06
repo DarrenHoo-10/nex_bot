@@ -160,7 +160,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(dev.telemetry?.diskPercent, 50)
         XCTAssertEqual(dev.telemetry?.loadAvg, [1.2, 1.5, 1.1])
 
-        let legacy = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"s1","name":"MacBook Pro","expires_at":4102444800000,"last_seen_at":4102444800000,"revoked_at":null},{"session_id":"s2","name":"iPhone","expires_at":4102444800000,"last_seen_at":1,"revoked_at":null}],"currentSessionId":"s1"}"#)
+        let legacy = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"s1","name":"MacBook Pro","created_at":1000,"expires_at":4102444800000,"last_seen_at":4102444800000,"revoked_at":null},{"session_id":"s2","name":"iPhone","created_at":2000,"expires_at":4102444800000,"last_seen_at":1,"revoked_at":null}],"currentSessionId":"s1"}"#)
         XCTAssertNil(legacy.devices)
         let fallback = ManagedDevice.synthesize(from: legacy.sessions, currentSessionID: legacy.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
         XCTAssertEqual(fallback.count, 2)
@@ -168,6 +168,11 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(fallback[0].isComputer)
         XCTAssertEqual(fallback[1].platform, "mobile")
         XCTAssertFalse(fallback[1].online)
+
+        // Ordering stays stable by created_at even when last_seen_at flips on a later poll.
+        let stableRaw = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"a","name":"Mac A","created_at":1000,"expires_at":4102444800000,"last_seen_at":1759999990000,"revoked_at":null},{"session_id":"b","name":"Mac B","created_at":2000,"expires_at":4102444800000,"last_seen_at":1760000000000,"revoked_at":null}],"currentSessionId":"other"}"#)
+        let stable = ManagedDevice.synthesize(from: stableRaw.sessions, currentSessionID: stableRaw.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
+        XCTAssertEqual(stable.map(\.id), ["session:a", "session:b"])
     }
 }
 

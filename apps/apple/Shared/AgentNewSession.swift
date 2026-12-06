@@ -224,7 +224,6 @@ private struct AgentBranchPicker: View {
 }
 
 private enum AgentWorktreeTab: Hashable { case named, new }
-private enum AgentWorktreeSubview: Hashable { case main, bind, naming }
 
 /// One of the three tabs in the row above the box: project, CLI, session options.
 private struct AgentPickChip<Label: View>: View {
@@ -262,6 +261,7 @@ struct AgentNewSessionPage: View {
     @State private var baseBranch = ""
     @State private var worktreeOn = false
     @State private var worktreeTab: AgentWorktreeTab = .new
+    @State private var newWorktreeName = ""
     @State private var newBranch = ""
     @State private var namedWorktrees: [CliNamedWorktree] = []
     @State private var selectedNamedId = ""
@@ -269,15 +269,10 @@ struct AgentNewSessionPage: View {
     @State private var worktreeBranch = ""
     @State private var worktreeCreateBranch = false
     @State private var worktreeDirtyAction: String?
-    @State private var worktreeSubview: AgentWorktreeSubview = .main
     @State private var namedQuery = ""
     @State private var editingNamedId: String?
     @State private var editingNamedText = ""
     @State private var showStaleNamed = false
-    @State private var bindQuery = ""
-    @State private var showToolWorktrees = false
-    @State private var namingTarget: CliGitWorktree?
-    @State private var namingInput = ""
     @State private var worktreeBusy = false
     @State private var worktreeActionError = ""
     @State private var branchListExpanded = false
@@ -315,8 +310,8 @@ struct AgentNewSessionPage: View {
         return permissionModes.contains(.full) ? .full : permissionModes.first ?? .full
     }
     private var canPickBranch: Bool { device?.cliAgents?.features.contains("gitBranch") == true }
-    private var activeNamed: [CliNamedWorktree] { namedWorktrees.filter { !$0.stale } }
-    private var staleNamed: [CliNamedWorktree] { namedWorktrees.filter(\.stale) }
+    private var activeNamed: [CliNamedWorktree] { CliWorktrees.sortByRecency(namedWorktrees.filter { !$0.stale }) }
+    private var staleNamed: [CliNamedWorktree] { CliWorktrees.sortByRecency(namedWorktrees.filter(\.stale)) }
     private var selectedNamed: CliNamedWorktree? {
         guard worktreeOn, worktreeTab == .named else { return nil }
         return activeNamed.first { $0.id == selectedNamedId }
@@ -326,8 +321,12 @@ struct AgentNewSessionPage: View {
         let live = worktreeBranchInfo?.worktrees ?? []
         return live.isEmpty ? (branchInfo?.worktrees ?? []) : live
     }
-    private var canUseNamedWorktrees: Bool { canPickBranch && (!rawWorktrees.isEmpty || !namedWorktrees.isEmpty) }
-    private var launchCwd: String { selectedNamed?.path ?? dir?.path ?? "" }
+    private var canUseNamedWorktrees: Bool { canPickBranch }
+    private var customNewWorktreeName: String { newWorktreeName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var launchCwd: String {
+        if creatingNewWorktree { return repoRoot.isEmpty ? (dir?.path ?? "") : repoRoot }
+        return selectedNamed?.path ?? dir?.path ?? ""
+    }
     private var switchingInPlace: Bool { !worktreeOn && !selectedBranch.isEmpty && selectedBranch != branchInfo?.current }
     private var dirtySwitchError: String? {
         guard switchingInPlace, branchInfo?.dirty == true, dirtyAction == nil else { return nil }
@@ -364,7 +363,9 @@ struct AgentNewSessionPage: View {
         }
         if worktreeOn && worktreeTab == .named { return "常用工作树" }
         if worktreeOn {
-            return baseBranch.isEmpty ? (newBranch.isEmpty ? "Worktree" : newBranch) : "Worktree（基于 \(baseBranch)）· \(newBranch)"
+            let head = customNewWorktreeName.isEmpty ? "Worktree" : customNewWorktreeName
+            let parts = [head, baseBranch.isEmpty ? "" : "基于 \(baseBranch)", newBranch].filter { !$0.isEmpty }
+            return parts.joined(separator: " · ")
         }
         return selectedBranch.isEmpty ? "分支、Worktree 与权限" : "分支 · \(selectedBranch)"
     }
@@ -533,7 +534,6 @@ struct AgentNewSessionPage: View {
             onPickerChange: { next in
                 if next != .options {
                     branchListExpanded = false
-                    worktreeSubview = .main
                     editingNamedId = nil
                     worktreeActionError = ""
                 }
@@ -593,6 +593,7 @@ struct AgentNewSessionPage: View {
     private func checkGit() async {
         worktreeOn = false
         worktreeTab = .new
+        newWorktreeName = ""
         newBranch = ""
         namedWorktrees = []
         selectedNamedId = ""
@@ -600,7 +601,6 @@ struct AgentNewSessionPage: View {
         worktreeBranch = ""
         worktreeCreateBranch = false
         worktreeDirtyAction = nil
-        worktreeSubview = .main
         editingNamedId = nil
         worktreeActionError = ""
         git = false
@@ -701,7 +701,11 @@ struct AgentNewSessionPage: View {
                         Text("常用工作树")
                         #endif
                     } else if worktreeOn {
+                        #if os(macOS)
+                        Text(Self.chipText(customNewWorktreeName.isEmpty ? "Worktree" : customNewWorktreeName))
+                        #else
                         Text("Worktree")
+                        #endif
                     } else {
                         #if os(macOS)
                         if !selectedBranch.isEmpty {
@@ -742,26 +746,13 @@ struct AgentNewSessionPage: View {
         .padding(.horizontal, 4)
     }
 
-    @ViewBuilder
     private var sessionOptions: some View {
-        switch worktreeSubview {
-        case .bind:
-            worktreeBindSubview
-        case .naming:
-            worktreeNamingSubview
-        case .main:
-            sessionOptionsMain
-        }
-    }
-
-    private var sessionOptionsMain: some View {
         let branches = branchInfo?.branches ?? []
         let current = branchInfo?.current
         let showCurrentAlert = branchError != nil && !(worktreeOn && worktreeTab == .named && selectedNamed != nil && worktreeDirtyError != nil)
         return VStack(alignment: .leading, spacing: 14) {
             Toggle(isOn: Binding(get: { worktreeOn }, set: { on in
                 branchListExpanded = false
-                worktreeSubview = .main
                 worktreeOn = on
                 if on {
                     if newBranch.isEmpty { newBranch = CliLaunches.randomBranch() }
@@ -832,6 +823,17 @@ struct AgentNewSessionPage: View {
             }
 
             if worktreeOn && worktreeTab == .new {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("工作树名称").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    TextField("留空将随机命名", text: $newWorktreeName)
+                        .textFieldStyle(.roundedBorder).font(.system(size: 13))
+                        .onChange(of: newWorktreeName) { _, next in
+                            if next.count > CliWorktrees.nameMaxLength {
+                                newWorktreeName = String(next.prefix(CliWorktrees.nameMaxLength))
+                            }
+                        }
+                        .onSubmit { picker = nil }
+                }
                 if !branches.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("基准分支").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
@@ -951,7 +953,21 @@ struct AgentNewSessionPage: View {
             if activeNamed.isEmpty {
                 VStack(spacing: 8) {
                     Text("还没有常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    addWorktreeButton
+                    Button {
+                        worktreeActionError = ""
+                        worktreeTab = .new
+                        if newBranch.isEmpty { newBranch = CliLaunches.randomBranch() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                            Text("去新建工作树").font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .frame(maxWidth: .infinity).frame(height: 32)
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(12)
@@ -1019,7 +1035,7 @@ struct AgentNewSessionPage: View {
                                     Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
                                         .frame(width: 24, height: 24).contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain).help("移除映射（不删目录）").disabled(worktreeBusy)
+                                .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
                             }
                             .padding(.trailing, 4)
                             .background(isSelected ? Theme.nexAgentSoft.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1029,7 +1045,6 @@ struct AgentNewSessionPage: View {
                         Text("没有匹配的常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.vertical, 10)
                     }
                 }
-                addWorktreeButton
             }
 
             if !staleNamed.isEmpty {
@@ -1110,213 +1125,6 @@ struct AgentNewSessionPage: View {
                     .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
-        }
-    }
-
-    private var addWorktreeButton: some View {
-        Button {
-            bindQuery = ""
-            showToolWorktrees = false
-            worktreeActionError = ""
-            worktreeSubview = .bind
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                Text("添加常用工作树").font(.system(size: 12.5, weight: .semibold))
-            }
-            .foregroundStyle(Theme.nexAgentAccent)
-            .frame(maxWidth: .infinity).frame(height: 32)
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var worktreeBindSubview: some View {
-        let mainKey = CliWorktrees.normalizePathKey(repoRoot)
-        let boundKeys = Set(namedWorktrees.map { CliWorktrees.normalizePathKey($0.path) })
-        let candidates = rawWorktrees.filter { entry in
-            let key = CliWorktrees.normalizePathKey(entry.path)
-            return key != mainKey && !boundKeys.contains(key)
-        }
-        let q = bindQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let classified = candidates.map { ($0, CliWorktrees.classifyPath($0.path)) }
-        let matches: (CliGitWorktree, CliWorktreeClassification) -> Bool = { entry, info in
-            q.isEmpty || (entry.branch ?? "").lowercased().contains(q) || info.folder.lowercased().contains(q) || (info.tool ?? "").lowercased().contains(q)
-        }
-        let locals = classified.filter { $0.1.kind == .local && matches($0.0, $0.1) }
-        let tools = classified.filter { $0.1.kind == .tool && matches($0.0, $0.1) }
-        let toolsExpanded = showToolWorktrees || !q.isEmpty
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button { worktreeActionError = ""; worktreeSubview = .main } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                        Text("返回").font(.system(size: 12, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8).frame(height: 28)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }.buttonStyle(.plain)
-                Text("添加常用工作树").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-            }
-            Divider().overlay(Theme.nexAgentBorder)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                TextField("搜索分支或目录名…", text: $bindQuery)
-                    .textFieldStyle(.plain).font(.system(size: 12.5)).autocorrectionDisabled()
-                if !bindQuery.isEmpty {
-                    Button { bindQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                    }.buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8).frame(height: 32)
-            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 4) {
-                if !locals.isEmpty {
-                    Text("本地工作树 (\(locals.count))").font(.caption2.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 4)
-                    ForEach(locals, id: \.0.path) { entry, info in
-                        bindRow(entry: entry, info: info)
-                    }
-                }
-                if !tools.isEmpty {
-                    Button { showToolWorktrees.toggle() } label: {
-                        HStack {
-                            Image(systemName: toolsExpanded ? "chevron.down" : "chevron.right").font(.system(size: 10))
-                            Text("其他工具工作树 (\(tools.count))").font(.caption.weight(.semibold))
-                            Spacer()
-                            Text(toolsExpanded ? "收起" : "展开").font(.caption2)
-                        }
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 4).padding(.top, 4)
-                    }.buttonStyle(.plain)
-                    if toolsExpanded {
-                        ForEach(tools, id: \.0.path) { entry, info in
-                            bindRow(entry: entry, info: info)
-                        }
-                    }
-                }
-                if locals.isEmpty && tools.isEmpty {
-                    Text(candidates.isEmpty ? "所有工作树都已添加" : "没有匹配的工作树")
-                        .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        .frame(maxWidth: .infinity).padding(.vertical, 16)
-                }
-            }
-        }
-    }
-
-    private func bindRow(entry: CliGitWorktree, info: CliWorktreeClassification) -> some View {
-        Button {
-            worktreeActionError = ""
-            namingTarget = entry
-            namingInput = CliWorktrees.suggestAlias(path: entry.path, branch: entry.branch)
-            worktreeSubview = .naming
-        } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(entry.branch ?? "分离 HEAD")
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    if let tool = info.tool {
-                        Text(tool)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                }
-                Text(info.folder).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(entry.path)
-    }
-
-    private var worktreeNamingSubview: some View {
-        let target = namingTarget
-        let info = target.map { CliWorktrees.classifyPath($0.path) }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button { worktreeActionError = ""; worktreeSubview = .bind } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                        Text("返回").font(.system(size: 12, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8).frame(height: 28)
-                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }.buttonStyle(.plain)
-                Text("命名常用工作树").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-            }
-            Divider().overlay(Theme.nexAgentBorder)
-
-            if let target, let info {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(target.branch ?? "分离 HEAD")
-                            .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentAccent).lineLimit(1)
-                        Text(info.folder).font(.caption2).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                    }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                    .help(target.path)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("显示名称").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
-                        TextField("例如：长期优化工作树", text: $namingInput)
-                            .textFieldStyle(.roundedBorder).font(.system(size: 13))
-                            .onSubmit { Task { await saveBind() } }
-                    }
-
-                    if !worktreeActionError.isEmpty {
-                        Text(worktreeActionError).font(.caption).foregroundStyle(Theme.danger)
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button("取消") { worktreeSubview = .bind }
-                            .buttonStyle(.bordered).disabled(worktreeBusy)
-                        Button("保存并选中") { Task { await saveBind() } }
-                            .buttonStyle(.borderedProminent).tint(Theme.nexAgentAccent)
-                            .disabled(worktreeBusy || namingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .padding(10)
-                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-        }
-    }
-
-    private func saveBind() async {
-        guard let target = namingTarget, !worktreeBusy else { return }
-        let trimmed = namingInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { worktreeActionError = "请输入显示名称"; return }
-        worktreeBusy = true
-        worktreeActionError = ""
-        defer { worktreeBusy = false }
-        do {
-            var saved = try await model.saveWorktree(deviceId: deviceId, repoRoot: repoRoot, path: target.path, name: String(trimmed.prefix(CliWorktrees.nameMaxLength)))
-            saved.branch = target.branch
-            let savedKey = CliWorktrees.normalizePathKey(saved.path)
-            namedWorktrees = [saved] + namedWorktrees.filter { $0.id != saved.id && CliWorktrees.normalizePathKey($0.path) != savedKey }
-            worktreeTab = .named
-            selectNamed(saved)
-            namingTarget = nil
-            namingInput = ""
-            worktreeSubview = .main
-        } catch {
-            worktreeActionError = CliErrorText.text(for: error, fallback: "保存失败")
         }
     }
 
@@ -1457,6 +1265,7 @@ struct AgentNewSessionPage: View {
     private func start() {
         guard !dictating, ready, let dir else { return }
         let wtBranch = creatingNewWorktree ? newBranch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let wtName = wtBranch != nil && !customNewWorktreeName.isEmpty ? customNewWorktreeName : nil
         let targetSwitchBranch: String? = selectedNamed != nil
             ? (worktreeSwitching ? effectiveWorktreeBranch : nil)
             : (wtBranch == nil && switchingInPlace ? selectedBranch : nil)
@@ -1466,9 +1275,10 @@ struct AgentNewSessionPage: View {
         let targetSwitchCreate = selectedNamed != nil && worktreeSwitching && worktreeCreateBranch
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 branch: wtBranch,
-                                                message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil,
+                                                message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: canChoosePermissions ? selectedPermissions : nil, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
+                                                worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate))
