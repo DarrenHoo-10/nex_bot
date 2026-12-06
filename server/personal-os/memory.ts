@@ -7,6 +7,7 @@ import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
 import { CoreMemory } from './core-memory.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
+import type { Audience } from './memory-scope.ts';
 
 export class MemoryModule {
   readonly personal: AssistantMemory;
@@ -42,13 +43,14 @@ export class MemoryModule {
     const rows = found ? found.candidates.filter((item) => item.kind === 'document').map((item) => item.row) : lexicalHits(this.store, botId, needle, ['document']).map((hit) => hit.row);
     return rows.slice(0, 10).map((row) => ({ id: row.id, title: row.title, scope: row.scope, bot_id: row.bot_id, version: row.version, content: row.content }));
   }
-  prompt(botId: string) {
+  prompt(botId: string, audience: Audience = 'private') {
     if(this.personal.settings(botId).version && !this.personal.enabled(botId)) return '长期记忆已关闭；连续对话和原文历史检索仍可使用。';
     const policy = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", botId);
     if (!policy || !policyTools(policy).includes("memory.search")) return "长期记忆检索已禁用";
     // Only the small core memory is always loaded; its text changes only when a line does, so the prompt prefix
-    // stays cacheable. Documents, facts and archives are recalled per task or searched on demand.
-    return this.core.render(botId);
+    // stays cacheable. Documents, facts and archives are recalled per task or searched on demand. A group chat
+    // (public audience) gets only the lines of topics that rest on what was said in public (memory-scope.ts).
+    return audience === 'public' ? this.core.renderPublic(botId) : this.core.render(botId);
   }
   /** Whether a topic reference names a memory, document or archive this assistant can open. */
   refExists(botId: string, ref: string): boolean {

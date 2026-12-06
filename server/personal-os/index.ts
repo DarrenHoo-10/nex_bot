@@ -208,8 +208,8 @@ export async function createPersonalApp(options: AppOptions) {
   finance.onHistorySession=(sessionId)=>stockHistory.schedule(sessionId);
   runtime.prepareConversation=(conversationId)=>stockHistory.prepare(conversationId);
   stockHistory.start();
-  runtime.memory.retrieval.resolveEntry = (botId, entryId) => {
-    const [entry] = agents.search(botId, `entry:${entryId}`) as Array<{ id?: string; content?: unknown }>;
+  runtime.memory.retrieval.resolveEntry = (botId, entryId, audience) => {
+    const [entry] = agents.search(botId, `entry:${entryId}`, undefined, audience) as Array<{ id?: string; content?: unknown }>;
     return entry && typeof entry.content === "string" ? { id: entryId, content: entry.content } : undefined;
   };
   const files = new ChatFiles(store);

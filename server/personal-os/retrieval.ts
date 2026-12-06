@@ -5,6 +5,7 @@ import { embedTexts } from './embeddings.ts';
 import { rerankDocuments } from './rerank.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
+import { publicItem, publicSource, taskAudience, type Audience } from './memory-scope.ts';
 
 // Hybrid retrieval over one pool: assistant memories, episode archives and memory documents.
 //   BM25 (FTS5 trigram, top 50)  +  vectors (cosine, top 50)  ->  RRF (k=60, top 20)  ->  rerank (>= 0.3)
@@ -71,14 +72,16 @@ export interface RetrieveOptions {
   timeoutMs?: number;
   /** At most this many candidates (default 20). */
   limit?: number;
+  /** Who will see the result; by default the audience of `taskId` (memory-scope.ts). A public task only gets what was said in public. */
+  audience?: Audience;
 }
 
 export { clipTokens };
 
 export class Retrieval {
   readonly config: RetrievalConfig;
-  /** Resolves `entry:<id>` (a run record of the conversation projection); wired by the app, which owns that store. */
-  resolveEntry?: (botId: string, entryId: string) => { id: string; content: string } | undefined;
+  /** Resolves `entry:<id>` (a run record of the conversation projection); wired by the app, which owns that store. A public audience only resolves entries of public conversations. */
+  resolveEntry?: (botId: string, entryId: string, audience: Audience) => { id: string; content: string } | undefined;
   /** Routes a query to assistant topic containers (wired by AssistantMemory); `vector` is the query's embedding when there is one. */
   router?: (botId: string, query: string, vector?: Float32Array) => Routing | undefined;
   /** The row a container is shown as when opened by reference: its overview and its children (wired by AssistantMemory). */
@@ -88,36 +91,39 @@ export class Retrieval {
   /**
    * `valid` decides whether a memory may be recalled at all (it rests on verifiable sources and is a kind that is
    * recalled). `covered` says a fact is already represented by a topic: ranked retrieval skips such a fact, while
-   * naming it with `memory:<id>` still opens it.
+   * naming it with `memory:<id>` still opens it. Both are asked with the audience: in a public task a fact is covered only by a
+   * topic that task may see.
    */
-  constructor(readonly store: CoreStore, readonly valid: (botId: string, row: Row) => boolean = () => true, readonly covered: (botId: string, row: Row) => boolean = () => false) { this.config = new RetrievalConfig(store); }
+  constructor(readonly store: CoreStore, readonly valid: (botId: string, row: Row) => boolean = () => true, readonly covered: (botId: string, row: Row, audience: Audience) => boolean = () => false) { this.config = new RetrievalConfig(store); }
 
   private candidate(kind: PoolKind, row: Row, score: number, sources: string[]): Candidate {
     const item = describe(kind, row);
     return { kind, refId: String(row.id), ref: item.ref, title: item.title, text: item.text, tokens: tokens(item.text), score, sources, updatedAt: item.updatedAt, row };
   }
-  private accept(botId: string) { return (kind: PoolKind, row: Row) => kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row)); }
+  private accept(botId: string, audience: Audience) {
+    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row));
+  }
 
-  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. */
-  private exact(botId: string, query: string): Candidate[] | undefined {
+  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public. */
+  private exact(botId: string, query: string, audience: Audience): Candidate[] | undefined {
     const match = /^(entry|message|episode|memory):(\S+)$/.exec(query);
     if (!match) return;
     const [, prefix, ident] = match, found: Candidate[] = [];
     const other = (kind: CandidateKind, row: Row, title: string, text: string, ref: string) => found.push({ kind, refId: ident, ref, title, text, tokens: tokens(text), score: 1, sources: ['exact'], updatedAt: Number(row.created_at ?? 0), row });
     if (prefix === 'message') {
       const row = this.store.get("SELECT id,role,content,created_at FROM visible_agent_messages WHERE bot_id=? AND id=? AND content<>'[已遗忘]'", botId, ident);
-      if (row) other('message', row, String(row.role), String(row.content), `message:${ident}`);
+      if (row && (audience === 'private' || publicSource(this.store, ident))) other('message', row, String(row.role), String(row.content), `message:${ident}`);
     } else if (prefix === 'entry') {
-      const entry = this.resolveEntry?.(botId, ident);
+      const entry = this.resolveEntry?.(botId, ident, audience);
       if (entry) other('entry', {}, 'entry', entry.content, `entry:${ident}`);
     } else if (prefix === 'episode') {
       const row = sourceRow(this.store, 'episode', botId, ident);
-      if (row) found.push(this.candidate('episode', row, 1, ['exact']));
+      if (row && (audience === 'private' || publicItem(this.store, 'episode', row))) found.push(this.candidate('episode', row, 1, ['exact']));
     } else {
       const memory = sourceRow(this.store, 'memory', botId, ident);
-      if (memory && this.valid(botId, memory)) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      if (memory && this.valid(botId, memory) && (audience === 'private' || publicItem(this.store, 'memory', memory))) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
       const document = sourceRow(this.store, 'document', botId, ident);
-      if (document) found.push(this.candidate('document', document, 1, ['exact']));
+      if (document && (audience === 'private' || publicItem(this.store, 'document', document))) found.push(this.candidate('document', document, 1, ['exact']));
     }
     return found;
   }
@@ -148,10 +154,10 @@ export class Retrieval {
   private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
 
   /** The closest vectors, cosine similarity in memory; vectors of changed text and invalid memories are skipped. */
-  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string): Hit[] {
+  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience): Hit[] {
     // Above 2000 vectors the assistant's rows are kept in memory (vector-cache.ts); the scores are the same.
     const scored = vectorCache(this.store).scan(this.store, kinds, botId, model, query);
-    const accept = this.accept(botId), hits: Hit[] = [];
+    const accept = this.accept(botId, audience), hits: Hit[] = [];
     for (const item of scored) {
       if (hits.length >= VECTOR_TOP) break;
       const row = sourceRow(this.store, item.kind, botId, item.refId);
@@ -163,12 +169,13 @@ export class Retrieval {
 
   async retrieve(botId: string, query: string, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     const text = query.trim(), kinds = options.kinds ?? POOL_KINDS, degraded: string[] = [];
+    const audience = options.audience ?? taskAudience(this.store, options.taskId);
     if (!text) return { candidates: [], reranked: false, vector: false, budget: RECALL_BUDGET_UNRANKED, degraded };
-    const direct = this.exact(botId, text);
+    const direct = this.exact(botId, text, audience);
     if (direct) return { candidates: direct, reranked: false, vector: false, budget: RECALL_BUDGET, degraded };
     const timeout = options.timeoutMs ?? RETRIEVAL_TIMEOUT_MS;
     const overall = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId) });
+    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience) });
 
     let vector: Hit[] = [], vectorUsed = false, queryVec: Float32Array | undefined;
     const embedding = this.config.embedding();
@@ -176,12 +183,13 @@ export class Retrieval {
       try {
         // Half of the time at most: the reranker needs the rest.
         const queryVector = queryVec = await this.queryVector(botId, embedding, text.slice(-QUERY_CHARS), AbortSignal.any([overall, AbortSignal.timeout(Math.max(1, Math.floor(timeout / 2)))]), options.taskId);
-        vector = this.vectorHits(botId, kinds, queryVector, embedding.model); vectorUsed = true;
+        vector = this.vectorHits(botId, kinds, queryVector, embedding.model, audience); vectorUsed = true;
       } catch { degraded.push('embedding'); }
     }
     // Routing (topic-tree.ts) reuses the query vector: a container the query names, or is close to, lifts what is already found.
+    // A public task is not routed: routing reads all topics and names their stewards.
     let routing: Routing | undefined;
-    if (this.router) { try { routing = this.router(botId, text.slice(-QUERY_CHARS), queryVec); } catch { /* routing is a bonus, never a failure */ } }
+    if (this.router && audience === 'private') { try { routing = this.router(botId, text.slice(-QUERY_CHARS), queryVec); } catch { /* routing is a bonus, never a failure */ } }
 
     const fused =new Map<string, { kind: PoolKind; refId: string; row: Row; rrf: number; sources: string[]; similarity?: number }>();
     for (const [source, hits] of [['bm25', lexical], ['vector', vector]] as const) hits.forEach((hit, index) => {

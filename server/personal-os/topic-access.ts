@@ -32,11 +32,20 @@ function roleIn(g: Graph, topic: string, bot: string): Role {
   }
   return 'none';
 }
-/** The user topics an assistant may read, the ones it made but may not read (so its own rows do not show them), and all it may not read (so the facts it said that now rest in them do not show either). Undefined while there are no user topics. */
-export function visibility(store: CoreStore, _botId: string): { readable: string[]; hidden: string[]; unreadable: string[] } | undefined {
+/**
+ * The user topics an assistant may read, the ones it made but may not read (so its own rows do not show them), and all it may
+ * not read (so the facts it said that now rest in them do not show either). Undefined while there are no user topics.
+ * Every user topic is read by every assistant (memory v2, decision 1), except a restricted one (health, financial accounts,
+ * documents and credentials, family: docs/plans/memory-v2.md section 6): that one only by the assistants with a role in it,
+ * its maker and those the user named through memory.topic.
+ */
+export function visibility(store: CoreStore, botId: string): { readable: string[]; hidden: string[]; unreadable: string[] } | undefined {
   const g = graph(store);
   if (!g) return;
-  return { readable: [...g.topics.keys()], hidden: [], unreadable: [] };
+  const restricted = new Set(store.all("SELECT topic_id FROM assistant_topics WHERE owner='user' AND sensitivity='restricted'").map((row) => String(row.topic_id)));
+  const readable: string[] = [], unreadable: string[] = [];
+  for (const key of g.topics.keys()) (restricted.has(key) && roleIn(g, key, botId) === 'none' ? unreadable : readable).push(key);
+  return { readable, hidden: [], unreadable };
 }
 
 const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
