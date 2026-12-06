@@ -12,6 +12,8 @@ const arg = (name) => process.argv.find((value) => value.startsWith(`--${name}=`
 const dir = arg("dir"), tag = arg("tag"), notes = arg("notes") ?? "", dryRun = process.argv.includes("--dry-run");
 const testFlightUrl = arg("testflight-url");
 if (testFlightUrl && !/^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9]+$/.test(testFlightUrl)) throw new Error("TestFlight 邀请链接无效");
+const appStoreUrl = arg("app-store-url");
+if (appStoreUrl && !/^https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[^/?#]+\/)?id\d+$/.test(appStoreUrl)) throw new Error("App Store 链接无效");
 const macNotarized = process.argv.includes("--mac-notarized");
 const publishedAt = arg("published-at") ?? new Date().toISOString();
 if (Number.isNaN(Date.parse(publishedAt))) throw new Error("--published-at 不是有效时间");
@@ -67,6 +69,7 @@ for (const name of readdirSync(dir).sort()) {
     files.push({ platform, version: match[1], file: name, key: `nexbot/releases/${tag}/${name}`, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), tag, notes, publishedAt, bytes,
       ...(platform === "mac" && macNotarized ? { notarized: true } : {}),
       ...(platform === "ios" && testFlightUrl ? { testFlightUrl } : {}),
+      ...(platform === "ios" && appStoreUrl ? { appStoreUrl } : {}),
     });
   }
 }
