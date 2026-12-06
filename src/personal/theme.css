@@ -11,6 +11,7 @@
 @import "./message-media.css" layer(legacy);
 @import "./identity.css" layer(legacy);
 @import "./settings.css" layer(legacy);
+@import "./devices.css" layer(components);
 @import "./home.css" layer(legacy);
 @import "../../electron/client/style.css" layer(legacy);
 @import "./atmosphere.css" layer(legacy);

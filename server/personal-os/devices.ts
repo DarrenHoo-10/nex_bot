@@ -6,6 +6,7 @@ import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { inferClientPlatform, parseDeviceTelemetry, type DeviceTelemetry, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
@@ -37,6 +38,9 @@ export class DeviceGateway {
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
+  /** In-memory host load metrics reported periodically by connected dev machines. */
+  private readonly telemetry = new Map<string, DeviceTelemetry>();
+  private readonly cpuHistories = new Map<string, number[]>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -56,6 +60,111 @@ export class DeviceGateway {
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
+  }
+  private recordTelemetry(deviceId: string, sample: DeviceTelemetry) {
+    const history = this.cpuHistories.get(deviceId) ?? [];
+    history.push(sample.cpuPercent);
+    if (history.length > 12) history.splice(0, history.length - 12);
+    this.cpuHistories.set(deviceId, history);
+    this.telemetry.set(deviceId, { ...sample, cpuHistory: [...history] });
+  }
+  telemetryOf(deviceId: string): DeviceTelemetry | undefined {
+    return this.telemetry.get(deviceId);
+  }
+  managedDevices(
+    sessions: readonly Row[],
+    currentSessionId: string,
+    workloads: ReadonlyMap<string, { activeSessions: number; engines: string[] }> = new Map(),
+  ): ManagedDeviceView[] {
+    const currentNow = now();
+    const sessionById = new Map<string, Row>();
+    for (const row of sessions) sessionById.set(String(row.session_id), row);
+    const claimedSessions = new Set<string>();
+    const items: ManagedDeviceView[] = [];
+
+    const rows = this.store.all(
+      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at DESC,d.id",
+      this.store.workspace,
+      this.store.owner,
+    );
+
+    const formatOsLabel = (platform: string, ident: Record<string, unknown> | undefined) => {
+      const base = platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows";
+      const arch = typeof ident?.architecture === "string" && ident.architecture ? ident.architecture : "";
+      const release = typeof ident?.release === "string" && ident.release ? ident.release.split("-")[0] : "";
+      if (platform === "macos") return [base, arch].filter(Boolean).join(" · ");
+      return [base, release ? release.slice(0, 20) : "", arch].filter(Boolean).join(" · ");
+    };
+
+    for (const row of rows) {
+      const deviceId = String(row.id);
+      const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
+      const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
+      let scope: { identity?: Record<string, unknown> } = {};
+      if (typeof row.scope_json === "string" && row.scope_json) {
+        try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
+      }
+      const platformRaw = String(row.platform);
+      const platform: ManagedDevicePlatform = platformRaw === "macos" || platformRaw === "linux" || platformRaw === "windows" ? platformRaw : "windows";
+      const online = this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+      const metrics = this.telemetry.get(deviceId);
+      const workload = workloads.get(deviceId);
+      const lastSeenCandidates = [
+        typeof metrics?.sampledAt === "number" ? metrics.sampledAt : 0,
+        typeof row.last_seen_at === "number" ? row.last_seen_at : 0,
+        typeof linkedSession?.last_seen_at === "number" ? linkedSession.last_seen_at : 0,
+        typeof row.created_at === "number" ? row.created_at : 0,
+      ].filter((v) => v > 0);
+      const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
+      const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
+      items.push({
+        id: deviceId,
+        kind: "computer",
+        deviceId,
+        ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
+        name: displayName,
+        platform,
+        osLabel: formatOsLabel(platform, scope.identity),
+        ...(hostname ? { hostname } : {}),
+        online,
+        isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
+        ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
+        ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
+        activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
+        engines: online ? (workload?.engines ?? []) : [],
+        ...(metrics ? { telemetry: metrics } : {}),
+      });
+    }
+
+    for (const row of sessions) {
+      const sessionId = String(row.session_id);
+      if (claimedSessions.has(sessionId)) continue;
+      const name = String(row.name || "未命名设备");
+      const lastSeenAt = typeof row.last_seen_at === "number" ? row.last_seen_at : undefined;
+      const online = lastSeenAt !== undefined && currentNow - lastSeenAt < 90_000;
+      const platform = inferClientPlatform(name);
+      items.push({
+        id: `session:${sessionId}`,
+        kind: "client",
+        sessionId,
+        name,
+        platform,
+        online,
+        isCurrent: sessionId === currentSessionId,
+        ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+        activeSessions: 0,
+        engines: [],
+      });
+    }
+
+    items.sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      if (a.kind !== b.kind) return a.kind === "computer" ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0);
+    });
+    return items;
   }
   inventory() {
     return this.store.all("SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at,d.id", this.store.workspace, this.store.owner).map((device) => {
@@ -118,6 +227,11 @@ export class DeviceGateway {
         if (typeof event.type === "string" && event.type.startsWith("cli.")) {
           if (!this.cliCaps.has(deviceId) || !this.cli) throw new Error("Agent mode was not declared");
           this.cli.fromDevice(deviceId, event);
+          return;
+        }
+        if (event.type === "telemetry") {
+          const parsed = parseDeviceTelemetry(event.metrics, now());
+          if (parsed) this.recordTelemetry(deviceId, parsed);
           return;
         }
         if (event.type === "collector.bootstrap") {
@@ -379,6 +493,8 @@ export class DeviceGateway {
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
     });
     this.sockets.get(deviceId)?.close();
+    this.telemetry.delete(deviceId);
+    this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
     this.changed();
   }

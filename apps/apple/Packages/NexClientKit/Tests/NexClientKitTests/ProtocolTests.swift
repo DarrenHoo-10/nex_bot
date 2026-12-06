@@ -140,6 +140,35 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(v["a"]?.intValue, 1); XCTAssertEqual(v["b"]?.doubleValue, 2.5); XCTAssertEqual(v["c"]?.intValue, 3)
         XCTAssertEqual(v["a"]?.stringValue, "1"); XCTAssertEqual(v["d"]?.boolValue, true); XCTAssertNil(v["e"]?.stringValue)
     }
+
+    func testManagedDevicesAndTelemetry() throws {
+        let json = """
+        {"sessions":[],"currentSessionId":"s1","devices":[
+          {"id":"dev-1","kind":"computer","deviceId":"dev-1","sessionId":"s1","name":"Linux Dev","platform":"linux","osLabel":"Linux · 6.8 · x64","online":true,"isCurrent":true,"isHost":false,"lastSeenAt":1760000000000,"activeSessions":2,"engines":["claude","codex"],
+           "telemetry":{"sampledAt":1760000000000,"cpuPercent":42,"cpuHistory":[30,38,42],"cpuCores":16,"cpuModel":"AMD EPYC","loadAvg":[1.2,1.5,1.1],"memUsedBytes":17179869184,"memTotalBytes":34359738368,"diskUsedBytes":107374182400,"diskTotalBytes":214748364800,"diskMount":"/","uptimeSec":7200}},
+          {"id":"session:s2","kind":"client","sessionId":"s2","name":"iPhone 16 Pro","platform":"mobile","online":false,"isCurrent":false,"lastSeenAt":1759990000000,"activeSessions":0,"engines":[]}
+        ]}
+        """
+        let list = try decode(ClientSessionList.self, json)
+        XCTAssertEqual(list.devices?.count, 2)
+        let dev = try XCTUnwrap(list.devices?.first)
+        XCTAssertTrue(dev.isComputer)
+        XCTAssertEqual(dev.platform, "linux")
+        XCTAssertEqual(dev.activeSessions, 2)
+        XCTAssertEqual(dev.telemetry?.cpuPercent, 42)
+        XCTAssertEqual(dev.telemetry?.memPercent, 50)
+        XCTAssertEqual(dev.telemetry?.diskPercent, 50)
+        XCTAssertEqual(dev.telemetry?.loadAvg, [1.2, 1.5, 1.1])
+
+        let legacy = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"s1","name":"MacBook Pro","expires_at":4102444800000,"last_seen_at":4102444800000,"revoked_at":null},{"session_id":"s2","name":"iPhone","expires_at":4102444800000,"last_seen_at":1,"revoked_at":null}],"currentSessionId":"s1"}"#)
+        XCTAssertNil(legacy.devices)
+        let fallback = ManagedDevice.synthesize(from: legacy.sessions, currentSessionID: legacy.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
+        XCTAssertEqual(fallback.count, 2)
+        XCTAssertTrue(fallback[0].isCurrent)
+        XCTAssertTrue(fallback[0].isComputer)
+        XCTAssertEqual(fallback[1].platform, "mobile")
+        XCTAssertFalse(fallback[1].online)
+    }
 }
 
 final class MarkdownBlockTests: XCTestCase {

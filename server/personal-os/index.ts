@@ -842,7 +842,15 @@ export async function createPersonalApp(options: AppOptions) {
         response.write(`id: ${event.cursor}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         response.once("close", () => { streams.delete(response); incrementalStreams.delete(response); }); return;
       }
-      if (url.pathname === "/api/clients" && request.method === "GET") { json(response, 200, { sessions: clients.list(), currentSessionId: session.id }); return; }
+      if (url.pathname === "/api/clients" && request.method === "GET") {
+        const list = clients.list();
+        json(response, 200, {
+          sessions: list,
+          currentSessionId: session.id,
+          devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
+        });
+        return;
+      }
       if (url.pathname === "/api/memory/retrieval" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取记忆检索设置的权限" }); return; }
         json(response, 200, runtime.memory.retrieval.config.view()); return;
@@ -1370,6 +1378,55 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
       if (url.pathname === "/api/devices") { json(response, 200, gateway.pair(text(data.name, 80), String(session.id))); return; }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/delete") {
+        const deviceId = optionalText(data.deviceId, 100);
+        let sessionId = optionalText(data.sessionId, 100);
+        if (!deviceId && !sessionId) { json(response, 400, { error: "请指定要删除的设备" }); return; }
+        if (sessionId && sessionId === String(session.id)) { json(response, 400, { error: "不能删除当前正在使用的设备" }); return; }
+        if (deviceId) {
+          const row = store.get("SELECT id,session_id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=?", deviceId, store.workspace, store.owner);
+          if (row) {
+            const linked = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
+            if (linked && linked === String(session.id)) { json(response, 400, { error: "不能删除当前正在使用的设备" }); return; }
+            if (!sessionId && linked) sessionId = linked;
+            gateway.revoke(deviceId);
+          }
+        }
+        if (sessionId && sessionId !== String(session.id)) {
+          try {
+            if (identity) await identity.revoke(sessionId);
+            else clients.revoke(sessionId);
+          } catch { /* session may already be expired or revoked */ }
+          cliStream.closeSession(sessionId);
+          dictation.closeSession(sessionId);
+        }
+        changed();
+        json(response, 200, { ok: true });
+        return;
+      }
+      if (url.pathname === "/api/devices/clean-offline") {
+        const list = clients.list();
+        const managed = gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads());
+        let removed = 0;
+        for (const item of managed) {
+          if (item.online || item.isCurrent || item.isHost) continue;
+          if (item.deviceId) {
+            try { gateway.revoke(item.deviceId); } catch { /* ignore */ }
+          }
+          if (item.sessionId && item.sessionId !== String(session.id)) {
+            try {
+              if (identity) await identity.revoke(item.sessionId);
+              else clients.revoke(item.sessionId);
+            } catch { /* ignore */ }
+            cliStream.closeSession(item.sessionId);
+            dictation.closeSession(item.sessionId);
+          }
+          removed++;
+        }
+        if (removed > 0) changed();
+        json(response, 200, { ok: true, removed });
+        return;
+      }
       if (url.pathname === "/api/node" || url.pathname === "/api/node/reconcile") {
         if (options.hostDevice === false || !loopback || (!identity && session.id !== store.session)) { json(response, 403, { error: "此账号没有配置后端设备能力的权限" }); return; }
         if (url.pathname === "/api/node") json(response, 200, node.configure({ ...node.config, ...data }));

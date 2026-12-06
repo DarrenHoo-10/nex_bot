@@ -1720,6 +1720,25 @@ export class CliAgentHub {
     return { waiting, running };
   }
 
+  /** Active CLI agent session counts and available engines per online device. */
+  deviceWorkloads(): Map<string, { activeSessions: number; engines: string[] }> {
+    const out = new Map<string, { activeSessions: number; engines: string[] }>();
+    for (const [deviceId, cap] of this.caps) {
+      out.set(deviceId, { activeSessions: 0, engines: [...cap.engines] });
+    }
+    const asked = new Set(this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'").map((row) => String(row.session_key)));
+    for (const card of this.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
+      const deviceId = String(row.device_id);
+      const bucket = out.get(deviceId);
+      if (!bucket || this.archivedKeys.has(String(row.key))) continue;
+      if (row.state === "running" || row.state === "waiting" || asked.has(String(row.key))) {
+        bucket.activeSessions++;
+      }
+    }
+    return out;
+  }
+
   /** `changed()` fires only when a count moves, so a busy session does not wake every client. */
   private refreshSummary() {
     if (this.closed) return;

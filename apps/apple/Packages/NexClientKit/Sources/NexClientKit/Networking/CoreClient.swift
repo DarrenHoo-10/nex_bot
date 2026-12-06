@@ -152,6 +152,8 @@ struct RevokeApprovalRuleBody: Encodable { let id: String; let botId: String }
 struct SessionBody: Encodable { let token: String }
 struct StartBody: Encodable { let account: String; let name: String; let clientInstanceId: String? }
 struct RevokeBody: Encodable { let sessionId: String }
+struct DeleteDeviceBody: Encodable { let deviceId: String?; let sessionId: String? }
+struct CleanOfflineResult: Decodable, Sendable { let ok: Bool; let removed: Int }
 struct SecretPatchBody: Encodable {
     let expectedVersion: Int
     let scene: String?
@@ -221,6 +223,13 @@ extension CoreClient {
     public func clientSessions() async throws -> ClientSessionList { try await get("/api/clients") }
     public func authStatus() async throws -> AccountStatus { try await get("/api/auth/status") }
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
+    public func deleteDevice(deviceID: String?, sessionID: String?) async throws {
+        try await post("/api/devices/delete", body: DeleteDeviceBody(deviceId: deviceID, sessionId: sessionID))
+    }
+    public func cleanOfflineDevices() async throws -> Int {
+        let result: CleanOfflineResult = try await post("/api/devices/clean-offline", body: EmptyBody())
+        return result.removed
+    }
 
     // MARK: Secrets
 

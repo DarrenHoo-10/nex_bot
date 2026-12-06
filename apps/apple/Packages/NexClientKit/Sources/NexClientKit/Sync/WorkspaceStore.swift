@@ -48,6 +48,7 @@ public final class WorkspaceStore {
     /// The bot whose conversation is kept in sync. Set with ``select(_:)``.
     public private(set) var selectedBotID: String?
     public private(set) var sessions: [ClientSession] = []
+    public private(set) var managedDevices: [ManagedDevice] = []
     public private(set) var currentSessionID: String?
     /// The signed-in NexorAI account (display name), loaded when the store starts; nil until then or if unavailable.
     public private(set) var account: AccountStatus?
@@ -626,7 +627,7 @@ public final class WorkspaceStore {
             diskCacheScope = nil
             Task { await LocalContentCache.shared.clear(scope) }
         }
-        state = nil; sync = nil; sessions = []
+        state = nil; sync = nil; sessions = []; managedDevices = []
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         for c in conversations.values { c.reset() }
@@ -845,14 +846,43 @@ public final class WorkspaceStore {
         await refresh()
     }
 
-    /// Loads `/api/clients` into ``sessions``.
+    /// Loads `/api/clients` into ``sessions`` and ``managedDevices``.
     public func loadSessions() async throws {
-        do { let list = try await client.clientSessions(); sessions = list.sessions; currentSessionID = list.currentSessionId }
-        catch { throw report(error) }
+        do {
+            let list = try await client.clientSessions()
+            sessions = list.sessions
+            currentSessionID = list.currentSessionId
+            managedDevices = list.devices ?? ManagedDevice.synthesize(from: list.sessions, currentSessionID: list.currentSessionId)
+        } catch {
+            throw report(error)
+        }
     }
 
     public func revokeSession(_ id: String) async throws {
         do { try await client.revoke(sessionID: id) } catch { throw report(error) }
         try await loadSessions()
+    }
+
+    public func deleteDevice(_ device: ManagedDevice) async throws {
+        do {
+            try await client.deleteDevice(deviceID: device.deviceId, sessionID: device.sessionId)
+        } catch let error as CoreError where error.status == 404 {
+            if let sessionID = device.sessionId {
+                do { try await client.revoke(sessionID: sessionID) } catch { throw report(error) }
+            } else {
+                throw report(error)
+            }
+        } catch {
+            throw report(error)
+        }
+        try await loadSessions()
+    }
+
+    @discardableResult
+    public func cleanOfflineDevices() async throws -> Int {
+        let removed: Int
+        do { removed = try await client.cleanOfflineDevices() } catch { throw report(error) }
+        try await loadSessions()
+        return removed
     }
 }
