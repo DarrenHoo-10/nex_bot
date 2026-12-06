@@ -2,7 +2,7 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X } from "lucide-react";
+import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
@@ -30,9 +30,15 @@ import { Composer, transferComposerDraft } from "./Composer";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
+import { FileTab } from "./FileTab";
+import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
+import { resolveFileRef } from "../../../shared/cli-files";
 import { CLOSE_UNAUTHORIZED, CliStream, type StreamStatus } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
+const SIDE_WIDTH_KEY = "nexagent.sideWidth";
+/** The right panel and the conversation never get narrower than these while dragging. */
+const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 
 type Selection = CliSessionKey | "timeline" | null;
 function readSelected(): Selection {
@@ -285,7 +291,28 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
-  const {draft:sideDraft,session:side}=sideChats;
+  const {draft:sideDraft,session:side,file:sideFile}=sideChats;
+  const localDeviceId=useLocalDeviceId();
+  const openFileTab=sideChats.openFile;
+  const openFile=useCallback<CliOpenFile>((key,ref,external)=>{
+    const owner=sessions.find(s=>s.key===key);
+    // Ctrl/⌘ on the session's own computer: straight to the file's default app
+    if(external && owner && owner.deviceId===localDeviceId && desktop?.openPath){
+      void desktop.openPath(resolveFileRef(owner.cwd,ref.path)).then(result=>{if(!result.ok)openFileTab(key,ref)},()=>openFileTab(key,ref));
+      return;
+    }
+    openFileTab(key,ref);
+  },[sessions,localDeviceId,openFileTab]);
+  // the right panel's width, dragged on its left edge; remembered, double-click restores the default
+  const bodyRef=useRef<HTMLDivElement>(null);
+  const [sideWidth,setSideWidth]=useState<number|null>(()=>{try{const value=Number(localStorage.getItem(SIDE_WIDTH_KEY));return value>=SIDE_MIN?value:null}catch{return null}});
+  const [resizing,setResizing]=useState(false);
+  const resizeSide=useCallback((clientX:number)=>{
+    const box=bodyRef.current?.getBoundingClientRect();
+    if(!box)return;
+    setSideWidth(Math.round(Math.max(SIDE_MIN,Math.min(box.right-clientX,box.width-CONVERSATION_MIN))));
+  },[]);
+  const saveSideWidth=useCallback(()=>{setSideWidth(width=>{try{if(width)localStorage.setItem(SIDE_WIDTH_KEY,String(width))}catch{}return width})},[]);
   const terminalActive=sideChats.selected?.id===sideChats.terminalId;
   const terminalMounted=sideChats.tabs.some(t=>t.id===sideChats.terminalId);
   useEffect(()=>{
@@ -452,7 +479,10 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
               <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
             </div>
           ) : null}
-          <div className="cli-body" data-side={sideChats.selected?"open":undefined}>
+          <CliFileOpenContext.Provider value={openFile}>
+          <div className="cli-body" ref={bodyRef} data-side={sideChats.selected?(sideFile?"file":"open"):undefined}
+            data-side-sized={sideChats.selected && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
+            style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
             <div className="cli-content glass">
               {creating ? (
@@ -517,6 +547,19 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
               )}
             </div>
             {sideChats.selected && selected && !creating && <aside className="na-side" aria-label="右侧工作区">
+              <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
+                onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
+                onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
+                onPointerUp={e=>{e.currentTarget.releasePointerCapture?.(e.pointerId);setResizing(false);saveSideWidth()}}
+                onPointerCancel={()=>{setResizing(false);saveSideWidth()}}
+                onDoubleClick={()=>{setSideWidth(null);try{localStorage.removeItem(SIDE_WIDTH_KEY)}catch{}}}
+                onKeyDown={e=>{
+                  if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
+                  e.preventDefault();
+                  const box=bodyRef.current?.getBoundingClientRect(),side=e.currentTarget.parentElement?.getBoundingClientRect();
+                  if(!box||!side)return;
+                  resizeSide(box.right-(side.width+(e.key==="ArrowLeft"?24:-24)));saveSideWidth();
+                }}/>
               <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
                 if(!(e.target instanceof HTMLButtonElement) || e.target.getAttribute("role")!=="tab")return;
                 if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
@@ -526,18 +569,24 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                 e.preventDefault();tabs[next].click();tabs[next].focus();
               }}>
                 {sideChats.tabs.map(t=><div key={t.id} className="na-chat-tab" data-active={t.id===sideChats.selected?.id}>
-                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
+                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:"page" in t&&t.page?<CodeXml size={13}/>:"file" in t?<FileText size={13}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
                   <button aria-label={t.id===sideChats.terminalId?"关闭远程终端":"关闭标签："+t.title} disabled={t.id===sideDraft?.id && sideDraft.busy} onClick={()=>sideChats.close(t.id)}><X size={12}/></button>
                 </div>)}
               </div>{canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
               <button className="na-side-hide" aria-label={terminalActive?"收起侧边栏":"关闭侧边会话"} title="收起侧边栏" onClick={()=>sideChats.select(null)}><PanelLeftOpen size={15}/></button></header>
               {terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
-              {!terminalActive && (side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: side, itemId }) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
+              {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
+                  deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
+                  local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
+                  onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
+                  onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
+                : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: side, itemId }) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
                 : sideDraft && <section className="na-side-blank"><Composer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}
             </aside>}
           </div>
+          </CliFileOpenContext.Provider>
           {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
         </main>
       </div>

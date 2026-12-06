@@ -31,6 +31,7 @@ import {
 import type { CoreStore } from "../store.ts";
 import { forkToTopic, type ForkAgents } from "./fork.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
+import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
 import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
 import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
@@ -114,6 +115,8 @@ export interface CliRouteExtras {
 export class CliAgentRoutes {
   private readonly translation: CliTranslation;
   private readonly worktreeAliases: CliWorktreeAliasStore;
+  /** the file viewer and page previews; index.ts serves their raw bytes */
+  readonly files: CliFiles;
 
   constructor(
     private readonly hub: CliAgentHub,
@@ -122,6 +125,7 @@ export class CliAgentRoutes {
   ) {
     this.translation = new CliTranslation(store);
     this.worktreeAliases = new CliWorktreeAliasStore(store);
+    this.files = new CliFiles(hub, store);
   }
 
   /** Null when the path is not an Agent mode route. */
@@ -153,6 +157,7 @@ export class CliAgentRoutes {
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
+          case "/api/cli-agents/file": return await this.fileView(request);
           case "/api/cli-agents/notes": return this.notes(request);
           case "/api/cli-agents/search": return await this.search(request);
           case "/api/cli-agents/skills": return await this.skills(request);
@@ -199,6 +204,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/open-local": return { status: 410, body: { error: "「在电脑上打开」已下线，请使用远程终端并更新客户端", code: "unsupported" } };
         case "/api/cli-agents/answer": return await this.answer(request, data);
         case "/api/cli-agents/fork": return await this.fork(request, data);
+        case "/api/cli-agents/file/site": return await this.fileSite(request, data);
         case "/api/cli-agents/fork-message": return await this.fork(request, data, true);
         case "/api/cli-agents/queue/edit": return await this.queueEdit(data);
         case "/api/cli-agents/queue/withdraw": return await this.queueWithdraw(data);
@@ -529,6 +535,22 @@ export class CliAgentRoutes {
 
   private key(value: unknown): string | null {
     return typeof value === "string" && parseCliKey(value) ? value : null;
+  }
+
+  /** `GET /file?key=&path=`: a file on the session's computer for the viewer. */
+  private async fileView(request: CliRouteRequest): Promise<CliRouteResult> {
+    const key = this.key(request.search.get("key"));
+    const path = request.search.get("path") ?? "";
+    if (!key || !path || path.length > CLI_LIMITS.cwd) return cliErrorResult("invalid");
+    return { status: 200, body: await this.files.view(request.sessionId, key, path) };
+  }
+
+  /** `POST /file/site {key, path}`: a sandboxed page address for an HTML file. */
+  private async fileSite(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const key = this.key(data.key);
+    const path = typeof data.path === "string" ? data.path : "";
+    if (!key || !path || path.length > CLI_LIMITS.cwd) return cliErrorResult("invalid");
+    return { status: 200, body: await this.files.site(request.sessionId, key, path) };
   }
 
   private async items(request: CliRouteRequest): Promise<CliRouteResult> {
@@ -981,6 +1003,7 @@ export class CliAgentRoutes {
 }
 
 const POST_ROUTES = new Set([
+  "/api/cli-agents/file/site",
   "/api/cli-agents/translation-settings",
   "/api/cli-agents/translate",
   "/api/cli-agents/start",
@@ -1013,6 +1036,7 @@ const POST_ROUTES = new Set([
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/file",
   "/api/cli-agents/session-summary",
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",

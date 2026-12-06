@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld("nex", {
   cancelResume: () => ipcRenderer.invoke("client:cancel-resume"),
   disconnect: () => ipcRenderer.invoke("client:disconnect"),
   openExternal: (url) => ipcRenderer.invoke("client:external", url),
+  openPath: (target) => ipcRenderer.invoke("client:open-path", target),
+  revealPath: (target) => ipcRenderer.invoke("client:reveal-path", target),
   preferences: () => Promise.resolve({ openAtLogin: false, notifications: false }),
   quit: () => ipcRenderer.invoke("client:quit"),
   closeWindow: () => ipcRenderer.invoke("client:quit"),

@@ -1,0 +1,201 @@
+// NexAgent file viewer and HTML page previews. Files live on the computer that
+// runs the session; every read goes to its executor through the `file` op.
+//
+// A page preview is served from Core's origin under a capability path
+// `/api/cli-agents/site/<token>/…`. The response carries a CSP `sandbox` without
+// `allow-same-origin`, so the page (and anything it loads) runs as an opaque
+// origin: it cannot read Core's cookies, storage or APIs even when opened on its
+// own. Its own subresources carry no cookie (the login cookie is SameSite=Strict),
+// so the token alone authorizes them; it is bound to the login session, the
+// Agent session and one folder, and expires.
+import { randomBytes } from "node:crypto";
+import { CLI_FILE_MAX_BYTES, parseCliKey } from "../../../shared/cli-agents.ts";
+import { chatFileFormat } from "../../../shared/chat-file-formats.ts";
+import {
+  CLI_FILE_HIGHLIGHT_CHARS,
+  CLI_FILE_VIEW_BYTES,
+  fileFolder,
+  fileKind,
+  fileMime,
+  fileName,
+  relativeInside,
+  type CliFileView,
+} from "../../../shared/cli-files.ts";
+import { decodeText } from "../file-preview.ts";
+import { highlightFileSource } from "../file-syntax.ts";
+import type { CoreStore } from "../store.ts";
+import { CliOpError, type CliAgentHub } from "./hub.ts";
+
+const SITE_IDLE_MS = 20 * 60_000;
+const SITE_MAX_AGE_MS = 2 * 60 * 60_000;
+const SITES_PER_SESSION = 40;
+export const SITE_PREFIX = "/api/cli-agents/site/";
+
+/** Headers of every page-preview response: an opaque-origin sandbox that may load CDN resources. */
+export const SITE_CSP = [
+  "sandbox allow-scripts allow-forms allow-modals",
+  "default-src 'self' https: data: blob:",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https: data: blob:",
+  "style-src 'self' 'unsafe-inline' https: data:",
+  "img-src 'self' https: data: blob:",
+  "font-src 'self' https: data:",
+  "media-src 'self' https: data: blob:",
+  "connect-src 'self' https: data: blob:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' https: data: blob:",
+  "form-action 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'self'",
+].join("; ");
+
+/** Raw downloads and images: never run as a page on Core's origin (an SVG could carry script). */
+const RAW_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+interface Site {
+  owner: string;
+  key: string;
+  root: string;
+  created: number;
+  used: number;
+}
+
+export interface FileBytes {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer | string;
+}
+
+function errorBody(error: unknown): FileBytes {
+  if (error instanceof CliOpError) {
+    const status = error.code === "not_found" ? 404 : error.code === "invalid" ? 400 : error.code === "too_large" ? 413 : 409;
+    const message = error.message && error.message !== error.code ? error.message : status === 404 ? "文件不存在" : "无法读取文件";
+    return { status, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: message };
+  }
+  throw error;
+}
+
+export class CliFiles {
+  private readonly sites = new Map<string, Site>();
+
+  constructor(private readonly hub: CliAgentHub, private readonly store: CoreStore, private readonly clock: () => number = Date.now) {}
+
+  /** `GET /api/cli-agents/file`: the file for the viewer. Text up to CLI_FILE_VIEW_BYTES. */
+  async view(owner: string, key: string, path: string): Promise<CliFileView> {
+    const kind = fileKind(path);
+    const textual = kind === "text" || kind === "markdown" || kind === "html";
+    this.store.audit("cli.file", "cli_session", key, { sessionId: owner });
+    const read = await this.hub.file(owner, key, path, { maxBytes: textual ? CLI_FILE_VIEW_BYTES : 1 });
+    const name = fileName(read.path);
+    const view: CliFileView = { path: read.path, name, kind, size: read.size, updatedAt: read.mtime, truncated: textual && read.truncated };
+    if (!textual) return view;
+    const bytes = Buffer.from(read.data, "base64");
+    if (bytes.subarray(0, 8000).includes(0)) return { ...view, kind: "binary", truncated: false };
+    const content = decodeText(bytes, read.truncated);
+    const format = chatFileFormat(name);
+    return {
+      ...view,
+      content,
+      ...(format ? { format: format.label } : {}),
+      ...(format && content.length <= CLI_FILE_HIGHLIGHT_CHARS ? { highlights: highlightFileSource(format.syntax, content) } : {}),
+    };
+  }
+
+  /** `GET /api/cli-agents/file/raw`: the bytes, for images, video and downloads. */
+  async raw(owner: string, key: string, path: string, download: boolean): Promise<FileBytes> {
+    try {
+      const read = await this.hub.file(owner, key, path, { maxBytes: CLI_FILE_MAX_BYTES });
+      if (read.truncated) return { status: 413, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: "文件超过 8 MB，请在电脑上打开" };
+      const name = fileName(read.path);
+      const headers: Record<string, string> = {
+        "Content-Type": download ? "application/octet-stream" : fileMime(name),
+        "Content-Security-Policy": RAW_CSP,
+        "Cache-Control": "private, no-store",
+      };
+      headers["Content-Disposition"] = `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`;
+      return { status: 200, headers, body: Buffer.from(read.data, "base64") };
+    } catch (error) {
+      return errorBody(error);
+    }
+  }
+
+  /** `POST /api/cli-agents/file/site`: a page preview address for an HTML file. Its folder is the
+   * session's folder when the page lies inside it, so `../assets/x.css` still loads; otherwise
+   * the page's own folder. */
+  async site(owner: string, key: string, path: string): Promise<{ url: string; path: string }> {
+    if (fileKind(path) !== "html") throw new CliOpError("invalid", "只能预览 HTML 文件");
+    this.store.audit("cli.file.site", "cli_session", key, { sessionId: owner });
+    const read = await this.hub.file(owner, key, path, { maxBytes: 1 });
+    const cwd = this.hub.session(key)?.cwd ?? "";
+    const inCwd = cwd ? relativeInside(cwd, read.path) : undefined;
+    const root = inCwd !== undefined && inCwd !== "" ? cwd : fileFolder(read.path);
+    const relative = relativeInside(root, read.path);
+    if (!root || !relative) throw new CliOpError("invalid", "无法预览这个文件");
+    this.prune();
+    const mine = [...this.sites.entries()].filter(([, site]) => site.owner === owner).sort((a, b) => a[1].used - b[1].used);
+    for (const [token] of mine.slice(0, Math.max(0, mine.length - SITES_PER_SESSION + 1))) this.sites.delete(token);
+    const token = randomBytes(32).toString("base64url");
+    const now = this.clock();
+    this.sites.set(token, { owner, key, root, created: now, used: now });
+    return { url: SITE_PREFIX + token + "/" + relative.split("/").map(encodeURIComponent).join("/"), path: read.path };
+  }
+
+  /** `GET /api/cli-agents/site/<token>/<path>`: a file of a previewed page. No cookie; the token is the credential. */
+  async serveSite(pathname: string): Promise<FileBytes> {
+    const notFound: FileBytes = { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }, body: "Not found" };
+    if (!pathname.startsWith(SITE_PREFIX)) return notFound;
+    const rest = pathname.slice(SITE_PREFIX.length);
+    const slash = rest.indexOf("/");
+    const token = slash < 0 ? rest : rest.slice(0, slash);
+    this.prune();
+    const site = this.sites.get(token);
+    if (!site || slash < 0) return notFound;
+    let segments: string[];
+    try {
+      segments = rest.slice(slash + 1).split("/").map((segment) => decodeURIComponent(segment));
+    } catch {
+      return notFound;
+    }
+    if (segments.at(-1) === "") segments[segments.length - 1] = "index.html";
+    if (segments.some((segment) => !segment || segment === "." || segment === ".." || /[\\/\0:]/.test(segment))) return notFound;
+    site.used = this.clock();
+    const windows = /^[A-Za-z]:/.test(site.root) || site.root.includes("\\");
+    const separator = windows ? "\\" : "/";
+    const target = site.root.replace(/[\\/]+$/, "") + separator + segments.join(separator);
+    try {
+      const read = await this.hub.file(site.owner, site.key, target, { root: site.root, maxBytes: CLI_FILE_MAX_BYTES });
+      if (read.truncated) return { status: 413, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: "File too large" };
+      return {
+        status: 200,
+        headers: {
+          "Content-Type": fileMime(read.path),
+          "Content-Security-Policy": SITE_CSP,
+          "Access-Control-Allow-Origin": "*",
+          "Cross-Origin-Resource-Policy": "cross-origin",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+        body: Buffer.from(read.data, "base64"),
+      };
+    } catch (error) {
+      const failed = errorBody(error);
+      return { ...failed, headers: { ...failed.headers, "Cache-Control": "no-store" } };
+    }
+  }
+
+  /** Logging out or revoking a client ends its page previews. */
+  closeSession(owner: string): void {
+    for (const [token, site] of this.sites) if (site.owner === owner) this.sites.delete(token);
+  }
+
+  private prune(): void {
+    const now = this.clock();
+    for (const [token, site] of this.sites) {
+      if (now - site.used > SITE_IDLE_MS || now - site.created > SITE_MAX_AGE_MS) this.sites.delete(token);
+    }
+  }
+}
+
+/** The session key a file request names, or undefined. */
+export function fileSessionKey(value: string | null): string | undefined {
+  return value && parseCliKey(value) ? value : undefined;
+}

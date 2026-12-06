@@ -13,6 +13,8 @@ import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
 import { ChatFileReader } from "./components/ChatFileReader";
 import { isChatFilePath } from "../../shared/chat-file-formats";
+import { parseFileRef, type FileRef } from "../../shared/cli-files";
+import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageId } from "../../shared/cli-images";
@@ -103,6 +105,19 @@ function MarkdownPre({ node, children, ...props }: ComponentProps<'pre'> & Extra
   return <pre {...props}>{children}</pre>;
 }
 const FilePreviewContext = createContext<((path: string) => void) | undefined>(undefined);
+/** NexAgent: open a file the reply names (the second argument says whether Ctrl/⌘ was held). */
+export type OpenFileHandler = (ref: FileRef, external: boolean) => void;
+const FileOpenContext = createContext<OpenFileHandler | undefined>(undefined);
+// Inline code inside a file link stays code: a button must not nest in a button.
+const InsideFileLink = createContext(false);
+function FileRefButton({ fileRef, code = false, children }: { fileRef: FileRef; code?: boolean; children: ReactNode }) {
+  const openFile = useContext(FileOpenContext)!;
+  const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
+  return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
+    onClick={(event) => { event.preventDefault(); openFile(fileRef, event.ctrlKey || event.metaKey); }}>
+    <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
+  </button>;
+}
 const imageName = /\.(?:png|jpe?g|webp|gif)$/i;
 /** Images are always served by Core; clients never receive storage URLs. */
 function AttachmentImage({ path, alt }: { path: string; alt: string }) {
@@ -141,7 +156,13 @@ function MessageFileCard({ file, pending }: { file: MessageFile; pending: boolea
     : <a className="message-file-card" href={file.url} title={file.name} aria-label={`下载 ${file.name}`} download onClick={downloadChatFile}>{label}</a>;
 }
 
-function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
+function MarkdownLink({ href, children, ...props }: ComponentProps<'a'> & ExtraProps) {
+  const openFile = useContext(FileOpenContext), inside = useContext(InsideFileLink);
+  const fileTarget = (props as Record<string, unknown>)["data-file-ref"];
+  if (typeof fileTarget === "string") {
+    const fileRef = openFile && !inside ? parseFileRef(fileTarget, { loose: true }) : undefined;
+    return fileRef ? <FileRefButton fileRef={fileRef}>{children}</FileRefButton> : <a>{children}</a>;
+  }
   const attachment = href ? /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(href)?.[1] : undefined, label = String(children ?? "");
   const media = attachment && imageName.test(label)
     ? <AttachmentImage path={`/api/attachments/${attachment}?preview=1&compact=1`} alt={label}/>
@@ -157,17 +178,22 @@ function MarkdownLink({ href, children }: ComponentProps<'a'> & ExtraProps) {
   }}>{children}</a></>;
 }
 function MarkdownCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
-  const onPreviewFile = useContext(FilePreviewContext), raw = String(children ?? "").trim();
+  const onPreviewFile = useContext(FilePreviewContext), openFile = useContext(FileOpenContext), inside = useContext(InsideFileLink), raw = String(children ?? "").trim();
+  // inline code only: a fenced block's text ends with its newline
+  const fileRef = !className && openFile && !inside && !String(children ?? "").endsWith("\n") ? parseFileRef(raw) : undefined;
+  if (fileRef) return <FileRefButton fileRef={fileRef} code><code>{children}</code></FileRefButton>;
   if (!className && onPreviewFile && isChatFilePath(raw)) return <button type="button" className="file-chip" onClick={() => onPreviewFile(raw)} title={`预览 ${raw}`}><FileText size={11}/><span>{raw}</span></button>;
   return <code className={className}>{children}</code>;
 }
 // Stable component types preserve focused links/buttons across conversation
 // refreshes. Context supplies the latest preview callback without remounting.
 const markdownComponents = { pre: MarkdownPre, img: MarkdownImage, a: MarkdownLink, code: MarkdownCode };
-export const RichText = memo(function RichText({ value, onPreviewFile, pending = false }: { value: string; onPreviewFile?: (path: string) => void; pending?: boolean }) {
-  return <div className="markdown"><FilePreviewContext.Provider value={onPreviewFile}>{htmlPreviewParts(value).map((part, index) => part.kind === 'preview'
+const remarkPlain = [remarkGfm, remarkWindowsPaths], remarkWithFiles = [remarkGfm, remarkWindowsPaths, remarkFileRefs], rehypePlugins = [rehypeRaw, rehypeStaticHTML];
+/** `onOpenFile` (NexAgent) turns the files a reply names into links that open the file viewer. */
+export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFile, pending = false }: { value: string; onPreviewFile?: (path: string) => void; onOpenFile?: OpenFileHandler; pending?: boolean }) {
+  return <div className="markdown"><FilePreviewContext.Provider value={onPreviewFile}><FileOpenContext.Provider value={onOpenFile}>{htmlPreviewParts(value).map((part, index) => part.kind === 'preview'
     ? <HtmlPreview key={index} source={part.source} complete={part.complete} pending={pending}/>
-    : <Markdown key={index} remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeStaticHTML]} components={markdownComponents}>{part.source}</Markdown>)}</FilePreviewContext.Provider></div>;
+    : <Markdown key={index} remarkPlugins={onOpenFile ? remarkWithFiles : remarkPlain} rehypePlugins={rehypePlugins} urlTransform={fileAwareUrlTransform} components={markdownComponents}>{part.source}</Markdown>)}</FileOpenContext.Provider></FilePreviewContext.Provider></div>;
 });
 
 type LiveReply = { taskId: string; text: string };

@@ -10,6 +10,7 @@ import { trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
+import { localFileTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
@@ -302,6 +303,20 @@ else {
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = new URL(value); if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid URL"); await shell.openExternal(url.href); });
+    ipcMain.handle("client:open-path", async (event, value) => {
+      validate(event);
+      const file = await localFileTarget(value);
+      if (file.error) return { ok: false, error: file.error };
+      const failure = await shell.openPath(file.path);
+      return failure ? { ok: false, error: "无法打开这个文件" } : { ok: true };
+    });
+    ipcMain.handle("client:reveal-path", async (event, value) => {
+      validate(event);
+      const file = await localFileTarget(value, { reveal: true });
+      if (file.error) return { ok: false, error: file.error };
+      shell.showItemInFolder(file.path);
+      return { ok: true };
+    });
     ipcMain.handle("client:copy-sensitive", (event, value) => {
       validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");

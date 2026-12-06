@@ -7,7 +7,7 @@ import { type CoreStore, hash, text } from "./store.ts";
 
 const previewLimit = 24_000;
 
-function decodeText(bytes: Buffer, partial: boolean): string {
+export function decodeText(bytes: Buffer, partial: boolean): string {
   // Windows tools commonly write PowerShell scripts, CSV and .reg files in UTF-16.
   const bom = bytes.length >= 2 ? bytes.readUInt16BE(0) : 0;
   const encoding = bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";

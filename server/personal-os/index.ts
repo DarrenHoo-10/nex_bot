@@ -18,6 +18,7 @@ import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
+import { SITE_PREFIX, fileSessionKey, type FileBytes } from "./cli-agents/files.ts";
 import {
   resolveOwnerNexIdentity,
   TokenDanceClient,
@@ -170,7 +171,7 @@ export async function createPersonalApp(options: AppOptions) {
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
-      if (!temporary) dictation.closeSession(sessionId);
+      if (!temporary) { dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
@@ -630,6 +631,12 @@ export async function createPersonalApp(options: AppOptions) {
       writeMediaBytes(image.bytes, headers, isVideo && !downloadParam);
     }
     if (imageId && imageTicket) { await serveCliImage(imageId, async () => cliImages.validTicket(imageId, imageTicket)); return; }
+    const sendFileBytes = (result: FileBytes) => {
+      response.writeHead(result.status, { ...result.headers, "X-Content-Type-Options": "nosniff", "Content-Length": Buffer.byteLength(result.body) });
+      response.end(request.method === "HEAD" ? undefined : result.body);
+    };
+    // A NexAgent page preview: the capability token in the path is the only credential (files.ts).
+    if (isReadMethod && url.pathname.startsWith(SITE_PREFIX)) { sendFileBytes(await cliRoutes.files.serveSite(url.pathname)); return; }
     if (url.pathname === "/api/finance/exchange" && request.method === "POST") {
       if (request.headers.origin || request.headers["sec-fetch-site"]) throw new IdentityError(403, "金融会话交换仅供服务端使用");
       const exchange = await finance.exchange(request.headers.authorization, await body(request), () => agents.finance().botId);
@@ -687,7 +694,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
-      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); }
+      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
       await identity.logout(token); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return;
     }
     if (identity && url.pathname === "/api/auth/refresh" && request.method === "POST") {
@@ -858,6 +865,12 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
         json(response, 200, runtime.memory.core.view(text(url.searchParams.get("botId"), 100))); return;
+      }
+      if (url.pathname === "/api/cli-agents/file/raw" && isReadMethod) {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有使用 Agent 会话的权限" }); return; }
+        const key = fileSessionKey(url.searchParams.get("key")), path = url.searchParams.get("path") ?? "";
+        if (!key || !path || path.length > 4096) { json(response, 400, { error: "参数不合法", code: "invalid" }); return; }
+        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, url.searchParams.get("download") === "1")); return;
       }
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
@@ -1126,7 +1139,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); cliRoutes.files.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
       if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
       }
@@ -1143,7 +1156,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;

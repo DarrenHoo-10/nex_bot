@@ -97,6 +97,7 @@ import { TranscriptReader } from "./reader.ts";
 import { searchSessions, type SearchSource } from "./search.ts";
 import { cliModels } from "./models.ts";
 import { ensureDir, listDirs } from "./dirs.ts";
+import { FileReadError, readDeviceFile } from "./file-read.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
 import { StreamObserver } from "./stream-observer.ts";
 import type { ZcodeHostChannel, ZcodeLaunchSpec } from "./zcode.ts";
@@ -271,6 +272,8 @@ const USER_OPS: ReadonlySet<CliOp> = new Set<CliOp>(["continue", "send", "steer"
 const TERMINAL_CHANGES = new Set(["created", "lost", "restarted", "finished", "removed"]);
 const REGISTER_GRACE_MS = 5000;
 const REPLY_RESULT_LIMIT = 900_000;
+/** `file` carries the file itself (base64), up to CLI_FILE_MAX_BYTES. */
+const FILE_REPLY_LIMIT = 12 * 1024 * 1024;
 const ITEMS_MESSAGE_BYTES = 1024 * 1024;
 function plainCodexInput(text: string): boolean {
   return !/^[!/]/.test(text.trimStart()) && !/\p{Cc}/u.test(text.replace(/\r\n|[\n\t]/g, ""));
@@ -1579,7 +1582,7 @@ export class CliAgentBridge {
       const checked = parseCliOpResult(op, result);
       if (!checked) throw new OpFailure("unknown", "the device produced an unusable result");
       reply = { ok: true, result: checked as Record<string, unknown> };
-      if (JSON.stringify(reply).length > REPLY_RESULT_LIMIT) reply = { ok: false, error: { code: "too_large", message: CLI_ERROR_TEXT.too_large } };
+      if (JSON.stringify(reply).length > (op === "file" ? FILE_REPLY_LIMIT : REPLY_RESULT_LIMIT)) reply = { ok: false, error: { code: "too_large", message: CLI_ERROR_TEXT.too_large } };
     } catch (error) {
       reply = { ok: false, error: this.failure(error) };
       if (!(error instanceof OpFailure) && !(error instanceof DeadlineError)) this.log("warn", `${op} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1589,7 +1592,7 @@ export class CliAgentBridge {
   }
 
   private failure(error: unknown): { code: CliErrorCode; message: string } {
-    if (error instanceof OpFailure || error instanceof AgyError || error instanceof ZcodeError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
+    if (error instanceof OpFailure || error instanceof AgyError || error instanceof ZcodeError || error instanceof FileReadError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
     if (error instanceof DeadlineError) return { code: "unknown", message: CLI_ERROR_TEXT.unknown };
     if (error instanceof LaunchError) {
       const code: CliErrorCode = error.kind === "invalid_cwd" ? "cwd_missing" : error.kind === "cli_not_found" ? "cli_missing" : "invalid";
@@ -1652,6 +1655,11 @@ export class CliAgentBridge {
         return this.exclusive((args as CliOpArgs["archive"]).ref, () => this.opArchive(args as CliOpArgs["archive"]));
       case "delete":
         return this.exclusive((args as CliOpArgs["delete"]).ref, () => this.opDelete(args as CliOpArgs["delete"]));
+      case "file": {
+        const query = args as CliOpArgs["file"];
+        const row = this.session(query.ref);
+        return readDeviceFile(query.path, { cwd: row.cwd, root: query.root, maxBytes: query.maxBytes, platform: this.platform, homedir: this.options.homedir });
+      }
       default:
         throw new OpFailure("invalid", "this operation is not available on this computer yet");
     }

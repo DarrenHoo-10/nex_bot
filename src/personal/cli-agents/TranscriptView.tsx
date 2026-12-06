@@ -4,7 +4,7 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
@@ -26,6 +26,9 @@ import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
+import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
+import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { PageCards } from "./PageCard";
 
 type StoredTail = { marks: string[]; items: CliItem[]; translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 
@@ -84,7 +87,8 @@ function toolCategory(item: ActivityItem): ToolCategory {
   const name = item.name.toLowerCase();
   if (/^(bash|shell|exec|terminal|command|run_command|device\.exec)/.test(name)) return "shell";
   if (/^(read|view|cat|ls|list|glob|file_read|read_file)/.test(name)) return "read";
-  if (/^(edit|write|multiedit|patch|replace|create|edit_file|write_file)/.test(name)) return "edit";
+  // Codex reports its file changes as `apply_patch`
+  if (/^(edit|write|multiedit|notebookedit|patch|apply_patch|replace|create|edit_file|write_file)/.test(name)) return "edit";
   if (/^(grep|search|find|websearch|web_search|ripgrep)/.test(name)) return "search";
   if (/^(mcp|connector\.)/.test(name)) return "mcp";
   return "other";
@@ -195,21 +199,26 @@ function Activity({ items }: { items: ActivityItem[] }) {
             );
           }
           const isShell = category === "shell";
-          const line = toolSummary(item.input) || item.name;
-          const cardTitle = isShell ? "Shell" : item.name;
           const inputText = item.input.trim();
+          const line = toolSummary(item.input) || item.name;
+          const lineRef = category === "read" || category === "edit" ? parseFileRef(line, { loose: true }) : undefined;
+          // a Codex patch lists every changed path, one per line
+          const inputRefs = category === "edit" && inputText.includes("\n") ? inputText.split("\n").map((entry) => parseFileRef(entry.trim(), { loose: true })) : undefined;
+          const cardTitle = isShell ? "Shell" : item.name;
           const outputText = item.output?.trim() ?? "";
           return (
             <details key={item.id} className="cli-step na-step" data-status={item.status}>
               <summary>
                 <StepIcon size={13.5} strokeWidth={1.75} className="na-step-icon" aria-hidden="true" />
-                <code className="na-step-line">{item.status === "error" && isShell ? `Command failed (${line})` : line}</code>
+                <code className="na-step-line">{item.status === "error" && isShell ? `Command failed (${line})` : lineRef ? <FileRefInline fileRef={lineRef}>{line}</FileRefInline> : line}</code>
                 <ChevronRight size={13} className="na-step-chevron" aria-hidden="true" />
               </summary>
               <div className="na-step-card">
                 <div className="na-step-card-head">{cardTitle}</div>
                 <div className="na-step-card-body">
-                  {inputText ? <pre className="na-step-input">{isShell ? `$ ${inputText}` : inputText}</pre> : null}
+                  {inputText ? <pre className="na-step-input">{isShell ? `$ ${inputText}` : inputRefs?.every(Boolean)
+                    ? inputRefs.map((ref, index) => <span key={index}>{index ? "\n" : ""}<FileRefInline fileRef={ref!}>{ref!.path}</FileRefInline></span>)
+                    : inputText}</pre> : null}
                   {outputText ? <pre className="na-step-output">{outputText}</pre> : null}
                 </div>
                 <div className="na-step-card-foot" data-status={item.status}>
@@ -226,13 +235,37 @@ function Activity({ items }: { items: ActivityItem[] }) {
   );
 }
 
+/** The HTML pages each turn wrote or changed, keyed by the turn's final reply (its page cards). */
+export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<string>): Map<string, string[]> {
+  const byReply = new Map<string, string[]>();
+  let pages: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "user") pages = [];
+    else if (block.kind === "activity") {
+      for (const item of block.items) {
+        if (item.kind !== "tool" || toolCategory(item) !== "edit" || item.status === "error") continue;
+        for (const line of item.input.split("\n")) {
+          const ref = parseFileRef(line.trim(), { loose: true });
+          if (!ref || !/\.html?$/i.test(ref.path)) continue;
+          const same = pages.findIndex((page) => page.toLowerCase() === ref.path.toLowerCase());
+          if (same >= 0) pages.splice(same, 1);
+          pages.push(ref.path);
+        }
+      }
+    } else if (block.kind === "assistant" && tails.has(block.id) && pages.length) byReply.set(block.id, [...pages].reverse());
+  }
+  return byReply;
+}
+
 /** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
 export const CORE_STREAM_STABLE_MS = 1500;
 
 interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
 
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch }: {
+export function ReplyText({ source, supplied, local = true, core, actions, onBranch, after }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void;
+  /** shown under the text, above copy and branch (the turn's page cards) */
+  after?: ReactNode;
 }) {
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
@@ -313,9 +346,10 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
   const text = media.images.length ? media.text : shown;
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
+  const openFile = useSessionFileOpener();
   return <>
     <MessageImages images={media.images} fitImage/>
-    {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text}/></Suspense> : null}
+    {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
     {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginalSource(original ? "" : source)}>
       <Languages size={12}/>{original ? "查看中文" : "查看原文"}
     </button> : status !== "idle" ? <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
@@ -323,6 +357,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     </button> : offerManual ? <button type="button" className="text-button na-original" onClick={triggerManual}>
       <Languages size={12}/>翻译成中文
     </button> : manualEmpty ? <span className="na-original">无需翻译</span> : null}
+    {after}
     {actions && <div className="na-reply-actions">
       <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
         <CopyIcon size={15} aria-hidden="true" />
@@ -355,7 +390,7 @@ function progressTimestamp(blocks: readonly Block[]): number | undefined {
   return latest > 0 ? latest : undefined;
 }
 
-function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false, findHit = false, findActive = false }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean; findHit?: boolean; findActive?: boolean }) {
+function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false, findHit = false, findActive = false, pages }: { pages?: { key: CliSessionKey; paths: readonly string[] }; block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean; findHit?: boolean; findActive?: boolean }) {
   // onEdit is passed only for a message that may still be revised
   const findAttrs = {
     "data-find-id": block.id,
@@ -378,7 +413,8 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       );
     }
     case "assistant": {
-      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}/>;
+      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
+        after={pages?.paths.length ? <PageCards sessionKey={pages.key} paths={pages.paths}/> : undefined}/>;
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
@@ -596,7 +632,25 @@ export function EchoMessage({ text, images }: MessageEcho) {
 
 export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
+  const openFileIn = useContext(CliFileOpenContext);
+  // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
+  const touchedFiles = useRef(new Map<string, string>());
+  const openFile = useMemo(() => openFileIn ? (ref: FileRef, external: boolean) => {
+    const known = /[\\/]/.test(ref.path) || ref.path.startsWith("~") ? undefined : touchedFiles.current.get(ref.path.toLowerCase());
+    openFileIn(sessionKey, known ? { ...ref, path: known } : ref, external);
+  } : undefined, [openFileIn, sessionKey]);
   const [items, setItems] = useState<CliItem[]>([]);
+  useEffect(() => {
+    const byName = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind !== "tool") continue;
+      for (const line of item.input.split("\n")) {
+        const ref = parseFileRef(line.trim(), { loose: true });
+        if (ref && /[\\/]/.test(ref.path)) byName.set(fileName(ref.path).toLowerCase(), ref.path);
+      }
+    }
+    touchedFiles.current = byName;
+  }, [items]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>({});
   useEffect(()=>{onItems?.(items)},[items,onItems]);
@@ -915,6 +969,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const rows = useMemo(() => transcriptRows(timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [timeline, active, hidden]);
   const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
+  const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
   const completed = useMemo(() => completedCliReplies(items, active), [items, active]);
   const translatable = useMemo(() => translatableCliReplies(items, running), [items, running]);
   const echoShown = !!echo && !items.some((item) => item.kind === "user");
@@ -1110,7 +1165,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
             : undefined;
           const isFindHit = findOpen && findMatchedIds.has(block.id);
           const isFindActive = findOpen && activeFindMatch?.id === block.id;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id} findHit={isFindHit} findActive={isFindActive}/>;
+          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id} findHit={isFindHit} findActive={isFindActive} pages={!folded && turnPages.has(block.id) ? { key: sessionKey, paths: turnPages.get(block.id)! } : undefined}/>;
           // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
           return annotate && block.kind !== "assistant" ? annotate(message) : message;
   }
@@ -1141,7 +1196,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     renderedRows.push(renderBlock(row, false, attachedProgress));
   }
   return (
-    <>
+    <SessionFileContext.Provider value={openFile}>
       {!compact && findOpen ? (
         <SessionFindBar
           query={findQuery}
@@ -1173,6 +1228,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         </div>
       </div>
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
-    </>
+    </SessionFileContext.Provider>
   );
 });

@@ -40,6 +40,7 @@ import {
   type CliErrorCode,
   type CliGitBranches,
   type CliGitInfo,
+  type CliFileRead,
   type CliItem,
   type CliLaunchOptions,
   type CliModelCatalog,
@@ -1484,6 +1485,14 @@ export class CliAgentHub {
     const caps = this.caps.get(parsed.deviceId);
     if (caps && !hasCliFeature(caps, "attach")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
     return this.op(actor, parsed.deviceId, key, "attach", { ref: parsed.ref, name, data: Buffer.from(bytes).toString("base64") });
+  }
+
+  /** A file on the computer that runs the session, read-only: `filePath` is absolute,
+   * `~/…` or relative to the session's folder; with `root` it must lie inside that folder. */
+  async file(actor: string, key: string, filePath: string, options: { root?: string; maxBytes: number }): Promise<CliFileRead> {
+    const parsed = this.requireKey(key);
+    this.requireFeature(parsed.deviceId, "files");
+    return this.op(actor, parsed.deviceId, key, "file", { ref: parsed.ref, path: filePath, ...(options.root ? { root: options.root } : {}), maxBytes: options.maxBytes });
   }
 
   /** The Git snapshot of a session's repository, gathered on the device that

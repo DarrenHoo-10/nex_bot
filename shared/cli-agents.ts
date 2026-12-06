@@ -666,11 +666,12 @@ export interface CliError {
  * (`models`). Older executors send none. */
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
- * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`). */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team";
+ * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`). */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files"];
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -918,6 +919,10 @@ export const CLI_HISTORY_VIDEO_MAX = 25 * 1024 * 1024;
 export const HISTORY_IMAGE_LOCATOR = /^history:(\d{1,16}):[0-9a-f]{64}$/;
 export const CLI_ATTACH_NAME_MAX = 200;
 const ATTACH_BASE64_MAX = Math.ceil(CLI_ATTACH_MAX_BYTES / 3) * 4;
+/** The most of one file `file` returns: enough for a prototype's images and scripts,
+ * small enough for one device message (base64 is 4/3 of it). */
+export const CLI_FILE_MAX_BYTES = 8 * 1024 * 1024;
+const FILE_BASE64_MAX = Math.ceil(CLI_FILE_MAX_BYTES / 3) * 4;
 /** The largest message the executor takes from Core: one attachment plus its envelope. */
 export const CLI_LINK_FRAME_MAX = 12 * 1024 * 1024;
 
@@ -960,6 +965,7 @@ export const CLI_OPS = [
   "branches",
   "archive",
   "delete",
+  "file",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
@@ -1030,6 +1036,9 @@ export interface CliOpArgs {
   archive: { ref: CliSessionRef; archived: boolean };
   /** permanently delete a native session on the computer */
   delete: { ref: CliSessionRef };
+  /** read-only: the first `maxBytes` of a file. `path` is absolute or relative to the
+   * session's folder; with `root` (an absolute folder) the file must lie inside it. */
+  file: { ref: CliSessionRef; path: string; root?: string; maxBytes: number };
 }
 
 export interface CliSearchHit {
@@ -1161,6 +1170,17 @@ export interface CliOpResult {
   branches: CliGitBranches;
   archive: Record<string, never>;
   delete: Record<string, never>;
+  file: CliFileRead;
+}
+
+/** A file the device read for `file`: its resolved absolute path, its full size and
+ * modification time, and the first bytes (base64; `truncated` when there were more). */
+export interface CliFileRead {
+  path: string;
+  size: number;
+  mtime: number;
+  data: string;
+  truncated: boolean;
 }
 
 export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
@@ -1184,6 +1204,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   branches: 8000,
   archive: 20_000,
   delete: 20_000,
+  file: 30_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1950,6 +1971,12 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   archive: (o) => ({ ref: ref(o.ref), archived: bool(o.archived) }),
   delete: (o) => ({ ref: ref(o.ref) }),
+  file: (o) => {
+    const path = str(o.path, CLI_LIMITS.cwd, 1);
+    const root = optStr(o, "root", CLI_LIMITS.cwd, 1);
+    if (path.includes("\0") || (root !== undefined && !isAbsoluteCwd(root))) fail();
+    return pick({ ref: ref(o.ref), path, root, maxBytes: int(o.maxBytes, 1, CLI_FILE_MAX_BYTES) });
+  },
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -2061,6 +2088,12 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   branches: (o) => gitBranches(o),
   archive: () => ({}),
   delete: () => ({}),
+  file: (o) => {
+    const path = str(o.path, CLI_LIMITS.cwd, 1);
+    const data = str(o.data, FILE_BASE64_MAX);
+    if (!isAbsoluteCwd(path) || base64DecodedLength(data) < 0) fail();
+    return { path, size: int(o.size, 0, Number.MAX_SAFE_INTEGER), mtime: int(o.mtime, 0, Number.MAX_SAFE_INTEGER), data, truncated: bool(o.truncated) };
+  },
 };
 
 export interface SkillOption { name: string; description: string }

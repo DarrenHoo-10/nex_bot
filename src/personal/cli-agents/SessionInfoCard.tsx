@@ -1,4 +1,4 @@
-import {useEffect,useMemo,useState} from "react";
+import {useContext,useEffect,useMemo,useState} from "react";
 import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Network,RefreshCw,SquareTerminal} from "lucide-react";
 import type {CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
@@ -8,6 +8,8 @@ import type { SavedSessionSummary } from "../../../shared/cli-timeline";
 import { SummaryText } from "./SessionSummary";
 import type { CliStream } from "./stream";
 import { CliApiError, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
+import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
+import { CliFileOpenContext } from "./file-open";
 
 interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
@@ -19,7 +21,7 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
   </details>;
 }
 export function SessionInfoCard({session,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
-  const review=useReview(), checkout=review?.checkouts?.[session.cwd];
+  const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
   const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
   const [settingsRevision,setSettingsRevision] = useState(0);
@@ -111,7 +113,11 @@ export function SessionInfoCard({session,items,open,onTerminalOpen,stream}:{stre
       <div className="na-info-row"><GitBranch size={15}/><span>分支</span><b>{branch || "—"}</b>{git?.head ? <code>{git.head}</code> : null}</div>
       <div className="na-info-row"><Layers size={15}/><span>工作树</span><b title={git?.worktree || linked || undefined}>{worktree || "—"}</b></div>
       {git ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b><em>+{git.added}</em><em>−{git.removed}</em></summary>
-        {git.files.length?<ul>{git.files.map(file=><li key={file}>{file}</li>)}</ul>:<p>工作树干净</p>}</details> :
+        {git.files.length?<ul>{git.files.map(file=>{
+          // porcelain names are relative to the worktree; a rename shows its new name
+          const ref=openFile?parseFileRef(file.split(" -> ").pop()!.replace(/^"|"$/g,""),{loose:true}):undefined;
+          return <li key={file}>{ref&&openFile?<button type="button" className="file-ref" title={"打开 "+ref.path} onClick={e=>openFile(session.key,{...ref,path:resolveFileRef(git.worktree||session.cwd,ref.path)},e.ctrlKey||e.metaKey)}>{file}</button>:file}</li>;
+        })}</ul>:<p>工作树干净</p>}</details> :
         <div className="na-info-row"><FileDiff size={15}/><span>更改</span><small>{reading ? "正在读取…" : error || "—"}</small></div>}
       {(activity.todos.length + activity.agents.length + activity.jobs.length > 0) && <div className="na-info-activity"><ActivityGroup title="待办" entries={activity.todos} icon={ListChecks}/>
         <ActivityGroup title="子代理" entries={activity.agents} icon={Network}/><ActivityGroup title="后台任务" entries={activity.jobs} icon={Activity} compact/></div>}

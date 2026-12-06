@@ -865,6 +865,21 @@ public final class CliAgentsModel {
         try await clientProvider().cliGit(key: key)
     }
 
+    /// A file on the session's computer, for the file viewer.
+    public func file(_ key: CliSessionKey, path: String) async throws -> CliFileView {
+        try await clientProvider().cliFile(key: key, path: path)
+    }
+
+    /// The page address that runs an HTML file of the session's computer.
+    public func filePage(_ key: CliSessionKey, path: String) async throws -> URL {
+        try await clientProvider().cliFilePage(key: key, path: path)
+    }
+
+    /// The bytes of an image or video on the session's computer.
+    public func fileBytes(_ key: CliSessionKey, path: String) async throws -> Data {
+        try await clientProvider().cliFileRaw(key: key, path: path)
+    }
+
     public func notes(for key: CliSessionKey) async throws -> [CliNote] {
         try await clientProvider().cliNotes(key: key)
     }

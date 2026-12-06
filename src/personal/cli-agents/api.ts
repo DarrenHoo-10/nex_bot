@@ -112,6 +112,21 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   return data as T;
 }
 
+/** A file on the session's computer, for the file viewer. */
+export function fetchFile(key: string, path: string, signal?: AbortSignal) {
+  return call<import("../../../shared/cli-files").CliFileView>(`/file?key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}`, undefined, "GET", signal);
+}
+
+/** A sandboxed page address that runs an HTML file with its folder's assets. */
+export function filePage(key: string, path: string) {
+  return call<{ url: string; path: string }>("/file/site", { key, path });
+}
+
+/** The bytes of a file: images and video in the viewer, or a download. */
+export function fileRawUrl(key: string, path: string, download = false) {
+  return `/api/cli-agents/file/raw?key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`;
+}
+
 export interface CliSnapshot { devices: CliDeviceView[]; sessions: CliSessionView[]; requests: CliRequestView[] }
 
 export async function fetchSnapshot(): Promise<CliSnapshot> {

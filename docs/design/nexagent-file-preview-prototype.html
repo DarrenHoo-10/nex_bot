@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NexAgent 文件预览 · 交互原型</title>
+<style>
+:root{--accent:#176643;--soft:#cde8d8;--ink:#20362b;--nav:#e6f2e9;--canvas:#f2f8f2;--line:#d2e1d6;--paper:#fff;--muted:#52685a;--inset:#eff6ef;--hover:#daeadd;--control:#e5eee7;--link:#176643}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:14px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:#cfd8d2;display:flex;flex-direction:column}
+button{font:inherit;color:inherit;cursor:pointer}
+code,pre,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
+svg{flex:none}
+
+/* prototype-only controls, not part of the product */
+.proto{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:8px 14px;background:#20362b;color:#e8f1ea;font-size:12px}
+.proto b{font-weight:600;margin-right:2px}
+.proto .seg{background:#ffffff1a}
+.proto .seg button{color:#cfe0d5}
+.proto .seg button[aria-pressed="true"]{background:#e8f1ea;color:#20362b}
+.proto p{margin:0;color:#a9c2b3}
+.stage{flex:1;min-height:0;display:flex;justify-content:center;padding:12px}
+.stage[data-phone="1"]{padding:16px 0}
+
+.app{flex:1;min-height:0;max-width:1440px;display:grid;grid-template-columns:248px minmax(0,1fr);background:var(--nav);border-radius:14px;overflow:hidden;box-shadow:0 4px 24px #1f30261f}
+.stage[data-phone="1"] .app{flex:none;width:390px;grid-template-columns:minmax(0,1fr);border-radius:26px;border:8px solid #1c2420}
+
+/* left navigation (simplified) */
+.nav{display:flex;flex-direction:column;gap:6px;padding:14px 12px}
+.stage[data-phone="1"] .nav{display:none}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;padding:2px 4px 8px}
+.brand i{width:22px;height:22px;border-radius:7px;background:#c8453b;display:inline-block}
+.search{display:flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--paper);border-radius:8px;padding:6px 10px;color:var(--muted);font-size:12.5px}
+.tree{display:flex;flex-direction:column;gap:2px;margin-top:8px;font-size:13px}
+.tree div{display:flex;align-items:center;gap:6px;min-height:28px;padding:0 6px;border-radius:7px;color:var(--ink);white-space:nowrap;overflow:hidden}
+.tree .dev{font-weight:600}
+.tree .dev small{margin-left:auto;color:var(--accent);font-weight:500;font-size:11px}
+.tree .proj{padding-left:20px;color:var(--muted)}
+.tree .sess{padding-left:34px}
+.tree .sess[aria-current="true"]{background:var(--soft);font-weight:600}
+.claude{width:16px;height:16px;border-radius:5px;background:#f7e9e1;color:#aa5a3d;display:inline-grid;place-items:center;font-size:11px;font-weight:700}
+
+/* main */
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper);margin:8px 8px 8px 0;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.stage[data-phone="1"] .main{margin:0;border:0;border-radius:18px}
+.head{display:flex;align-items:center;gap:10px;min-height:60px;padding:10px 20px;background:var(--canvas);border-bottom:1px solid var(--line)}
+.head .t{flex:1;min-width:0}
+.head strong{display:block;font-size:19px;font-weight:650;letter-spacing:-.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.head small{color:var(--muted);font-size:11.5px}
+.icon{display:inline-grid;place-items:center;width:30px;height:30px;border:0;border-radius:7px;background:transparent;color:var(--muted)}
+.icon:hover{background:var(--hover);color:var(--ink)}
+.body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);position:relative}
+.body[data-side="file"]{grid-template-columns:minmax(0,1fr) minmax(360px,46%)}
+.body[data-side="chat"]{grid-template-columns:minmax(0,1fr) minmax(285px,30%)}
+.stage[data-phone="1"] .body[data-side]{grid-template-columns:minmax(0,1fr)}
+
+/* transcript */
+.chat{display:flex;flex-direction:column;min-height:0;background:var(--canvas)}
+.transcript{flex:1;overflow:auto;padding:24px clamp(14px,3vw,40px) 12px}
+.list{max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:22px}
+.byline{display:flex;align-items:center;gap:7px;font-size:12px;margin-bottom:6px}
+.byline b{font-weight:650}
+.byline time{color:var(--muted);font:11px ui-monospace,Consolas,monospace}
+.byline.user{justify-content:flex-end;color:var(--muted)}
+.bubble{margin-left:auto;max-width:82%;background:var(--inset);border-radius:14px 14px 5px 14px;padding:9px 14px;font-size:15px;line-height:1.65}
+.reply{font-size:15px;line-height:1.8}
+.reply p{margin:0 0 8px}
+.reply ol{margin:0 0 8px;padding-left:22px}
+.reply code{font-size:.88em;background:var(--inset);border-radius:5px;padding:1px 5px}
+.activity{font-size:13.5px;color:var(--muted);margin-bottom:8px}
+.activity>button{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--muted);padding:1px 0}
+.activity>button:hover{color:var(--ink)}
+.steps{display:none;margin:6px 0 2px 5px;padding-left:12px;border-left:2px solid var(--line)}
+.activity[data-open="1"] .steps{display:block}
+.step{display:flex;align-items:center;gap:8px;min-height:26px;font-size:12.5px}
+.step em{font-style:normal;color:var(--muted);min-width:34px}
+.step code{background:transparent;padding:0;color:var(--ink)}
+
+/* the one new affordance in replies: file references become links */
+.file-ref{font:inherit;border:0;background:transparent;padding:0;color:var(--link);text-decoration:underline;text-decoration-color:#17664355;text-underline-offset:3px;text-decoration-thickness:1px;cursor:pointer;overflow-wrap:anywhere;text-align:left}
+code.file-ref,.reply code.file-ref{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:.88em;background:var(--inset);border-radius:5px;padding:1px 5px}
+.file-ref:hover{text-decoration-color:currentColor;background:var(--soft)}
+.file-ref[data-open="1"]{background:var(--soft)}
+.file-ref:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:4px}
+
+.composer{max-width:780px;width:calc(100% - 28px);margin:8px auto 16px;border:1px solid var(--line);border-radius:14px;background:var(--paper);padding:10px 12px;color:var(--muted);font-size:14px;box-shadow:0 2px 8px #1c29200a}
+.composer div{display:flex;justify-content:space-between;align-items:center;margin-top:16px}
+.send{width:30px;height:30px;border-radius:50%;background:var(--control);display:grid;place-items:center}
+
+/* right side work area */
+.side{display:none;flex-direction:column;min-width:0;min-height:0;border-left:1px solid var(--line);background:var(--paper)}
+.body[data-side] .side{display:flex}
+.stage[data-phone="1"] .side{position:absolute;inset:0;z-index:5;border:0}
+.tabs{display:flex;align-items:center;gap:4px;min-height:44px;padding:5px 8px;border-bottom:1px solid var(--line)}
+.strip{display:flex;gap:4px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:none}
+.tab{display:flex;align-items:center;max-width:210px;border:1px solid transparent;border-radius:7px;color:var(--muted)}
+.tab[data-active="1"]{background:var(--inset);border-color:var(--line);color:var(--ink)}
+.tab>button{display:flex;align-items:center;gap:5px;min-width:0;border:0;background:transparent;padding:5px 4px 5px 8px;font-size:12px;white-space:nowrap}
+.tab>button span{overflow:hidden;text-overflow:ellipsis}
+.tab>button+button{padding:5px 6px 5px 2px;color:var(--muted)}
+.back{display:none;align-items:center;gap:4px;border:0;background:transparent;font-size:13px;padding:4px 6px;color:var(--ink)}
+.stage[data-phone="1"] .back{display:flex}
+.stage[data-phone="1"] .strip,.stage[data-phone="1"] .tabs .collapse{display:none}
+
+.fv{flex:1;display:flex;flex-direction:column;min-height:0}
+.fv-head{display:flex;align-items:center;gap:8px;padding:8px 10px 8px 14px;border-bottom:1px solid var(--line)}
+.fv-title{flex:1;min-width:0}
+.fv-title b{display:block;font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fv-title small{display:block;color:var(--muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg{display:inline-flex;padding:2px;gap:1px;background:var(--inset);border:1px solid var(--line);border-radius:8px}
+.seg button{border:0;background:transparent;border-radius:6px;padding:3px 9px;font-size:12px;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 2px #121b1420}
+.fv-body{flex:1;min-height:0;overflow:auto;background:var(--paper);position:relative;display:flex;flex-direction:column}
+.fv-body>*{flex:none}
+.fv-body>iframe{flex:1;display:block;width:100%;min-height:0;border:0;background:#fff}
+.fv-body>.state{flex:1}
+.fv-foot{display:flex;align-items:center;gap:6px;padding:5px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
+.dot{width:6px;height:6px;border-radius:50%;background:#3a9a64}
+
+/* code view */
+.code{margin:0;padding:10px 0;font-size:12.5px;line-height:1.7;counter-reset:none;min-width:max-content}
+.code .ln{display:flex;padding-right:16px}
+.code .ln i{flex:none;width:52px;padding-right:12px;text-align:right;color:#9aaba0;font-style:normal;user-select:none}
+.code .ln[data-hit="1"]{background:#fff4c7;box-shadow:inset 3px 0 #d9a514}
+.sx-k{color:#8a3fb0}.sx-s{color:#2f7b3c}.sx-c{color:#8a968e}.sx-t{color:#a2531f}.sx-p{color:#1f5f8b}
+
+/* markdown view */
+.md{padding:16px 22px;max-width:760px;font-size:14px;line-height:1.75}
+.md h1{font-size:20px;margin:4px 0 10px}.md h2{font-size:15.5px;margin:18px 0 6px}
+.md table{border-collapse:collapse;font-size:13px;margin:8px 0}.md td,.md th{border:1px solid var(--line);padding:4px 8px;text-align:left}
+.md code{background:var(--inset);border-radius:4px;padding:1px 4px;font-size:.88em}
+
+/* states */
+.state{display:grid;place-items:center;align-content:center;gap:10px;height:100%;padding:24px;text-align:center;color:var(--muted)}
+.state b{color:var(--ink);font-size:14px}
+.btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--paper);border-radius:8px;padding:6px 11px;font-size:12.5px}
+.btn:hover{background:var(--inset)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+
+/* more menu */
+.menu-wrap{position:relative}
+.menu{display:none;position:absolute;right:0;top:calc(100% + 4px);z-index:20;min-width:176px;padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--paper);box-shadow:0 6px 20px #1837231f}
+.menu[data-open="1"]{display:block}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;border-radius:7px;padding:7px 9px;font-size:12.5px;text-align:left}
+.menu button:hover{background:var(--inset)}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 2px}
+[data-local="0"] .local-only{display:none!important}
+[data-local="1"] .remote-only{display:none!important}
+
+/* full screen preview keeps the same frame and state */
+.fv[data-full="1"]{position:fixed;inset:12px;z-index:50;background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 48px #0f1d1640;overflow:hidden}
+
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#20362b;color:#fff;padding:7px 14px;border-radius:8px;font-size:12.5px;opacity:0;transition:opacity .15s;pointer-events:none;z-index:60}
+.toast[data-show="1"]{opacity:1}
+.hint{position:absolute;z-index:30;background:#20362b;color:#fff;font-size:11.5px;padding:4px 8px;border-radius:6px;pointer-events:none;white-space:nowrap;display:none}
+</style>
+</head>
+<body>
+<div class="proto" role="group" aria-label="原型控制">
+  <span><b>查看端</b> <span class="seg" id="where"><button aria-pressed="true" data-v="1">会话所在电脑</button><button aria-pressed="false" data-v="0">手机 / 其他电脑</button></span></span>
+  <span><b>宽度</b> <span class="seg" id="width"><button aria-pressed="true" data-v="0">桌面</button><button aria-pressed="false" data-v="1">手机</button></span></span>
+  <p>原型只演示交互，文件内容为样例。点回复里的绿色路径试试。</p>
+</div>
+
+<div class="stage" id="stage" data-phone="0">
+<div class="app" id="app" data-local="1">
+  <nav class="nav" aria-label="会话目录">
+    <div class="brand"><i></i>NexAgent</div>
+    <div class="search"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>搜索项目或会话</div>
+    <div class="tree">
+      <div class="dev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>我的电脑<small>● 在线</small></div>
+      <div class="proj"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>nex_bot</div>
+      <div class="sess" aria-current="true"><span class="claude">✳</span>文件预览交互原型</div>
+      <div class="sess"><span class="claude">✳</span>时间线按工作段重做</div>
+      <div class="sess"><span class="claude">✳</span>提问卡片兼容</div>
+    </div>
+  </nav>
+
+  <main class="main">
+    <header class="head">
+      <div class="t"><strong>文件预览交互原型</strong><small>nex_bot · Claude Code</small></div>
+      <button class="icon" title="Git 工作区" aria-label="Git 工作区"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3-10 6"/></svg></button>
+    </header>
+
+    <div class="body" id="body" data-side="file">
+      <section class="chat">
+        <div class="transcript">
+          <div class="list">
+            <div>
+              <div class="byline user">你 <time>14:02</time></div>
+              <div class="bubble">先把今日待办卡片的交互做成原型，放到 docs/design 下，我看过再实现。</div>
+            </div>
+
+            <div>
+              <div class="byline"><span class="claude">✳</span><b>Claude Code</b><time>14:06</time></div>
+              <div class="activity" id="activity" data-open="0">
+                <button type="button" onclick="toggleActivity()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>写入 1 个文件，编辑 1 个文件</button>
+                <div class="steps">
+                  <div class="step"><em>读取</em><button class="file-ref mono" data-file="tsx" data-line="317">src/personal/cli-agents/TranscriptView.tsx</button></div>
+                  <div class="step"><em>写入</em><button class="file-ref mono" data-file="html">docs/design/today-card-prototype.html</button></div>
+                  <div class="step"><em>编辑</em><button class="file-ref mono" data-file="md">docs/design/today-card.md</button></div>
+                  <div class="step"><em>运行</em><code>pnpm lint</code></div>
+                </div>
+              </div>
+              <div class="reply">
+                <p>原型放在 <button class="file-ref" data-file="html">today-card-prototype.html</button>，可以直接点开操作：勾选、拖动排序和展开详情都已接上。</p>
+                <ol>
+                  <li>卡片沿用 <code class="file-ref" data-file="tsx" data-line="317">src/personal/cli-agents/TranscriptView.tsx:317</code> 里的回复样式。</li>
+                  <li>交互约定写在 docs/design/<button class="file-ref" data-file="md">today-card.md</button>。</li>
+                  <li>参考了我之前的计划 <code class="file-ref" data-file="outside">C:\Users\me\.claude\plans\today-card.md</code>，它不在项目目录里。</li>
+                </ol>
+                <p>确认后我再接入正式页面。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="composer">发消息，或输入 / 选择技能<div><span>＋</span><span class="send">↑</span></div></div>
+      </section>
+
+      <aside class="side" aria-label="右侧工作区">
+        <header class="tabs">
+          <button class="back" onclick="closeSide()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 6-6 6 6 6"/></svg>返回会话</button>
+          <div class="strip" id="strip" role="tablist" aria-label="右侧工作区"></div>
+          <button class="icon collapse" title="收起侧边栏" aria-label="收起侧边栏" onclick="closeSide()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+        </header>
+        <div class="fv" id="fv">
+          <div class="fv-head">
+            <div class="fv-title"><b id="fv-name"></b><small id="fv-path"></small></div>
+            <span class="seg" id="fv-mode"><button aria-pressed="true" data-m="view">预览</button><button aria-pressed="false" data-m="source">源码</button></span>
+            <button class="icon" id="fv-reload" title="重新读取" aria-label="重新读取" onclick="reloadFile()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button>
+            <button class="icon" id="fv-full" title="全屏" aria-label="全屏" onclick="toggleFull()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+            <span class="menu-wrap">
+              <button class="icon" title="更多" aria-label="更多" onclick="toggleMenu(event)"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button>
+              <div class="menu" id="menu" role="menu">
+                <button role="menuitem" class="local-only" id="m-browser" onclick="toast('已在默认浏览器打开')">在浏览器中打开</button>
+                <button role="menuitem" class="local-only" onclick="toast('已用默认应用打开')">用默认应用打开</button>
+                <button role="menuitem" class="local-only" onclick="toast('已在资源管理器中显示')">在文件夹中显示</button>
+                <hr class="local-only">
+                <button role="menuitem" onclick="toast('已复制路径')">复制路径</button>
+                <button role="menuitem" class="remote-only" onclick="toast('开始下载')">下载</button>
+              </div>
+            </span>
+          </div>
+          <div class="fv-body" id="fv-body"></div>
+          <div class="fv-foot" id="fv-foot"><span class="dot"></span><span id="fv-meta"></span></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</div>
+<div class="toast" id="toast"></div>
+<div class="hint" id="hint"></div>
+
+<script>
+const FILES = {
+  html: { name: "today-card-prototype.html", dir: "docs/design", kind: "html", meta: "我的电脑 · 2 分钟前修改 · 6.1 KB" },
+  md: { name: "today-card.md", dir: "docs/design", kind: "md", meta: "我的电脑 · 2 分钟前修改 · 1.4 KB" },
+  tsx: { name: "TranscriptView.tsx", dir: "src/personal/cli-agents", kind: "code", meta: "我的电脑 · 第 317 行 · 41 KB" },
+  outside: { name: "today-card.md", dir: "C:\\Users\\me\\.claude\\plans", kind: "outside", meta: "不在会话目录内" },
+};
+
+const PROTOTYPE = `<!doctype html><meta charset="utf-8"><style>
+body{margin:0;font:14px/1.5 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f6f7f5;color:#1f2a24;padding:22px}
+h2{margin:0 0 2px;font-size:18px}p.sub{margin:0 0 14px;color:#6b776f;font-size:12.5px}
+.card{background:#fff;border:1px solid #e1e6e2;border-radius:14px;padding:6px;max-width:420px;box-shadow:0 1px 3px #0000000d}
+.row{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:9px;cursor:grab;user-select:none}
+.row:hover{background:#f3f6f4}.row.done span{color:#9aa59e;text-decoration:line-through}
+.ck{width:18px;height:18px;border-radius:50%;border:1.6px solid #9bb3a4;display:grid;place-items:center;flex:none;cursor:pointer}
+.done .ck{background:#176643;border-color:#176643;color:#fff;font-size:11px}
+.row small{margin-left:auto;color:#9aa59e;font-size:11.5px}
+.detail{display:none;margin:-4px 10px 8px 38px;font-size:12.5px;color:#56635b}.open+.detail{display:block}
+.add{display:flex;gap:6px;margin-top:12px;max-width:420px}.add input{flex:1;border:1px solid #d7ded9;border-radius:9px;padding:8px 10px;font:inherit}
+.add button{border:0;border-radius:9px;background:#176643;color:#fff;padding:0 14px;font:inherit;cursor:pointer}
+.dragging{opacity:.4}
+</style>
+<h2>今日待办</h2><p class="sub">点圆圈完成 · 拖动排序 · 点标题展开</p>
+<div class="card" id="list"></div>
+<form class="add" id="add"><input id="text" placeholder="添加待办，回车保存"><button>添加</button></form>
+<script>
+const items=[{t:"整理 0.9.81 发布说明",d:"README 和主页一起更新",m:"10:00"},{t:"回复设计评审意见",d:"时间线空隙问题",m:"14:30"},{t:"检查 Android 签名",d:"与已发布证书一致",m:"16:00"}];
+const list=document.getElementById("list");let drag=-1;
+function render(){list.innerHTML="";items.forEach((it,i)=>{const r=document.createElement("div");r.className="row"+(it.done?" done":"")+(it.open?" open":"");r.draggable=true;
+r.innerHTML='<i class="ck">'+(it.done?"✓":"")+'</i><span>'+it.t+'</span><small>'+it.m+'</small>';
+r.querySelector(".ck").onclick=e=>{e.stopPropagation();it.done=!it.done;render()};r.onclick=()=>{it.open=!it.open;render()};
+r.ondragstart=()=>{drag=i;r.classList.add("dragging")};r.ondragover=e=>e.preventDefault();r.ondrop=()=>{const [m]=items.splice(drag,1);items.splice(i,0,m);render()};
+const d=document.createElement("div");d.className="detail";d.textContent=it.d;list.append(r,d)})}
+document.getElementById("add").onsubmit=e=>{e.preventDefault();const v=document.getElementById("text").value.trim();if(!v)return;items.push({t:v,d:"新添加",m:"—"});document.getElementById("text").value="";render()};
+render();
+<\/script>`;
+
+const CODE = [
+  [312, '<span class="sx-c">// The assistant reply. File references become links that open the side viewer.</span>'],
+  [313, '<span class="sx-k">export function</span> <span class="sx-p">ReplyText</span>({ source, local, onOpenFile }: <span class="sx-t">ReplyProps</span>) {'],
+  [314, '  <span class="sx-k">const</span> text = useChineseReply(source);'],
+  [315, '  <span class="sx-k">return</span> &lt;<span class="sx-t">div</span> className=<span class="sx-s">"cli-msg is-assistant"</span>&gt;'],
+  [316, '    &lt;<span class="sx-t">Suspense</span> fallback={&lt;<span class="sx-t">p</span>&gt;{text}&lt;/<span class="sx-t">p</span>&gt;}&gt;'],
+  [317, '      &lt;<span class="sx-t">RichText</span> value={text} onOpenFile={onOpenFile}/&gt;'],
+  [318, '    &lt;/<span class="sx-t">Suspense</span>&gt;'],
+  [319, '  &lt;/<span class="sx-t">div</span>&gt;;'],
+  [320, '}'],
+];
+
+const MD = `<div class="md"><h1>今日待办卡片</h1>
+<p>交互先以 <code>today-card-prototype.html</code> 为准，评审通过后接入正式页面。</p>
+<h2>交互</h2>
+<table><tr><th>操作</th><th>结果</th></tr><tr><td>点圆圈</td><td>完成 / 取消完成</td></tr><tr><td>拖动</td><td>调整顺序，立即保存</td></tr><tr><td>点标题</td><td>展开说明</td></tr></table>
+<h2>不做</h2><p>不显示截止日期和优先级标签，保持每行一个焦点。</p></div>`;
+
+const state = { tabs: ["html", "tsx"], active: "html", mode: "view", full: false };
+const $ = id => document.getElementById(id);
+
+function escapeHtml(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"})[c])}
+
+function renderTabs(){
+  const strip = $("strip");
+  strip.innerHTML = "";
+  for (const key of state.tabs){
+    const f = FILES[key];
+    const tab = document.createElement("div");
+    tab.className = "tab"; tab.dataset.active = key === state.active ? "1" : "0";
+    tab.innerHTML = `<button role="tab" aria-selected="${key===state.active}" title="${f.dir}/${f.name}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg><span>${f.name}</span></button><button aria-label="关闭 ${f.name}">×</button>`;
+    tab.children[0].onclick = () => { state.active = key; state.mode = "view"; render(); };
+    tab.children[1].onclick = () => closeTab(key);
+    strip.append(tab);
+  }
+}
+
+function renderFile(){
+  const key = state.active, f = FILES[key];
+  $("fv-name").textContent = f.name;
+  $("fv-path").textContent = f.dir;
+  $("fv-meta").textContent = f.meta;
+  const switchable = f.kind === "html" || f.kind === "md";
+  $("fv-mode").style.display = switchable ? "" : "none";
+  $("fv-full").style.display = f.kind === "html" ? "" : "none";
+  $("m-browser").style.display = f.kind === "html" ? "" : "none";
+  for (const b of $("fv-mode").children) b.setAttribute("aria-pressed", String(b.dataset.m === state.mode));
+  const body = $("fv-body");
+  $("fv-foot").style.display = f.kind === "outside" ? "none" : "";
+  if (f.kind === "outside") {
+    const local = $("app").dataset.local === "1";
+    body.innerHTML = local
+      ? `<div class="state"><b>不在会话目录内</b><span>NexAgent 只读取会话目录里的文件。</span><span><button class="btn primary" onclick="toast('已用默认应用打开')">用默认应用打开</button> <button class="btn" onclick="toast('已在资源管理器中显示')">在文件夹中显示</button></span></div>`
+      : `<div class="state"><b>不在会话目录内</b><span>NexAgent 只读取会话目录里的文件，可在我的电脑上打开。</span></div>`;
+    return;
+  }
+  if (f.kind === "html" && state.mode === "view") {
+    body.innerHTML = "";
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts allow-forms allow-modals");
+    frame.setAttribute("title", f.name);
+    frame.srcdoc = PROTOTYPE;
+    body.append(frame);
+    return;
+  }
+  if (f.kind === "md" && state.mode === "view") { body.innerHTML = MD; return; }
+  const lines = f.kind === "code" ? CODE
+    : (f.kind === "html" ? PROTOTYPE : MD.replace(/<[^>]+>/g, "")).split("\n").map((l, i) => [i + 1, escapeHtml(l)]);
+  body.innerHTML = `<pre class="code">${lines.map(([n, l]) => `<div class="ln" data-hit="${f.kind === "code" && n === 317 ? 1 : 0}"><i>${n}</i><span>${l || " "}</span></div>`).join("")}</pre>`;
+  const hit = body.querySelector('[data-hit="1"]');
+  if (hit) hit.scrollIntoView({ block: "center" });
+}
+
+function render(){
+  $("body").dataset.side = state.tabs.length ? "file" : "";
+  if (!state.tabs.length) $("body").removeAttribute("data-side");
+  for (const el of document.querySelectorAll(".file-ref")) el.dataset.open = el.dataset.file === state.active && state.tabs.length ? "1" : "0";
+  if (!state.tabs.length) return;
+  renderTabs(); renderFile();
+}
+
+function openFile(key){
+  if (!state.tabs.includes(key)) state.tabs.push(key);
+  state.active = key; state.mode = "view";
+  render();
+}
+function closeTab(key){
+  state.tabs = state.tabs.filter(k => k !== key);
+  if (state.active === key) state.active = state.tabs[state.tabs.length - 1];
+  if (state.full && !state.tabs.length) toggleFull();
+  render();
+}
+function closeSide(){ state.tabs = []; if (state.full) toggleFull(); render(); }
+function reloadFile(){ renderFile(); toast("已重新读取"); }
+function toggleFull(){ state.full = !state.full; $("fv").dataset.full = state.full ? "1" : "0"; $("fv-full").title = state.full ? "退出全屏" : "全屏"; }
+function toggleActivity(){ const a = $("activity"); a.dataset.open = a.dataset.open === "1" ? "0" : "1"; }
+function toggleMenu(e){ e.stopPropagation(); const m = $("menu"); m.dataset.open = m.dataset.open === "1" ? "0" : "1"; }
+document.addEventListener("click", () => $("menu").dataset.open = "0");
+document.addEventListener("keydown", e => { if (e.key === "Escape") { if (state.full) toggleFull(); else $("menu").dataset.open = "0"; } });
+
+let toastTimer;
+function toast(text){ const t = $("toast"); t.textContent = text; t.dataset.show = "1"; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.dataset.show = "0", 1400); }
+
+for (const el of document.querySelectorAll(".file-ref")) {
+  el.addEventListener("click", e => {
+    const local = $("app").dataset.local === "1";
+    if ((e.ctrlKey || e.metaKey) && local && el.dataset.file !== "outside") { toast("已用默认应用打开"); return; }
+    openFile(el.dataset.file);
+  });
+  el.addEventListener("mouseenter", () => {
+    const h = $("hint"), r = el.getBoundingClientRect(), local = $("app").dataset.local === "1";
+    h.textContent = local ? "在侧栏打开 · Ctrl+点击用默认应用打开" : "在侧栏打开";
+    h.style.display = "block"; h.style.left = r.left + "px"; h.style.top = (r.bottom + 6) + "px";
+  });
+  el.addEventListener("mouseleave", () => $("hint").style.display = "none");
+}
+for (const b of $("fv-mode").children) b.onclick = () => { state.mode = b.dataset.m; renderFile(); };
+for (const b of $("where").children) b.onclick = () => {
+  for (const x of $("where").children) x.setAttribute("aria-pressed", String(x === b));
+  $("app").dataset.local = b.dataset.v; render();
+};
+for (const b of $("width").children) b.onclick = () => {
+  for (const x of $("width").children) x.setAttribute("aria-pressed", String(x === b));
+  $("stage").dataset.phone = b.dataset.v;
+  if (b.dataset.v === "1") { state.tabs = []; if (state.full) toggleFull(); }
+  render();
+};
+// ?phone=1&local=0&open=tsx&mode=source&activity=1 reproduces a state for screenshots
+const query = new URLSearchParams(location.search);
+if (query.get("local") === "0") $("where").children[1].click();
+if (query.get("phone") === "1") $("width").children[1].click();
+if (query.get("activity") === "1") toggleActivity();
+if (query.has("open")) openFile(query.get("open"));
+if (query.has("mode")) { state.mode = query.get("mode"); renderFile(); }
+render();
+</script>
+</body>
+</html>

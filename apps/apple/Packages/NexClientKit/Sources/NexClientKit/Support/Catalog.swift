@@ -181,8 +181,13 @@ public enum FilePathMatcher {
 
     public static func isFilePath(_ text: String) -> Bool {
         guard let matcher, text.utf16.count <= 1024,
-              matcher.path.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil,
-              let name = text.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() else { return false }
+              matcher.path.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return false }
+        return isKnownFormat(text)
+    }
+
+    /// The last path segment names a catalogued text format (`chatFileFormat` in shared/chat-file-formats.ts), whatever the path's shape.
+    public static func isKnownFormat(_ path: String) -> Bool {
+        guard let matcher, let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() else { return false }
         if matcher.names.contains(name) || matcher.prefixes.contains(where: { name.hasPrefix($0) }) { return true }
         guard let dot = name.lastIndex(of: ".") else { return false }
         return matcher.extensions.contains(String(name[name.index(after: dot)...]))

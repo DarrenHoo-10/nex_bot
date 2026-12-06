@@ -159,6 +159,9 @@ type Bridge = {
   onUpdateState?(callback: (state: ClientUpdateState) => void): (() => void) | void;
   copySensitive?(text: string): Promise<void>;
   setContentProtection?(on: boolean): Promise<void>;
+  /** NexAgent, on the computer that runs the session: open a file with its default app, or show it in its folder. */
+  openPath?(path: string): Promise<{ ok: boolean; error?: string }>;
+  revealPath?(path: string): Promise<{ ok: boolean; error?: string }>;
 };
 export const desktop = typeof window === "undefined" ? undefined : (window as unknown as { nex?: Bridge }).nex;
 /** NexAgent runs in plain browsers, the Windows client (its UI keeps the Core origin and session, so the stream connects directly) and the Android app (native socket relay). */

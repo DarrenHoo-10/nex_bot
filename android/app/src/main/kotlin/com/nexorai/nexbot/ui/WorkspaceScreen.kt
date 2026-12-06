@@ -206,6 +206,9 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
                 if (!request.isForMainFrame && (request.url.toString() == "$origin/html-preview.html" || request.url.toString().startsWith("data:text/html;base64,"))) return false
+                // NexAgent page previews navigate inside their own sandboxed frame
+                if (!request.isForMainFrame && request.url.scheme == "https" && "https://${request.url.encodedAuthority}" == origin &&
+                    WorkspaceTransport.isCliSite(request.url.encodedPath.orEmpty())) return false
                 if (request.isForMainFrame && request.hasGesture()) runCatching { external(request.url.toString()) }
                     .onFailure { Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show() }
                 return true
@@ -286,6 +289,19 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         else response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
                     } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
                 }
+                // NexAgent file viewer bytes and sandboxed page previews keep Core's headers (CSP sandbox, CORS).
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
+                    (WorkspaceTransport.isCliSite(uri.encodedPath.orEmpty()) || WorkspaceTransport.isCliFileRaw(path))) {
+                    return try {
+                        val file = transport.streamFile(uri.encodedPath.orEmpty() + uri.encodedQuery?.let { "?$it" }.orEmpty())
+                        val mime = file.contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+                        val charset = file.contentType.substringAfter("charset=", "").trim().ifEmpty { null }
+                        WebResourceResponse(mime, charset, file.status, if (file.status == 200) "OK" else "Error", file.headers, file.stream)
+                    } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
+                }
+                // A page preview's CDN scripts, styles, fonts and images. The app's own pages forbid
+                // other hosts in their CSP, so only a page preview (which allows https) loads these.
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" != origin && !request.isForMainFrame) return null
                 if (uri.scheme != "https" || "https://${uri.host}" != origin || request.method != "GET" ||
                     path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/companions/") && path.endsWith(".png")))) {
                     return response(403, "text/plain", ByteArrayInputStream(ByteArray(0)))

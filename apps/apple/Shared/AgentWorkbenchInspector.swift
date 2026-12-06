@@ -77,6 +77,7 @@ struct AgentWorkbenchInspector: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.nexAgentNav)
         }
+        .agentFileLinks(model: model, key: session.key)
     }
 }
 
@@ -93,6 +94,7 @@ private struct AgentGitInfoPane: View {
     @State private var loading = false
     @State private var error = ""
     @State private var filesExpanded = true
+    @Environment(\.agentOpenFile) private var openFile
 
     private var activity: CliSessionActivity {
         CliSessionActivity.extract(items: model.transcript(session.key).items, state: session.state, online: session.online)
@@ -213,12 +215,19 @@ private struct AgentGitInfoPane: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(git.files, id: \.self) { file in
-                                        Text(file)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundStyle(Theme.nexAgentInk)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .help(file)
+                                        // Git lists paths from the top of the working tree
+                                        Button { openFile?.open(CliFileRef(path: CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file))) } label: {
+                                            Text(file)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundStyle(Theme.nexAgentInk)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(openFile == nil)
+                                        .help(file)
                                     }
                                 }
                                 .padding(.top, 4)
@@ -740,7 +749,10 @@ private struct AgentSideChatBody: View {
     let onSend: () -> Void
 
     var body: some View {
-        let items = model.transcript(side.key).items.filter { $0.kind == .user || $0.kind == .assistant }
+        let all = model.transcript(side.key).items
+        let items = all.filter { $0.kind == .user || $0.kind == .assistant }
+        let blocks = CliTranscript.group(all)
+        let pages = AgentFileTools.pagesByReply(blocks, tails: CliTranscript.replyTails(blocks))
         let cards = model.shownCards(side.key)
         VStack(spacing: 0) {
             ScrollView {
@@ -767,6 +779,7 @@ private struct AgentSideChatBody: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     AgentByline(engine: side.engine, ts: item.ts)
                                     MarkdownText(source: item.text, fontSize: 13)
+                                    if let paths = pages[item.id] { AgentPageCards(paths: paths) }
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -813,6 +826,7 @@ private struct AgentSideChatBody: View {
             .padding(10)
             .background(Theme.nexAgentSurface)
         }
+        .agentFileLinks(model: model, key: side.key)
         .onAppear { model.openSession(side.key) }
         .onDisappear { model.closeSession(side.key) }
     }

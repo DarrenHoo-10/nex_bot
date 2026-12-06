@@ -413,6 +413,7 @@ struct AgentSessionDetail: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .agentFileLinks(model: model, key: key)
             .onChange(of: workspace.cliTranslationEnabled, initial: true) { _, enabled in
                 if let enabled { model.applyTranslationEnabled(enabled) }
             }
@@ -1468,7 +1469,9 @@ private struct AgentTranscript: View {
         let timelineTurns = AgentTimelineBuilder.turns(from: blocks)
         let completed = CliTranscript.completedReplies(t.items, active: active)
         let translatable = CliTranscript.translatableReplies(t.items, running: running)
-        let conclusions = CliTranscript.replyTails(blocks).intersection(completed)
+        let tails = CliTranscript.replyTails(blocks)
+        let conclusions = tails.intersection(completed)
+        let turnPages = AgentFileTools.pagesByReply(blocks, tails: tails)
         let lastUserId = timeline.last(where: { $0.kind == .user && !$0.queued })?.id
         let displayList = displayRows(from: rows)
         #if os(macOS)
@@ -1548,11 +1551,11 @@ private struct AgentTranscript: View {
                                                     #endif
                                                 }
                                                 if let block = entry.block {
-                                                    rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
+                                                    rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId, pages: turnPages[block.id])
                                                 }
                                             }
                                         } else if let block = entry.block {
-                                            rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId)
+                                            rendered(block, conclusions: conclusions, translatable: translatable, translate: t.translationEnabled, lastUserId: lastUserId, pages: turnPages[block.id])
                                         }
                                     }
                                     .id(entry.id)
@@ -1840,7 +1843,8 @@ private struct AgentTranscript: View {
         return out
     }
 
-    private func rendered(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool, lastUserId: String?) -> some View {
+    /// `pages`: the HTML pages the turn wrote, as cards under its final reply (not inside folded progress).
+    private func rendered(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool, lastUserId: String?, pages: [String]? = nil) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let state = guide.flatMap { guide in model.queues[key]?.entries.first { $0.id == guide.id }?.status }
         let canEditUser: Bool = {
@@ -1869,7 +1873,8 @@ private struct AgentTranscript: View {
             onEditUser: onEdit,
             onSelectSession: onSelectSession,
             branch: conclusions.contains(block.id) ? branch : nil,
-            onNote: conclusions.contains(block.id) ? onNote : nil
+            onNote: conclusions.contains(block.id) ? onNote : nil,
+            pages: pages
         )
     }
 }
@@ -1893,6 +1898,7 @@ private struct AgentBlockView: View {
     var onSelectSession: ((CliSessionKey) -> Void)?
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
+    var pages: [String]? = nil
 
     var body: some View {
         switch block {
@@ -1923,7 +1929,7 @@ private struct AgentBlockView: View {
             if let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
-                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branch: branch, onNote: onNote)
+                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branch: branch, onNote: onNote, pages: pages)
             }
         case .activity(let id, let items):
             AgentActivity(items: items, open: Binding(get: { expandedActivities.contains(id) }, set: { open in
@@ -1948,6 +1954,7 @@ private struct AgentReplyText: View {
     var actions = true
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
+    var pages: [String]? = nil
     @State private var translatedSource = ""
     @State private var translatedText: String?
     @State private var checkedSource = ""
@@ -2034,6 +2041,7 @@ private struct AgentReplyText: View {
             AgentImageMessage(text: displayedText, markdown: true, load: load, loadOriginal: loadOriginal, loadVideo: loadVideo)
                 .frame(maxWidth: .infinity, alignment: .leading)
             translationControl
+            if let pages, !pages.isEmpty { AgentPageCards(paths: pages) }
             if actions {
                 HStack(spacing: 8) {
                     Button {
@@ -2286,8 +2294,17 @@ private struct AgentThinkingRow: View {
 private struct AgentToolRow: View {
     let item: CliItem
     @State private var open = false
+    @Environment(\.agentOpenFile) private var openFile
 
     private var kind: AgentToolKind { AgentToolKind.classify(item.name) }
+
+    private func toggle() { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.nexAgentMuted.opacity(0.65))
+            .rotationEffect(.degrees(open ? 90 : 0))
+    }
 
     var body: some View {
         let isMessage = kind == .message
@@ -2302,23 +2319,53 @@ private struct AgentToolRow: View {
             let s = CliTranscript.toolSummary(item.input)
             return s.isEmpty ? item.name : s
         }()
+        // a read or edit names its file: the path opens the file viewer, the rest of the row toggles
+        let lineFile = isMessage || backgroundTitle != nil || openFile == nil ? nil : AgentFileTools.file(tool: item.name, input: item.input)
+        let inputFiles = isMessage || openFile == nil ? nil : AgentFileTools.files(tool: item.name, input: item.input)
         VStack(alignment: .leading, spacing: 4) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } } label: {
+            if let lineFile, let openFile {
                 HStack(spacing: 6) {
-                    Image(systemName: kind.symbol).font(.system(size: 11))
-                        .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
-                    Text(lineText).font(isMessage ? .system(size: 12) : .system(size: 12, design: .monospaced))
-                        .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.65))
-                        .rotationEffect(.degrees(open ? 90 : 0))
+                    Button { openFile.open(lineFile) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: kind.symbol).font(.system(size: 11))
+                                .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
+                            Text(lineText).font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .lineLimit(1)
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开 \(lineFile.path)")
+                    .accessibilityLabel("打开 \(lineFile.path)")
+                    Button(action: toggle) {
+                        HStack(spacing: 0) {
+                            Spacer(minLength: 4)
+                            chevron
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(open ? "收起详情" : "展开详情")
                 }
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
+            } else {
+                Button(action: toggle) {
+                    HStack(spacing: 6) {
+                        Image(systemName: kind.symbol).font(.system(size: 11))
+                            .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
+                        Text(lineText).font(isMessage ? .system(size: 12) : .system(size: 12, design: .monospaced))
+                            .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        chevron
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             if open {
                 VStack(alignment: .leading, spacing: 0) {
@@ -2334,7 +2381,22 @@ private struct AgentToolRow: View {
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            if !item.input.isEmpty {
+                            if let inputFiles, let openFile {
+                                // a Codex patch lists every changed path, one per line
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ForEach(Array(inputFiles.enumerated()), id: \.offset) { _, ref in
+                                        Button { openFile.open(ref) } label: {
+                                            Text(verbatim: ref.path).font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(Theme.nexAgentAccent)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("打开 \(ref.path)")
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                            } else if !item.input.isEmpty {
                                 ToolCodeBlock(text: kind == .shell ? "$ " + item.input : item.input)
                                     .foregroundStyle(Theme.nexAgentInk)
                             }

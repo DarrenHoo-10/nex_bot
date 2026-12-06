@@ -1,6 +1,7 @@
 import { sanitize, type Schema } from "hast-util-sanitize";
 import type { Element, Root, RootContent } from "hast";
 import { cliImageId } from "../../shared/cli-images";
+import { parseFileRef } from "../../shared/cli-files";
 
 // Keep this policy aligned with NexMarkdown/StaticHTML.swift.
 export const staticHTMLTags = "a b strong i em s del u mark small sub sup span div p br hr h1 h2 h3 h4 h5 h6 blockquote pre code kbd ul ol li dl dt dd table caption thead tbody tfoot tr th td".split(" ");
@@ -9,7 +10,7 @@ const schema: Schema = {
   tagNames: [...staticHTMLTags, "input", "img"],
   strip: blocked,
   attributes: {
-    "*": ["title", "style"], a: ["href"], img: ["src", "alt"],
+    "*": ["title", "style"], a: ["href", "dataFileRef"], img: ["src", "alt"],
     input: [["type", "checkbox"], "checked", "disabled"],
     ol: ["start"], th: ["align", "colSpan", "rowSpan"], td: ["align", "colSpan", "rowSpan"],
     code: [["className", /^language-[\w-]+$/]],
@@ -49,7 +50,12 @@ export function rehypeStaticHTML() {
       if (blocked.includes(node.tagName)) return [];
       const props = node.properties;
       if (typeof props.style === "string") props.style = staticHTMLStyle(props.style);
-      if (typeof props.href === "string" && !staticHTMLLink(props.href)) delete props.href;
+      if (typeof props.href === "string" && !staticHTMLLink(props.href)) {
+        // A file an agent names never becomes a navigable link; the renderer opens it in the file viewer.
+        if (node.tagName === "a" && parseFileRef(props.href, { loose: true })) props.dataFileRef = props.href;
+        delete props.href;
+      }
+      else if (props.dataFileRef !== undefined) delete props.dataFileRef;
       if (node.tagName === "img" && !(typeof props.src === "string" &&
         (/^\/api\/attachments\/[a-zA-Z0-9-]+$/.test(props.src) || cliImageId(props.src)))) {
         return [{ type: "text", value: String(props.alt ?? "图片") }];

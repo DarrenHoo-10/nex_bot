@@ -19,6 +19,7 @@ files:
   - electron/nex-client-clipboard.mjs
   - electron/nex-client-update.mjs
   - electron/nex-client-tray.mjs
+  - electron/nex-client-files.mjs
   - electron/single-instance.mjs
   - shared/model-catalog.mjs
   - electron/client/**
