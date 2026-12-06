@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 设置侧栏、工作树命名、设备/配额优化与记忆 v2 · 0.9.82 四端发布记录（2026-12-07）](nexagent-settings-0982-release-20261207.md)
 - [NexAgent 文件预览与 HTML 原型 · 0.9.81 四端发布记录（2026-12-06）](nexagent-file-preview-0981-release-20261206.md)
 - [记忆排查与第 0 期修复：Hindsight 密钥、本机向量与 Core 切换（2026-12-06）](memory-audit-20261206.md)
 - [时间线按工作段重做、提问卡片与工作树命名 · 0.9.80 四端发布记录（2026-12-06）](timeline-0980-release-20261206.md)
