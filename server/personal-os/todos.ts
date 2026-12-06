@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   CoreStore,
   canonical,
@@ -53,6 +53,33 @@ export class TodoModule {
       label,
       created_at: now(),
     });
+  }
+  /**
+   * A notice Core raises for the owner (memory health, docs/plans/memory-v2.md section 7): a high-priority, undated todo of
+   * the owner's own, which every client already shows. Returns its id.
+   */
+  notice(title: string, description: string): string {
+    const todoId = randomUUID();
+    this.store.transaction(() => {
+      this.store.insert("todos", {
+        id: todoId,
+        ...this.store.scope(),
+        title: text(title, 120),
+        description: optionalText(description, 4000),
+        bot_id: null,
+        due_date: "",
+        undated: 1,
+        priority: "高",
+        status: "todo",
+        steps_json: "[]",
+        created_at: now(),
+        updated_at: now(),
+      });
+      this.event(todoId, "NexBot 提醒");
+      this.store.audit("todo.notice", "todo", todoId, {});
+    });
+    this.agents.runtime.changed();
+    return todoId;
   }
   private view(row: Row): TodoItem {
     const task = row.task_id

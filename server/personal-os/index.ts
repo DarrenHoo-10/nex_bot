@@ -43,6 +43,7 @@ import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
+import { MemoryHealth } from "./memory-health.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
@@ -218,6 +219,8 @@ export async function createPersonalApp(options: AppOptions) {
   const leases = new DeviceLeases(store);
   const jobs = new JobModule(store, agents, leases);
   const todos = new TodoModule(store, agents, jobs);
+  // Memory health: a condition that needs the owner becomes a todo in their inbox, raised again only after it cleared.
+  runtime.memory.personal.health = new MemoryHealth(store, (alert) => todos.notice(alert.title, alert.detail));
   runtime.jobExecutor = (call, args) => jobs.tool(call, args);
   runtime.todoExecutor = (call, args) => todos.tool(call, args);
   runtime.routineExecutor = (call, args) => routines.tool(call, args);
