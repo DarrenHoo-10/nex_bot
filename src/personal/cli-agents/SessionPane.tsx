@@ -3,7 +3,9 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, Share2 } from "lucide-react";
+import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
+import { ConversationActionButton } from "../components/ConversationActionButton";
+import { HarnessMark } from "./tokendance/HarnessMark";
 import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 import { ModelFailureDialog } from "./ModelFailureDialog";
@@ -16,7 +18,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
-import { askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import type { GuideMessage } from "./transcript";
@@ -52,6 +54,10 @@ export interface SessionPaneProps {
   features?: readonly string[];
   /** the first message of a session just started from NexAgent, until its records hold it */
   echo?: LaunchEcho;
+  /** a session still being started: how far it got, in place of the session's own state */
+  status?: string;
+  /** a start or first message that failed, with a retry */
+  startFailure?: { error: string; onRetry(): void; onDismiss(): void };
   /** collaboration runs led by this session (active first, then historical) */
   teamRuns?: readonly CliTeamRunView[];
   /** present when this session is a worker spawned by a lead session */
@@ -94,7 +100,7 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
+export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -374,7 +380,8 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
           <strong title={heading}>{heading}</strong>
 
         </div>
-        {(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
+        {status?<span className="cli-chip" data-tone={sessionTone(shown)}>{status}</span>
+          :(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
         {showTeamControl ? (
           <button
             type="button"
@@ -462,6 +469,18 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
           <SessionInfoCard stream={stream} session={session} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
         </div>}
       </div>
+      {startFailure ? (
+        <div className="cli-requests" role="region" aria-label="会话没有启动">
+          <div className="cli-msg is-assistant na-launch-reply">
+            <div className="na-byline"><HarnessMark agentId={session.engine}/><b>{AGENT_LABEL[session.engine]}</b></div>
+            <div className="cli-notice na-launch-error" data-level="error" role="alert">
+              <span>{startFailure.error}</span>
+              <ConversationActionButton onClick={startFailure.onRetry}><RotateCcw size={13} aria-hidden="true"/>重试</ConversationActionButton>
+              <ConversationActionButton tone="dark" onClick={startFailure.onDismiss}><X size={13} aria-hidden="true"/>关闭</ConversationActionButton>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {cards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
           {cards.map((record) => <RequestCard key={record.view.id} record={record} now={now} onAnswer={onAnswer} />)}

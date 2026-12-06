@@ -1002,7 +1002,7 @@ describe("new session", () => {
     expect(trigger("运行工具")?.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("opens in the pane, not a dialog, and shows the session with its first message while it starts", async () => {
+  it("opens in the pane, not a dialog, and shows the session itself with its first message while it starts", async () => {
     let started!: (value: { key: string }) => void;
     fixture.startSession.mockReturnValue(new Promise((resolve) => { started = resolve; }));
     await mount({ devices: [capable()], sessions: [session({ cwd: ALPHA })] });
@@ -1015,10 +1015,11 @@ describe("new session", () => {
     await act(async () => { page.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     expect(container.querySelector("[data-testid=cli-new-session]")).toBeNull();
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
-    const pane = container.querySelector("[data-testid=cli-launch]")!;
-    expect(pane.querySelector(".cli-bubble")?.textContent).toBe("修一下登录页");
-    expect(pane.textContent).toContain("正在启动");
-    expect(pane.querySelector("[data-testid=cli-working]")).toBeNull();
+    // the session's own pane, its message box ready for a draft, with how far the start got
+    const pane = container.querySelector("section.cli-pane")!;
+    expect(pane.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
+    expect(pane.querySelector(".cli-pane-head .cli-chip")?.textContent).toBe("正在启动");
+    expect(pane.querySelector("textarea")).toBeTruthy();
 
     await act(async () => { started({ key: "dev1:claude:new1" }); });
     await flush();
@@ -1026,7 +1027,7 @@ describe("new session", () => {
     socket.open();
     await act(async () => { socket.push({ type: "list.delta", upserts: [session({ nativeId: "new1", cwd: ALPHA, state: "running" })], removes: [] }); });
     await flush();
-    expect(container.querySelector("[data-testid=cli-launch]")).toBeNull();
+    expect(container.querySelector(".cli-pane-head .cli-chip")?.textContent).not.toBe("正在启动");
     expect(container.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
     expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:new1");
   });
@@ -1044,7 +1045,7 @@ describe("new session", () => {
     await click(page.querySelector('button[type="submit"]'));
     await flush();
     expect(fixture.sendMessage).toHaveBeenCalledWith(launched.key, "请检查一下", expect.objectContaining({ delivery: "send" }));
-    await click(container.querySelector('[data-testid="cli-launch"] .cli-back'));
+    await click(container.querySelector("section.cli-pane .cli-back"));
     const app = container.querySelector(".cli-app")!;
     expect(app.getAttribute("data-mobile")).toBe("list");
 
@@ -1052,7 +1053,6 @@ describe("new session", () => {
     fixture.fetchItems.mockResolvedValue({ more: false, items: [assistantItem("first-reply", Date.now(), "检查好了")] });
     await act(async () => sent({ status: "sent" }));
     await flush();
-    expect(container.querySelector('[data-testid="cli-launch"]')).toBeNull();
     expect(localStorage.getItem("nexbot.cliSelected")).toBe(launched.key);
     expect(app.getAttribute("data-mobile")).toBe("list");
 
@@ -1073,7 +1073,7 @@ describe("new session", () => {
     Object.defineProperty(paste, "clipboardData", { value: { files: [png], items: [] } });
     await act(async () => { page.querySelector("textarea")!.dispatchEvent(paste); });
     await click(page.querySelector('button[type="submit"]'));
-    const pane = container.querySelector("[data-testid=cli-launch]")!;
+    const pane = container.querySelector("section.cli-pane")!;
     for (let i = 0; i < 10 && !pane.querySelector(".message-media img"); i++) await flush();
     expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
     expect(pane.textContent).not.toContain(png.name);
@@ -1350,7 +1350,7 @@ describe("new session", () => {
     await click([...page.querySelectorAll("label")].find((label) => label.textContent === "Worktree")!.querySelector("input"));
     await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     await flush();
-    expect(container.querySelector("[data-testid=cli-launch] [role=alert]")?.textContent).toContain("工作树已存在");
+    expect(container.querySelector("section.cli-pane [role=alert]")?.textContent).toContain("工作树已存在");
     await click(button("重试"));
     await flush();
     const [first, second] = fixture.startSession.mock.calls.map((call) => call[3]);

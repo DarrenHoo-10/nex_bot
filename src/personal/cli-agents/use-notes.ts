@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { CliApiError, cliErrorText, createNote, deleteNote, fetchNotes, updateNote, type CliNote } from "./api";
 import { readNotes, storeNotes, type Note } from "./WorkbenchReview";
+import { isLaunchKey } from "./launch-key";
 
 export function useNotes(key: CliSessionKey, persisted: boolean) {
   const [notes, setNotes] = useState<Note[]>(() => (persisted ? [] : readNotes(key)));
@@ -85,7 +86,7 @@ export function useNotes(key: CliSessionKey, persisted: boolean) {
 
   // load this session's notes; sessionStorage notes of an older build move up once
   useEffect(() => {
-    if (!persisted) return;
+    if (!persisted || isLaunchKey(key)) return;
     let cancelled = false;
     void fetchNotes(key).then((saved) => {
       if (cancelled) return;

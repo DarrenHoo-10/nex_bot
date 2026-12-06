@@ -44,6 +44,8 @@ public final class CliAgentsModel {
     public private(set) var launches: [CliLaunch] = []
     /// The first message of a session started here, until its transcript holds it.
     public private(set) var echoes: [CliSessionKey: CliLaunchEcho] = [:]
+    /// The launch key each started session was shown under, so what was typed there can follow it.
+    public private(set) var launchedFrom: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var link: CliAgentStream.Status = .idle
     /// Incremented whenever a new `CliAgentStream` is created so mounted terminal controllers rebind cleanly.
     public private(set) var streamRevision = 0
@@ -187,7 +189,13 @@ public final class CliAgentsModel {
     /// What sits above the box: open cards, and handled ones for a moment.
     public func shownCards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.shown(key, now: now) }
     public func cardState(_ record: CliRequestRecord) -> CliCardState { CliRequestStore.state(of: record, now: now) }
-    public func transcript(_ key: CliSessionKey) -> Transcript { transcripts[key] ?? Transcript() }
+    public func transcript(_ key: CliSessionKey) -> Transcript {
+        if let transcript = transcripts[key] { return transcript }
+        // A session being started has nothing to load yet: its first message is its echo.
+        var empty = Transcript()
+        empty.loaded = CliLaunches.isLaunchKey(key)
+        return empty
+    }
     public var connected: Bool { link == .open }
 
     // MARK: Lifecycle
@@ -343,6 +351,7 @@ public final class CliAgentsModel {
     }
 
     public func openSession(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key) else { return } // the computer does not know it yet
         if let closed = closedTranscripts.removeValue(forKey: key), Date().timeIntervalSince(closed) >= 300 { transcripts[key] = nil }
         subscribed[key, default: 0] += 1
         if subscribed[key] == 1 {
@@ -366,6 +375,7 @@ public final class CliAgentsModel {
     }
 
     public func closeSession(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key) else { return }
         guard let count = subscribed[key] else { return }
         if count <= 1 {
             subscribed[key] = nil
@@ -622,6 +632,9 @@ public final class CliAgentsModel {
     public func launch(_ request: CliLaunchRequest) -> CliSessionKey {
         let entry = CliLaunches.make(request, now: Self.currentMs())
         launches.insert(entry, at: 0)
+        let preview = CliLaunches.messagePreview(request.message, images: request.images)
+        let localImages = request.images.filter { !$0.isVideo }
+        if !preview.isEmpty || !localImages.isEmpty { echoes[entry.key] = CliLaunchEcho(text: preview, localImages: localImages) }
         select(entry.key)
         runLaunch(entry.id)
         return entry.key
@@ -634,6 +647,7 @@ public final class CliAgentsModel {
     public func dismissLaunch(_ id: String) {
         guard launchTasks[id] == nil, let entry = launches.first(where: { $0.id == id }) else { return }
         launches.removeAll { $0.id == id }
+        echoes[entry.key] = nil
         if selectedKey == entry.key { select(entry.target) }
     }
 
@@ -707,6 +721,10 @@ public final class CliAgentsModel {
         guard !done.isEmpty else { return }
         let ids = Set(done.map(\.id))
         launches.removeAll { ids.contains($0.id) }
+        for entry in done {
+            echoes[entry.key] = nil
+            if let target = entry.target { launchedFrom[target] = entry.key }
+        }
         if let moved = done.first(where: { $0.key == selectedKey }) { select(moved.target) }
     }
 

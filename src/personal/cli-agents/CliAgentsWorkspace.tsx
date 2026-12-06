@@ -14,8 +14,7 @@ import { CliApiError, answerRequest, cliErrorText, fetchSnapshot, hideSession, h
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
-import { LaunchPane } from "./LaunchPane";
-import { isLaunchKey, launchRow, useLaunches } from "./use-launches";
+import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
@@ -27,7 +26,7 @@ import { useCliRequests } from "./use-requests";
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer } from "./Composer";
+import { Composer, transferComposerDraft } from "./Composer";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
@@ -270,9 +269,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
-    if (moved?.target) replaceSelection(moved.key, moved.target);
+    if (!moved?.target) return;
+    transferComposerDraft(moved.key, moved.target);
+    replaceSelection(moved.key, moved.target);
   }, [launcher.done, selectedKey, replaceSelection]);
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
+  // a session being started opens as itself; the computer starts it in the background
+  const paneSession = launching ? launchRow(launching) : selected;
   const openComposer = () => {
     if (!sidebarList && creating) setMobileView("pane");
     else create({ deviceId: selected?.deviceId, cwd: selected?.cwd });
@@ -467,34 +470,36 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                 />
               ) : selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
-              ) : launching ? (
-                <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
-                  onRetry={() => launcher.retry(launching.id)}
-                  onDismiss={() => { launcher.dismiss(launching.id); if (launching.target) select(launching.target); else select(null); }}/>
-              ) : selected ? (() => {
-                const selectedWorker = teams.index.workerBySession.get(selected.key);
+              ) : paneSession ? (() => {
+                const selectedWorker = teams.index.workerBySession.get(paneSession.key);
                 const selectedLead = selectedWorker ? sessions.find((entry) => entry.key === selectedWorker.run.leadKey) : undefined;
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
-                const selectedTeamRuns = teams.index.runsByLead.get(selected.key);
+                const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
                 return (
                 <SessionPane
-                  key={selected.key}
-                  session={selected}
-                  title={listMeta.get(selected.key)?.title || selectedWorker?.worker.title || (selected.title.trim() ? undefined : launcher.echo(selected.key)?.text.split("\n")[0])}
+                  key={paneSession.key}
+                  session={paneSession}
+                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
-                  onSideOpen={canSide(selected)?(q,m)=>sideChats.open(selected,q,m):undefined}
+                  onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   sideCount={sideChats.selected?0:sideChats.tabs.filter(t=>t.id!==sideChats.terminalId).length}
                   stream={stream}
-                  onKeyChange={(next) => replaceSelection(selected.key, next)}
+                  onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onBack={() => setMobileView("list")}
                   back={paneBack}
-                  requests={requests.store.get(selected.key)}
+                  requests={requests.store.get(paneSession.key)}
                   now={requests.now}
-                  onAnswer={(id, decision, answers, always) => answer(selected.key, id, decision, answers, always)}
-                  onFork={bots?.length && onOpenTopic ? () => setForking({ session: selected }) : undefined}
-                  onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: selected, itemId }) : undefined}
-                  features={devices.find(d => d.id===selected.deviceId)?.cliAgents?.features}
-                  echo={launcher.echo(selected.key)}
+                  onAnswer={(id, decision, answers, always) => answer(paneSession.key, id, decision, answers, always)}
+                  onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
+                  onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
+                  features={devices.find(d => d.id===paneSession.deviceId)?.cliAgents?.features}
+                  echo={launcher.echo(paneSession.key)}
+                  status={launching ? launchStatus(launching) : undefined}
+                  startFailure={launching?.phase === "failed" ? {
+                    error: launching.error ?? "没能启动",
+                    onRetry: () => launcher.retry(launching.id),
+                    onDismiss: () => { launcher.dismiss(launching.id); select(launching.target ?? null); },
+                  } : undefined}
                   teamRuns={selectedTeamRuns}
                   workerBinding={selectedWorker}
                   leadTitle={leadTitle}

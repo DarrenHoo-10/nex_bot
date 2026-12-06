@@ -7,7 +7,7 @@ import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
 import { useAnchoredPopover } from "../components/anchored-popover";
@@ -25,6 +25,18 @@ import type { ComposerTelemetryData } from "./composer-telemetry";
 const drafts = new Map<string, string>();
 
 export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
+
+/** What was typed while a session was being started follows it to the session it became. */
+export function transferComposerDraft(from:string,to:string){
+  if(from===to)return;
+  const text=drafts.get(from);
+  if(text && !drafts.get(to))drafts.set(to,text);
+  const extra=getExtras(from), current=getExtras(to);
+  if((extra.files.length||extra.restored.length) && !current.files.length && !current.restored.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored});
+  transferGoal(from,to);
+  discardComposerDraft(from);
+  saveLaunch(from,{model:"",effort:""});savePermission(from,null);
+}
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";

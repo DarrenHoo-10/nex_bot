@@ -125,7 +125,9 @@ final class AgentRenderingTests: XCTestCase {
         let launch = try XCTUnwrap(model.launches.first { $0.key == key })
         XCTAssertEqual(launch.phase, .starting)
         XCTAssertEqual(CliLaunches.messagePreview(launch.request.message, images: launch.request.images), "")
-        let view = AgentLaunchDetail(model: model, launch: launch).background(Theme.card)
+        let workspace = WorkspaceStore(client: CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic", session: CoreClient.makeSession(protocolClasses: [AgentFixtureProtocol.self])))
+        let view = AgentSessionDetail(model: model, workspace: workspace, key: key, openAssistant: { _ in }, onKeyChange: { _ in })
+            .background(Theme.card)
         try await snapshot(view, name: "agent-launch-local-image", size: CGSize(width: 760, height: 560), wait: 600)
     }
 

@@ -143,9 +143,8 @@ struct AgentSessionsView: View {
                         timelineOpen = false
                         model.select(key)
                     }
-                } else if let launch = model.selectedLaunch {
-                    AgentLaunchDetail(model: model, launch: launch).id(launch.id)
                 } else if let key = model.selectedKey, model.selected != nil {
+                    // A session being started is the session itself; the computer starts it in the background.
                     AgentSessionDetail(
                         model: model,
                         workspace: workspace,
@@ -196,15 +195,11 @@ struct AgentSessionsView: View {
         }
         .navigationDestination(item: $pushed) { key in
             Group {
-                if let launch = model.launches.first(where: { $0.key == key }) {
-                    AgentLaunchDetail(model: model, launch: launch).id(launch.id)
-                } else {
-                    AgentSessionDetail(model: model, workspace: workspace, key: key, openAssistant: openAssistant) { next in
-                        guard pushed == key else { return }
-                        model.select(next); pushed = next
-                    }
-                    .id(key)
+                AgentSessionDetail(model: model, workspace: workspace, key: key, openAssistant: openAssistant) { next in
+                    guard pushed == key else { return }
+                    model.select(next); pushed = next
                 }
+                .id(key)
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)

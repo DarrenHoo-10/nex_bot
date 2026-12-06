@@ -30,6 +30,16 @@ enum AgentDrafts {
     /// The permission mode picked in the + menu, and whether the CLI still has to take it.
     static var permissions: [CliSessionKey: (mode: CliPermissionMode, pending: Bool)] = [:]
 
+    /// What was typed while a session was being started follows it to the session it became.
+    static func adopt(from launch: CliSessionKey?, to key: CliSessionKey) {
+        guard let launch, launch != key else { return }
+        func move<Value>(_ drafts: inout [CliSessionKey: Value]) {
+            if let value = drafts.removeValue(forKey: launch), drafts[key] == nil { drafts[key] = value }
+        }
+        move(&texts); move(&images); move(&files); move(&restored)
+        move(&goals); move(&models); move(&efforts); move(&permissions)
+    }
+
     struct SentRecord {
         let key: CliSessionKey
         let body: String
@@ -228,7 +238,18 @@ struct AgentSessionDetail: View {
     @State private var notes: [CliNote] = []
     @State private var teamPanelOpen = false
 
-    private var session: CliSession? { model.sessions.first { $0.key == key } }
+    /// A session being started shows as itself at once; the computer starts it in the background.
+    private var launch: CliLaunch? { model.launches.first { $0.key == key } }
+    private var session: CliSession? { model.sessions.first { $0.key == key } ?? launch.map(CliLaunches.row) }
+
+    private static func launchStatus(_ launch: CliLaunch) -> String {
+        switch launch.phase {
+        case .starting: "正在启动"
+        case .sending: "正在发送"
+        case .sent: "等待会话同步"
+        case .failed: launch.target == nil ? "未启动" : "发送失败"
+        }
+    }
 
     var body: some View {
         let _ = nexAgentSkinRaw
@@ -245,6 +266,7 @@ struct AgentSessionDetail: View {
         }
         .onDisappear { model.closeSession(key) }
         .task(id: key) {
+            guard !CliLaunches.isLaunchKey(key) else { return }
             notes = (try? await model.notes(for: key)) ?? []
         }
         .task(id: "\(key)|\(scenePhase == .active)") {
@@ -342,10 +364,15 @@ struct AgentSessionDetail: View {
             model.sessions.first(where: { $0.key == b.run.leadKey }).map { model.displayTitle(for: $0) } ?? b.run.title
         } ?? ""
         let sideCount = model.sideSessions(of: key).count
+        let launch = self.launch
+        let launchFailure: String? = {
+            guard let launch, case .failed(let reason) = launch.phase else { return nil }
+            return reason
+        }()
 
         let conversationColumn = VStack(spacing: 0) {
             #if os(macOS)
-            macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount)
+            macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.map(Self.launchStatus))
             #endif
             if let workerBinding {
                 AgentTeamWorkerBanner(
@@ -402,6 +429,20 @@ struct AgentSessionDetail: View {
                     .padding(.horizontal, 14).padding(.vertical, 6)
                 }
                 .frame(maxHeight: 300)
+            }
+
+            if let launch, let launchFailure {
+                VStack(alignment: .leading, spacing: 6) {
+                    AgentByline(engine: launch.request.engine)
+                    Text(launchFailure).font(.footnote).foregroundStyle(Theme.danger)
+                    HStack(spacing: 10) {
+                        Button("重试") { model.retryLaunch(launch.id) }.buttonStyle(ConversationActionButtonStyle())
+                        Button("关闭") { model.dismissLaunch(launch.id) }.buttonStyle(ConversationActionButtonStyle(tone: .dark))
+                    }
+                }
+                .frame(maxWidth: 740, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 14).padding(.vertical, 6)
             }
 
             AgentComposer(
@@ -612,7 +653,8 @@ struct AgentSessionDetail: View {
         .buttonStyle(.plain)
     }
 
-    private func macHeader(_ session: CliSession, attach: Bool, teamRuns: [CliTeamRunView], sideCount: Int) -> some View {
+    /// `status` replaces the session's own state while it is being started.
+    private func macHeader(_ session: CliSession, attach: Bool, teamRuns: [CliTeamRunView], sideCount: Int, status: String? = nil) -> some View {
         let tone = CliSessions.tone(session)
         let metaText = [agentName(session.engine), CliSessions.projectLabel(session), session.gitBranch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         let activeTeamRun = teamRuns.first { $0.status.isLive }
@@ -645,7 +687,7 @@ struct AgentSessionDetail: View {
                 }
                 Spacer(minLength: 8)
                 if tone == .running || tone == .offline || tone == .stopped {
-                    CliChip(text: CliSessions.statusLabel(session), tone: tone)
+                    CliChip(text: status ?? CliSessions.statusLabel(session), tone: tone)
                 }
 
                 if showTeamControl {
@@ -2713,6 +2755,7 @@ private struct AgentComposer: View {
         .padding(.horizontal, 12).padding(.top, companionsEnabled ? 16 : 4).padding(.bottom, 10)
         #endif
         .onAppear {
+            AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
             draft = AgentDrafts.texts[session.key] ?? ""
             effort = AgentDrafts.efforts[session.key]
             chosenModel = AgentDrafts.models[session.key] ?? ""

@@ -8,6 +8,9 @@ import { CliApiError, cliErrorText, sendMessage, startSession, uploadAttachment 
 import type { LaunchChoice } from "./CliModelMenu";
 import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, type PickedFile } from "./composer-additions";
 import { useReview } from "./WorkbenchReview";
+import { isLaunchKey, LAUNCH_PREFIX } from "./launch-key";
+
+export { isLaunchKey };
 
 export interface LaunchRequest {
   deviceId: string;
@@ -55,12 +58,7 @@ export interface LaunchEcho { text: string; at: number; images?: readonly File[]
 /** Ids that make a retry the same request: the device reuses the worktree, Core the message. */
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
 
-const LAUNCH_PREFIX = "launch-";
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export function isLaunchKey(key: string | null | undefined): boolean {
-  return !!key && key.split(":")[2]?.startsWith(LAUNCH_PREFIX) === true;
-}
 
 /** The list row a launch shows as until its session is listed. */
 export function launchRow(launch: Launch): CliSessionView {
@@ -81,6 +79,12 @@ export function launchRow(launch: Launch): CliSessionView {
     hidden: false,
     online: true,
   };
+}
+
+/** How far a launch got, where the session's own state would show. */
+export function launchStatus(launch: Launch): string {
+  if (launch.phase === "failed") return launch.target ? "发送失败" : "未启动";
+  return launch.phase === "starting" ? "正在启动" : launch.phase === "sending" ? "正在发送" : "等待会话同步";
 }
 
 /** What `git worktree add -b` and the device accept as a new branch name. */
@@ -199,6 +203,10 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     const id = crypto.randomUUID();
     const entry: Launch = { ...request, id, key: `${request.deviceId}:${request.engine}:${LAUNCH_PREFIX}${id.slice(0, 8)}` as CliSessionKey, createdAt: Date.now(), phase: "starting" };
     setLaunches((current) => [entry, ...current]);
+    // the session's pane opens at once with the first message and the model it starts with
+    const first = attachmentPreview(request.message, request.files ?? []);
+    if (first.text || first.images.length) echoes.current.set(entry.key, { ...first, at: entry.createdAt });
+    saveLaunch(entry.key, request.choice);
     void run(entry);
     return entry;
   }, [run]);
@@ -211,8 +219,10 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
   const dismiss = useCallback((id: string) => {
     if (running.current.has(id)) return;
     attempts.current.delete(id);
+    const entry = launches.find((launch) => launch.id === id);
+    if (entry) echoes.current.delete(entry.key);
     setLaunches((current) => current.filter((launch) => launch.id !== id));
-  }, []);
+  }, [launches]);
 
   // a launch whose session is listed and whose message went out is done: the real row takes over
   const listed = new Set(sessions.map((session) => session.key));
@@ -221,6 +231,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     if (!done.length) return;
     const ids = new Set(done.map((entry) => entry.id));
     for (const id of ids) attempts.current.delete(id);
+    for (const entry of done) echoes.current.delete(entry.key);
     setLaunches((current) => current.filter((entry) => !ids.has(entry.id)));
   }, [done.map((entry) => entry.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
 

@@ -19,6 +19,7 @@ import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
 import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
 import type { CliStream } from "./stream";
+import { isLaunchKey } from "./launch-key";
 import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
 import type { CliQueueEntry } from "./api";
 import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, toolSummary, userTurns, type ActivityItem, type Block } from "./transcript";
@@ -697,6 +698,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
       if (stopped || release) return;
+      if (isLaunchKey(sessionKey)) { setLoading(false); return; }
       clearTimeout(fallback);
       localTail.current = cached;
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks ?? [] : undefined);
