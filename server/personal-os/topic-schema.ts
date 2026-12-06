@@ -33,6 +33,22 @@ ALTER TABLE assistant_memories ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'nor
 ALTER TABLE assistant_topics ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
 `;
 
+/**
+ * Migration 82 (memory v2, step 2): the one-time cleanup of what existed before. Per assistant, `classes-v1` re-reads the
+ * facts and experiences written before migration 81 under the new classes, then `dedupe-v1` merges the topics that were the
+ * same subject (split by the old classes, or made twice). Only rows that exist now are their work (`snapshot_rowid`); a new
+ * installation starts with nothing to clean. `topic_pairs_judged` keeps the pairs the model found to be different subjects.
+ */
+export const memoryCleanupSchema = `
+CREATE TABLE IF NOT EXISTS topic_pairs_judged(a TEXT NOT NULL,b TEXT NOT NULL,verdict TEXT NOT NULL,judged_at INTEGER NOT NULL,PRIMARY KEY(a,b)) STRICT;
+INSERT OR IGNORE INTO assistant_memory_migrations(bot_id,name,state,snapshot_rowid,started_at)
+  SELECT m.bot_id,'classes-v1','running',MAX(m.rowid),CAST(unixepoch('subsec')*1000 AS INTEGER) FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+  WHERE m.kind IN ('fact','experience') AND m.status='active' AND m.asserted_by IS NULL AND b.status='active' GROUP BY m.bot_id;
+INSERT OR IGNORE INTO assistant_memory_migrations(bot_id,name,state,snapshot_rowid,started_at)
+  SELECT m.bot_id,'dedupe-v1','running',MAX(m.rowid),CAST(unixepoch('subsec')*1000 AS INTEGER) FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+  WHERE m.kind='topic' AND m.status='active' AND b.status='active' GROUP BY m.bot_id;
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;
