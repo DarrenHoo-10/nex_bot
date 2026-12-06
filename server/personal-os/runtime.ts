@@ -26,6 +26,7 @@ import { retentionKey } from "./call-retention.ts";
 import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens } from './assistant-model.ts';
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
+import { publicItem, taskAudience, type Audience } from './memory-scope.ts';
 import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
 import { MAINTAIN_IDLE_MS, OUTPUT_TRUNCATED, entryTarget, maintenanceWork, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
@@ -34,6 +35,8 @@ import { SECRET_EXTERNAL_CHANNEL_RULE, SECRET_SYSTEM_RULE } from "./request-prom
 import type { ModelScope } from './calibration.ts';
 import { isolateSource } from './topic-access.ts';
 import { discoverPiExtensionPaths, extensionToolStepName, isBridgedExtensionTool, resolveBridgedExtensionTool } from './pi-extensions/index.ts';
+/** A directory entry without the user topics an assistant looks after (their names are the owner's private memory). */
+const withoutDuties = <T,>(peer: T): T => { const { responsibilities: _duties, ...rest } = peer as T & { responsibilities?: unknown }; return rest as T; };
 
 interface Running {
   child: ChildProcess;
@@ -269,7 +272,7 @@ export class TaskRuntime {
   onDelegation?: (link: Row, completed: boolean) => void;
   prepareConversation?: (conversationId:string)=>void;
   agentHistory?: (botId: string, taskId: string) => string;
-  historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }) => unknown[];
+  historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }, audience?: Audience) => unknown[];
   authorizeTask?: (task: Row) => Promise<boolean>;
   localTaskAllowed?: (task: Row) => boolean;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
@@ -786,7 +789,9 @@ export class TaskRuntime {
     const allDirectory = directory(this.store);
     // Availability and the directory revision change whenever any peer starts or ends a task; they go to the volatile block.
     const others = allDirectory.filter((peer) => peer.id !== bot.id);
-    const peers = others.map(({ availability: _availability, directory_version: _revision, ...peer }) => ({ ...peer, instructions: String(peer.instructions).slice(0, 2000), description: String(peer.description).slice(0, 2000) }));
+    // A group chat (public audience) sees nothing of the owner's private memory: no topic names in the peer list, a public-only core memory.
+    const audience = taskAudience(this.store, taskId);
+    const peers = others.map(({ availability: _availability, directory_version: _revision, ...peer }) => ({ ...(audience === "public" ? withoutDuties(peer) : peer), instructions: String(peer.instructions).slice(0, 2000), description: String(peer.description).slice(0, 2000) }));
     const peerStatus = { directory_version: others[0]?.directory_version ?? allDirectory[0]?.directory_version ?? null, peers: others.map((peer) => ({ id: peer.id, availability: peer.availability })) };
     // The origin of a conversation's tasks never changes, so the role block keeps the cached prefix stable.
     const group = this.groupPrompt?.(taskId);
@@ -815,7 +820,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 可用连接器：${JSON.stringify(this.connectorDirectory?.(String(bot.id)) ?? [])}。需要时查询 connector 工具用法。
 内置通用技能目录：${JSON.stringify(skillList())}。用 skill.list 查找自己的自定义技能，与任务相关时用 skill.read 阅读操作说明。
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
-长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id))}`;
+长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id), audience)}`;
     // The memories recalled for this task's input: fixed when the task's first request is made, never recomputed here.
     const recalled = this.recalls.block(taskId);
     const topicVolatile = topic ? `\n当前话题上下文：${JSON.stringify({
@@ -1693,7 +1698,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         const query = text(args.query, 200);
         // One hybrid retrieval (BM25 + vectors + rerank, with graceful degradation) serves the memories, documents and
         // archives of a text query; entry:/message:/episode:/memory: name a single record and skip ranking.
-        const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id) });
+        // A group chat (public audience) only finds what was said in public conversations (memory-scope.ts).
+        const audience = taskAudience(this.store, String(call.task_id));
+        const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
         const semantic = await this.memory.recall(String(call.bot_id), query, undefined, found);
         // Authorization is rechecked after the asynchronous provider boundary.
         if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
@@ -1701,10 +1708,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
         // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
         const plain = !/^(entry|message|episode):/.test(query);
-        result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
+        result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
         this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
       }
-      else if (call.tool_name === "memory.read") { result = this.memory.read(String(call.bot_id), text(args.documentId, 100)); this.memory.consume(String(call.task_id), [], [text(args.documentId, 100)]); }
+      else if (call.tool_name === "memory.read") {
+        const documentId = text(args.documentId, 100);
+        if (taskAudience(this.store, String(call.task_id)) === "public" && !publicItem(this.store, "document", this.store.get("SELECT source_json FROM memory_documents WHERE id=?", documentId) ?? {})) throw new Error("群聊中不能读取私人记忆");
+        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [], [documentId]);
+      }
       else if (call.tool_name === "memory.reflect") result = await this.memory.reflect(String(call.bot_id), text(args.query, 1000), String(call.task_id));
       else if (call.tool_name === "memory.write" && args.scope==='context') {
         // One note per conversation, at most WORKING_NOTE_TOKENS: a longer one is refused, never cut.
@@ -1715,15 +1726,22 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         this.store.run('INSERT INTO conversation_working_notes VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET content=excluded.content,task_id=excluded.task_id,version=excluded.version,updated_at=excluded.updated_at',call.conversation_id,call.bot_id,content,call.task_id,version+1,now());
         result={saved:true,version:version+1};
       }
-      else if (call.tool_name === "memory.topic") result = this.memory.personal.tree.run(String(call.bot_id), args, { taskId: String(call.task_id) });
+      else if (call.tool_name === "memory.topic") {
+        if (taskAudience(this.store, String(call.task_id)) === "public") throw new Error("群聊中不能查看或调整记忆主题");
+        result = this.memory.personal.tree.run(String(call.bot_id), args, { taskId: String(call.task_id) });
+      }
       else if (call.tool_name === "memory.core.update" && args.scope === "workspace") {
+        if (taskAudience(this.store, String(call.task_id)) === "public") throw new Error("群聊中不能修改关于用户的共享记忆");
         result = this.memory.core.updateAbout(String(call.bot_id), args.patch, String(call.id));
       }
       else if (call.tool_name === "memory.core.update") result = this.memory.core.update(String(call.bot_id), args, String(call.id), (ref) => this.memory.refExists(String(call.bot_id), ref));
       else if (call.tool_name === "memory.write") result = this.memory.write(String(call.bot_id), { ...args, documentId: call.target_id }, String(call.id));
       else if (call.tool_name === "memory.delete") { this.memory.remove(text(args.documentId, 100), Number(args.expectedVersion)); result = { deleted: true }; }
       else if (call.tool_name === "memory.forget") result = this.memory.forget(String(call.bot_id), args, String(JSON.parse(String(call.authorization_snapshot_json)).forgetRevision));
-      else if (call.tool_name === "agent.directory") result = { agents: directory(this.store).filter((peer) => peer.id !== call.bot_id) };
+      else if (call.tool_name === "agent.directory") {
+        const shown = taskAudience(this.store, String(call.task_id)) === "public" ? withoutDuties : <T,>(peer: T) => peer;
+        result = { agents: directory(this.store).filter((peer) => peer.id !== call.bot_id).map(shown) };
+      }
       else if (String(call.tool_name).startsWith("group.") && this.groupExecutor) result = await this.groupExecutor(call, args);
       else if ((call.tool_name === "agent.create" || call.tool_name === "agent.update" || call.tool_name === "agent.feishuDelivery") && this.agentExecutor) result = this.agentExecutor(call, args);
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };

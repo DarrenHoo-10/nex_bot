@@ -133,6 +133,16 @@ ALTER TABLE assistant_memories ADD COLUMN valid_to INTEGER;
 | 2 范围 | 第 6 节：默认共享、受限类别、群范围；精简 `user_topic_access` 与主题树 | 群里召回不到用户范围；受限内容只有授权助手可见 |
 | 3 桥接与图谱 | NexAgent 决定入记忆；Hindsight 只读桥接；记忆图谱（Web 与 Apple 同步） | 各项单独验收 |
 
-## 11. 验证
+## 11. 实现进度
+
+- **第 0 期**：已上线（随 0.9.81）。
+- **第 1 期第 1 步**（分支 `memory/v2`）：
+  - 迁移 81 增加 `asserted_by`、`about`、`sensitivity`；抽取按“关于谁”定 `fact`/`experience`，“用户说的”须引用用户消息，去掉按来源角色强制改成经验的规则（`classifyItem`）。
+  - 受限类别：按类别或关键词标记，受限事实只进受限主题；受限的用户主题只有制作者和被授权的助手可读（`visibility`）。
+  - 群聊隔离（`memory-scope.ts`）：公开受众（飞书群话题、从中派出的后台任务与委派）的任务里，召回、`memory.search`、精确引用展开、原文搜索和核心记忆只用公开对话里说过的内容；`memory.read` 不读私人文档；`memory.topic` 与“关于用户”的共享行不可在群聊里调整；同伴目录不带主题名。
+  - 现状说明：11-27 起所有助手已能读全部用户主题，所以“默认共享”的读取一侧早已生效；第 1 步补上的是受限门槛和群聊隔离。
+- 实体与实体页仍按第 3 节做；实现时实体直接用 `assistant_topics`（已有 `aliases_json`、`parent_id`），不再另建 `memory_entities`。
+
+## 12. 验证
 
 按 [docs/verification/README.md](../verification/README.md)：只在临时目录的隔离实例里验证写入，用合成模型与合成检索服务；不碰线上数据。迁移在线上数据的 `.backup` 副本上预演。提交与推送只跑静态检查，核心链路测试由 CI 运行。

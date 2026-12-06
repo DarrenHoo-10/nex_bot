@@ -21,6 +21,18 @@ ALTER TABLE assistant_memories_v35 RENAME TO assistant_memories;
 CREATE INDEX assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 `;
 
+/**
+ * Migration 81 (memory v2, docs/plans/memory-v2.md): who said a fact (user | assistant | tool), what it is about
+ * (user | world | assistant), and whether it is restricted (health, financial accounts, documents and credentials,
+ * family). Rows written before keep NULL classes and are read as their kind always was; their sensitivity is 'normal'.
+ */
+export const memoryClassSchema = `
+ALTER TABLE assistant_memories ADD COLUMN asserted_by TEXT;
+ALTER TABLE assistant_memories ADD COLUMN about TEXT;
+ALTER TABLE assistant_memories ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE assistant_topics ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;

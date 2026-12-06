@@ -1,6 +1,7 @@
 import { CoreStore, now, type Row } from './store.ts';
 import { tokens } from './token-estimate.ts';
 import { residentTopics, type ResidentItem } from './topic-access.ts';
+import { publicMemory } from './memory-scope.ts';
 
 // Core memory (docs/plans/memory-recall.md section 4.2): the small, stable memory every request of an assistant
 // carries in the cacheable system prompt. One per assistant plus one shared by the workspace, each stored as
@@ -147,6 +148,15 @@ export class CoreMemory {
   render(botId: string): string {
     const bot = this.read('bot', botId);
     return renderCore(bot.content, this.read('workspace').content, bot.version, residentTopics(this.store, botId));
+  }
+  /**
+   * The core memory of a group chat (a public task, memory-scope.ts): nothing about the user, no resident topics, and of the
+   * index only the lines of topics everything of which was said in public. A line written by hand names no topic and stays out.
+   */
+  renderPublic(botId: string): string {
+    const bot = this.read('bot', botId), workspace = this.read('workspace');
+    const shown = (line: CoreTopic) => typeof line.ref === 'string' && line.ref.startsWith('memory:') && publicMemory(this.store, line.ref.slice(7));
+    return renderCore({ about: [], topics: bot.content.topics.filter(shown) }, { about: [], topics: workspace.content.topics.filter(shown) }, bot.version);
   }
   view(botId: string) {
     this.assertBot(botId);
