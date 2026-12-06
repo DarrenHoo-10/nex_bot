@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { fromMarkdown } from "mdast-util-from-markdown";
 
-import { fromAnthropic, toAnthropic } from "../memory-gateway.ts";
+import { fromAnthropic, toAnthropic } from "../anthropic-messages.ts";
 import { text, type CoreStore } from "../store.ts";
 import {
   canOfferManualCliTranslation,

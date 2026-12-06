@@ -2,7 +2,7 @@
 
 
 Core runs under Node.js 24+ on the backend host. It has no Electron window,
-tray, desktop login storage, bundled Hindsight/Python/PostgreSQL or ML weights.
+tray, desktop login storage, bundled Python/PostgreSQL or ML weights.
 Use a native build for the target OS/CPU because the PDF runtime includes a
 platform-specific canvas module. Mac and Windows clients use the same thin
 shell and connect to this service.
@@ -109,10 +109,10 @@ state. It loads UI from Core and includes no Agent/Pi runtime, database, PDF
 engine, local terminal or Device Node. Closing it does not stop the backend.
 Account logout revokes that session. Other valid clients remain independent.
 
-Models and memory plugins are configured in Settings after login; their
-credentials are stored in Core's encrypted vault. The external Hindsight
-plugin is independently deployed and configured. Saved plugin changes apply
-when the backend service restarts. Closing a client never stops that service.
+Models are configured in Settings after login; their credentials are stored
+in Core's encrypted vault. Long-term memory is Core's own (SQLite); embeddings
+and reranking use the endpoints in `NEX_EMBEDDINGS_*` and `NEX_RERANK_*`.
+Closing a client never stops the backend service.
 
 ## Deployment management
 
@@ -134,5 +134,4 @@ Stop the old desktop application and keep its profile plus a backup. To reuse an
 Core data directory and 32-byte vault key; copying SQLite alone cannot decrypt
 existing credentials. The former desktop's OS-encrypted vault key requires an
 explicit export/migration. This release does not automatically read, delete or
-migrate a live desktop profile. Embedded Hindsight data is migrated separately
-into the external service before enabling that plugin.
+migrate a live desktop profile.

@@ -15,7 +15,7 @@ import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
-import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
@@ -822,7 +822,7 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(todoInboxSchema);
       this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
     });
-    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema]] as const) {
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema], [85, dropAdapterSchema]] as const) {
       if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
         this.db.exec(schema);
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });
@@ -1211,7 +1211,6 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("bot_policies", { bot_id: botId, ...this.scope(), policy_json: JSON.stringify({ tools: basicActions, inheritDefaults: true }), approval_mode: "allow_scoped" });
       this.run("INSERT OR IGNORE INTO agent_approval_settings(bot_id,mode,version) VALUES(?,'full',1)", botId);
       this.run("INSERT INTO agent_inboxes(bot_id,workspace_id,owner_user_id) VALUES(?,?,?)", botId, this.workspace, this.owner);
-      this.insert("memory_bank_bindings", { id: id(), ...this.scope(), scope: "bot", bot_id: botId, provider_bank_id: id(), state: "provisioning" });
       this.insert("bot_public_profiles", { bot_id: botId, ...this.scope() });
       if (this.get('SELECT enabled FROM workspace_memory_settings WHERE id=1')?.enabled) {
         this.run('INSERT INTO assistant_memory_settings(bot_id,enabled,updated_at) VALUES(?,1,?)', botId, now());

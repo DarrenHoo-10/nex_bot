@@ -1,8 +1,7 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { request as httpRequest, createServer } from "node:http";
-import { HindsightClient } from "./hindsight.ts";
+import { request as httpRequest } from "node:http";
 import path from "node:path";
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -277,21 +276,6 @@ describe("mandatory built-in account login", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     await request(app, "auth/logout", {}, { Authorization: `Bearer ${owner.body.token}` }); finish!();
     expect(await pending).toBe(401); expect(app.store.get("SELECT id FROM bots WHERE name='禁止晚到写入'")).toBeUndefined();
-  });
-  it("keeps old memory sources queued without login, then permits delivery after account authentication", async () => {
-    const { app } = await fixture(); let requests = 0;
-    const engine = createServer((_req, res) => { requests++; res.writeHead(503, { "Content-Type": "application/json" }); res.end('{}'); });
-    await new Promise<void>((resolve) => engine.listen(0, "127.0.0.1", resolve));
-    try {
-      const botId = app.store.createBot("历史记忆联系人");
-      app.runtime.memory.write(botId, { title: "合成旧记忆", content: "合成用户喜欢中文交流" });
-      app.runtime.memory.ledger.client = new HindsightClient(`http://127.0.0.1:${(engine.address() as { port: number }).port}`, "synthetic-hindsight");
-      await app.runtime.memory.ledger.flush();
-      expect(requests).toBe(0); expect(app.store.get("SELECT status FROM memory_transfers")!.status).toBe("queued");
-      await login(app, await bootstrap(app)); await app.runtime.memory.ledger.flush();
-      expect(requests).toBeGreaterThan(0);
-      expect(app.store.get("SELECT status FROM memory_transfers")!.status).toBe("queued");
-    } finally { app.runtime.memory.ledger.client = undefined; await new Promise<void>((resolve) => { engine.close(() => resolve()); engine.closeAllConnections(); }); }
   });
   it("requires fresh validation on Core restart and preserves the mapped owner and agents", async () => {
     const f = await fixture(); const loginResult = await login(f.app, await bootstrap(f.app)); const botId = f.app.store.createBot("已有 Agent");

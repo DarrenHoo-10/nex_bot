@@ -81,7 +81,7 @@ try {
   if (next.coreId !== state.coreId || !readFileSync(path.join(root, "vault-key.bin")).equals(key)) throw new Error("Service restart changed identity or vault");
   const restored = await request(next.origin, "state", undefined, token);
   if (restored.status !== 200 || restored.body.bots[0]?.name !== "后端持久联系人") throw new Error("Restart lost account/data");
-  if (restored.body.memoryPlugin.enabled || existsSync(path.join(root, "memory-runtime"))) throw new Error("Service launched bundled memory");
+  if (existsSync(path.join(root, "memory-runtime"))) throw new Error("Service launched bundled memory");
   await request(next.origin, "auth/logout", {}, token);
   if ((await request(next.origin, "state", undefined, token)).status !== 401) throw new Error("Logout retained business access");
   if (otherToken) {
