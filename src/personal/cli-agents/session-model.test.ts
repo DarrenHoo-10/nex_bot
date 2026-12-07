@@ -111,6 +111,7 @@ describe("what the composer offers", () => {
     expect(composerMode(session({ online: false }))).toEqual({ kind: "blocked", hint: "电脑离线" });
     expect(composerMode(session({ liveIn: "terminal", terminal: undefined }))).toEqual({ kind: "blocked", hint: "在电脑上运行" });
     expect(composerMode(session({ liveIn: "desktop", terminal: undefined }))).toEqual({ kind: "blocked", hint: "在 Claude 桌面应用中打开" });
+    expect(composerMode(session({ engine: "codex", liveIn: "desktop", terminal: undefined }))).toEqual({ kind: "blocked", hint: "在 Codex 桌面应用中打开" });
   });
 
   it("attaches only to a live nex_bot terminal", () => {

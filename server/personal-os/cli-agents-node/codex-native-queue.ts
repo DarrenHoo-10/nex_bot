@@ -6,6 +6,7 @@ import { DaemonError } from "./codex-daemon.ts";
 const exec = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACK = /^Queued message (\S+) for thread ([\da-f-]+)\.$/i;
+export const CODEX_QUEUE_HELP = /\bcodex queue\b[^\n]*--thread <THREAD>[^\n]*--message <TEXT>/;
 
 export interface CodexQueueTarget {
   file: string;
@@ -56,7 +57,7 @@ export async function tryManagedCodexQueue(target: CodexQueueTarget & { version:
     const results = await Promise.all([execute(target.file, ["--version"], probe), execute(target.file, ["queue", "--help"], probe)]);
     [version, help] = results.map((result) => result.stdout);
   } catch { return false; }
-  if (version.trim() !== `codex-cli ${target.version}` || !/\bcodex queue\b[^\n]*--thread <THREAD>[^\n]*--message <TEXT>/.test(help)) return false;
+  if (version.trim() !== `codex-cli ${target.version}` || !CODEX_QUEUE_HELP.test(help)) return false;
   const timeout = await beforeWrite();
   const stdout = await enqueueCodexText(target, execute, timeout);
   if (ACK.exec(stdout.trim())?.[2] !== target.threadId) throw new DaemonError("unknown", "Codex 未确认目标会话的队列收件");

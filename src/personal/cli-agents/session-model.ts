@@ -350,6 +350,7 @@ export function composerMode(session: CliSessionView): ComposerMode {
   // A Claude's inbox or external ZCode desktop host takes Stop; the Codex daemon has no stop path.
   if (sendsOutside(session)) return { kind: "send", running: ((session.engine === "claude" && session.sendVia === "inbox") || session.sendVia === "host") && (session.state === "running" || session.state === "waiting"), outside: true };
   if (session.liveIn === "desktop" && session.engine === "claude") return { kind: "blocked", hint: "在 Claude 桌面应用中打开" };
+  if (session.liveIn === "desktop" && session.engine === "codex") return { kind: "blocked", hint: "在 Codex 桌面应用中打开" };
   if (session.liveIn === "desktop" && session.engine === "zcode") return { kind: "blocked", hint: "在 ZCode 桌面应用中打开" };
   return { kind: "blocked", hint: session.writerUnknown ? "可能在电脑上打开" : "在电脑上运行" };
 }

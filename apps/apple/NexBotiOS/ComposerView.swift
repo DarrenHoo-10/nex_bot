@@ -69,7 +69,20 @@ struct ComposerView: View {
     var body: some View {
         VStack(spacing: 6) {
             if let error = errorText {
-                Text(error).font(.footnote).foregroundStyle(Theme.danger).frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(error).font(.footnote).foregroundStyle(Theme.danger).frame(maxWidth: .infinity, alignment: .leading)
+                    if case .acceptedSyncFailed = conversation.sendStatus {
+                        Button("重新同步") { Task { await workspace.refresh() } }
+                            .font(.footnote.weight(.medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.primary)
+                    } else if conversation.sendStatus != nil && canSend {
+                        Button("重试") { Task { await send() } }
+                            .font(.footnote.weight(.medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.primary)
+                    }
+                }
             }
             if !mentionCandidates.isEmpty { mentionList }
             if let job = conversation.replyJob { replyBar(job) }
@@ -543,11 +556,13 @@ struct ComposerView: View {
         guard canSend else { return }
         let keepKeyboard = composerFocused
         menu = nil; actionError = nil
-        let hasText = !conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let submittedDraft = conversation.draft
+        let hasText = !submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
-        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + conversation.draft : ""
+        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + submittedDraft : ""
         if await conversation.send(text: text) {
-            conversation.draft = ""; if !replying { quote = nil }
+            if conversation.draft == submittedDraft { conversation.draft = "" }
+            if !replying { quote = nil }
         }
         if keepKeyboard { composerFocused = true }
     }

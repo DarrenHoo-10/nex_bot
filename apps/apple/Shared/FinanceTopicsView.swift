@@ -740,14 +740,19 @@ struct FinanceTopicsView: View {
 
     private func send() async {
         guard !dictating, !sending, workspace.connection == .connected else { return }
-        let input = pending ?? TopicInput(botID: botID, text: draft.wrappedValue, conversationID: selected, editingMessageID: editingMessageID)
+        let draftKey = selected ?? "new"
+        let submittedDraft = drafts[draftKey] ?? ""
+        let input = pending ?? TopicInput(botID: botID, text: submittedDraft, conversationID: selected, editingMessageID: editingMessageID)
         pending = input; sending = true; errorText = nil
         defer { sending = false }
         do {
             let result = try await workspace.client.sendTopic(input)
-            pending = nil; editingMessageID = nil; drafts[input.conversationId ?? "new"] = ""; selected = result.conversationId; generation += 1
+            pending = nil; editingMessageID = nil
+            let key = input.conversationId ?? "new"
+            if drafts[key] == submittedDraft { drafts[key] = "" }
+            selected = result.conversationId; generation += 1
             await reload()
-        } catch { errorText = error.localizedDescription }
+        } catch { errorText = CoreError.wrap(error).message }
     }
 
     private func loadOlder(_ id: String) async {

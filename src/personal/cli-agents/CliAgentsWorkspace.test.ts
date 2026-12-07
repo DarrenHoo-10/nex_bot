@@ -1613,6 +1613,34 @@ describe("fork", () => {
     expect(fixture.deleteWorkbenchSession).toHaveBeenCalledWith({ id: "row-fork", expectedVersion: 1 });
     expect([...container.querySelectorAll("[role=alert]")].map((entry) => entry.textContent)).toContain("电脑端版本过旧，无法分支");
   });
+
+  it("offers one-click fork takeover for an externally opened Codex Desktop session and delivers the draft", async () => {
+    fixture.branchSession.mockResolvedValue({ id: "row-takeover", parentId: "row-main", version: 1 });
+    fixture.startSession.mockResolvedValue({ key: "dev1:codex:f9" });
+    const desktopCodex = session({
+      key: "dev1:codex:s1",
+      engine: "codex",
+      state: "idle",
+      liveIn: "desktop",
+      terminal: undefined,
+    });
+    await mount({ devices: [device()], sessions: [desktopCodex] }, desktopCodex.key);
+    expect(container.querySelector(".na-takeover-text")?.textContent).toBe("在 Codex 桌面应用中打开");
+    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(input, "我想把回读功能独立评估一下");
+    await click(button("分叉接管"));
+    await flush();
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "codex", "D:\\work\\alpha", {
+      parentId: "row-takeover",
+      forkFrom: "dev1:codex:s1",
+    });
+    expect(fixture.sendMessage).toHaveBeenCalledWith(
+      "dev1:codex:f9",
+      "我想把回读功能独立评估一下",
+      expect.objectContaining({ delivery: "send" }),
+    );
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:codex:f9");
+  });
 });
 
 describe("side chats from Core", () => {

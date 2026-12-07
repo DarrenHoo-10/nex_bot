@@ -635,7 +635,7 @@ export const CLI_ERROR_TEXT: Record<CliErrorCode, string> = {
   cli_missing: "找不到所选运行工具",
   cwd_missing: "工作目录不存在",
   not_found: "会话不存在",
-  not_in_terminal: "会话不在 nex_bot 终端里",
+  not_in_terminal: "会话正在电脑其他窗口打开，关闭后可继续",
   stopped: "会话已停止",
   open_elsewhere: "这个会话正在电脑上运行",
   read_only: "只看，不能输入",

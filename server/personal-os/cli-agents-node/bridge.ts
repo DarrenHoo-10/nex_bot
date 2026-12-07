@@ -1156,7 +1156,11 @@ export class CliAgentBridge {
     if (!hc) return false;
     try {
       const status = (await hc.get(terminal.address)).status;
-      return (status && typeof status === "object" && "state" in status ? (status as { state?: unknown }).state : status) === "blocked";
+      const state = status && typeof status === "object" && "state" in status ? (status as { state?: unknown }).state : status;
+      if (state === "blocked") return true;
+      // Codex startup dialogs (e.g. directory trust) often appear while herdr reports `idle`
+      // before any rollout turn starts; parsePromptScreen strictly rejects normal empty composers.
+      return terminal.engine === "codex" && state !== "done" && state !== "finished";
     } catch {
       return false;
     }
@@ -2315,7 +2319,7 @@ export class CliAgentBridge {
       },
       { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) },
     );
-    if (newCodex) plan.labels[FIRST_CODEX_INPUT] = "1";
+    if (args.engine === "codex") plan.labels[FIRST_CODEX_INPUT] = "1";
     // a worker's terminal is retired once Core reports its collaboration closed
     if (args.team) plan.labels[TEAM_RUN_LABEL] = args.team.runId;
     if (noDaemon) plan.argv.push("--no-daemon");

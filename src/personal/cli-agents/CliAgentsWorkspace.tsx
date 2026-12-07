@@ -6,7 +6,7 @@ import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXm
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import type { CliAnswerDecision, CliDeviceView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
@@ -212,7 +212,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
-  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number } }): Promise<{ key?: CliSessionKey }> => {
+  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number }; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
       // the branch row exists first; the device session binds to it on start
@@ -220,7 +220,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
       // forkFrom: the child carries the parent's conversation instead of starting blank
       let started: { key: CliSessionKey };
       try {
-        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key });
+        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key, ...value?.launch });
       } catch (cause) {
         // a row that never got its session would sit in Core unseen: settle it,
         // and let the list show why (an old executor or a harness without fork)
@@ -539,6 +539,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
                 const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
                 const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
+                const selectedParent = listMeta.get(paneSession.key)?.parent;
+                const atForkLimit = !!(selectedParent && listMeta.get(selectedParent)?.parent);
+                const canForkTakeover = !isLaunchKey(paneSession.key)
+                  && !atForkLimit
+                  && !!selectedDevice?.online
+                  && selectedDevice.cliAgents?.terminal?.ready !== false
+                  && !!selectedDevice.cliAgents?.forkEngines?.includes(paneSession.engine);
                 return (
                 <SessionPane
                   key={paneSession.key}
@@ -556,6 +563,11 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   now={requests.now}
                   onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
+                  onForkTakeover={canForkTakeover ? async (launch) => {
+                    const res = await runWorkbenchAction("fork", paneSession, launch ? { launch } : undefined);
+                    if (!res.key) throw new Error("分支会话启动失败");
+                    return res.key;
+                  } : undefined}
                   onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}

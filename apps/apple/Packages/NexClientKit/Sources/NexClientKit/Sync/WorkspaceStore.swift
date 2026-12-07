@@ -556,10 +556,11 @@ public final class WorkspaceStore {
         }
     }
 
-    /// Refreshes now (pull to refresh, after an action).
-    public func refresh() async {
+    /// Refreshes now (pull to refresh, after an action). Returns true when sync succeeded or was superseded.
+    @discardableResult
+    public func refresh() async -> Bool {
         debounceTask?.cancel(); debounceTask = nil
-        await reload()
+        return await reload()
     }
 
     func scheduleRefresh(after delay: Double? = nil) {
@@ -621,7 +622,7 @@ public final class WorkspaceStore {
     }
 
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
-    func clearContent(invalidateDisk: Bool = true) {
+    func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
         serial += 1
         if invalidateDisk, let scope = diskCacheScope {
             diskCacheScope = nil
@@ -630,11 +631,11 @@ public final class WorkspaceStore {
         state = nil; sync = nil; sessions = []; managedDevices = []
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
-        for c in conversations.values { c.reset() }
+        for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }
     }
 
     func offline() {
-        clearContent(invalidateDisk: false)
+        clearContent(invalidateDisk: false, preserveAcceptedOptimistic: true)
         connection = .resyncing; notice = Self.resyncMessage
     }
 
@@ -656,18 +657,20 @@ public final class WorkspaceStore {
         onSessionEnded?(end)
     }
 
-    private func reload() async {
+    @discardableResult
+    private func reload() async -> Bool {
         let generation = tokenGeneration
-        do { try await performReload() }
+        do { try await performReload(); return true }
         catch {
             let e = CoreError.wrap(error)
-            if e.isCancellation { return }
+            if e.isCancellation { return true }
             if e.status == 401 {
                 // A request signed with a token that was rotated meanwhile is not a lost session.
                 if let task = refreshTask { await task.value }
-                if generation != tokenGeneration, !ended { scheduleRefresh(after: 0); return }
+                if generation != tokenGeneration, !ended { scheduleRefresh(after: 0); return true }
             }
             if e.endsSession { report(e) } else { offline() }
+            return false
         }
     }
 

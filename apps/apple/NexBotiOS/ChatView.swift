@@ -338,7 +338,7 @@ struct ChatView: View {
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
                     .opacity(0.8)
-                Text("发送中…").font(.caption2).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                Text(optimistic.accepted ? "已发送，等待同步…" : "发送中…").font(.caption2).foregroundStyle(Theme.muted).padding(.horizontal, 4)
             }
             .padding(.leading, 56).padding(.top, 14)
             .frame(maxWidth: .infinity, alignment: .trailing)

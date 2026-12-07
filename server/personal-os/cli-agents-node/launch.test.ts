@@ -273,6 +273,17 @@ describe("resolveCli", () => {
     await expect(resolveCli("codex", { platform: "win32", env })).resolves.toBe(path.join(dir, "codex.exe"));
   });
 
+  it("unwraps an npm codex.cmd shim to its bundled native codex.exe on Windows", async () => {
+    const dir = path.join(root, "npm-global");
+    touch(path.join(dir, "codex.cmd"));
+    const archPkg = process.arch === "arm64"
+      ? { pkg: "codex-win32-arm64", triple: "aarch64-pc-windows-msvc" }
+      : { pkg: "codex-win32-x64", triple: "x86_64-pc-windows-msvc" };
+    const nativeExe = touch(path.join(dir, "node_modules", "@openai", archPkg.pkg, "vendor", archPkg.triple, "bin", "codex.exe"));
+    const env = { PATH: dir, PATHEXT: ".CMD;.EXE" };
+    await expect(resolveCli("codex", { platform: "win32", env, cache: false })).resolves.toBe(nativeExe);
+  });
+
   it("matches the Path variable case-insensitively on Windows and ignores non-absolute entries", async () => {
     const dir = path.join(root, "bin");
     touch(path.join(dir, "claude.exe"));

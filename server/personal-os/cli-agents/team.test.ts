@@ -340,8 +340,8 @@ describe("pure nex command validator & worktree trust fixes", () => {
 
     const parsedCodex = parsePromptScreen(codexTrustScreen);
     expect(parsedCodex).not.toBeNull();
-    expect(parsedCodex!.allow.number).toBe("1");
-    expect(parsedCodex!.deny.number).toBe("2");
+    expect(parsedCodex!.allow?.number).toBe("1");
+    expect(parsedCodex!.deny?.number).toBe("2");
 
     const claudeInvertedTrust = [
       "Do you trust the files in this folder?",
@@ -351,8 +351,8 @@ describe("pure nex command validator & worktree trust fixes", () => {
     ].join("\n");
     const parsedClaude = parsePromptScreen(claudeInvertedTrust);
     expect(parsedClaude).not.toBeNull();
-    expect(parsedClaude!.allow.number).toBe("2");
-    expect(parsedClaude!.deny.number).toBe("1");
+    expect(parsedClaude!.allow?.number).toBe("2");
+    expect(parsedClaude!.deny?.number).toBe("1");
   });
 
   it("builds single-launch Codex MCP flags and lead instructions", () => {

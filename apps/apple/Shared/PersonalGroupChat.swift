@@ -290,6 +290,7 @@ struct NativeGroupPanel: View {
         guard !busy else { return }
         busy = true
         errorText = ""
+        let submittedDraft = draft
         let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
         Task {
             defer { busy = false }
@@ -297,11 +298,12 @@ struct NativeGroupPanel: View {
                 _ = try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
                 mutation = NativeGroupMutation()
                 if clear {
-                    draft = ""; targets = []; reply = nil; assigning = nil
+                    if draft == submittedDraft { draft = "" }
+                    targets = []; reply = nil; assigning = nil
                     discussion = false; summarizer = ""; attachments = []; before = nil
                 }
                 revision += 1
-            } catch { errorText = error.localizedDescription }
+            } catch { errorText = CoreError.wrap(error).message }
         }
     }
 

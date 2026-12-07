@@ -432,7 +432,7 @@ private struct MessageList: View {
                                 .padding(.horizontal, 16).padding(.vertical, 9)
                                 .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
                                 .opacity(0.8)
-                            Text("发送中…").font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                            Text(optimistic.accepted ? "已发送，等待同步…" : "发送中…").font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                         }
                         .padding(.leading, 56).padding(.top, 14)
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -452,8 +452,19 @@ private struct MessageList: View {
                         .padding(.top, 14)
                     }
                     if let error = conversation.sendError {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                            if case .acceptedSyncFailed = conversation.sendStatus {
+                                Button("重新同步") { Task { await workspace.refresh() } }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 12, weight: .medium))
+                            } else if conversation.sendStatus != nil && conversation.canSend {
+                                Button("重试") { Task { await conversation.send() } }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                        }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear { atBottom = true; unseenCount = 0 }

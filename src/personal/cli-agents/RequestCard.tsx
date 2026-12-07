@@ -97,6 +97,7 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
 
   const questions = view.questions ?? [];
   const multiQ = question && questions.length > 1;
+  const allowOther = view.tool !== "TerminalPrompt";
   const complete = !question || answersComplete(questions, selection, other);
 
   if (!question) {
@@ -182,7 +183,7 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
                   );
                 })}
 
-                {multiQ ? (
+                {allowOther && multiQ ? (
                   <button
                     type="button"
                     className="na-island-opt na-island-other-chip"
@@ -197,7 +198,7 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
                 ) : null}
               </div>
 
-              {!multiQ ? (
+              {allowOther && !multiQ ? (
                 <div className="na-island-other-box" data-checked={otherChecked ? "1" : "0"}>
                   <button
                     type="button"
@@ -223,7 +224,7 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
                     </div>
                   ) : null}
                 </div>
-              ) : otherChecked ? (
+              ) : allowOther && otherChecked ? (
                 <input
                   type="text"
                   autoFocus

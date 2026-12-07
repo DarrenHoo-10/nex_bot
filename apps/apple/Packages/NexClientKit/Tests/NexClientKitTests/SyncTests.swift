@@ -292,6 +292,111 @@ final class SyncTests: XCTestCase {
         XCTAssertNotEqual(ids[0], ids[1])
     }
 
+    func testCoreErrorDistinguishesOfflineUnreachableAndUncertain() {
+        let offline = CoreError.wrap(URLError(.notConnectedToInternet))
+        XCTAssertEqual(offline.message, "当前无网络连接，请检查网络后重试")
+        XCTAssertFalse(offline.isDeliveryUncertain)
+
+        let unreachable = CoreError.wrap(URLError(.cannotConnectToHost))
+        XCTAssertEqual(unreachable.message, "无法连接服务，请稍后重试")
+        XCTAssertFalse(unreachable.isDeliveryUncertain)
+
+        let dropped = CoreError.wrap(URLError(.networkConnectionLost))
+        XCTAssertEqual(dropped.message, "与服务的连接中断，结果待确认，请重试")
+        XCTAssertTrue(dropped.isDeliveryUncertain)
+
+        let timedOut = CoreError.wrap(URLError(.timedOut))
+        XCTAssertEqual(timedOut.message, "服务响应超时，结果待确认，请重试")
+        XCTAssertTrue(timedOut.isDeliveryUncertain)
+
+        XCTAssertTrue(CoreError(kind: .http, message: "timeout", status: 504).isDeliveryUncertain)
+        XCTAssertFalse(CoreError(kind: .http, message: "busy", status: 503).isDeliveryUncertain)
+    }
+
+    func testSendAcceptedButRefreshFailsPreservesOptimisticMessageAndClearsOnRecovery() async throws {
+        let core = StubCore(), fake = Fake()
+        nonisolated(unsafe) var failState = true
+        nonisolated(unsafe) var acceptedClientID: String?
+        core.handle { r in
+            if r.path == "/api/agents/input" {
+                acceptedClientID = r.json["clientId"] as? String
+                return .json(["accepted": true], status: 202)
+            }
+            if r.path == "/api/state" && failState {
+                return StubResponse(status: 502, headers: ["Content-Type": "application/json"], body: Data("{}".utf8))
+            }
+            if r.path == "/api/agents/messages", let cid = acceptedClientID {
+                var row = message(1, role: "user", content: "重要消息")
+                row["source_key"] = "agent-input:b1:\(cid)"
+                return .json(["sync": syncJSON(), "messages": [row], "hasMore": false, "streaming": []])
+            }
+            return fake.handler(r)
+        }
+        let store = makeStore(core); store.select("b1")
+        let conv = store.conversation(for: "b1")
+        conv.draft = "重要消息"
+        let sent = await conv.send()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(conv.draft, "")
+        XCTAssertFalse(conv.isSending)
+        XCTAssertEqual(conv.optimisticMessages.count, 1)
+        XCTAssertTrue(conv.optimisticMessages[0].accepted)
+        XCTAssertEqual(conv.optimisticMessages[0].text, "重要消息")
+        XCTAssertEqual(conv.sendStatus, .acceptedSyncFailed("消息已发送，同步暂失败，正在重新同步"))
+
+        failState = false
+        let recovered = await store.refresh()
+        XCTAssertTrue(recovered)
+        XCTAssertTrue(conv.optimisticMessages.isEmpty)
+        XCTAssertNil(conv.sendStatus)
+        XCTAssertNil(conv.sendError)
+    }
+
+    func testSendUncertainTimeoutKeepsDraftAndReusesClientID() async throws {
+        let core = StubCore(), fake = Fake()
+        nonisolated(unsafe) var timeoutFirst = true
+        core.handle { r in
+            if r.path == "/api/agents/input" && timeoutFirst {
+                timeoutFirst = false
+                return StubResponse(status: 504, headers: ["Content-Type": "application/json"], body: Data("{}".utf8))
+            }
+            if r.path == "/api/agents/input" { return .json(["accepted": true], status: 202) }
+            return fake.handler(r)
+        }
+        let store = makeStore(core); store.select("b1")
+        let conv = store.conversation(for: "b1")
+        conv.draft = "超时重试测试"
+        let first = await conv.send()
+        XCTAssertFalse(first)
+        XCTAssertEqual(conv.draft, "超时重试测试")
+        if case .uncertain = conv.sendStatus { } else { XCTFail("expected uncertain send status, got \(String(describing: conv.sendStatus))") }
+        let second = await conv.send()
+        XCTAssertTrue(second)
+        XCTAssertEqual(conv.draft, "")
+        let ids = core.recorded("/api/agents/input").map { $0.json["clientId"] as? String }
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(ids[0], ids[1])
+    }
+
+    func testSendDoesNotClearNewInputTypedWhileInFlight() async throws {
+        let core = StubCore(), fake = Fake()
+        core.handle { r in
+            if r.path == "/api/agents/input" {
+                return .json(["accepted": true], status: 202, delay: 0.15)
+            }
+            return fake.handler(r)
+        }
+        let store = makeStore(core); store.select("b1")
+        let conv = store.conversation(for: "b1")
+        conv.draft = "第一条"
+        let sending = Task { await conv.send() }
+        for _ in 0..<200 where core.recorded("/api/agents/input").isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        conv.draft = "正在输入第二条"
+        let ok = await sending.value
+        XCTAssertTrue(ok)
+        XCTAssertEqual(conv.draft, "正在输入第二条")
+    }
+
     func testStopCancelsUnfinishedTask() async throws {
         let core = StubCore()
         core.handle { r in

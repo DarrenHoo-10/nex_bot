@@ -1,8 +1,8 @@
 import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionView } from "../../../shared/cli-agents";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight, GitBranch } from "lucide-react";
+import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
@@ -83,6 +83,8 @@ export interface ComposerProps {
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
   onSend(text: string, delivery?: "send"|"queue"|"steer"): Promise<unknown>;
+  /** fork an externally opened session into a managed terminal, optionally delivering the current draft */
+  onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
   /** the session's live outbox; queued entries show, edit, withdraw and steer here */
@@ -109,7 +111,7 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, onSend, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const showsQueue = mode.kind === "send" || (mode.kind === "stopped" && !mode.hint);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
@@ -198,6 +200,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const revisionId = revision?.messageId ?? null;
   const [text, setText] = useState(() => revision?.text ?? drafts.get(key) ?? "");
   const [sending,setSending]=useState(false);
+  const [takingOver, setTakingOver] = useState(false);
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -325,6 +328,44 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const steerLabel = steerQuestionId ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导";
   // the paused note matters only while something waits in the queue
   const pausedNote = !review && queue?.paused && realQueue.length > 0;
+  const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
+  const takeover = async () => {
+    if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
+    const hasDraft = !!(body || hasAttachments);
+    if (hasDraft) {
+      if (tooLarge) { setError("内容太长"); return; }
+      if (extra.goal !== null && !goal) { setError("请填写会话目标"); return; }
+    }
+    const kept = { text, files: extra.files, restored: extra.restored, goal: extra.goal, skill, notes };
+    submitting.current = true;
+    setTakingOver(true);
+    setError("");
+    setNote("");
+    let forkedKey: CliSessionKey | null = null;
+    try {
+      await onTakeover(async (nextKey) => {
+        forkedKey = nextKey;
+        if (!hasDraft) return null;
+        const upload = features?.includes("attach") ? (file: File) => uploadAttachment(nextKey, file) : false;
+        const uploadedRefs = upload ? await attachmentReferences(kept.files, nextKey, upload) : [];
+        const references = [...kept.restored.map((entry) => entry.reference), ...uploadedRefs];
+        const value = [body, ...references].filter(Boolean).join("\n\n");
+        if (utf8ByteLength(value) > MAX_SEND_TEXT) throw Error("消息和附件内容超过可发送长度");
+        rememberSent(nextKey, body, kept.files, kept.restored);
+        drafts.delete(key);
+        saveExtras(key, { files: [], restored: [], goal: kept.goal });
+        if (kept.notes.length) onNotes?.([]);
+        if (mounted.current) { setText(""); setExtra(getExtras(key)); setSkill(""); setPanel(null); }
+        return value;
+      });
+    } catch (cause) {
+      if (forkedKey && kept.text) drafts.set(forkedKey, kept.text);
+      if (mounted.current) setError(cliErrorText(cause));
+    } finally {
+      submitting.current = false;
+      if (mounted.current) setTakingOver(false);
+    }
+  };
   useEffect(() => {
     if (autoFocus) draftRef.current?.focus({ preventScroll: true });
   }, [autoFocus]);
@@ -414,6 +455,15 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
         <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span><span className="na-queued-text" title={entry.text}>{entry.text}</span>
         <span className="na-queued-actions"><button type="button" className="is-icon" aria-label="撤销" data-tip="撤销" onClick={()=>void run(()=>review.run("unqueue",session.key,{id:entry.id}))}><Undo2 size={14}/></button></span>
       </div>)}
+      {canTakeover && mode.kind === "blocked" ? (
+        <div className="na-takeover-bar" role="status">
+          <GitBranch size={13} aria-hidden="true" />
+          <span className="na-takeover-text">{mode.hint}</span>
+          <button type="button" className="na-takeover-action" disabled={busy || sending || takingOver} onClick={() => void takeover()}>
+            {takingOver ? "接管中…" : "分叉接管"}
+          </button>
+        </div>
+      ) : null}
       {pausedNote && queue ? <div className="na-queued-paused" role="status">队列已暂停{queue.pauseReason === "stopped" ? "（已停止）" : queue.pauseReason === "uncertain" ? "（结果待确认）" : queue.pauseReason === "failed" ? "（有失败条目）" : queue.pauseReason === "device_offline" ? "（电脑离线）" : ""}{onQueueResume ? <button type="button" onClick={()=>void run(onQueueResume)}>继续队列</button> : null}</div> : null}
       {!review&&realQueue.map((entry: CliQueueEntry, i) => editingQueue?.id === entry.id ? (
         <div className="na-queued na-queued-edit" key={entry.id}>

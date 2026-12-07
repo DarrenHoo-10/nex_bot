@@ -102,6 +102,22 @@ async function isExecutable(file: string, platform: NodeJS.Platform): Promise<bo
   }
 }
 
+async function unwrapNpmCodexExe(cmdFile: string, platform: NodeJS.Platform): Promise<string | null> {
+  const dir = path.dirname(cmdFile);
+  const archPkg = process.arch === "arm64"
+    ? { pkg: "codex-win32-arm64", triple: "aarch64-pc-windows-msvc" }
+    : { pkg: "codex-win32-x64", triple: "x86_64-pc-windows-msvc" };
+  const candidates = [
+    path.join(dir, "node_modules", "@openai", archPkg.pkg, "vendor", archPkg.triple, "bin", "codex.exe"),
+    path.join(dir, "node_modules", "@openai", "codex", "node_modules", "@openai", archPkg.pkg, "vendor", archPkg.triple, "bin", "codex.exe"),
+    path.join(dir, "node_modules", "@openai", "codex", "vendor", archPkg.triple, "bin", "codex.exe"),
+  ];
+  for (const candidate of candidates) {
+    if (await isExecutable(candidate, platform)) return candidate;
+  }
+  return null;
+}
+
 /** Looks `engine` up on PATH the way `where.exe` (Windows, honouring PATHEXT)
  * or `which` (elsewhere) would. Returns the absolute path, or null. The result
  * is cached per PATH/PATHEXT so a re-scan after the user installs the CLI is
@@ -156,6 +172,9 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
         break search;
       }
     }
+  }
+  if (found && isWindows(platform) && engine === "codex" && isCmdScript(found)) {
+    found = (await unwrapNpmCodexExe(found, platform)) ?? found;
   }
   if (useCache) resolveCache.set(key, found);
   return found;
@@ -282,6 +301,11 @@ const LAUNCH_STRATEGIES = new Map<string, HarnessLaunchStrategy>([
   [
     "codex",
     {
+      preferWindowsExe: true,
+      windowsExtraDirs(env) {
+        const local = envValue(env, "LOCALAPPDATA", "win32");
+        return local && path.isAbsolute(local) ? [path.join(local, "Programs", "OpenAI", "Codex", "bin")] : [];
+      },
       startupFlags: CODEX_STARTUP_FLAGS,
       modeArgs(mode, ids) {
         if (mode === "new") return [];

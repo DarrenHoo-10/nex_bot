@@ -23,8 +23,10 @@
 // Only a dialog whose first option says yes and one option says no counts, and
 // an answer is only typed while the same dialog is still on the screen.
 import { createHash, randomUUID } from "node:crypto";
-import { CLI_LIMITS, SUMMARY_MAX, type CliEngine, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SUMMARY_MAX, type CliEngine, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
+
+export const TERMINAL_PROMPT_TOOL = "TerminalPrompt";
 
 export interface ScreenOption {
   /** the number shown before the label (empty for unnumbered cursor menus) */
@@ -37,15 +39,17 @@ export interface ScreenOption {
 }
 
 export interface ScreenPrompt {
+  mode: "permission" | "choice";
+  trust?: boolean;
   title: string;
   /** what the dialog shows between its title and the question */
   body: string[];
   question: string;
   options: ScreenOption[];
-  allow: ScreenOption;
+  allow?: ScreenOption;
   /** allows this kind of call for the rest of the session, when the dialog offers it */
   always?: ScreenOption;
-  deny: ScreenOption;
+  deny?: ScreenOption;
   /** the same dialog reads the same */
   fingerprint: string;
 }
@@ -53,8 +57,8 @@ export interface ScreenPrompt {
 const OPTION_RE = /^\s*(?:[❯›>▶►→*]\s*)?(\d{1,2})[.)]\s+(.+?)\s*$/u;
 const RULE_RE = /^[\s─━═╌┄┈╍┅┉\-_~·•]+$/u;
 const BOX_EDGE_RE = /^[\s│┃|╭╮╰╯┌┐└┘]+|[\s│┃|╭╮╰╯┌┐└┘]+$/gu;
-const YES_RE = /^(yes|allow|approve|proceed|run|trust|是|允许|同意|确定|继续|信任)\b/iu;
-const NO_RE = /^(no|deny|reject|decline|cancel|否|拒绝|取消|不)\b|without trusting/iu;
+const YES_RE = /^(yes|allow|approve|proceed|run|trust|continue|enable|是|允许|同意|确定|继续|信任)\b/iu;
+const NO_RE = /^(no|deny|reject|decline|cancel|quit|exit|skip|否|拒绝|取消|退出|不)\b|without trusting/iu;
 const ALWAYS_RE = /don.?t ask again|during this session|for (?:this|the) session|for the rest of|always allow|本次会话|本会话|不再询问/iu;
 const NOT_ALWAYS_RE = /auto mode|switch to|bypass|自动模式/iu;
 const QUESTION_RE = /[?？]\s*$/u;
@@ -62,7 +66,10 @@ const INLINE_QUESTION_RE = /[?？](?:\s|$)/u;
 const CURSOR_PREFIX_RE = /^\s*[❯›>▶►→]\s*/u;
 const UNNUMBERED_OPTION_RE = /^\s*(?:([❯›>▶►→])\s+)?(.+?)\s*$/u;
 const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing workspace|quick safety check|warning:)\b|信任此文件夹|跳过权限/iu;
-const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit)\b|信任|退出/iu;
+const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
+const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
+const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
+const CONFIRM_FOOTER_RE = /press enter to (?:continue|confirm)|enter to confirm|enter continue/iu;
 const CURSOR_OPTION_RE = /^\s*[❯›>▶►→]\s*(?:\d{1,2}[.)]\s+)?/u;
 const NOISE_RE = /^(tip:|esc to cancel|enter to confirm|tab to amend|press enter|↑\/↓|ctrl\+)/iu;
 /** How far above the bottom of the screen the last option may sit (a footer and blank lines follow it). */
@@ -149,24 +156,31 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     }
     if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
   }
+  const below = lines.slice(last + 1).map((line) => line.trim()).filter(Boolean);
+  const confirmFooter = below.some((line) => CONFIRM_FOOTER_RE.test(line));
   const cursorIndex = found.findIndex((entry) => entry.selected);
   const hasStartupOption = found.some((entry) => STARTUP_OPTION_RE.test(entry.label));
-  const useCursorNav = cursorIndex >= 0 && (!numbered || hasStartupOption);
+  const hasHotkey = (label: string) => /\((esc|[a-z])\)\s*$/iu.test(label);
+  const useCursorNav = cursorIndex >= 0 && (!numbered || hasStartupOption || confirmFooter);
   const options: ScreenOption[] = found.map((entry, index) => {
     const key = numbered ? keyOf(entry.number, entry.label) : "enter";
-    const keys = useCursorNav ? cursorKeys(cursorIndex, index) : [key];
+    const keys = useCursorNav && !(numbered && hasHotkey(entry.label)) ? cursorKeys(cursorIndex, index) : [key];
     return { number: numbered ? entry.number : "", label: entry.label, key, keys };
   });
   // Standard prompts put Yes first; workspace trust dialogs (e.g. Claude new worktree) put "1. No, exit" before "2. Yes, I trust this folder".
-  const allow = YES_RE.test(options[0]!.label)
+  const isYes = (label: string) => YES_RE.test(label) && !NO_RE.test(label);
+  const allow = isYes(options[0]!.label)
     ? options[0]!
     : NO_RE.test(options[0]!.label)
-      ? options.find((option) => YES_RE.test(option.label))
+      ? options.find((option) => isYes(option.label))
       : undefined;
-  if (!allow) return null;
   const deny = options.find((option) => option !== allow && NO_RE.test(option.label));
-  if (!deny) return null;
-  const always = options.find((option) => option !== allow && option !== deny && YES_RE.test(option.label) && ALWAYS_RE.test(option.label) && !NOT_ALWAYS_RE.test(option.label));
+  const hasYesNo = Boolean(allow && deny);
+  // A non-Yes/No menu only qualifies when it has both a TUI selection cursor and an Enter-to-confirm footer.
+  if (!hasYesNo && !(cursorIndex >= 0 && confirmFooter)) return null;
+  const always = hasYesNo
+    ? options.find((option) => option !== allow && option !== deny && isYes(option.label) && ALWAYS_RE.test(option.label) && !NOT_ALWAYS_RE.test(option.label))
+    : undefined;
   // the dialog above the options, up to its top rule
   const above: string[] = [];
   for (let i = first - 1; i >= 0 && above.length < BODY_LINES; i -= 1) {
@@ -196,6 +210,8 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
       const hasStartupOption = options.some((option) => STARTUP_OPTION_RE.test(option.label));
       if (meaningful.length > 0 && hasStartupOption && (hasCursor || hasFooter) && meaningful.some((line) => STARTUP_WARNING_RE.test(line))) {
         q = 0;
+      } else if (meaningful.length > 0 && cursorIndex >= 0 && confirmFooter) {
+        q = meaningful.length - 1;
       }
     }
   }
@@ -205,11 +221,25 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   const before = meaningful.slice(0, q);
   const title = after.length ? question : (before[0] ?? "");
   const body = after.length ? after : before.slice(1);
+  const allText = [title, ...body, question].join("\n");
+  const trust = TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label));
+  const mode: ScreenPrompt["mode"] = !hasYesNo || trust ? "choice" : "permission";
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify([title, body, question, options.map((option) => option.label)]))
+    .update(JSON.stringify([mode, title, body, question, options.map((option) => option.label)]))
     .digest("hex")
     .slice(0, 32);
-  return { title, body, question, options, allow, ...(always ? { always } : {}), deny, fingerprint };
+  return {
+    mode,
+    ...(trust ? { trust: true } : {}),
+    title,
+    body,
+    question,
+    options,
+    ...(allow ? { allow } : {}),
+    ...(always ? { always } : {}),
+    ...(deny ? { deny } : {}),
+    fingerprint,
+  };
 }
 
 /** The card's tool name and text for a dialog. `Read(path)` names the tool and its argument. */
@@ -224,6 +254,27 @@ export function promptCard(prompt: ScreenPrompt, engine: CliEngine): { tool: str
     tool: clipUnits(tool, CLI_LIMITS.requestTool),
     summary: clipUnits(summary, SUMMARY_MAX),
     ...(rest.length ? { detail: clipUnits(rest.join("\n"), CLI_LIMITS.requestDetail) } : {}),
+  };
+}
+
+/** The interactive question card for a terminal choice / trust dialog. */
+export function promptQuestionCard(prompt: ScreenPrompt, engine: CliEngine): { tool: string; summary: string; questions: CliRequestQuestion[] } {
+  const contextLines: string[] = [];
+  if (prompt.title && prompt.title !== prompt.question) contextLines.push(prompt.title);
+  for (const line of prompt.body) {
+    if (line && line !== prompt.question && line !== prompt.title) contextLines.push(line);
+  }
+  const cleanContext = contextLines.map((line) => line.replace(/^[>›❯]\s+/u, "").trim()).filter(Boolean);
+  const questionText = [prompt.question, ...cleanContext].join("\n");
+  const header = prompt.trust ? "目录信任" : (engine === "codex" ? "Codex" : "Claude");
+  const clippedQuestion = clipUnits(questionText, CLI_LIMITS.requestQuestion);
+  const options = prompt.options
+    .slice(0, CLI_LIMITS.requestOptions)
+    .map((option) => ({ label: clipUnits(option.label, CLI_LIMITS.requestOption) }));
+  return {
+    tool: TERMINAL_PROMPT_TOOL,
+    summary: clipUnits(prompt.question, SUMMARY_MAX),
+    questions: [{ header: clipUnits(header, CLI_LIMITS.requestOption), question: clippedQuestion, options, multiSelect: false }],
   };
 }
 
@@ -338,16 +389,24 @@ export class ScreenPrompts {
     } else if (now - seen.at < grace) {
       return;
     }
-    const card = promptCard(prompt, terminal.engine);
-    const message: Extract<DeviceCliMessage, { type: "cli.request" }> = {
-      type: "cli.request",
-      ref: terminal.ref,
-      id: randomUUID(),
-      kind: "permission",
-      ...card,
-      ...(prompt.always ? { always: true } : {}),
-      expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
-    };
+    const message: Extract<DeviceCliMessage, { type: "cli.request" }> = prompt.mode === "choice"
+      ? {
+          type: "cli.request",
+          ref: terminal.ref,
+          id: randomUUID(),
+          kind: "question",
+          ...promptQuestionCard(prompt, terminal.engine),
+          expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
+        }
+      : {
+          type: "cli.request",
+          ref: terminal.ref,
+          id: randomUUID(),
+          kind: "permission",
+          ...promptCard(prompt, terminal.engine),
+          ...(prompt.always ? { always: true } : {}),
+          expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
+        };
     this.open.set(terminal.ref, { id: message.id, terminal, prompt, message });
     if (this.options.linked()) this.options.emit(message);
   }
@@ -369,8 +428,8 @@ export class ScreenPrompts {
     }
   }
 
-  /** Presses the dialog's key, but only while the same dialog is on the screen. */
-  async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean }): Promise<string> {
+  /** Presses the dialog's key(s), but only while the same dialog is on the screen. */
+  async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean; answers?: Record<string, string> }): Promise<string> {
     const open = [...this.open.values()].find((entry) => entry.id === args.id);
     if (!open) throw new ScreenPromptError("not_found", "request is closed");
     const current = parsePromptScreen(await this.options.read(open.terminal.address));
@@ -378,11 +437,28 @@ export class ScreenPrompts {
       this.close(open, "terminal");
       throw new ScreenPromptError("not_found", "request is closed");
     }
-    const option = args.decision === "deny" ? current.deny : args.always === true && current.always ? current.always : current.allow;
+    let keys: string[];
+    if (current.mode === "choice") {
+      if (args.decision === "deny") {
+        keys = current.deny ? current.deny.keys : ["esc"];
+      } else {
+        const questionKey = open.message.questions?.[0]?.question;
+        const picked = (questionKey ? args.answers?.[questionKey] : undefined) ?? Object.values(args.answers ?? {})[0];
+        const chosen = picked
+          ? current.options.find((option) => option.label === picked || clipUnits(option.label, CLI_LIMITS.requestOption) === picked)
+          : undefined;
+        if (!chosen) throw new ScreenPromptError("invalid", "请选择有效选项");
+        keys = chosen.keys;
+      }
+    } else {
+      const option = args.decision === "deny" ? current.deny : args.always === true && current.always ? current.always : current.allow;
+      if (!option) throw new ScreenPromptError("invalid", "选项不可用");
+      keys = option.keys;
+    }
     // Core closes its copy when this answer succeeds; while the key is on its way no scan may take the dialog again
     this.open.delete(open.terminal.ref);
     try {
-      await this.options.press(open.terminal.address, option.keys);
+      await this.options.press(open.terminal.address, keys);
     } catch (error) {
       if (!this.open.has(open.terminal.ref)) this.open.set(open.terminal.ref, open);
       throw error;

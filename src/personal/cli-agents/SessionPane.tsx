@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 import { ModelFailureDialog } from "./ModelFailureDialog";
 import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued } from "./api";
@@ -43,6 +43,8 @@ export interface SessionPaneProps {
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** hand the session to an assistant; absent when there is no assistant to take it */
   onFork?(): void;
+  /** fork an externally opened session into a managed nex_bot terminal */
+  onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
   onBranchReply?(itemId: string): void;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   onTerminalOpen?():void;
@@ -103,7 +105,7 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -281,6 +283,28 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? (lateReceipt === receiptId ? "已排队但尚未开始，请查看终端，不要重发" : NATIVE_QUEUED_NOTE) : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
   const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
   const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
+
+  async function takeover(prepare: (nextKey: CliSessionKey) => Promise<string | null>) {
+    if (!onForkTakeover) return;
+    const options = { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) };
+    const pendingMode = !review && permission?.pending ? permission.mode : undefined;
+    const launchOptions: CliLaunchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
+    const nextKey = await onForkTakeover(Object.keys(launchOptions).length ? launchOptions : undefined);
+    if (pendingMode) tookPermission(nextKey, pendingMode);
+    transferGoal(session.key, nextKey);
+    try {
+      const value = await prepare(nextKey);
+      if (value) {
+        await sendMessage(nextKey, value, {
+          delivery: "send",
+          clientMessageId: crypto.randomUUID(),
+          requestId: crypto.randomUUID(),
+        });
+      }
+    } finally {
+      onKeyChange(nextKey);
+    }
+  }
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
     noteTurnSend();
@@ -494,6 +518,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         features={features} launch={launch} onLaunch={chooseLaunch}
         permissions={permissionModes.length ? { modes: permissionModes, value: permission?.mode, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
         onSend={send} onUploadPreview={setUploadPreview}
+        onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
         queue={queue}
         revision={revision}

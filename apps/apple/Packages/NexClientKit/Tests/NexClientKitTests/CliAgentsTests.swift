@@ -352,6 +352,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliSessions.composerMode(cliSession(state: .running)), .send(running: true))
         XCTAssertEqual(CliSessions.composerMode(cliSession(state: .idle)), .send(running: false))
         XCTAssertEqual(CliSessions.composerMode(cliSession(liveIn: .desktop)), .blocked(hint: "在 Claude 桌面应用中打开"))
+        XCTAssertEqual(CliSessions.composerMode(cliSession(liveIn: .desktop, terminal: nil, engine: .codex)), .blocked(hint: "在 Codex 桌面应用中打开"))
         XCTAssertEqual(CliSessions.composerMode(cliSession(liveIn: .terminal)), .blocked(hint: "在电脑上运行"))
         var unknown = cliSession(liveIn: .terminal); unknown.writerUnknown = true
         XCTAssertEqual(CliSessions.composerMode(unknown), .blocked(hint: "可能在电脑上打开"))

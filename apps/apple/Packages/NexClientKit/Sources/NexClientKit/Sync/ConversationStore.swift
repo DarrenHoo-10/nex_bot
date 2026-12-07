@@ -34,6 +34,8 @@ public final class ConversationStore {
     public private(set) var unreadJumpRevision = 0
     /// Last send or load error text (Core's message).
     public private(set) var sendError: String?
+    /// Structured delivery status for the latest send (distinguishing notSent, uncertain, and acceptedSyncFailed).
+    public private(set) var sendStatus: ConversationSendStatus?
     public private(set) var isSending = false
     /// Workspace serial when Core accepted the latest send. The typing row stays until a later snapshot is published.
     @ObservationIgnored var sendAcceptedSerial: Int?
@@ -163,6 +165,10 @@ public final class ConversationStore {
                 !item.sourceKey.isEmpty && committedKeys.contains(item.sourceKey)
             }
         }
+        if case .acceptedSyncFailed = sendStatus {
+            sendStatus = nil
+            sendError = nil
+        }
         if let hasOlder { self.hasOlder = hasOlder }
     }
 
@@ -188,9 +194,10 @@ public final class ConversationStore {
         sendAcceptedSerial = nil
     }
 
-    func reset() {
+    func reset(keepAcceptedOptimistic: Bool = false) {
         generation += 1
-        messages = []; topics = []; streaming = []; optimisticMessages = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
+        messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
+        optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
         loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
@@ -198,7 +205,7 @@ public final class ConversationStore {
         for upload in uploads.values { upload.cancel() }
         uploads.removeAll()
         for attachment in attachments { cancelArchive(attachment) }
-        draft = ""; attachments = []; optimisticMessages = []; pending = nil; sendError = nil; replyJob = nil
+        draft = ""; attachments = []; optimisticMessages = []; pending = nil; sendError = nil; sendStatus = nil; replyJob = nil
     }
 
     /// Uploads a file for the next message. An empty or oversized file, or a sixth file, sets ``sendError``
@@ -297,60 +304,83 @@ public final class ConversationStore {
     /// after success. Returns false while a file is uploading.
     @discardableResult
     public func send(text override: String? = nil) async -> Bool {
+        let submittedDraft = draft
         let text = (override ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         let ids = readyAttachments.map(\.id)
         guard (!text.isEmpty || !ids.isEmpty), !isSending, !isUploadingAttachments else { return false }
-        if let job = replyJob { return await reply(to: job, text: text, override: override) }
+        if let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
         if pending?.text != text || pending?.attachmentIDs != ids { pending = (text, ids, UUID().uuidString) }
         let clientID = pending!.clientID
         if focusedMessageID != nil { workspace.leaveHistory(botID) }
         clearUnreadAnchor()
         sendRevision += 1
-        isSending = true; sendError = nil
+        isSending = true; sendError = nil; sendStatus = nil
         if !text.isEmpty {
             optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: Date(), replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
         }
         do {
             try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids)
+            if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
+                optimisticMessages[index].accepted = true
+            }
             pending = nil
             attachments.removeAll { $0.attachment.map { ids.contains($0.id) } ?? false }
-            if override == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+            if override == nil && draft == submittedDraft { draft = "" }
             // refresh() returns when its reload is superseded, before the snapshot that
             // contains this send is on screen. Keep the typing row and optimistic message until commit() observes source_key.
             workspace.noteAcceptedSend(self)
-            await workspace.refresh()
+            let synced = await workspace.refresh()
+            if !synced {
+                finishSending()
+                let msg = "消息已发送，同步暂失败，正在重新同步"
+                sendStatus = .acceptedSyncFailed(msg)
+                sendError = msg
+            }
             return true
         } catch {
             optimisticMessages.removeAll { $0.id == clientID }
             finishSending()
-            sendError = workspace.report(error).message
+            let reported = workspace.report(error)
+            sendStatus = reported.isDeliveryUncertain ? .uncertain(reported.message) : .notSent(reported.message)
+            sendError = reported.message
             return false
         }
     }
 
     /// A direct reply to a background job: no attachments; the job gets it as input, not the main chat. On failure (a
     /// stopped job, say) the draft and the target stay; a retry of the same text reuses the same `clientId`.
-    private func reply(to job: JobReplyTarget, text: String, override: String?) async -> Bool {
+    private func reply(to job: JobReplyTarget, text: String, override: String?, submittedDraft: String) async -> Bool {
         guard !text.isEmpty else { return false }
-        guard attachments.isEmpty else { sendError = "回复后台任务时不能附带文件"; return false }
+        guard attachments.isEmpty else { sendError = "回复后台任务时不能附带文件"; sendStatus = .notSent("回复后台任务时不能附带文件"); return false }
         if pending?.text != "job:\(job.id):\(text)" { pending = ("job:\(job.id):\(text)", [], UUID().uuidString) }
         let clientID = pending!.clientID
         if focusedMessageID != nil { workspace.leaveHistory(botID) }
         clearUnreadAnchor()
         sendRevision += 1
-        isSending = true; sendError = nil
+        isSending = true; sendError = nil; sendStatus = nil
         optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: Date(), replyJobTitle: job.title, sourceKey: "job-input:\(job.id):\(clientID)"))
         do {
             try await workspace.client.jobInput(jobID: job.id, text: text, clientID: clientID)
+            if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
+                optimisticMessages[index].accepted = true
+            }
             pending = nil; replyJob = nil
-            if override == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+            if override == nil && draft == submittedDraft { draft = "" }
             workspace.noteAcceptedSend(self)
-            await workspace.refresh()
+            let synced = await workspace.refresh()
+            if !synced {
+                finishSending()
+                let msg = "消息已发送，同步暂失败，正在重新同步"
+                sendStatus = .acceptedSyncFailed(msg)
+                sendError = msg
+            }
             return true
         } catch {
             optimisticMessages.removeAll { $0.id == clientID }
             finishSending()
-            sendError = workspace.report(error).message
+            let reported = workspace.report(error)
+            sendStatus = reported.isDeliveryUncertain ? .uncertain(reported.message) : .notSent(reported.message)
+            sendError = reported.message
             return false
         }
     }
@@ -431,6 +461,22 @@ public struct JobReplyTarget: Sendable, Hashable {
     public init(id: String, title: String) { self.id = id; self.title = title }
 }
 
+/// Delivery state of the latest send in a ``ConversationStore``.
+public enum ConversationSendStatus: Sendable, Equatable {
+    /// Request failed before Core accepted it; draft and files stay editable for retry.
+    case notSent(String)
+    /// Connection dropped or timed out after sending; retrying reuses the same `clientId`.
+    case uncertain(String)
+    /// Core accepted the message, but the follow-up sync failed; optimistic bubble stays until sync recovers.
+    case acceptedSyncFailed(String)
+
+    public var message: String {
+        switch self {
+        case .notSent(let text), .uncertain(let text), .acceptedSyncFailed(let text): return text
+        }
+    }
+}
+
 /// An outgoing user message rendered optimistically before Core echoes it back in the feed.
 public struct OptimisticMessage: Sendable, Hashable, Identifiable {
     public let id: String
@@ -438,7 +484,8 @@ public struct OptimisticMessage: Sendable, Hashable, Identifiable {
     public let createdAt: Date
     public let replyJobTitle: String?
     public let sourceKey: String
-    public init(id: String, text: String, createdAt: Date = Date(), replyJobTitle: String? = nil, sourceKey: String = "") {
-        self.id = id; self.text = text; self.createdAt = createdAt; self.replyJobTitle = replyJobTitle; self.sourceKey = sourceKey
+    public var accepted: Bool
+    public init(id: String, text: String, createdAt: Date = Date(), replyJobTitle: String? = nil, sourceKey: String = "", accepted: Bool = false) {
+        self.id = id; self.text = text; self.createdAt = createdAt; self.replyJobTitle = replyJobTitle; self.sourceKey = sourceKey; self.accepted = accepted
     }
 }

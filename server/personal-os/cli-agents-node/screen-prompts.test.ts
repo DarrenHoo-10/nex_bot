@@ -3,7 +3,7 @@
 // follows the Codex TUI's wording.
 import { describe, expect, it } from "vitest";
 import type { CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
-import { ScreenPromptError, ScreenPrompts, parsePromptScreen, promptCard, type ScreenTerminal } from "./screen-prompts.ts";
+import { ScreenPromptError, ScreenPrompts, TERMINAL_PROMPT_TOOL, parsePromptScreen, promptCard, promptQuestionCard, type ScreenTerminal } from "./screen-prompts.ts";
 
 const RULE = "─".repeat(120);
 const DOTS = "╌".repeat(120);
@@ -71,9 +71,9 @@ describe("parsePromptScreen", () => {
     const prompt = parsePromptScreen(CLAUDE_READ)!;
     expect(prompt).toMatchObject({ title: "Read file", question: "Do you want to proceed?" });
     expect(prompt.options.map((option) => option.key)).toEqual(["1", "2", "3"]);
-    expect(prompt.allow.key).toBe("1");
+    expect(prompt.allow?.key).toBe("1");
     expect(prompt.always?.key).toBe("2");
-    expect(prompt.deny.key).toBe("3");
+    expect(prompt.deny?.key).toBe("3");
     expect(promptCard(prompt, "claude")).toEqual({
       tool: "Read",
       summary: "C:\\Users\\Administrator\\AppData\\Local\\Temp\\permprobe\\outside\\x.txt",
@@ -96,9 +96,9 @@ describe("parsePromptScreen", () => {
   it("uses the hotkeys a Codex dialog shows, with the command below the question", () => {
     const prompt = parsePromptScreen(CODEX)!;
     expect(prompt).toMatchObject({ title: "Would you like to run the following command?", body: ["$ git init probe2", "Reason: create the repository"] });
-    expect(prompt.allow.key).toBe("y");
+    expect(prompt.allow?.key).toBe("y");
     expect(prompt.always?.key).toBe("p");
-    expect(prompt.deny.key).toBe("esc");
+    expect(prompt.deny?.key).toBe("esc");
     expect(promptCard(prompt, "codex")).toEqual({
       tool: "shell",
       summary: "git init probe2",
@@ -331,5 +331,54 @@ describe("ScreenPrompts", () => {
     await prompts.scan();
     expect(reads).toBe(0);
     expect(prompts.openCount).toBe(0);
+  });
+
+  it("turns a Codex directory trust dialog into a question card with all options and navigates via cursor + Enter", async () => {
+    const CODEX_TRUST = [
+      "> You are in E:\\win10data\\projects\\CRRCProjects\\AutoSendJS",
+      "",
+      "  Do you trust the contents of this directory? Working with untrusted",
+      "  contents comes with higher risk of prompt injection.",
+      "",
+      "› 1. Yes, continue",
+      "  2. No, quit",
+      "",
+      "  Press enter to continue",
+    ].join("\n");
+    const parsed = parsePromptScreen(CODEX_TRUST)!;
+    expect(parsed).toMatchObject({ mode: "choice", trust: true });
+    expect(parsed.options[0]?.keys).toEqual(["enter"]);
+    expect(parsed.options[1]?.keys).toEqual(["down", "enter"]);
+    const qCard = promptQuestionCard(parsed, "codex");
+    expect(qCard.tool).toBe(TERMINAL_PROMPT_TOOL);
+    expect(qCard.questions[0]?.header).toBe("目录信任");
+    expect(qCard.questions[0]?.question).toContain("Do you trust the contents of this directory?");
+    expect(qCard.questions[0]?.options.map((o) => o.label)).toEqual(["Yes, continue", "No, quit"]);
+
+    const codexRef = "codex:01a24e52-9c92-77b1-8231-310183ef07a8" as CliSessionRef;
+    const keysSent: string[][] = [];
+    const emitted: DeviceCliMessage[] = [];
+    const prompts = new ScreenPrompts({
+      terminals: () => [{ ref: codexRef, engine: "codex", address: "t2" }],
+      reported: () => false,
+      maybeWaiting: async () => true,
+      read: async () => CODEX_TRUST,
+      press: async (_addr, keys) => { keysSent.push(keys); },
+      emit: (m) => { emitted.push(m); return true; },
+      linked: () => true,
+      graceMs: () => 0,
+    });
+    await prompts.scan();
+    const card = emitted.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")!;
+    expect(card).toMatchObject({ kind: "question", tool: TERMINAL_PROMPT_TOOL });
+    const questionKey = card.questions![0]!.question;
+    await expect(prompts.answer({ id: card.id, decision: "allow", answers: { [questionKey]: "invalid" } })).rejects.toMatchObject({ code: "invalid" });
+    expect(await prompts.answer({ id: card.id, decision: "allow", answers: { [questionKey]: "Yes, continue" } })).toBe("ok");
+    expect(keysSent).toEqual([["enter"]]);
+
+    await prompts.scan();
+    const card2 = emitted.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")[1]!;
+    expect(await prompts.answer({ id: card2.id, decision: "allow", answers: { [questionKey]: "No, quit" } })).toBe("ok");
+    expect(keysSent).toEqual([["enter"], ["down", "enter"]]);
   });
 });

@@ -2622,36 +2622,38 @@ struct AgentRequestCard: View {
                     .disabled(busy != nil)
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Button {
-                        selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
-                    } label: {
-                        HStack(spacing: 10) {
-                            optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
-                            Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Theme.nexAgentInk)
-                            Spacer(minLength: 0)
+                if request.tool != "TerminalPrompt" {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
+                        } label: {
+                            HStack(spacing: 10) {
+                                optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
+                                Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(busy != nil)
+                        .buttonStyle(.plain)
+                        .disabled(busy != nil)
 
-                    if otherOn {
-                        TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13))
-                            .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                            .padding(.leading, question.multiSelect ? 27 : 34)
-                            .disabled(busy != nil)
+                        if otherOn {
+                            TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13))
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                                .padding(.leading, question.multiSelect ? 27 : 34)
+                                .disabled(busy != nil)
+                        }
                     }
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
                 }
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
             }
         }
     }
@@ -2735,6 +2737,7 @@ private struct AgentComposer: View {
     @State private var editedText = ""
     @State private var draft = ""
     @State private var sending = false
+    @State private var takingOver = false
     @State private var error = ""
     @State private var deliveryNotice: String?
     @State private var images: [CliImageUpload] = []
@@ -2779,6 +2782,18 @@ private struct AgentComposer: View {
     }
     private var steerLabel: String { steerQuestionId != nil ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导" }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
+    private var blockedTakeoverHint: String? {
+        guard case .blocked(let hint) = composerMode,
+              session.online,
+              session.state != .stopped,
+              !model.isTeamWorker(session),
+              CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil,
+              let forkEngines = model.device(session.deviceId)?.cliAgents?.forkEngines,
+              forkEngines.contains(session.engine) else { return nil }
+        let meta = model.workbenchMeta
+        if let parent = model.parentKey(of: session), meta[parent]?.parent != nil { return nil }
+        return hint
+    }
     private var showsQueue: Bool {
         switch composerMode {
         case .blocked: false
@@ -2832,7 +2847,7 @@ private struct AgentComposer: View {
     private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
     private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
     private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty }
-    private var canSend: Bool { !dictating && hasPayload && !goalBlocked && !tooLong && !sending }
+    private var canSend: Bool { !dictating && hasPayload && !goalBlocked && !tooLong && !sending && !takingOver }
 
     var body: some View {
         let _ = nexAgentSkinRaw
@@ -2926,6 +2941,35 @@ private struct AgentComposer: View {
     private func composerCard(running: Bool, stopped: Bool) -> some View {
         let queue = model.queues[session.key]
         return VStack(alignment: .leading, spacing: 6) {
+            // 0. Fork takeover bar for externally opened sessions
+            if let hint = blockedTakeoverHint {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                    Text(hint)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button { Task { await takeover() } } label: {
+                        Text(takingOver ? "接管中…" : "分叉接管")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending || takingOver)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                .padding(.horizontal, 10).padding(.top, 8)
+            }
+
             // 1. Inset queue cards (aligned with Web Composer.tsx)
             if showsQueue, let queue {
                 insetQueueSection(queue)
@@ -3515,6 +3559,74 @@ private struct AgentComposer: View {
             }
         }
         return refs
+    }
+
+    private func takeover() async {
+        guard !sending, !takingOver else { return }
+        if hasPayload {
+            if tooLong { error = "内容和附件内容超过可发送长度"; return }
+            if goalBlocked { error = "请填写会话目标"; return }
+        }
+        deliveryNotice = nil
+        let rawDraft = draft
+        let submittedBody = composedText
+        let submittedImages = images
+        let submittedFiles = files
+        let submittedRestored = restoredAttachments
+        let submittedNotes = notes
+        let hasDraftPayload = hasPayload
+
+        takingOver = true; error = ""
+        defer { takingOver = false }
+
+        var forkedKey: CliSessionKey?
+        do {
+            let level = canSetOnResume ? resolvedEffort : nil
+            let requestedModel = canSetOnResume && !chosenModel.isEmpty ? chosenModel : nil
+            let mode = pendingPermission
+            let targetKey = try await model.forkWorkbenchSession(session, model: requestedModel, effort: level, permissions: mode)
+            forkedKey = targetKey
+            if let mode { tookPermission(targetKey, mode) }
+            AgentDrafts.efforts[targetKey] = effort
+            AgentDrafts.appliedEfforts[targetKey] = level
+            AgentDrafts.models[targetKey] = requestedModel
+            AgentDrafts.appliedModels[targetKey] = requestedModel
+            if let g = goal { AgentDrafts.goals[targetKey] = g }
+
+            if hasDraftPayload {
+                let withImages = try await model.imageMessage(targetKey, text: submittedBody, images: submittedImages)
+                let fileRefs = try await uploadFiles(submittedFiles, to: targetKey)
+                let message = ([withImages] + submittedRestored.map(\.reference) + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                guard message.utf8.count <= CoreClient.cliMaxSendBytes else {
+                    throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
+                }
+                AgentDrafts.rememberSent(key: targetKey, body: submittedBody, images: submittedImages, files: submittedFiles, restored: submittedRestored)
+                _ = try await model.send(targetKey, text: message)
+                draft = ""; images = []; files = []; restoredAttachments = []; notes = []
+                AgentDrafts.texts[session.key] = nil
+                AgentDrafts.images[session.key] = nil
+                AgentDrafts.files[session.key] = nil
+                AgentDrafts.restored[session.key] = nil
+                for note in submittedNotes {
+                    try? await model.deleteNote(id: note.id, expectedVersion: note.version)
+                }
+            }
+            onKeyChange(targetKey)
+        } catch {
+            if let forkedKey {
+                if hasDraftPayload {
+                    AgentDrafts.texts[forkedKey] = rawDraft
+                    AgentDrafts.images[forkedKey] = submittedImages.isEmpty ? nil : submittedImages
+                    AgentDrafts.files[forkedKey] = submittedFiles.isEmpty ? nil : submittedFiles
+                    AgentDrafts.restored[forkedKey] = submittedRestored.isEmpty ? nil : submittedRestored
+                    draft = ""; images = []; files = []; restoredAttachments = []
+                    AgentDrafts.texts[session.key] = nil
+                }
+                onKeyChange(forkedKey)
+            } else {
+                self.error = CliErrorText.text(for: error, fallback: "没能接管会话")
+            }
+        }
     }
 
     private func send() async {

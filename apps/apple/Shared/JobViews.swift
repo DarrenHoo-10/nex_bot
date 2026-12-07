@@ -661,7 +661,8 @@ struct JobDetailView: View {
     }
 
     private func send() async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let submittedDraft = draft
+        let text = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !dictating, !text.isEmpty, !sending, let job, job.stage != "stopped" else { return }
         if pendingSend?.text != text {
             pendingSend = (text: text, clientID: UUID().uuidString)
@@ -669,18 +670,17 @@ struct JobDetailView: View {
         let clientID = pendingSend!.clientID
         sending = true
         error = nil
-        draft = ""
         outgoing.append((id: clientID, text: text, at: Date().timeIntervalSince1970))
         defer { sending = false }
         do {
             try await workspace.sendJobInput(jobID: job.id, text: text, clientID: clientID)
             pendingSend = nil
+            if draft == submittedDraft { draft = "" }
             refreshNonce += 1
             await refresh()
         } catch {
             outgoing.removeAll { $0.id == clientID }
-            if draft.isEmpty { draft = text }
-            self.error = (error as? CoreError)?.message ?? error.localizedDescription
+            self.error = CoreError.wrap(error).message
         }
     }
 

@@ -293,6 +293,7 @@ public enum CliSessions {
             return .send(running: canStop)
         }
         if s.liveIn == .desktop && s.engine == .claude { return .blocked(hint: "在 Claude 桌面应用中打开") }
+        if s.liveIn == .desktop && s.engine == .codex { return .blocked(hint: "在 Codex 桌面应用中打开") }
         if s.liveIn == .desktop && s.engine == .zcode { return .blocked(hint: "在 ZCode 桌面应用中打开") }
         return .blocked(hint: s.writerUnknown ? "可能在电脑上打开" : "在电脑上运行")
     }
