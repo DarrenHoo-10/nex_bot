@@ -140,6 +140,8 @@ export interface CliAgentsWorkspaceProps {
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
   onModelSettings?(): void;
+  /** Opens usage statistics focused on a specific calendar date (YYYY-MM-DD). */
+  onOpenStatsDate?(date: string): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
@@ -155,7 +157,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -252,11 +254,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   );
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
+  const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
 
-  const select = useCallback((key: CliSessionKey | null) => {
+  const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;
     setCreating(null);
+    setAutoFocusKey(keepComposerFocus ? key : null);
     setSelectedKey(key);
     if (key) setMobileView("pane");
     onExitSettings?.();
@@ -287,9 +291,12 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
     if (!moved?.target) return;
+    if (document.activeElement?.matches("textarea") || autoFocusKey === moved.key) {
+      setAutoFocusKey(moved.target);
+    }
     transferComposerDraft(moved.key, moved.target);
     replaceSelection(moved.key, moved.target);
-  }, [launcher.done, selectedKey, replaceSelection]);
+  }, [launcher.done, selectedKey, autoFocusKey, replaceSelection]);
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
   // a session being started opens as itself; the computer starts it in the background
   const paneSession = launching ? launchRow(launching) : selected;
@@ -517,8 +524,12 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   source={dirSource}
                   calendarDays={workspaceTelemetry.overview?.calendar}
                   streakDays={workspaceTelemetry.overview?.summary?.currentStreakDays}
+                  onOpenStatsDate={onOpenStatsDate}
                   onShowDirectory={() => setMobileView("list")}
-                  onLaunch={(request) => select(launcher.launch(request).key)}
+                  onLaunch={(request) => {
+                    const keepFocus = Boolean(document.activeElement?.matches("textarea"));
+                    select(launcher.launch(request).key, keepFocus);
+                  }}
                 />
               ) : selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
@@ -564,6 +575,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onTeamStopWorker={teams.stopWorker}
                   workspaceTelemetry={workspaceTelemetry}
                   companionsEnabled={companionsEnabled}
+                  autoFocusComposer={paneSession.key === autoFocusKey}
                 />
                 );
               })() : (

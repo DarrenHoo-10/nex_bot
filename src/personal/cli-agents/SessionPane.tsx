@@ -72,6 +72,8 @@ export interface SessionPaneProps {
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   workspaceTelemetry?: WorkspaceTelemetryState;
   companionsEnabled?: boolean;
+  /** Keep the composer focused when opening right after a new-session send. */
+  autoFocusComposer?: boolean;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
@@ -101,7 +103,7 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -503,6 +505,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         onQueueResume={async () => { await resume(); }}
         telemetry={telemetry}
         companionsEnabled={companionsEnabled}
+        autoFocus={autoFocusComposer}
         celebrateNonce={celebrateNonce}
       />
       {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}

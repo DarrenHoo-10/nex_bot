@@ -248,10 +248,14 @@ struct AgentNewSessionPage: View {
     let model: CliAgentsModel
     var client: CoreClient? = nil
     let target: AgentNewTarget
+    var onOpenStatsDate: ((String) -> Void)? = nil
     let started: (CliSessionKey) -> Void
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var calendarDays: [CliStatsCalendarDay] = []
     @State private var streakDays = 0
+    #if os(iOS)
+    @State private var pushedStatsDate: String? = nil
+    #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
     @State private var dir: AgentDirChoice?
@@ -409,13 +413,13 @@ struct AgentNewSessionPage: View {
 
             ScrollView {
                 VStack(spacing: 20) {
-                    brandHeader
-                    if !calendarDays.isEmpty {
-                        AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
-                            .frame(maxWidth: 780)
-                            .padding(.horizontal, 20)
-                    } else {
-                        Spacer(minLength: 28)
+                    VStack(spacing: 14) {
+                        brandHeader
+                        if !calendarDays.isEmpty {
+                            AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
+                                .frame(maxWidth: 780)
+                                .padding(.horizontal, 20)
+                        }
                     }
                     composerStage
                     Spacer(minLength: 24)
@@ -434,20 +438,37 @@ struct AgentNewSessionPage: View {
             }
         }
         #else
-        ScrollView {
-            VStack(spacing: 16) {
-                brandHeader
-                if !calendarDays.isEmpty {
-                    AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    brandHeader
+                    if !calendarDays.isEmpty {
+                        AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true) { date in
+                            if let onOpenStatsDate {
+                                onOpenStatsDate(date)
+                            } else {
+                                pushedStatsDate = date
+                            }
+                        }
                         .frame(maxWidth: 780)
-                        .padding(.horizontal, 14)
-                } else {
-                    Spacer(minLength: 24)
+                        .padding(.horizontal, 12)
+                    }
                 }
-                composerStage
+                .padding(.top, 16)
+                .padding(.bottom, 14)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, 16)
+            .scrollDismissesKeyboard(.interactively)
+
+            composerStage
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+        }
+        .navigationDestination(item: $pushedStatsDate) { date in
+            if let client {
+                AgentStatsView(client: client, devices: model.devices, focusDate: date)
+                    .toolbar(.visible, for: .navigationBar)
+            }
         }
         .task {
             guard let client else { return }
@@ -456,7 +477,6 @@ struct AgentNewSessionPage: View {
                 streakDays = ov.summary?.currentStreakDays ?? 0
             }
         }
-        .scrollDismissesKeyboard(.interactively)
         .background(Theme.nexAgentCanvas)
         .navigationTitle("新建会话")
         .navigationBarTitleDisplayMode(.inline)
@@ -500,23 +520,27 @@ struct AgentNewSessionPage: View {
     }
 
     private var brandHeader: some View {
-        HStack(spacing: 10) {
-            BrandMark(size: 38, agent: true)
+        HStack(spacing: 9) {
+            BrandMark(size: 32, agent: true)
             Text("NexAgent")
-                .font(.system(size: 22, weight: .bold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(Theme.nexAgentInk)
         }
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private var composerStage: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             options
             if let status { Text(status).font(.caption).foregroundStyle(Theme.danger).lineLimit(1).padding(.horizontal, 4) }
             box
         }
         .frame(maxWidth: 780)
+        #if os(iOS)
+        .padding(.horizontal, 12)
+        #else
         .padding(.horizontal, 20)
+        #endif
     }
 
     private var newSessionLifecycle: some ViewModifier {

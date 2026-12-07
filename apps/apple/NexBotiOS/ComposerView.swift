@@ -42,6 +42,7 @@ struct ComposerView: View {
     @State private var draftImage: ImagePreview?
     @State private var draftVideo: ChatVideoPreview?
     @State private var revokingRule = false
+    @FocusState private var composerFocused: Bool
 
     private var hasModel: Bool { workspace.state?.config != nil }
     private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
@@ -82,6 +83,7 @@ struct ComposerView: View {
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                     VStack(spacing: 4) {
                         TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
+                            .focused($composerFocused)
                             .lineLimit(3...6)
                             .padding(.horizontal, 7).padding(.top, 7)
                             .accessibilityLabel("发送给 Agent 的消息")
@@ -539,6 +541,7 @@ struct ComposerView: View {
 
     private func send() async {
         guard canSend else { return }
+        let keepKeyboard = composerFocused
         menu = nil; actionError = nil
         let hasText = !conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
@@ -546,6 +549,7 @@ struct ComposerView: View {
         if await conversation.send(text: text) {
             conversation.draft = ""; if !replying { quote = nil }
         }
+        if keepKeyboard { composerFocused = true }
     }
 
     private func stopAll() async {

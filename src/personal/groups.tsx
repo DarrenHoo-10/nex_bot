@@ -526,6 +526,7 @@ function GroupChat({
   };
   const send = () => {
     if (dictating) return;
+    const keepFocus = document.activeElement === field.current;
     if (assign) {
       void submit("mention", { messageId: assign.id, mentions: targets }, () => {
         setAssign(undefined);
@@ -545,6 +546,7 @@ function GroupChat({
       },
       clear,
     );
+    if (keepFocus) field.current?.focus({ preventScroll: true });
   };
   const upload = async (items: FileList | null) => {
     if (!items) return;
@@ -799,6 +801,7 @@ function GroupChat({
                   ? !targets.length
                   : (!draft.trim() && !files.length) || (discuss && (!summary || !targets.length)))
               }
+              onMouseDown={(event) => event.preventDefault()}
               onClick={send}
             >
               <Send size={16} />

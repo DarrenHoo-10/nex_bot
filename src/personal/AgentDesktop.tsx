@@ -229,31 +229,43 @@ export function AgentDesktop() {
     return "account";
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
+  const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
   const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo">("agent");
+  const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory) => {
-    if (page !== "settings") {
+    const enteringFromOutside = page !== "settings";
+    if (enteringFromOutside) {
       setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" ? "todo" : "agent");
     }
     if (category) {
       setSettingsCategory(category);
       setSettingsDetailOpen(true);
+      setSettingsDirectOpen(enteringFromOutside);
     } else {
       setSettingsDetailOpen(false);
+      setSettingsDirectOpen(false);
     }
     setPage("settings");
     setSidebarOpen(false);
   };
+  const openStatsDate = (date: string) => {
+    setStatsDateTarget((current) => ({ date, nonce: current.nonce + 1 }));
+    openSettings("stats");
+  };
   const closeSettings = useCallback(() => {
+    setSettingsDirectOpen(false);
     setPage(settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage);
     setSidebarOpen(false);
   }, [settingsReturnPage]);
   const exitAgentSettings = useCallback(() => {
+    setSettingsDirectOpen(false);
     setPage((current) => (current === "settings" ? "cli" : current));
     setSidebarOpen(false);
   }, []);
   const selectSettingsCategory = (category: SettingsCategory) => {
     setSettingsCategory(category);
     setSettingsDetailOpen(true);
+    setSettingsDirectOpen(false);
   };
   const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
   const pendingCreatedBotId = useRef<string | undefined>(undefined);
@@ -475,7 +487,7 @@ export function AgentDesktop() {
       if (dialog) { setDialog(null); return; }
       if (preview) { setPreview(undefined); return; }
       if (detail) { setDetail(false); return; }
-      if (page === "settings" && !wide && settingsDetailOpen) { setSettingsDetailOpen(false); return; }
+      if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
       if (page !== "agent") { setPage("agent"); return; }
       if (!sidebarOpen) { setSidebarOpen(true); return; }
@@ -491,7 +503,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-agent", select);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, closeSettings]);
+  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings]);
   const stickToBottom = useRef(true), memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
   useEffect(() => { void desktop?.workspaceReady?.(); }, []);
@@ -984,7 +996,8 @@ export function AgentDesktop() {
   const send = (event: FormEvent) => {
     event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
-    if (replyJob) { sendJobReply(raw, target, replyJob); return; }
+    const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
+    if (replyJob) { sendJobReply(raw, target, replyJob); if (keepFocus) composerRef.current?.focus({ preventScroll: true }); return; }
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? `> ${quote.author}：${quote.text.replace(/\s+/g, " ").slice(0, 140)}\n\n` : "";
     const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([draftKey, replyConversation, editInput, content, attachmentIds]);
@@ -1000,6 +1013,7 @@ export function AgentDesktop() {
     const savedDraft = draft, savedQuote = quote;
     drafts.current.delete(draftKey);
     if (destination.current === draftKey) { setDraft(""); setQuote(undefined); }
+    if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
     const outgoing = [content, fileLinks.join("\n")].filter(Boolean).join("\n\n");
@@ -1494,7 +1508,7 @@ export function AgentDesktop() {
 
   const settingsMain = page === "settings" ? <>
     <header>
-      <div className="header-side">{!wide && settingsDetailOpen
+      <div className="header-side">{!wide && settingsDetailOpen && !settingsDirectOpen
         ? <button type="button" className="icon-button mobile-menu settings-back-button" aria-label="返回设置" onClick={() => setSettingsDetailOpen(false)}><ChevronLeft size={20}/></button>
         : <button type="button" className="settings-exit-button" aria-label={settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"} onClick={closeSettings}><ChevronLeft size={18}/><span>{settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"}</span></button>}</div>
       <div className="contact-heading who"><strong>{!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置"}</strong></div>
@@ -1502,10 +1516,10 @@ export function AgentDesktop() {
     </header>
     {update?.status === "ready" && updater.installUpdate && !(settingsCategory === "about" && (wide || settingsDetailOpen)) ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" onClick={() => void updater.installUpdate?.().catch((e: Error) => setError(userErrorText(e)))}>{desktop ? "立即更新" : "刷新页面"}</button></div> : null}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
-  if (showingAgentWorkspace) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  if (showingAgentWorkspace) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
   if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
@@ -1661,7 +1675,7 @@ export function AgentDesktop() {
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
               {tasks.length > 0 && !draft.trim() && !attachments.length && !pending.length
                 ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={14} fill="currentColor"/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot}><ArrowUp size={19}/></button>}
+                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
         </div>}

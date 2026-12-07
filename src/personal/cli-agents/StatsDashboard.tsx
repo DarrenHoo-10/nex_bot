@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   Activity,
   ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Code2,
   Cpu,
@@ -70,7 +73,39 @@ export interface StatsDashboardProps {
   devices?: readonly CliDeviceView[];
   embedded?: boolean;
   active?: boolean;
+  /** Optional YYYY-MM-DD date deep-link (e.g. clicking a day in the New Session heatmap). */
+  focusDate?: string | null;
+  /** Monotonic counter so re-clicking the same date re-applies the daily detail view. */
+  focusNonce?: number;
   onBack?(): void;
+}
+
+const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+
+function isYmd(value?: string | null): value is string {
+  return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
+}
+
+function shanghaiTodayString(): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function shiftYmd(date: string, deltaDays: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const next = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}-${String(next.getUTCDate()).padStart(2, "0")}`;
+}
+
+function formatDatePill(date: string, today: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const weekday = WEEKDAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] ?? "";
+  const sameYear = today.startsWith(`${y}-`);
+  const base = sameYear ? `${m}月${d}日 ${weekday}` : `${y}年${m}月${d}日 ${weekday}`;
+  return date === today ? `${base} · 今天` : base;
 }
 
 const RANGES: readonly { id: StatsRange; label: string }[] = [
@@ -209,16 +244,40 @@ function deviceLabel(dev: CliStatsDeviceOption): string {
   return dev.online === false ? `${base} · 离线` : base;
 }
 
-export function StatsDashboard({ devices: coreDevices, embedded = false, active = true, onBack }: StatsDashboardProps) {
+export function StatsDashboard({ devices: coreDevices, embedded = false, active = true, focusDate, focusNonce = 0, onBack }: StatsDashboardProps) {
   const id = useId();
+  const rootRef = useRef<HTMLElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const shanghaiToday = useMemo(shanghaiTodayString, []);
   const [tab, setTab] = useState<StatsTab>("overview");
   const [range, setRange] = useState<StatsRange>("30d");
+  const [selectedDate, setSelectedDate] = useState<string | null>(() => (isYmd(focusDate) ? focusDate : null));
   const [deviceFilter, setDeviceFilter] = useState("");
   const [agentFilter, setAgentFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [trendView, setTrendView] = useState<ModelsTrendView>("by_model");
   const [refreshTick, setRefreshTick] = useState(0);
+
+  const scrollToTop = useCallback(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+    const hostScroll = rootRef.current?.closest(".preferences-content");
+    if (hostScroll instanceof HTMLElement) hostScroll.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    if (!isYmd(focusDate)) return;
+    setSelectedDate(focusDate);
+    setTab("overview");
+    setFiltersOpen(false);
+    scrollToTop();
+  }, [focusDate, focusNonce, scrollToTop]);
+
+  const selectCalendarDate = useCallback((date: string) => {
+    if (!isYmd(date)) return;
+    setSelectedDate(date);
+    scrollToTop();
+  }, [scrollToTop]);
 
   const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
   const [models, setModels] = useState<CliStatsModelsResponse | null>(null);
@@ -250,11 +309,14 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
   const deviceId = selectedDevice?.deviceId || undefined;
   const installationId = deviceId ? undefined : selectedDevice?.installationId || deviceFilter || undefined;
   const queryFilter = useMemo<CliStatsQuery>(() => ({
-    range, deviceId, installationId,
+    range: selectedDate ? "custom" : range,
+    from: selectedDate || undefined,
+    to: selectedDate || undefined,
+    deviceId, installationId,
     agent: agentFilter || undefined,
     model: modelFilter || undefined,
     tzOffsetMinutes: -new Date().getTimezoneOffset(),
-  }), [range, deviceId, installationId, agentFilter, modelFilter]);
+  }), [selectedDate, range, deviceId, installationId, agentFilter, modelFilter]);
 
   const modelsTrendMode: "by_model" | "by_harness" = trendView === "by_harness" ? "by_harness" : "by_model";
 
@@ -315,7 +377,14 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
           if (!controller.signal.aborted) setQuotas(data);
         } else {
           const data = await fetchStatsSkills(
-            { range, deviceId: queryFilter.deviceId, installationId: queryFilter.installationId, agent: queryFilter.agent },
+            {
+              range: queryFilter.range,
+              from: queryFilter.from,
+              to: queryFilter.to,
+              deviceId: queryFilter.deviceId,
+              installationId: queryFilter.installationId,
+              agent: queryFilter.agent,
+            },
             controller.signal,
           );
           if (!controller.signal.aborted) setSkills(data);
@@ -336,7 +405,7 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
   const activeError = error || response?.error;
 
   return (
-    <section className={`na-stats${embedded ? " is-embedded" : ""}`} aria-label="用量统计">
+    <section ref={rootRef} className={`na-stats${embedded ? " is-embedded" : ""}`} aria-label="用量统计">
       <header className="na-stats-head">
         <div className="na-stats-title-row">
           {!embedded && onBack ? (
@@ -367,9 +436,26 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
         {tab !== "quotas" && <div className="na-stats-controls">
           <div className="na-stats-seg na-stats-range" role="group" aria-label="时间范围">
             {RANGES.map((item) => (
-              <button key={item.id} type="button" aria-pressed={range === item.id} onClick={() => setRange(item.id)}>{item.label}</button>
+              <button key={item.id} type="button" aria-pressed={!selectedDate && range === item.id} onClick={() => { setSelectedDate(null); setRange(item.id); }}>{item.label}</button>
             ))}
           </div>
+          {selectedDate ? (
+            <div className="na-stats-date-pill" role="group" aria-label="单日详情">
+              <button type="button" className="na-stats-date-step" aria-label="前一天" onClick={() => selectCalendarDate(shiftYmd(selectedDate, -1))}>
+                <ChevronLeft size={13} />
+              </button>
+              <span className="na-stats-date-label">
+                <CalendarDays size={12} aria-hidden="true" />
+                <span>{formatDatePill(selectedDate, shanghaiToday)}</span>
+              </span>
+              <button type="button" className="na-stats-date-step" aria-label="后一天" disabled={selectedDate >= shanghaiToday} onClick={() => selectCalendarDate(shiftYmd(selectedDate, 1))}>
+                <ChevronRight size={13} />
+              </button>
+              <button type="button" className="na-stats-date-clear" aria-label="退出单日视图" onClick={() => setSelectedDate(null)}>
+                <X size={12} />
+              </button>
+            </div>
+          ) : null}
           {(showDevice || showAgent || showModel) && <>
             <button type="button" className="na-stats-filter-toggle" aria-expanded={filtersOpen} aria-controls={`${id}-filters`}
               aria-label={filterCount ? `筛选，已选 ${filterCount} 项` : "筛选"} data-applied={filterCount > 0}
@@ -407,7 +493,7 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
         </div>}
       </header>
 
-      <div className="na-stats-scroll" id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-${tab}`} aria-busy={loading}>
+      <div ref={scrollRef} className="na-stats-scroll" id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-${tab}`} aria-busy={loading}>
         <div className="na-stats-inner">
           {response?.configured === false ? (
             <div className="na-stats-empty">
@@ -425,8 +511,10 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
             <OverviewTab
               data={overview}
               loading={loading}
+              selectedDate={selectedDate}
               selectedAgent={agentFilter}
               selectedModel={modelFilter}
+              onSelectDate={selectCalendarDate}
               onSelectAgent={setAgentFilter}
               onSelectModel={setModelFilter}
               onOpenSkills={() => selectTab("skills")}
@@ -454,16 +542,20 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
 function OverviewTab({
   data,
   loading,
+  selectedDate,
   selectedAgent,
   selectedModel,
+  onSelectDate,
   onSelectAgent,
   onSelectModel,
   onOpenSkills,
 }: {
   data: CliStatsOverviewResponse | null;
   loading: boolean;
+  selectedDate: string | null;
   selectedAgent: string;
   selectedModel: string;
+  onSelectDate(date: string): void;
   onSelectAgent(agent: string): void;
   onSelectModel(model: string): void;
   onOpenSkills(): void;
@@ -669,6 +761,8 @@ function OverviewTab({
           days={data.calendar}
           streakDays={summary.currentStreakDays}
           activeDays={summary.activeDays}
+          selectedDate={selectedDate}
+          onSelectDate={onSelectDate}
         />
         <div className="na-stats-side-stack">
           <TopSkillsCard skills={data.topSkills ?? []} onViewAll={onOpenSkills} />

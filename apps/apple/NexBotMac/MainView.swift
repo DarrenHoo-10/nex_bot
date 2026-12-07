@@ -89,7 +89,7 @@ struct MainView: View {
                     if ui.todosVisible {
                         TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.todosVisible = false; workspace.select(id) }
                     } else if ui.agentsVisible {
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }) { id in ui.agentsVisible = false; workspace.select(id) }
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.agentsVisible = false; workspace.select(id) }
                     } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                         if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
                         else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }

@@ -9,6 +9,8 @@ struct AgentStatsView: View {
     let devices: [CliDevice]
     var active: Bool = true
     var embeddedInScrollView = false
+    var focusDate: String? = nil
+    var focusNonce: Int = 0
 
     private enum StatsTab: String, CaseIterable, Identifiable {
         case overview = "总览"
@@ -75,6 +77,7 @@ struct AgentStatsView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var tab: StatsTab = .overview
     @State private var range: StatsRange = .d30
+    @State private var selectedDate: String? = nil
     @State private var selectedDevice = ""
     @State private var selectedAgent = ""
     @State private var selectedModel = ""
@@ -146,8 +149,54 @@ struct AgentStatsView: View {
         }
     }
 
+    private static let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    private static let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+    private var shanghaiToday: String {
+        let fmt = DateFormatter()
+        fmt.timeZone = Self.shanghaiTZ
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: Date())
+    }
+
+    private func isYmd(_ value: String?) -> Bool {
+        guard let value, value.count == 10 else { return false }
+        let parts = value.split(separator: "-")
+        return parts.count == 3 && parts[0].count == 4 && parts[1].count == 2 && parts[2].count == 2 && parts.allSatisfy { Int($0) != nil }
+    }
+
+    private func shiftYmd(_ ymd: String, by days: Int) -> String {
+        let parts = ymd.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return ymd }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Self.shanghaiTZ
+        var comps = DateComponents()
+        comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2] + days
+        guard let next = cal.date(from: comps) else { return ymd }
+        let out = cal.dateComponents([.year, .month, .day], from: next)
+        return String(format: "%04d-%02d-%02d", out.year ?? parts[0], out.month ?? parts[1], out.day ?? parts[2])
+    }
+
+    private func formatDatePill(_ ymd: String) -> String {
+        let parts = ymd.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return ymd }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = Self.shanghaiTZ
+        var comps = DateComponents()
+        comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2]
+        let weekday: String = {
+            guard let d = cal.date(from: comps) else { return "" }
+            let idx = (cal.component(.weekday, from: d) - 1 + 7) % 7
+            return Self.weekdayNames[idx]
+        }()
+        let today = shanghaiToday
+        let sameYear = today.hasPrefix(String(format: "%04d-", parts[0]))
+        let base = sameYear ? "\(parts[1])月\(parts[2])日 \(weekday)" : "\(parts[0])年\(parts[1])月\(parts[2])日 \(weekday)"
+        return ymd == today ? "\(base) · 今天" : base
+    }
+
     private var taskKey: String {
-        "\(tab.rawValue)|\(range.rawValue)|\(selectedDevice)|\(selectedAgent)|\(selectedModel)|\(trendView == .byHarness ? "h" : "m")|\(refreshTick)"
+        "\(tab.rawValue)|\(selectedDate ?? range.rawValue)|\(selectedDevice)|\(selectedAgent)|\(selectedModel)|\(trendView == .byHarness ? "h" : "m")|\(refreshTick)"
     }
 
     var body: some View {
@@ -167,6 +216,13 @@ struct AgentStatsView: View {
         }
         .background(p.canvas)
         .navigationTitle("用量统计")
+        .onChange(of: "\(focusDate ?? "")|\(focusNonce)", initial: true) { _, _ in
+            if isYmd(focusDate) {
+                selectedDate = focusDate
+                tab = .overview
+                filtersOpen = false
+            }
+        }
         .task(id: "\(active)|\(taskKey)|\(tab != .quotas || scenePhase == .active)") {
             guard active, tab != .quotas || scenePhase == .active else { return }
             await loadActiveTab()
@@ -205,7 +261,10 @@ struct AgentStatsView: View {
             HStack(spacing: 10) {
                 if !embeddedInScrollView { heading(p) }
                 Spacer(minLength: 8)
-                if tab != .quotas { rangePicker(p) }
+                if tab != .quotas {
+                    if let date = selectedDate { datePill(p, date: date) }
+                    rangePicker(p)
+                }
                 refreshButton(p)
             }
             if canFilter {
@@ -271,6 +330,9 @@ struct AgentStatsView: View {
                         .accessibilityValue("\(filtersOpen ? "已展开" : "已折叠")，已选 \(filterCount) 项")
                     }
                 }
+                if let date = selectedDate {
+                    datePill(p, date: date)
+                }
                 if canFilter && filtersOpen {
                     VStack(spacing: 4) {
                         if showDevice { filterRow("设备", p) { deviceMenu(p) } }
@@ -294,11 +356,65 @@ struct AgentStatsView: View {
         }
     }
 
+    private func datePill(_ p: NexAgentPalette, date: String) -> some View {
+        let canNext = date < shanghaiToday
+        return HStack(spacing: 4) {
+            Button { selectedDate = shiftYmd(date, by: -1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("前一天")
+
+            HStack(spacing: 5) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.accent)
+                Text(formatDatePill(date))
+                    .font(.system(size: compactLayout ? 12.5 : 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: compactLayout ? .infinity : nil)
+            .padding(.horizontal, 4)
+
+            Button { selectedDate = shiftYmd(date, by: 1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .opacity(canNext ? 1 : 0.35)
+                    .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canNext)
+            .accessibilityLabel("后一天")
+
+            Button { selectedDate = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(p.muted)
+                    .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出单日视图")
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(p.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.accent.opacity(0.26), lineWidth: 1))
+    }
+
     private func rangePicker(_ p: NexAgentPalette) -> some View {
         HStack(spacing: 2) {
             ForEach(StatsRange.allCases) { item in
-                let isSel = range == item
-                Button { range = item } label: {
+                let isSel = selectedDate == nil && range == item
+                Button {
+                    selectedDate = nil
+                    range = item
+                } label: {
                     Text(item.label)
                         .font(.system(size: compactLayout ? 13 : 11.5, weight: isSel ? .semibold : .medium))
                         .foregroundStyle(isSel ? p.ink : p.muted)
@@ -515,7 +631,13 @@ struct AgentStatsView: View {
 
             hourlySection(p, distribution: data.hourlyDistribution)
 
-            AgentTokenCalendarView(days: data.calendar, streak: summary.currentStreakDays, activeDays: summary.activeDays)
+            AgentTokenCalendarView(
+                days: data.calendar,
+                streak: summary.currentStreakDays,
+                activeDays: summary.activeDays,
+                controlledSelectedDate: selectedDate,
+                onSelectDate: { selectedDate = $0 }
+            )
 
             if let skills = data.topSkills, !skills.isEmpty {
                 topSkillsSection(p, skills: skills)
@@ -1480,15 +1602,19 @@ struct AgentStatsView: View {
         let agent = selectedAgent.isEmpty ? nil : selectedAgent
         let model = selectedModel.isEmpty ? nil : selectedModel
 
+        let effectiveRange = selectedDate != nil ? "custom" : range.rawValue
+        let fromDate = selectedDate
+        let toDate = selectedDate
+
         do {
             switch tab {
             case .overview:
-                let result = try await client.cliStatsOverview(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model)
+                let result = try await client.cliStatsOverview(range: effectiveRange, from: fromDate, to: toDate, deviceId: devId, installationId: instId, agent: agent, model: model)
                 try Task.checkCancellation()
                 overview = result
             case .models:
                 let mode = trendView == .byHarness ? "by_harness" : "by_model"
-                let result = try await client.cliStatsModels(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model, mode: mode)
+                let result = try await client.cliStatsModels(range: effectiveRange, from: fromDate, to: toDate, deviceId: devId, installationId: instId, agent: agent, model: model, mode: mode)
                 try Task.checkCancellation()
                 modelsData = result
             case .quotas:
@@ -1496,7 +1622,7 @@ struct AgentStatsView: View {
                 try Task.checkCancellation()
                 quotasData = result
             case .skills:
-                let result = try await client.cliStatsSkills(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent)
+                let result = try await client.cliStatsSkills(range: effectiveRange, from: fromDate, to: toDate, deviceId: devId, installationId: instId, agent: agent)
                 try Task.checkCancellation()
                 skillsData = result
             }
@@ -2344,6 +2470,8 @@ struct AgentTokenCalendarView: View {
     var streak: Int = 0
     var activeDays: Int? = nil
     var compact: Bool = false
+    var controlledSelectedDate: String? = nil
+    var onSelectDate: ((String) -> Void)? = nil
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @Environment(\.colorScheme) private var colorScheme
@@ -2607,6 +2735,10 @@ struct AgentTokenCalendarView: View {
 
         Button {
             guard rec != nil else { return }
+            if let onSelectDate {
+                onSelectDate(date)
+                return
+            }
             selectedDate = selectedDate == date ? nil : date
         } label: {
             ZStack {
@@ -2674,7 +2806,8 @@ struct AgentTokenCalendarView: View {
         let firstMonth = sortedDays.first?.date.prefix(7).description ?? month
         let canPrev = month > firstMonth
         let canNext = month < latestMonth
-        let activeSelected = (selectedDate != nil && selectedDate!.hasPrefix(month) && byDate[selectedDate!] != nil) ? selectedDate : nil
+        let effectiveSelected = controlledSelectedDate ?? selectedDate
+        let activeSelected = (effectiveSelected != nil && effectiveSelected!.hasPrefix(month) && byDate[effectiveSelected!] != nil) ? effectiveSelected : nil
         let summaryDate = activeSelected ?? (monthRecords.last(where: { $0.totalTokens > 0 })?.date ?? monthRecords.last?.date)
         let selectedTokens = summaryDate.flatMap { byDate[$0]?.totalTokens } ?? 0
         let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
@@ -2794,5 +2927,10 @@ struct AgentTokenCalendarView: View {
         .padding(compact ? 14 : 16)
         .background(p.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(p.border))
+        .onChange(of: controlledSelectedDate, initial: true) { _, next in
+            if let next, next.count == 10 {
+                chosenMonth = String(next.prefix(7))
+            }
+        }
     }
 }

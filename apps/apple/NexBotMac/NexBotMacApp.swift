@@ -56,12 +56,20 @@ final class UIState {
     var logoutConfirmOpen = false
     /// Incremented to open the settings window.
     var settingsTick = 0
+    /// Optional YYYY-MM-DD date deep-link for Settings -> 用量统计.
+    var statsFocusDate: String?
+    var statsFocusNonce = 0
 
     /// Opens the Settings window, optionally at a category (e.g. 模型 from the 驱动模型 pill, 连接器 from the composer).
     func openSettings(_ category: SettingsCategory? = nil) {
         accountMenuOpen = false
         if let category { UserDefaults.standard.set(category.rawValue, forKey: SettingsCategory.storageKey) }
         settingsTick += 1
+    }
+    func openStatsDate(_ date: String) {
+        statsFocusDate = date
+        statsFocusNonce += 1
+        openSettings(.stats)
     }
     /// Shows the inspector at a tab (工作 after clicking a preview).
     func openInspector(_ tab: InspectorTab) { inspectorVisible = true; inspectorTab = tab }
@@ -156,6 +164,7 @@ struct NexBotMacApp: App {
         Window("设置", id: "settings") {
             SettingsView()
                 .environment(model)
+                .environment(ui)
                 .environment(device)
                 .preferredColorScheme(AppearanceOverride.scheme(appearance))
         }

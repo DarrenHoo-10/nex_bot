@@ -161,8 +161,10 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     event.preventDefault();
     const text = draft.trim();
     if (!text || dictating || sending || !job || job.stage === "stopped") return;
+    const keepFocus = document.activeElement === field.current || Boolean(field.current?.form?.contains(document.activeElement));
     const clientId = crypto.randomUUID();
     setSending(true); setDraft(""); setOutgoing((items) => [...items, { id: clientId, text, at: Date.now() }]);
+    if (keepFocus) field.current?.focus({ preventScroll: true });
     try { await api("jobs/input", { jobId: job.id, text, clientId }); setRefresh((value) => value + 1); }
     catch (failure) {
       setOutgoing((items) => items.filter((item) => item.id !== clientId)); setDraft((current) => current || text);
@@ -219,7 +221,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}/>
           <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={sending || !job || job.stage === "stopped"} activeChange={setDictating}/>
-          <button className="send" aria-label="发送消息" disabled={dictating || sending || !draft.trim() || !job || job.stage === "stopped"}><ArrowUp size={19}/></button>
+          <button className="send" aria-label="发送消息" disabled={dictating || sending || !draft.trim() || !job || job.stage === "stopped"} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>
         </form>
       </div>
     </div>

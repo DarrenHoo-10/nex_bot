@@ -33,8 +33,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,6 +73,7 @@ import java.io.OutputStream
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
@@ -118,7 +126,10 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
             workspace.close()
         }
     }
-    AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().safeDrawingPadding())
+    // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
+    // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
+    val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
+    AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().windowInsetsPadding(steadyInsets))
 }
 
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
