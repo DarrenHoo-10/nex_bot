@@ -224,37 +224,6 @@ function CpuSparkline({ values, tone }: { values: readonly number[]; tone: "ok" 
   );
 }
 
-export interface LinuxPairing {
-  code: string;
-  expiresAt: number;
-  command: string;
-}
-
-/** The one-time install command for a Linux machine (POST /api/devices/pairing-code). */
-function LinuxPairingBody({ pairing, onClose }: { pairing: LinuxPairing; onClose: () => void }) {
-  const [copied, setCopied] = useState(false);
-  const until = new Date(pairing.expiresAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(pairing.command);
-      setCopied(true);
-    } catch {
-      // The command stays selectable when the clipboard is unavailable.
-    }
-  };
-  return (
-    <>
-      <h2>添加 Linux 机器</h2>
-      <pre className="nb-linux-command">{pairing.command}</pre>
-      <p className="nb-linux-command-note">在 Linux 上运行 · {until} 前有效 · 仅限一次</p>
-      <div className="actions">
-        <button className="primary" autoFocus onClick={() => void copy()}>{copied ? "已复制" : "复制命令"}</button>
-        <button onClick={onClose}>关闭</button>
-      </div>
-    </>
-  );
-}
-
 function ConfirmBody({
   title,
   detail,
@@ -300,8 +269,6 @@ export function Devices({
   const [error, setError] = useState("");
   const [pendingId, setPendingId] = useState<string>();
   const [reconciling, setReconciling] = useState(false);
-  const [pairingBusy, setPairingBusy] = useState(false);
-  const [pairingError, setPairingError] = useState("");
 
   const fetchDevices = useCallback(async () => {
     const results = await Promise.allSettled([
@@ -398,19 +365,6 @@ export function Devices({
     );
   };
 
-  const addLinux = async () => {
-    setPairingBusy(true);
-    setPairingError("");
-    try {
-      const pairing = await api<LinuxPairing>("devices/pairing-code", {});
-      setDialog(<LinuxPairingBody pairing={pairing} onClose={closeDialog} />);
-    } catch (e) {
-      setPairingError(userErrorText(e, "生成接入命令失败"));
-    } finally {
-      setPairingBusy(false);
-    }
-  };
-
   const reconcileLocal = async (callId: string, version: number) => {
     if (!desktop?.reconcileDevice) return;
     setReconciling(true);
@@ -430,10 +384,6 @@ export function Devices({
         <div className="nb-devices-heading-text">
           <h2>设备</h2>
         </div>
-        <button type="button" className="nb-devices-add" disabled={pairingBusy} onClick={() => void addLinux()}>
-          <Terminal size={14} aria-hidden="true" />
-          <span>添加 Linux</span>
-        </button>
       </div>
 
       {loaded && !error && onlineCount > 0 && (
@@ -454,7 +404,6 @@ export function Devices({
       {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
       {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}
       {error && <p role="alert" className="model-error nb-devices-error">{error}</p>}
-      {pairingError && <p role="alert" className="model-error nb-devices-error">{pairingError}</p>}
 
       {computers.length > 0 && (
         <div className="nb-dev-grid">

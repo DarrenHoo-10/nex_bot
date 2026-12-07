@@ -10,6 +10,8 @@ import { ClientUpdateSource, parseManifest } from "./client-updates.ts";
 import { normalizePairingCode, PAIRING_CODE_TTL_MS } from "./devices.ts";
 import { createPersonalApp } from "./index.ts";
 import { linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
+import { NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
+import { actions } from "./policy.ts";
 import { captureLoginEnv, coreOrigin, EXIT_NOT_PAIRED, main, parseArgs, parseLoginEnv, type CommandIo } from "./linux-node.ts";
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
@@ -24,8 +26,7 @@ async function core() {
   const token = "synthetic-linux-owner";
   const app: App = await createPersonalApp({ dir: path.join(root, "core"), key: randomBytes(32), token, memoryRuntime: false, identity: false, hostDevice: false });
   cleanup.push(() => rmSync(root, { recursive: true, force: true }), () => app.close());
-  const owner = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-  return { app, root, owner };
+  return { app, root };
 }
 
 function io(home: string): CommandIo & { lines: string[] } {
@@ -34,14 +35,15 @@ function io(home: string): CommandIo & { lines: string[] } {
 }
 
 describe("Linux pairing codes", () => {
-  it("issues a one-time code and install command, and pairs exactly one Linux device with it", async () => {
-    const { app, owner } = await core();
-    const issued = await fetch(`${app.origin}/api/devices/pairing-code`, { method: "POST", headers: owner, body: "{}" });
-    expect(issued.status).toBe(200);
-    const pairing = await issued.json() as { code: string; expiresAt: number; command: string };
-    expect(pairing.code).toMatch(/^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
-    expect(pairing.expiresAt - Date.now()).toBeGreaterThan(PAIRING_CODE_TTL_MS - 60_000);
-    expect(pairing.command).toBe(linuxInstallCommand(app.origin, pairing.code));
+  it("hands the AI a one-time install command and pairs exactly one Linux device with it", async () => {
+    const { app } = await core();
+    // What device.linux_command (NexBot) and `nex linux command` (NexAgent) return.
+    const issued = app.runtime.linuxCommand!();
+    const code = /--code (\S+)$/.exec(issued.command)?.[1] ?? "";
+    expect(code).toMatch(/^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
+    expect(issued.command).toBe(linuxInstallCommand(app.origin, code));
+    expect(issued.expiresAt - Date.now()).toBeGreaterThan(PAIRING_CODE_TTL_MS - 60_000);
+    const pairing = { code };
 
     // Typed by hand: lower case, no dashes.
     const typed = pairing.code.toLowerCase().replace(/-/g, "");
@@ -78,6 +80,14 @@ describe("Linux pairing codes", () => {
     const script = await response.text();
     expect(script.startsWith("#!/bin/sh\n")).toBe(true);
     expect(script).toContain(`CORE='${app.origin}'`);
+  });
+});
+
+describe("AI entry points", () => {
+  it("offers the install command to assistants and NexAgent sessions", () => {
+    expect(actions).toContain("device.linux_command");
+    expect(NEX_MCP_TOOL_NAMES).toContain("nex_linux_command");
+    expect(sessionInstruction("off")).toContain("nex linux command");
   });
 });
 

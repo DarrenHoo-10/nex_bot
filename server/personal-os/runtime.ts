@@ -259,6 +259,8 @@ export class TaskRuntime {
   isStockAssistant?: (botId: string) => boolean;
   onCancel?: (taskId: string) => void;
   deviceDirectory?: () => unknown[];
+  /** A one-time install command that pairs a Linux server with this workspace (device.linux_command). */
+  linuxCommand?: () => { command: string; expiresAt: number };
   todoExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   cliExecutor?: (call: Row, args: Record<string, unknown>) => Promise<unknown>;
   routineExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
@@ -1374,9 +1376,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (old?.status === "unknown" && old.target_kind === "device" && action.startsWith("device.")) return old;
     const { policy, local: localGrant, approvalRequired: ask, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     if (old) return old;
-    const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory") || action.startsWith("cli.") ? "device" : "connector";
+    const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory" && action !== "device.linux_command") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "skill.list"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "device.linux_command", "skill.list"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
       this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length } } : {}) }), created_at: now() });
@@ -1761,6 +1763,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (String(call.tool_name).startsWith("group.") && this.groupExecutor) result = await this.groupExecutor(call, args);
       else if ((call.tool_name === "agent.create" || call.tool_name === "agent.update" || call.tool_name === "agent.feishuDelivery") && this.agentExecutor) result = this.agentExecutor(call, args);
       else if (call.tool_name === "device.inventory") result = { devices: this.deviceDirectory?.() ?? [], currentClient: this.currentClient(String(call.task_id)) };
+      else if (call.tool_name === "device.linux_command") {
+        // The command carries a pairing credential: never hand one out into a group or another person's chat.
+        if (taskAudience(this.store, String(call.task_id)) === "public") throw new Error("只能在与所有者的私聊里接入 Linux 机器");
+        if (!this.linuxCommand) throw new Error("Core 暂不支持接入 Linux 机器");
+        const pairing = this.linuxCommand();
+        result = { command: pairing.command, expiresAt: pairing.expiresAt, validMinutes: 10, usage: "用 device.exec 在一台能 SSH 到该服务器的在线电脑上执行 ssh <主机> '<command>'，或在服务器上直接运行；命令只能用一次" };
+      }
       else if (call.tool_name === "skill.list") result = listSkills(this.store, String(call.bot_id), args);
       else if (call.tool_name === "skill.read") result = readBotSkill(this.store, String(call.bot_id), text(args.skillId, 80));
       else if (String(call.tool_name).startsWith("secret.")) {

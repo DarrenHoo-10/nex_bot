@@ -270,7 +270,7 @@ async function run(io: CommandIo) {
   if (process.getuid?.() === 0 && io.env.NEXBOT_NODE_ALLOW_ROOT !== "1") throw new Error("节点不能以 root 运行；安装脚本会为它准备一个普通用户");
   const paths = nodePaths(io.env);
   const paired = pairingOf(paths);
-  if (!paired) { io.err("这台机器还没有配对：在 NexBot「设备」里点「添加 Linux」，复制命令运行"); return EXIT_NOT_PAIRED; }
+  if (!paired) { io.err("这台机器还没有配对：请在 NexBot 或 NexAgent 里让 AI 把它接入"); return EXIT_NOT_PAIRED; }
   const key = loadKey(paths, false)!;
   const login = await captureLoginEnv({ fallback: io.env, log: (line) => io.err(`[nexbot-node] ${line}`) });
   // Commands NexBot runs here (device.exec) and the agents NexAgent starts both get the login shell's PATH and proxies.

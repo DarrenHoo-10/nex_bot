@@ -30,7 +30,7 @@ export function linuxInstallScript(origin: string) {
   return `#!/bin/sh
 # NexBot Linux node installer, served by ${core}
 #   curl -fsSL ${shellQuote(core + LINUX_INSTALL_PATH)} | sh -s -- --code XXXX-XXXX-XXXX
-# --code CODE   pairing code from NexBot 设备 → 添加 Linux (first install only)
+# --code CODE   one-time pairing code (first install only; the AI adds it via device.linux_command or nex linux command)
 # --user NAME   account the node runs as when this runs as root (default: the sudo user, else nexbot)
 # --name NAME   device name shown in NexBot (default: the host name)
 # --proxy URL   HTTP(S) proxy for the node and the coding agents it starts
@@ -166,7 +166,7 @@ elif [ -n "$CODE" ]; then
   if [ -n "$NAME" ]; then as_target "$BIN/nexbot-node" pair --core "$CORE" --code "$CODE" --name "$NAME"
   else as_target "$BIN/nexbot-node" pair --core "$CORE" --code "$CODE"; fi
 else
-  fail "这台机器还没有配对：在 NexBot「设备」里点「添加 Linux」，复制完整命令运行"
+  fail "这台机器还没有配对：请在 NexBot 或 NexAgent 里让 AI 把它接入"
 fi
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then

@@ -38,37 +38,41 @@ export ANTHROPIC_AUTH_TOKEN=<令牌>
 
 节点启动时会读取这个用户登录 shell 的环境（PATH、nvm、代理、上面这些变量），所以在 SSH 里能运行的 `claude` / `codex`，节点也能找到。
 
-## 第二步：生成接入命令并运行
+## 第二步：让 AI 把机器接进来
 
-1. 在 NexBot（网页、Windows、Mac 或 iPhone）打开 **设置 → 设备 → 添加 Linux**。只有工作区所有者能添加。
-2. 复制弹出的命令。它 **10 分钟内有效，只能用一次**，长这样：
+前提：你的某台已接入 NexBot 的电脑（Windows 或 Mac）能 SSH 到这台 Linux 机器，最好在 `~/.ssh/config` 里配好别名并使用密钥登录。
 
-   ```bash
-   curl -fsSL 'https://bot.nexorai.com.cn/api/client/linux/install.sh' | sh -s -- --code ABCD-EFGH-JKLM
-   ```
+直接对 AI 说，例如：
 
-3. SSH 到 Linux 机器，粘贴运行。根据你用的账号分两种情况：
+- 在 **NexBot** 里：「把 devbox 接入 NexBot」「用我的 Windows 电脑把 aliyun-bj 接进来，走代理 http://127.0.0.1:7890」
+- 在 **NexAgent** 的会话里：「把 devbox 接入 NexBot」
 
-| 用什么账号运行 | 节点装给谁 | 服务类型 |
+AI 会做三件事：
+
+1. 向 Core 要一条一次性的安装命令。NexBot 用的是 `device.linux_command` 工具，NexAgent 会话里用 `nex linux command`。命令 **10 分钟内有效，只能用一次**，你不需要看到或复制它。
+2. 在能连上服务器的电脑上执行 `ssh <主机> '<安装命令>'`。这一步会在服务器上安装程序，NexBot 会先弹审批卡片让你确认。
+3. 用 `device.inventory` 确认新机器在线。
+
+安装命令只在与你的私聊里发放，群聊里不会生成。
+
+安装时，节点装给哪个用户取决于 SSH 登录用的账号：
+
+| SSH 登录的账号 | 节点装给谁 | 服务类型 |
 |---|---|---|
 | 普通用户（推荐，用你平时开发的账号） | 这个用户 | 用户服务 `nexbot-node.service` |
-| root，或在 `sh` 前加 `sudo` | sudo 发起的用户；没有就新建用户 `nexbot` | 系统服务 `nexbot-node-<用户名>.service` |
+| root | 新建或已有的普通用户（默认 `nexbot`，可用 `--user` 指定） | 系统服务 `nexbot-node-<用户名>.service` |
 
 节点**不会以 root 运行**，因为 Claude Code 在 root 下不允许跳过权限确认。
 
-可选参数，写在 `--code ...` 后面：
+需要时可以让 AI 在命令末尾加参数：
 
 | 参数 | 作用 |
 |---|---|
-| `--user 名字` | 以 root 运行时，指定节点装给哪个用户（没有会自动创建） |
+| `--user 名字` | 以 root 安装时，指定节点装给哪个用户（没有会自动创建） |
 | `--name 名字` | 在 NexBot 里显示的设备名，默认是主机名 |
 | `--proxy 地址` | 给节点和它启动的 Agent 设置代理，支持 `http://`、`https://`、`socks5://` |
 
-例子：用 root 把节点装给 `dev` 用户，并走代理：
-
-```bash
-curl -fsSL 'https://bot.nexorai.com.cn/api/client/linux/install.sh' | sudo sh -s -- --code ABCD-EFGH-JKLM --user dev --proxy http://127.0.0.1:7890
-```
+如果哪台电脑都 SSH 不到这台机器（比如只能从云控制台登录），可以让 AI 把命令发给你，你在机器上自己运行。
 
 ## 第三步：确认已连接
 
@@ -156,7 +160,7 @@ sudo rm -f /etc/systemd/system/nexbot-node-<用户名>.service && sudo systemctl
 说明 Core 的发布清单里还没有这个 CPU 架构的安装包，需要先发布 Linux 版节点。
 
 **提示「配对码无效或已过期」**
-配对码 10 分钟内有效、只能用一次，Core 重启后也会失效。回到「设备 → 添加 Linux」重新生成一条命令。
+配对码 10 分钟内有效、只能用一次，Core 重启后也会失效。让 AI 重新接入一次即可，它会取一条新命令。
 
 **断开 SSH 后机器显示离线**
 用户服务需要 linger，执行 `sudo loginctl enable-linger <用户名>`。也可以改用 root 安装成系统服务。

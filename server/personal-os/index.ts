@@ -295,7 +295,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
-  const cliTodos = new CliTodoService(cliHub, store, todos);
+  const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -453,6 +453,9 @@ export async function createPersonalApp(options: AppOptions) {
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
   runtime.onCancel = (taskId) => { gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
   runtime.deviceDirectory = () => gateway.inventory();
+  /** Install commands an assistant or a NexAgent session runs over SSH; the server reaches Core at its public address. */
+  const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
+  runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
   function json(response: ServerResponse, status: number, value: unknown) {
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
@@ -1434,12 +1437,6 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
       if (url.pathname === "/api/devices") { json(response, 200, gateway.pair(text(data.name, 80), String(session.id))); return; }
-      if (url.pathname === "/api/devices/pairing-code") {
-        // Linux machines run with the workspace owner's tools, so only the owner adds one.
-        if (session.user_id !== store.owner) { json(response, 403, { error: "只有工作区所有者可以添加 Linux 机器" }); return; }
-        const pairing = gateway.createPairingCode(typeof data.name === "string" ? data.name : "");
-        json(response, 200, { ...pairing, command: linuxInstallCommand(requestOrigin, pairing.code) }); return;
-      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);

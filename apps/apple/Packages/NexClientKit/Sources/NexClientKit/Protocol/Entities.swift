@@ -270,17 +270,6 @@ public struct DevicePairing: RowBacked {
     public var token: String { row.string("token") ?? "" }
 }
 
-/// `POST /api/devices/pairing-code`: the one-time install command for a Linux machine.
-public struct LinuxPairing: RowBacked {
-    public let row: Row
-    public init(row: Row) { self.row = row }
-    public var id: String { code }
-    public var code: String { row.string("code") ?? "" }
-    public var command: String { row.string("command") ?? "" }
-    /// When the code stops working.
-    public var expiresAt: Date { Date(timeIntervalSince1970: (row.double("expiresAt") ?? 0) / 1000) }
-}
-
 /// A device call interrupted by a restart. It is never replayed; the user confirms it stopped.
 public struct UnknownCall: RowBacked {
     public let row: Row

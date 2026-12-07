@@ -83,6 +83,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_secret_delete",
   "nex_todo_list",
   "nex_todo_show",
+  "nex_linux_command",
 ] as const;
 
 /** Restrained, static lead-session trigger injected ONLY on new sessions
@@ -98,7 +99,8 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 }
 
 const NEX_TODO_INSTRUCTION =
-  "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。";
+  "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
+  "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。";
 
 /** Static session prompt injected ONLY on new AGY / Codex sessions (never
  * mutated on resume to preserve KV prefix cache): combines collaboration lead
@@ -342,6 +344,7 @@ function usage() {
     "工人命令:   task | ask | report | escalate | inbox | note",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
+    "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
     "运行 \`nex guide\` 查看完整协作、密钥与待办说明。",
   ].join("\\n");
 }
@@ -890,8 +893,27 @@ async function runTodoCli(rawArgv) {
   process.exit(ok ? 0 : 1);
 }
 
+async function runLinuxCli(rawArgv) {
+  const json = rawArgv.includes("--json");
+  const rest = rawArgv.filter((arg) => arg !== "--json");
+  if (rest.length !== 1 || rest[0] !== "command") {
+    process.stdout.write("用法: nex linux command [--json]\\n  打印一条接入 Linux 服务器的一次性安装命令（10 分钟内有效，只能用一次），再用 ssh 在服务器上执行它。\\n");
+    process.exit(rest.length === 0 || rest[0] === "--help" || rest[0] === "-h" ? 0 : 1);
+  }
+  const reply = await sendTodoRequest("linux.command", {});
+  const ok = Boolean(reply && reply.ok);
+  if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+  else if (ok) process.stdout.write(String(reply.text || "") + "\\n");
+  else process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "生成接入命令失败") + "\\n");
+  process.exit(ok ? 0 : 1);
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "linux") {
+    await runLinuxCli(rawArgv.slice(1));
+    return;
+  }
   if (rawArgv[0] === "secret") {
     await runSecretCli(rawArgv.slice(1));
     return;
@@ -1146,6 +1168,10 @@ const TOOLS = [
       properties: { todoId: { type: "string", description: "待办 ID" } },
       required: ["todoId"],
     },
+  },
+  {
+    name: "nex_linux_command", kind: "todo", command: "linux.command", description: "生成把一台 Linux 服务器接入 NexBot 的一次性安装命令（10 分钟内有效，只能用一次）；拿到后用 ssh <主机> '<命令>' 在服务器上执行。",
+    inputSchema: { type: "object", properties: {} },
   },
 ];
 

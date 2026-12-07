@@ -888,8 +888,4 @@ public final class WorkspaceStore {
         try await loadSessions()
         return removed
     }
-    /// 设备 → 添加 Linux: a one-time install command to run on the Linux machine.
-    public func linuxPairing() async throws -> LinuxPairing {
-        do { return try await client.linuxPairing() } catch { throw report(error) }
-    }
 }
