@@ -240,7 +240,13 @@ struct TodosView: View {
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.border))
         }
+        #if os(macOS)
         .padding(16)
+        #else
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+        #endif
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 

@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 import {
@@ -138,6 +139,7 @@ interface WorkspaceProps {
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
+  backRef?: MutableRefObject<(() => boolean) | undefined>;
   onNavigation(): void;
   onOpenAgent(id: string): void;
 }
@@ -152,7 +154,7 @@ function StandaloneWorkspace(props: WorkspaceProps) {
   return <TodoCalendar key={scope} {...props} cache={cache}/>;
 }
 function TodoCalendar({
-  state, cache, initialItem, sidebar, overlay, dark, collapsed, onNavigation, onOpenAgent,
+  state, cache, initialItem, sidebar, overlay, dark, collapsed, backRef, onNavigation, onOpenAgent,
 }: WorkspaceProps & { cache: TodoCache }) {
   const { items, busy, loaded, error } = useTodoSnapshot(cache);
   const supportsInbox = !!state.todoSummary;
@@ -196,6 +198,23 @@ function TodoCalendar({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [modal]);
+  useEffect(() => {
+    if (!backRef) return;
+    backRef.current = () => {
+      if (modal) {
+        setModalState(null);
+        return true;
+      }
+      if (selected) {
+        setSelected(null);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backRef.current = undefined;
+    };
+  }, [backRef, modal, selected]);
   const save = async (fields: object, message = "已保存待办") => {
     const saved = await cache.save(fields);
     if (saved) setToast(message);

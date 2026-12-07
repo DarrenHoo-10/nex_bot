@@ -937,7 +937,7 @@
     font-size: 10px;
   }
 }
-@media (max-width: 900px) {
+@media (min-width: 721px) and (max-width: 900px) {
   .todo-app {
     --lw: 74px;
   }
@@ -962,6 +962,8 @@
   .todo-app .contact-sidebar {
     padding-inline: 10px;
   }
+}
+@media (max-width: 900px) {
   .todo-app .todo-detail {
     font-size: 12px;
   }
@@ -1016,44 +1018,13 @@
   .todo-app[data-mobile-detail="open"] .todo-main {
     visibility: hidden;
   }
+  /* Keep the mobile drawer above .sidebar-scrim (z-index: 59) and preserve standard
+     workspace.css / Android full-screen contact sidebar geometry. */
   .todo-app .contact-sidebar.is-open {
     display: flex;
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 260px;
-    z-index: 40;
+    position: fixed;
+    z-index: 60;
     background: var(--drawer-surface);
-    padding: 12px;
-  }
-  .todo-app .contact-sidebar.is-open .workspace-brand > img,
-  .todo-app .contact-sidebar.is-open .workspace-brand > strong,
-  .todo-app .contact-sidebar.is-open .sidebar-search,
-  .todo-app .contact-sidebar.is-open .contact-item-copy,
-  .todo-app .contact-sidebar.is-open .contact-list-label,
-  .todo-app .contact-sidebar.is-open .todo-nav-item span,
-  .todo-app .contact-sidebar.is-open .todo-nav-item small,
-  .todo-app .contact-sidebar.is-open .todo-theme span,
-  .todo-app .contact-sidebar.is-open .todo-preview-label,
-  .todo-app .contact-sidebar.is-open .workspace-account-copy {
-    display: revert;
-  }
-  .todo-app .contact-sidebar.is-open .contact-item {
-    justify-content: flex-start;
-    padding: 10px;
-  }
-  .todo-app .contact-sidebar.is-open .todo-nav-item {
-    padding: 12px;
-  }
-  .todo-app .contact-sidebar.is-open .todo-preview-label {
-    display: flex;
-  }
-  .todo-nav-scrim {
-    display: block;
-    position: absolute;
-    inset: 0;
-    background: #10223644;
-    z-index: 39;
-    border: 0;
   }
   .todo-app .todo-row-owner > span {
     display: revert;
@@ -2600,7 +2571,7 @@
 .app.todo-app .todo-mobile-nav { display:none; }
 .app.todo-app .todo-header-search { margin:0; }
 @media(max-width:720px) {
- .app.todo-app .todo-mobile-nav { display:inline-flex; }
+ .app.todo-app .todo-mobile-nav { display:inline-flex; flex-shrink:0; }
  .app.todo-app .contact-heading.who { display:none; }
  .app.todo-app .contact-sidebar.is-open .contact-list-label,
  .app.todo-app .contact-sidebar.is-open .contact-item-copy { display:flex; }

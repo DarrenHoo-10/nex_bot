@@ -446,6 +446,7 @@ export function AgentDesktop() {
   const todoRevision = todoListRevision(state);
   const todoCache = useTodoCache(todoScope, needsTodos, todoRevision);
   const [todoTarget, setTodoTarget] = useState<{ scope: string; id?: string; date?: string; sequence: number }>();
+  const todoBackRef = useRef<(() => boolean) | undefined>(undefined);
   const openTodo = useCallback((item?: TodoItem) => {
     setDaily(current => ({ ...current, open: false }));
     setTodoTarget(current => ({ scope: todoScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
@@ -487,9 +488,23 @@ export function AgentDesktop() {
       if (dialog) { setDialog(null); return; }
       if (preview) { setPreview(undefined); return; }
       if (detail) { setDetail(false); return; }
+      if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
-      if (page !== "agent") { setPage("agent"); return; }
+      if (page !== "agent") {
+        if (!wide && sidebarOpen) {
+          if (desktop?.platform === "android") {
+            setPage("agent");
+            void desktop?.minimize?.();
+          } else {
+            setSidebarOpen(false);
+          }
+          return;
+        }
+        setPage("agent");
+        if (!wide) setSidebarOpen(true);
+        return;
+      }
       if (!sidebarOpen) { setSidebarOpen(true); return; }
       void desktop?.minimize?.();
     };
@@ -1576,7 +1591,7 @@ export function AgentDesktop() {
   if (showingAgentWorkspace) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
-  if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
+  if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
 
   return <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>

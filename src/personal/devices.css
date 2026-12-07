@@ -3,7 +3,11 @@
 .nb-devices-page {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .nb-devices-page .nb-devices-header {
@@ -12,7 +16,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 18px;
+  padding-bottom: 16px;
 }
 
 .nb-devices-heading-text {
@@ -65,8 +69,11 @@
 /* Single-column full-row cards for online Linux / Windows / macOS dev machines */
 .nb-dev-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .nb-dev-card {
@@ -74,6 +81,11 @@
   flex-direction: column;
   justify-content: space-between;
   gap: 13px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 16px 18px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -91,6 +103,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  width: 100%;
+  min-width: 0;
 }
 
 .nb-dev-identity {
@@ -261,6 +275,9 @@
   display: flex;
   flex-direction: column;
   gap: 11px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 12px 14px;
   border-radius: 12px;
   background: var(--wash);
@@ -286,6 +303,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11.5px;
   line-height: 1.3;
 }
@@ -295,17 +314,22 @@
   align-items: baseline;
   gap: 7px;
   min-width: 0;
+  flex: 1;
   overflow: hidden;
 }
 
 .nb-dev-metric-label {
   color: var(--muted-foreground);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .nb-dev-metric-label.is-strong {
   color: var(--secondary-foreground);
   font-weight: 600;
+  flex-shrink: 0;
 }
 
 .nb-dev-mono {
@@ -314,6 +338,7 @@
   font-size: 11.5px;
   color: var(--foreground);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .nb-dev-mono.is-strong {
@@ -325,6 +350,8 @@
 }
 
 .nb-dev-load-avg {
+  min-width: 0;
+  flex-shrink: 1;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -396,8 +423,9 @@
 
 .nb-dev-submetrics {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .nb-dev-submetrics.has-disk {
@@ -411,7 +439,9 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
   padding-top: 2px;
   font-size: 11.5px;
   color: var(--muted-foreground);
@@ -420,22 +450,33 @@
 .nb-dev-agent-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .nb-dev-engines {
   color: var(--muted-foreground);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nb-dev-uptime {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Mobile & Web Companion Client Rows */
 .nb-client-list {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   background: var(--card);
@@ -447,6 +488,9 @@
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 13px 18px;
   border-bottom: 1px solid var(--border);
 }
@@ -477,9 +521,70 @@
   box-shadow: none;
 }
 
-@media (max-width: 480px) {
+@media (max-width: 720px) {
+  .nb-devices-page {
+    gap: 12px;
+  }
+
+  .nb-devices-summary {
+    padding-top: 4px;
+  }
+
+  .nb-dev-card {
+    gap: 11px;
+    padding: 14px;
+  }
+
+  .nb-dev-card-head {
+    gap: 10px;
+  }
+
+  .nb-dev-identity {
+    gap: 10px;
+  }
+
+  .nb-dev-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+  }
+
+  .nb-dev-telemetry {
+    gap: 10px;
+    padding: 10px 12px;
+  }
+
+  .nb-client-row {
+    gap: 10px;
+    padding: 12px 14px;
+  }
+}
+
+@media (max-width: 520px) {
   .nb-dev-submetrics.has-disk {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .nb-dev-sparkline {
+    width: 64px;
+    height: 16px;
+  }
+
+  .nb-dev-cpu-meta {
+    gap: 5px;
+  }
+
+  .nb-dev-status {
+    gap: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 380px) {
+  .nb-dev-load-avg {
+    display: none;
   }
 }
 

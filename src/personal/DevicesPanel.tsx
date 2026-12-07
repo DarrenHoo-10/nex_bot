@@ -383,22 +383,23 @@ export function Devices({
       <div className="preferences-panel-heading nb-devices-header">
         <div className="nb-devices-heading-text">
           <h2>设备</h2>
-          {loaded && !error && onlineCount > 0 && (
-            <div className="nb-devices-summary">
-              <span className="nb-devices-summary-online">
-                <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-                {onlineCount} 台在线
-              </span>
-              {activeAgentCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>运行中 Agent {activeAgentCount}</span>
-                </>
-              )}
-            </div>
-          )}
         </div>
       </div>
+
+      {loaded && !error && onlineCount > 0 && (
+        <div className="nb-devices-summary">
+          <span className="nb-devices-summary-online">
+            <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+            {onlineCount} 台在线
+          </span>
+          {activeAgentCount > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>运行中 Agent {activeAgentCount}</span>
+            </>
+          )}
+        </div>
+      )}
 
       {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
       {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}

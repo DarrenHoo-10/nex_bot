@@ -92,7 +92,13 @@ final class Navigation {
                 ChatView(workspace: workspace, botID: id)
             }
         case .approvals: ApprovalsView(workspace: workspace)
-        case .todos: TodosView(workspace: workspace, selected: Bindable(self).selectedTodo) { id in workspace.select(id); self.openChat(id) }.toolbar(.visible, for: .navigationBar)
+        case .todos:
+            TodosView(workspace: workspace, selected: Bindable(self).selectedTodo) { id in workspace.select(id); self.openChat(id) }
+                .navigationTitle("待办")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarRole(.editor)
+                .toolbar(.visible, for: .navigationBar)
+                .toolbarBackground(Theme.background, for: .navigationBar)
         case .agentSessions:
             VStack(spacing: 0) {
                 AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }

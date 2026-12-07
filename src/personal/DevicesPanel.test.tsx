@@ -128,6 +128,10 @@ describe("Devices panel", () => {
       expect(titles()).toEqual(["darren-win-1", "DarrenHoo的MacBook Air", "Build Linux"]);
       expect(clientNames()).toEqual(["iPhone"]);
       expect(host.textContent).toContain("4 台在线");
+      // Summary stays outside .preferences-panel-heading so narrow mobile detail views still display it.
+      const summaryEl = host.querySelector(".nb-devices-summary");
+      expect(summaryEl).not.toBeNull();
+      expect(summaryEl?.closest(".preferences-panel-heading")).toBeNull();
       expect(host.textContent).not.toContain("Offline Server");
       expect(host.textContent).not.toContain("Offline iPad");
       expect(host.textContent).not.toContain("清理离线");

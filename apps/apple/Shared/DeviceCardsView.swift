@@ -181,8 +181,8 @@ struct DeviceSummaryBar: View {
 struct DeviceCpuSparkline: View {
     let values: [Int]
     let color: Color
+    var width: CGFloat = 84
 
-    private let width: CGFloat = 84
     private let height: CGFloat = 18
 
     var body: some View {
@@ -266,7 +266,17 @@ struct DeviceComputerCard: View {
     let isHost: Bool
     let busy: Bool
     let onDelete: () -> Void
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
 
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
     private var canDelete: Bool { !isCurrent && !isHost }
     private var subtitle: String { DevicePresentation.hardwareSubtitle(device) }
 
@@ -277,13 +287,13 @@ struct DeviceComputerCard: View {
         let highLoad = telemetry != nil && (cpuPct >= 85 || memPct >= 88)
         let engines = device.engines.map(DevicePresentation.engineLabel)
 
-        return VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .center, spacing: 12) {
+        return VStack(alignment: .leading, spacing: isCompact ? 11 : 13) {
+            HStack(alignment: .center, spacing: isCompact ? 10 : 12) {
                 Image(systemName: DevicePresentation.symbol(for: device.platform))
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: isCompact ? 15 : 16, weight: .medium))
                     .foregroundStyle(Theme.brand)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .frame(width: isCompact ? 34 : 36, height: isCompact ? 34 : 36)
+                    .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: isCompact ? 9 : 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -291,6 +301,7 @@ struct DeviceComputerCard: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Theme.foreground)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         if isCurrent {
                             Text("本机")
                                 .font(.system(size: 10.5, weight: .medium))
@@ -317,10 +328,10 @@ struct DeviceComputerCard: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
-
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 6) {
                     HStack(spacing: 5) {
@@ -328,12 +339,14 @@ struct DeviceComputerCard: View {
                             .fill(Theme.success)
                             .frame(width: 6, height: 6)
                         Text("在线")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: isCompact ? 11 : 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(Theme.success)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, isCompact ? 3.5 : 4)
                     .background(Theme.successSoft, in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
 
                     if canDelete {
                         Button(action: onDelete) {
@@ -350,6 +363,7 @@ struct DeviceComputerCard: View {
                         .accessibilityLabel("删除 \(device.name)")
                     }
                 }
+                .layoutPriority(1)
             }
 
             if let t = telemetry {
@@ -368,32 +382,39 @@ struct DeviceComputerCard: View {
                         Text("\(device.activeSessions) 个 Agent 运行中")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Theme.brandInk)
+                            .lineLimit(1)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2.5)
                             .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text("Agent 空闲")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if !engines.isEmpty {
                         Text("· \(engines.prefix(3).joined(separator: " / "))")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if let t = telemetry {
                     Text(DevicePresentation.formatUptime(t.uptimeSec))
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.horizontal, isCompact ? 14 : 18)
+        .padding(.vertical, isCompact ? 14 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -409,71 +430,103 @@ struct DeviceComputerCard: View {
         let diskPct = t.diskPercent
         let diskFree = t.diskFreeBytes
 
-        return VStack(alignment: .leading, spacing: 11) {
+        return VStack(alignment: .leading, spacing: isCompact ? 10 : 11) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: isCompact ? 5 : 6) {
                         Text("CPU")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(Theme.foreground.opacity(0.82))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
                         Text("\(t.cpuPercent)%")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(cpuTone)
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
                         if let avg = t.loadAvg, avg.count == 3 {
                             let formatted = avg.map { String(format: "%.2f", $0) }.joined(separator: " ")
                             Text("Load \(formatted)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
-                    Spacer(minLength: 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if t.cpuHistory.count >= 2 {
-                        DeviceCpuSparkline(values: t.cpuHistory, color: cpuTone)
+                        DeviceCpuSparkline(values: t.cpuHistory, color: cpuTone, width: isCompact ? 64 : 84)
                     }
                 }
                 DeviceMetricBar(percent: t.cpuPercent, color: cpuTone)
             }
 
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("内存")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.muted)
-                        Spacer(minLength: 4)
-                        Text(DevicePresentation.formatMemPair(used: t.memUsedBytes, total: t.memTotalBytes))
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Theme.foreground)
-                            .monospacedDigit()
+            if isCompact {
+                VStack(alignment: .leading, spacing: 10) {
+                    memoryMetric(t, memPct: memPct, memTone: memTone)
+                    if let diskPct, let diskFree {
+                        diskMetric(t, diskPct: diskPct, diskFree: diskFree)
                     }
-                    DeviceMetricBar(percent: memPct, color: memTone)
                 }
-
-                if let diskPct, let diskFree {
-                    let diskTone = DevicePresentation.toneColor(percent: diskPct)
-                    let diskLabel = t.diskMount.flatMap { $0.isEmpty ? nil : "磁盘 \($0)" } ?? "磁盘"
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(diskLabel)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text("余 \(DevicePresentation.formatBytesCompact(diskFree))")
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Theme.foreground)
-                                .monospacedDigit()
-                        }
-                        DeviceMetricBar(percent: diskPct, color: diskTone)
+            } else {
+                HStack(spacing: 16) {
+                    memoryMetric(t, memPct: memPct, memTone: memTone)
+                    if let diskPct, let diskFree {
+                        diskMetric(t, diskPct: diskPct, diskFree: diskFree)
                     }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, isCompact ? 12 : 14)
+        .padding(.vertical, isCompact ? 10 : 12)
         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func memoryMetric(_ t: DeviceTelemetry, memPct: Int, memTone: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("内存")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                Text(DevicePresentation.formatMemPair(used: t.memUsedBytes, total: t.memTotalBytes))
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.foreground)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            DeviceMetricBar(percent: memPct, color: memTone)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func diskMetric(_ t: DeviceTelemetry, diskPct: Int, diskFree: Double) -> some View {
+        let diskTone = DevicePresentation.toneColor(percent: diskPct)
+        let diskLabel = t.diskMount.flatMap { $0.isEmpty ? nil : "磁盘 \($0)" } ?? "磁盘"
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(diskLabel)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text("余 \(DevicePresentation.formatBytesCompact(diskFree))")
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.foreground)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            DeviceMetricBar(percent: diskPct, color: diskTone)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -482,9 +535,20 @@ struct DeviceClientRow: View {
     let deleting: Bool
     let busy: Bool
     let onDelete: () -> Void
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: isCompact ? 10 : 12) {
             Image(systemName: DevicePresentation.symbol(for: device.platform))
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Theme.brand)
@@ -497,6 +561,7 @@ struct DeviceClientRow: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     if device.isCurrent {
                         Text("当前设备")
                             .font(.system(size: 10.5, weight: .medium))
@@ -515,10 +580,10 @@ struct DeviceClientRow: View {
                     Text("在线")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
                 }
             }
-
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if !device.isCurrent {
                 Button(action: onDelete) {
@@ -527,19 +592,22 @@ struct DeviceClientRow: View {
                             .font(.system(size: 11, weight: .medium))
                         Text(deleting ? "删除中…" : "删除")
                             .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(Theme.danger)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
                 .opacity(busy ? 0.5 : 1)
+                .layoutPriority(1)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
+        .padding(.horizontal, isCompact ? 14 : 18)
+        .padding(.vertical, isCompact ? 12 : 13)
     }
 }
 

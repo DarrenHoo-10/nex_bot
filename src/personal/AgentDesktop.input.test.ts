@@ -1271,4 +1271,43 @@ describe("Web todo surfaces", () => {
     await act(async () => { preference.click(); });
     expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "enable" });
   });
+
+  it("closes todo detail before returning to the mobile contact list on left-edge back", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(min-width: 721px)" ? false : originalMatchMedia(query).matches,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const item = todo("手机端待办详情");
+      await showTodos([item]);
+      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      expect(container.querySelector(".todo-app")).not.toBeNull();
+
+      // Open detail drawer on mobile, then trigger back gesture: closes detail first without leaving todos.
+      await click(container.querySelector<HTMLButtonElement>(".todo-row-content")!);
+      expect(container.querySelector(".todo-app")?.getAttribute("data-mobile-detail")).toBe("open");
+      await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+      expect(container.querySelector(".todo-app")?.getAttribute("data-mobile-detail")).toBe("closed");
+
+      // Next back gesture returns to the mobile contact sidebar instead of dropping into a chat.
+      await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+      expect(container.querySelector(".todo-app")).toBeNull();
+      expect(container.querySelector(".contact-sidebar.is-open")).not.toBeNull();
+
+      // Re-entering todos and tapping the top-left button opens the contact sidebar cleanly.
+      await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+      expect(container.querySelector(".todo-app")).not.toBeNull();
+      await click(container.querySelector<HTMLButtonElement>(".todo-mobile-nav")!);
+      expect(container.querySelector(".todo-app .contact-sidebar.is-open")).not.toBeNull();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });
