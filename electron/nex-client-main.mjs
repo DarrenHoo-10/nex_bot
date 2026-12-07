@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray } from "electron";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { isIP } from "node:net";
@@ -29,7 +29,20 @@ function clearSensitiveClipboard() {
     sensitiveClipboardValue = "";
   }
 }
-const quitApp = () => { quitting = true; app.quit(); };
+let hardExitTimer = null;
+const ensureProcessExits = (ms) => {
+  if (hardExitTimer) return;
+  hardExitTimer = setTimeout(() => {
+    try { if (window && !window.isDestroyed()) window.destroy(); } catch { /* ignore */ }
+    app.exit(0);
+  }, ms);
+  if (!installing) hardExitTimer.unref?.();
+};
+const quitApp = () => {
+  quitting = true;
+  ensureProcessExits(installing ? 4000 : 5000);
+  app.quit();
+};
 const cancelled = Object.assign(new Error("已取消"), { cancelled: true });
 const credentials = path.join(app.getPath("userData"), "connection.bin");
 const clientInstanceFile = path.join(app.getPath("userData"), "client-instance-id");
@@ -112,7 +125,7 @@ async function login(settings) {
   tray?.refresh();
   if (epoch !== loginEpoch) throw cancelled;
   await window.loadURL(origin + "/");
-  void updater?.check(origin);
+  void updater?.check(origin, { background: true });
 }
 if (!app.requestSingleInstanceLock() || process.argv.includes("--quit")) quitApp();
 else {
@@ -129,6 +142,7 @@ else {
     quitting = true;
     tray?.destroy();
     tray = undefined;
+    ensureProcessExits(installing ? 4000 : 5000);
     if (shuttingDown || !device) return;
     event.preventDefault(); shuttingDown = true;
     let finished = false;
@@ -136,16 +150,23 @@ else {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      if (installing && window && !window.isDestroyed()) {
+        try { window.destroy(); } catch { /* ignore */ }
+      }
       app.quit();
     };
     // Bound shutdown so a stalled network call in device.stop() never blocks updates or manual quit.
     const timer = setTimeout(() => {
       if (finished) return;
       finished = true;
+      try { if (window && !window.isDestroyed()) window.destroy(); } catch { /* ignore */ }
       app.exit(0);
     }, 2500);
-    timer.unref?.();
+    if (!installing) timer.unref?.();
     void device.stop().finally(quitNow);
+  });
+  app.on("quit", () => {
+    if (hardExitTimer) { clearTimeout(hardExitTimer); hardExitTimer = null; }
   });
   app.whenReady().then(async () => {
     mkdirSync(app.getPath("userData"), { recursive: true });
@@ -211,7 +232,15 @@ else {
     const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.basename(process.execPath)}`);
     if (process.platform === "win32" && app.isPackaged && existsSync(uninstaller)) {
       updater = new ClientUpdater({ version: app.getVersion(), directory: path.join(app.getPath("userData"), "updates"), changed: (state) => { if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state); } });
-      setInterval(() => { const target = origin ?? saved?.origin; if (target) void updater.check(target); }, 6 * 60 * 60_000).unref();
+      const checkBackground = (staleOnly = false) => {
+        if (installing || shuttingDown) return;
+        const target = origin ?? saved?.origin;
+        if (!target) return;
+        void (staleOnly ? updater.checkIfStale(target, { background: true, minIntervalMs: 10 * 60_000 }) : updater.check(target, { background: true }));
+      };
+      setInterval(() => checkBackground(false), 30 * 60_000).unref();
+      window.on("focus", () => checkBackground(true));
+      powerMonitor.on("resume", () => checkBackground(true));
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
     installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin);
@@ -304,18 +333,36 @@ else {
       if (!updater) return unsupportedUpdate();
       const target = origin ?? saved?.origin;
       if (!target) throw new Error("请先连接服务");
-      return updater.check(target);
+      return updater.check(target, { background: false });
     });
     ipcMain.handle("client:update-install", async (event) => {
       validate(event);
-      if (!updater || updater.status !== "ready") throw new Error("更新尚未就绪");
+      if (!updater) throw new Error("更新尚未就绪");
       if (installing) return;
       installing = true;
+      const target = origin ?? saved?.origin;
+      let prepared;
       try {
-        await runInstallerAfterExit({ downloaded: updater.file, currentExe: process.execPath, pid: process.pid, args: process.argv.filter((value) => /^--(profile|origin)=/.test(value)) });
+        prepared = await updater.prepareInstall(target);
       } catch (error) {
         installing = false;
-        updater.set("error", { error: error instanceof Error ? error.message : "无法启动安装程序", progress: undefined });
+        throw error;
+      }
+      if (prepared.action !== "install") {
+        installing = false;
+        return;
+      }
+      try {
+        await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: process.argv.filter((value) => /^--(profile|origin)=/.test(value)) });
+      } catch (error) {
+        installing = false;
+        const message = error instanceof Error ? error.message : "无法启动安装程序";
+        if (!existsSync(prepared.file)) {
+          updater.clearReady();
+          updater.set("error", { error: message, progress: undefined });
+        } else {
+          updater.restoreReady(message);
+        }
         throw error;
       }
       setTimeout(() => quitApp(), 50);

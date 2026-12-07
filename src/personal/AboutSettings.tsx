@@ -7,9 +7,11 @@ import { webUpdates } from "./web-updates";
 export function AboutSettings() {
   const updater = desktop ?? webUpdates;
   const [update, setUpdate] = useState<ClientUpdateState>();
-  const [pending, setPending] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"install" | "check" | null>(null);
   const [error, setError] = useState("");
   const operation = useRef(false);
+  const updateRef = useRef<ClientUpdateState | undefined>(undefined);
+  updateRef.current = update;
   useEffect(() => {
     let active = true, changed = false;
     const unsubscribe = updater.onUpdateState?.(state => { changed = true; if (active) setUpdate(state); });
@@ -19,20 +21,21 @@ export function AboutSettings() {
   }, [updater]);
   const perform = async (install: boolean) => {
     if (operation.current) return;
-    operation.current = true; setPending(true); setError("");
+    const previous = updateRef.current;
+    operation.current = true; setPendingAction(install ? "install" : "check"); setError("");
     try {
       if (install) await updater.installUpdate?.();
       else {
-        setUpdate(state => ({ ...state, status: "checking" }));
+        setUpdate(state => ({ ...state, status: "checking", error: undefined }));
         const state = await updater.checkUpdate?.();
         if (state) setUpdate(state);
       }
     } catch (cause) {
       setError(userErrorText(cause instanceof Error ? new Error(cause.message.replace(/^Error invoking remote method '[^']+': Error: /, "")) : cause, "检查更新失败"));
-      if (!install) setUpdate(state => ({ ...state, status: "error" }));
-    } finally { operation.current = false; setPending(false); }
+      if (!install) setUpdate(state => previous?.status === "ready" ? previous : ({ ...state, status: "error" }));
+    } finally { operation.current = false; setPendingAction(null); }
   };
-  const busy = pending || update?.status === "checking" || update?.status === "downloading";
+  const busy = pendingAction !== null || update?.status === "checking" || update?.status === "downloading";
   const ready = update?.status === "ready";
   const message = update?.status === "checking" ? "正在检查更新…"
     : update?.status === "current" ? "已是最新版"
@@ -40,6 +43,7 @@ export function AboutSettings() {
     : ready ? (desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本")
     : update?.status === "unsupported" ? "此安装方式不支持应用内更新"
     : update?.status === "error" && !error ? `检查更新失败${update.error ? `：${update.error}` : ""}` : "";
+  const alertError = error || (ready && update?.error ? `检查更新失败：${update.error}` : "");
   return <>
     <div className="preferences-panel-heading"><h2>关于</h2></div>
     <section className="preferences-section">
@@ -51,13 +55,16 @@ export function AboutSettings() {
             <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div></dl>
           </div>
           <div className="preferences-actions">
-            {ready && updater.installUpdate ? <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{pending ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
+            {ready && updater.installUpdate ? <>
+              <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
+              {desktop && updater.checkUpdate ? <button type="button" disabled={busy} onClick={() => void perform(false)}>检查更新</button> : null}
+            </>
               : updater.checkUpdate && update?.status !== "unsupported" ? <button type="button" disabled={busy} onClick={() => void perform(false)}>{update?.status === "downloading" ? "正在下载…" : busy ? "检查中…" : "检查更新"}</button> : null}
           </div>
         </div>
         {message && <p className="about-status" role="status">{message}</p>}
         {!updater.checkUpdate && update?.status !== "unsupported" && <p className="about-status" role="status">此版本暂不支持手动检查更新</p>}
-        {error && <p role="alert" className="model-error">{error}</p>}
+        {alertError && <p role="alert" className="model-error">{alertError}</p>}
       </div>
     </section>
   </>;

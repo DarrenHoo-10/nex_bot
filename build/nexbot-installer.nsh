@@ -115,24 +115,41 @@
 
 !macro NEXBOT_FIND_IN_INSTDIR _OUT
   System::Call 'kernel32::SetEnvironmentVariable(t "NEXBOT_INSTDIR", t "$INSTDIR")'
-  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=[IO.Path]::GetFullPath($$env:NEXBOT_INSTDIR).TrimEnd('\')+'\'; if(@(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne '${UNINSTALL_FILENAME}' -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) }).Count -gt 0){ exit 0 } else { exit 1 }"`
+  nsExec::Exec /TIMEOUT=10000 `"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=[IO.Path]::GetFullPath($$env:NEXBOT_INSTDIR).TrimEnd('\')+'\'; if(@(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne '${UNINSTALL_FILENAME}' -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) }).Count -gt 0){ exit 0 } else { exit 1 }"`
   Pop ${_OUT}
   ${If} ${_OUT} != 0
   ${AndIf} ${_OUT} != 1
-    nsExec::Exec `"$CmdPath" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${APP_EXECUTABLE_FILENAME}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${APP_EXECUTABLE_FILENAME}\""`
+    nsExec::Exec /TIMEOUT=10000 `"$CmdPath" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${APP_EXECUTABLE_FILENAME}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${APP_EXECUTABLE_FILENAME}\""`
     Pop ${_OUT}
   ${EndIf}
 !macroend
 
 !macro NEXBOT_KILL_IN_INSTDIR
   System::Call 'kernel32::SetEnvironmentVariable(t "NEXBOT_INSTDIR", t "$INSTDIR")'
-  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=[IO.Path]::GetFullPath($$env:NEXBOT_INSTDIR).TrimEnd('\')+'\'; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne '${UNINSTALL_FILENAME}' -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  nsExec::Exec /TIMEOUT=10000 `"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=[IO.Path]::GetFullPath($$env:NEXBOT_INSTDIR).TrimEnd('\')+'\'; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne '${UNINSTALL_FILENAME}' -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $R9
   ${If} $R9 != 0
-    nsExec::Exec `"$CmdPath" /C taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}" /FI "USERNAME eq %USERNAME%"`
+    nsExec::Exec /TIMEOUT=10000 `"$CmdPath" /C taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}" /FI "USERNAME eq %USERNAME%"`
     Pop $R9
   ${EndIf}
 !macroend
+
+!ifndef BUILD_UNINSTALLER
+  # electron-builder's default handleUninstallResult uses MessageBox without /SD,
+  # which blocks silent (/S) auto-updates forever if the old uninstaller exits non-zero.
+  !macro customUnInstallCheck
+    ${If} ${Errors}
+      DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+    ${ElseIf} $R0 != 0
+      DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK
+      ${EndIf}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !macroend
+!endif
 
 !macro customCheckAppRunning
   Push $R0
@@ -211,10 +228,18 @@
       ${AndIf} $R6 != "$INSTDIR"
         StrCpy $R7 "$R6\.nexbot-old-install"
         RMDir /r "$R7"
-        ClearErrors
-        CreateDirectory "$R7"
-        ${If} ${Errors}
+        ${If} ${FileExists} "$R7"
+          StrCpy $R7 "$R6\.nexbot-old-install-$HWNDPARENT"
+          RMDir /r "$R7"
+        ${EndIf}
+        ${If} ${FileExists} "$R7"
           StrCpy $R7 ""
+        ${Else}
+          ClearErrors
+          CreateDirectory "$R7"
+          ${If} ${Errors}
+            StrCpy $R7 ""
+          ${EndIf}
         ${EndIf}
       ${EndIf}
 
@@ -225,13 +250,24 @@
         ${DoWhile} $R2 != ""
           ${If} $R2 != "."
           ${AndIf} $R2 != ".."
-            ClearErrors
-            Rename "$INSTDIR\$R2" "$R7\$R2"
-            ${If} $R2 == "${UNINSTALL_FILENAME}"
+            StrCpy $R4 0
+            ${Do}
               ClearErrors
-            ${EndIf}
-            ${If} ${Errors}
-              StrCpy $R3 "$INSTDIR\$R2"
+              Rename "$INSTDIR\$R2" "$R7\$R2"
+              ${If} $R2 == "${UNINSTALL_FILENAME}"
+                ClearErrors
+              ${EndIf}
+              ${IfNot} ${Errors}
+                ${ExitDo}
+              ${EndIf}
+              IntOp $R4 $R4 + 1
+              ${If} $R4 >= 5
+                StrCpy $R3 "$INSTDIR\$R2"
+                ${ExitDo}
+              ${EndIf}
+              Sleep 400
+            ${Loop}
+            ${If} $R3 != ""
               ${ExitDo}
             ${EndIf}
           ${EndIf}

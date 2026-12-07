@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.nexorai.nexbot.core.ClientUpdates
+import com.nexorai.nexbot.core.UpdateOffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,7 +20,7 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Checks the signed-in Core for a newer APK after sign-in and every six hours,
+ * Checks the signed-in Core for a newer APK after sign-in and periodically,
  * downloads it in the background and offers it only once its digest matches.
  */
 class AppUpdater(private val context: Context, origin: String, private val onState: (JSONObject) -> Unit) {
@@ -28,6 +29,7 @@ class AppUpdater(private val context: Context, origin: String, private val onSta
     private val current = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
     private var job: Job? = null
     private var ready: File? = null
+    private var readyOffer: UpdateOffer? = null
     private var checking = false
     @Volatile var state: JSONObject = JSONObject().put("status", "idle").put("current", current)
         private set
@@ -36,37 +38,66 @@ class AppUpdater(private val context: Context, origin: String, private val onSta
         if (job?.isActive == true) return
         job = scope.launch {
             while (isActive) {
-                check()
-                delay(6 * 60 * 60_000L)
+                check(background = true)
+                delay(30 * 60_000L)
             }
         }
     }
 
     fun stop() { job?.cancel(); job = null }
 
-    suspend fun check() {
-        if (checking || ready != null) return
+    suspend fun check(background: Boolean = false) {
+        if (checking) return
         checking = true
+        val hadReady = ready?.isFile == true && readyOffer != null
+        if (!hadReady) {
+            ready = null
+            readyOffer = null
+        }
         try {
-            publish(JSONObject().put("status", "checking").put("current", current))
+            if (!background || !hadReady) {
+                publish(JSONObject().put("status", "checking").put("current", current))
+            }
             val offer = withContext(Dispatchers.IO) { updates.check("android", current) }
             if (offer == null) {
+                ready = null
+                readyOffer = null
                 publish(JSONObject().put("status", "current").put("current", current))
                 return
             }
+            val existing = readyOffer
+            if (hadReady && existing != null && existing.version == offer.version && existing.sha256 == offer.sha256 && ready?.isFile == true) {
+                if (!background || state.optString("status") != "ready" || state.has("error")) {
+                    publish(JSONObject().put("status", "ready").put("current", current).put("version", offer.version))
+                }
+                return
+            }
             publish(JSONObject().put("status", "downloading").put("current", current).put("version", offer.version))
+            val targetName = "nexbot-${offer.version}.apk"
             val file = withContext(Dispatchers.IO) {
-                dir.listFiles().orEmpty().filter { it.name != "nexbot-${offer.version}.apk" }.forEach { it.delete() }
-                updates.download(offer, dir, "nexbot-${offer.version}.apk")
+                updates.download(offer, dir, targetName)
             }
             // Only an APK for this app is offered; the installer then checks its signature.
             val archive = context.packageManager.getPackageArchiveInfo(file.path, 0)
             if (archive?.packageName != context.packageName) { file.delete(); throw IllegalStateException("更新文件不属于本应用") }
+            withContext(Dispatchers.IO) {
+                dir.listFiles().orEmpty().filter { it.name != targetName }.forEach { it.delete() }
+            }
             ready = file
+            readyOffer = offer
             publish(JSONObject().put("status", "ready").put("current", current).put("version", offer.version))
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            if (ready == null) publish(JSONObject().put("status", "error").put("current", current).put("error", failure.message ?: "检查更新失败"))
+            val existing = readyOffer
+            if (ready?.isFile == true && existing != null) {
+                val restored = JSONObject().put("status", "ready").put("current", current).put("version", existing.version)
+                if (!background) restored.put("error", failure.message ?: "检查更新失败")
+                if (!background || state.optString("status") != "ready") publish(restored)
+            } else {
+                ready = null
+                readyOffer = null
+                publish(JSONObject().put("status", "error").put("current", current).put("error", failure.message ?: "检查更新失败"))
+            }
         } finally {
             checking = false
         }

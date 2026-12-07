@@ -1,10 +1,10 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runInstallerAfterExit } from "../../electron/nex-client-update.mjs";
+import { ClientUpdater, runInstallerAfterExit } from "../../electron/nex-client-update.mjs";
 import { ClientUpdateSource, manifestKey, newerVersion, OssReleaseMirror, parseManifest } from "./client-updates.ts";
 import { createPersonalApp } from "./index.ts";
 
@@ -180,19 +180,23 @@ describe("windows client installer handoff", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe("powershell.exe");
-    expect(calls[0].options).toEqual({ detached: false, stdio: "ignore", windowsHide: true });
+    expect(calls[0].options).toEqual({ detached: false, stdio: "ignore", windowsHide: true, cwd: os.tmpdir() });
     expect(calls[0].args.slice(0, 5)).toEqual(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]);
 
     const launcherCommand = calls[0].args[5];
-    expect(launcherCommand).toContain("Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden");
+    expect(launcherCommand).toContain("Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -WorkingDirectory $env:TEMP");
     expect(launcherCommand).toContain("-ErrorAction Stop");
     const encodedMatch = /'-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(launcherCommand);
     expect(encodedMatch).not.toBeNull();
 
     const decoded = Buffer.from(encodedMatch![1], "base64").toString("utf16le");
-    expect(decoded).toContain("Wait-Process -Id 4242 -Timeout 60 -ErrorAction SilentlyContinue");
-    expect(decoded).toContain("if (Get-Process -Id 4242 -ErrorAction SilentlyContinue) { exit 1 }");
-    expect(decoded).toContain(`Start-Process -FilePath '${downloaded.replace(/'/g, "''")}' -ArgumentList '/S --updated' -Wait -ErrorAction Stop`);
+    expect(decoded).toContain("Set-Location -LiteralPath $env:TEMP");
+    expect(decoded).not.toContain("Wait-Process");
+    expect(decoded).toContain("while (Get-Process -Id 4242 -ErrorAction SilentlyContinue)");
+    expect(decoded).toContain("if (Get-Process -Id 4242 -ErrorAction SilentlyContinue)");
+    expect(decoded).toContain(`Start-Process -FilePath '${downloaded.replace(/'/g, "''")}' -ArgumentList '/S --updated' -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop`);
+    expect(decoded).toContain("$installer.WaitForExit(300000)");
+    expect(decoded).toContain("taskkill.exe");
     expect(decoded).toContain("Start-Process -FilePath 'D:\\harness\\nexbot\\NexBot Client.exe'");
     expect(decoded).toContain("--profile=C:\\Users\\demo''s\\profile");
     expect(decoded).toContain("--origin=https://bot.nexorai.com.cn");
@@ -232,5 +236,157 @@ describe("windows client installer handoff", () => {
       launch: () => hangingChild,
     })).rejects.toThrow("启动更新程序超时");
     expect(hangingChild.kill).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("windows ClientUpdater", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  function makeOffer(version: string, payload: string) {
+    const body = Buffer.from(payload, "utf8");
+    return {
+      body,
+      offer: {
+        available: true as const,
+        version,
+        file: `NexBot-${version}-x64-Client-Setup.exe`,
+        size: body.byteLength,
+        sha256: createHash("sha256").update(body).digest("hex"),
+        url: `https://mirror.test/NexBot-${version}-x64-Client-Setup.exe`,
+      },
+    };
+  }
+
+  it("keeps checking after ready, upgrades to a newer release and removes stale installers", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-client-updater-"));
+    roots.push(dir);
+    const v62 = makeOffer("0.9.62", "installer-0.9.62");
+    const v63 = makeOffer("0.9.63", "installer-0.9.63-newer");
+    let currentOffer = v62;
+    let downloadCalls = 0;
+
+    const transport = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/client/update")) return new Response(JSON.stringify(currentOffer.offer), { status: 200 });
+      downloadCalls++;
+      return new Response(currentOffer.body, { status: 200 });
+    }) as typeof fetch;
+
+    const updater = new ClientUpdater({ version: "0.9.61", directory: dir, fetch: transport });
+    const first = await updater.check("https://core.test", { background: true });
+    expect(first).toMatchObject({ status: "ready", version: "0.9.62", progress: 1 });
+    expect(downloadCalls).toBe(1);
+    const file62 = path.join(dir, v62.offer.file);
+    expect(existsSync(file62)).toBe(true);
+
+    // Same version on re-check does not re-download.
+    const same = await updater.check("https://core.test", { background: true });
+    expect(same).toMatchObject({ status: "ready", version: "0.9.62" });
+    expect(downloadCalls).toBe(1);
+
+    // A newer release replaces the staged installer and deletes the obsolete file.
+    currentOffer = v63;
+    const upgraded = await updater.check("https://core.test", { background: true });
+    expect(upgraded).toMatchObject({ status: "ready", version: "0.9.63", progress: 1 });
+    expect(downloadCalls).toBe(2);
+    expect(existsSync(path.join(dir, v63.offer.file))).toBe(true);
+    expect(existsSync(file62)).toBe(false);
+  });
+
+  it("preserves a ready installer on re-check failure and only surfaces errors for manual checks", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-client-updater-"));
+    roots.push(dir);
+    const v62 = makeOffer("0.9.62", "installer-0.9.62");
+    let failCheck = false;
+
+    const transport = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/client/update")) {
+        if (failCheck) return new Response("unavailable", { status: 503 });
+        return new Response(JSON.stringify(v62.offer), { status: 200 });
+      }
+      return new Response(v62.body, { status: 200 });
+    }) as typeof fetch;
+
+    const updater = new ClientUpdater({ version: "0.9.61", directory: dir, fetch: transport });
+    await updater.check("https://core.test", { background: true });
+    failCheck = true;
+
+    const bg = await updater.check("https://core.test", { background: true });
+    expect(bg).toMatchObject({ status: "ready", version: "0.9.62", error: undefined });
+
+    const manual = await updater.check("https://core.test", { background: false });
+    expect(manual).toMatchObject({ status: "ready", version: "0.9.62", error: "HTTP 503" });
+  });
+
+  it("switches to downloading a newer release on prepareInstall, and falls back to local install when offline", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-client-updater-"));
+    roots.push(dir);
+    const v62 = makeOffer("0.9.62", "installer-0.9.62");
+    const v63 = makeOffer("0.9.63", "installer-0.9.63-fresh");
+    let mode: "v62" | "offline" | "v63" = "v62";
+
+    const transport = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/client/update")) {
+        if (mode === "offline") throw new Error("offline");
+        const active = mode === "v63" ? v63 : v62;
+        return new Response(JSON.stringify(active.offer), { status: 200 });
+      }
+      const active = url.includes("0.9.63") ? v63 : v62;
+      return new Response(active.body, { status: 200 });
+    }) as typeof fetch;
+
+    const updater = new ClientUpdater({ version: "0.9.61", directory: dir, fetch: transport });
+    await updater.check("https://core.test", { background: true });
+
+    // Offline Core still permits installing the already verified local installer.
+    mode = "offline";
+    const offlinePrepared = await updater.prepareInstall("https://core.test");
+    expect(offlinePrepared.action).toBe("install");
+    if (offlinePrepared.action === "install") expect(offlinePrepared.file).toBe(path.join(dir, v62.offer.file));
+
+    // Newer release on Core switches to downloading instead of installing the stale build.
+    mode = "v63";
+    const freshPrepared = await updater.prepareInstall("https://core.test");
+    expect(freshPrepared.action).toBe("updating");
+    if (freshPrepared.action === "updating" && freshPrepared.download) await freshPrepared.download;
+    expect(updater.state()).toMatchObject({ status: "ready", version: "0.9.63" });
+    expect(existsSync(path.join(dir, v63.offer.file))).toBe(true);
+    expect(existsSync(path.join(dir, v62.offer.file))).toBe(false);
+  });
+
+  it("aborts stalled downloads so the updater never gets stuck and recovers on the next check", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-client-updater-"));
+    roots.push(dir);
+    const v62 = makeOffer("0.9.62", "installer-complete-payload");
+    let stall = true;
+
+    const transport = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/client/update")) return new Response(JSON.stringify(v62.offer), { status: 200 });
+      if (stall) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(v62.body.subarray(0, 4));
+            // Never enqueue again or close — simulates a half-open stalled TCP connection.
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      return new Response(v62.body, { status: 200 });
+    }) as typeof fetch;
+
+    const updater = new ClientUpdater({ version: "0.9.61", directory: dir, fetch: transport, downloadStallTimeoutMs: 60 });
+    const stalled = await updater.check("https://core.test", { background: false });
+    expect(stalled.status).toBe("error");
+    expect(stalled.error).toContain("超时");
+    expect(updater.busy).toBe(false);
+    expect(existsSync(path.join(dir, `${v62.offer.file}.part`))).toBe(false);
+
+    stall = false;
+    const recovered = await updater.check("https://core.test", { background: false });
+    expect(recovered).toMatchObject({ status: "ready", version: "0.9.62", progress: 1 });
   });
 });

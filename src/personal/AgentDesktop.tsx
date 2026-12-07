@@ -407,13 +407,61 @@ export function AgentDesktop() {
   messagesRef.current = messages;
   useEffect(() => { void desktop?.workspaceReady?.(); }, []);
   const [update, setUpdate] = useState<ClientUpdateState>();
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [watchingUpdateDownload, setWatchingUpdateDownload] = useState(false);
+  const installingUpdateRef = useRef(false);
+  const installFallbackTimer = useRef<number | undefined>(undefined);
   const updater = desktop ?? webUpdates;
   useEffect(() => {
     let active = true, changed = false;
-    const unsubscribe = updater.onUpdateState?.(state => { changed = true; if (active) setUpdate(state); });
+    const unsubscribe = updater.onUpdateState?.(state => {
+      changed = true;
+      if (!active) return;
+      setUpdate(state);
+      if (state.status === "downloading" && installingUpdateRef.current) {
+        if (installFallbackTimer.current) { window.clearTimeout(installFallbackTimer.current); installFallbackTimer.current = undefined; }
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+        setWatchingUpdateDownload(true);
+      } else if (state.status !== "downloading") {
+        setWatchingUpdateDownload(false);
+        if (state.status !== "ready") {
+          if (installFallbackTimer.current) { window.clearTimeout(installFallbackTimer.current); installFallbackTimer.current = undefined; }
+          installingUpdateRef.current = false;
+          setInstallingUpdate(false);
+        }
+      }
+    });
     void updater.updateState?.().then(state => { if (active && !changed) setUpdate(state); }).catch(() => {});
     const stop = desktop ? undefined : startWebUpdateChecks();
-    return () => { active = false; unsubscribe?.(); stop?.(); };
+    return () => {
+      active = false;
+      if (installFallbackTimer.current) { window.clearTimeout(installFallbackTimer.current); installFallbackTimer.current = undefined; }
+      unsubscribe?.();
+      stop?.();
+    };
+  }, [updater]);
+  const triggerBannerInstall = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    installingUpdateRef.current = true;
+    setInstallingUpdate(true);
+    void updater.installUpdate?.().then(() => {
+      if (!desktop || desktop.platform === "android") {
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+      } else if (installingUpdateRef.current) {
+        installFallbackTimer.current = window.setTimeout(() => {
+          installFallbackTimer.current = undefined;
+          installingUpdateRef.current = false;
+          setInstallingUpdate(false);
+        }, 6000);
+      }
+    }).catch((e: Error) => {
+      if (installFallbackTimer.current) { window.clearTimeout(installFallbackTimer.current); installFallbackTimer.current = undefined; }
+      installingUpdateRef.current = false;
+      setInstallingUpdate(false);
+      setError(userErrorText(e));
+    });
   }, [updater]);
   useEffect(() => desktop?.onClipboardImage?.((image) => {
     if (pageRef.current !== "agent") return;
@@ -1252,7 +1300,13 @@ export function AgentDesktop() {
         </div>
       </header>
 
-      {update?.status === "ready" && updater.installUpdate && !(page === "settings" && settingsCategory === "about" && (wide || settingsDetailOpen)) ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" onClick={() => void updater.installUpdate?.().catch((e: Error) => setError(userErrorText(e)))}>{desktop ? "立即更新" : "刷新页面"}</button></div> : null}
+      {!(page === "settings" && settingsCategory === "about" && (wide || settingsDetailOpen)) && (
+        update?.status === "ready" && updater.installUpdate
+          ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" disabled={installingUpdate} onClick={triggerBannerInstall}>{installingUpdate ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button></div>
+          : watchingUpdateDownload && update?.status === "downloading" && desktop
+            ? <div role="status" className="update-banner">{`发现更新版本 ${update.version ?? ""}，正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`}</div>
+            : null
+      )}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
       {!state.config && page !== "settings" ? <div className="notice model-chooser-notice"><div>连接模型后，Agent 就能开始工作。<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>选择模型</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}

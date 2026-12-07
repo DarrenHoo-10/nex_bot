@@ -11,7 +11,9 @@ final class AppUpdater {
     enum Status: Equatable { case idle, checking, current, downloading(String, Double?), ready(String), failed(String) }
     private(set) var status = Status.idle
     private(set) var installing = false
+    private(set) var checkError: String?
     @ObservationIgnored private var file: URL?
+    @ObservationIgnored private var readyOffer: ClientUpdateOffer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var checking = false
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -20,43 +22,80 @@ final class AppUpdater {
         guard loop == nil else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.check(client())
-                try? await Task.sleep(for: .seconds(6 * 60 * 60))
+                await self?.check(client(), background: true)
+                try? await Task.sleep(for: .seconds(30 * 60))
             }
         }
     }
     func stop() {
         loop?.cancel(); loop = nil
         file = nil
+        readyOffer = nil
+        checkError = nil
         if !installing { status = .idle }
     }
 
-    func check(_ client: CoreClient) async {
+    func check(_ client: CoreClient, background: Bool = false) async {
         guard !checking, !installing else { return }
-        if case .ready = status { return }
         checking = true
-        status = .checking
+        let hadReady = readyOffer != nil && file.map { FileManager.default.fileExists(atPath: $0.path) } == true
+        if !hadReady {
+            file = nil
+            readyOffer = nil
+        }
+        if !background { checkError = nil }
+        if !background || !hadReady { status = .checking }
         defer { checking = false }
         do {
-            guard let offer = try await client.clientUpdate(platform: "mac", current: current) else { status = .current; return }
+            guard let offer = try await client.clientUpdate(platform: "mac", current: current) else {
+                file = nil
+                readyOffer = nil
+                checkError = nil
+                status = .current
+                return
+            }
+            if hadReady, let existing = readyOffer, existing.version == offer.version, existing.sha256 == offer.sha256,
+               let existingFile = file, FileManager.default.fileExists(atPath: existingFile.path) {
+                checkError = nil
+                if !background || status != .ready(offer.version) { status = .ready(offer.version) }
+                return
+            }
             status = .downloading(offer.version, 0)
             let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("NexBotUpdates", isDirectory: true)
             let name = "NexBot-\(offer.version).dmg"
-            for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.lastPathComponent != name {
-                try? FileManager.default.removeItem(at: old)
-            }
             let version = offer.version
-            file = try await client.downloadUpdate(offer, to: dir.appendingPathComponent(name)) { fraction in
+            let downloaded = try await client.downloadUpdate(offer, to: dir.appendingPathComponent(name)) { fraction in
                 Task { @MainActor [weak self] in
                     if case .downloading(let v, _) = self?.status, v == version {
                         self?.status = .downloading(version, fraction)
                     }
                 }
             }
+            for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.lastPathComponent != name {
+                try? FileManager.default.removeItem(at: old)
+            }
+            file = downloaded
+            readyOffer = offer
+            checkError = nil
             status = .ready(offer.version)
         } catch {
-            if Task.isCancelled { status = .idle; return }
-            status = .failed((error as? CoreError)?.message ?? "检查更新失败")
+            if Task.isCancelled {
+                if let existing = readyOffer, let existingFile = file, FileManager.default.fileExists(atPath: existingFile.path) {
+                    status = .ready(existing.version)
+                } else {
+                    status = .idle
+                }
+                return
+            }
+            let message = (error as? CoreError)?.message ?? "检查更新失败"
+            if let existing = readyOffer, let existingFile = file, FileManager.default.fileExists(atPath: existingFile.path) {
+                status = .ready(existing.version)
+                if !background { checkError = message }
+            } else {
+                file = nil
+                readyOffer = nil
+                status = .failed(message)
+            }
         }
     }
 

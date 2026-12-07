@@ -7,6 +7,21 @@ export interface ClientUpdateSnapshot {
   notes?: string;
 }
 
+export interface ClientUpdateOffer {
+  available: true;
+  version: string;
+  file: string;
+  size: number;
+  sha256: string;
+  url: string;
+  notes?: string;
+}
+
+export type PrepareInstallResult =
+  | { action: "install"; file: string; offer: ClientUpdateOffer }
+  | { action: "updating"; state: ClientUpdateSnapshot; download?: Promise<ClientUpdateSnapshot> }
+  | { action: "current"; state: ClientUpdateSnapshot };
+
 export class ClientUpdater {
   status: string;
   busy: boolean;
@@ -16,10 +31,19 @@ export class ClientUpdater {
     directory: string;
     fetch?: typeof fetch;
     changed?: (state: ClientUpdateSnapshot) => void;
+    now?: () => number;
+    checkTimeoutMs?: number;
+    downloadHeaderTimeoutMs?: number;
+    downloadStallTimeoutMs?: number;
+    downloadTotalTimeoutMs?: number;
   });
   state(): ClientUpdateSnapshot;
   set(status: string, extra?: Partial<ClientUpdateSnapshot>): void;
-  check(origin: string): Promise<ClientUpdateSnapshot>;
+  clearReady(): void;
+  restoreReady(error?: string): boolean;
+  check(origin: string, options?: { background?: boolean; prefetchedOffer?: ClientUpdateOffer }): Promise<ClientUpdateSnapshot>;
+  checkIfStale(origin: string, options?: { minIntervalMs?: number; background?: boolean }): Promise<ClientUpdateSnapshot>;
+  prepareInstall(origin?: string, options?: { freshnessTimeoutMs?: number }): Promise<PrepareInstallResult>;
 }
 
 export interface InstallerLauncherProcess {
@@ -36,7 +60,10 @@ export function runInstallerAfterExit(options: {
   launch?: (
     command: string,
     args: string[],
-    options: { detached: boolean; stdio: "ignore"; windowsHide: boolean },
+    options: { detached: boolean; stdio: "ignore"; windowsHide: boolean; cwd?: string },
   ) => InstallerLauncherProcess;
   timeoutMs?: number;
+  installerTimeoutMs?: number;
+  logFile?: string;
+  cwd?: string;
 }): Promise<void>;

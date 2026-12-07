@@ -94,3 +94,24 @@ it("shows the version of an unsupported installation without offering a broken c
   expect(host.textContent).toContain("0.9.14-local");
   expect(host.querySelector("button")).toBeNull();
 });
+it("keeps checkUpdate available while a desktop update is ready so newer releases can replace it", async () => {
+  f.desktop!.updateState.mockResolvedValue({ status: "ready", current: "0.9.14", version: "0.9.15", progress: 1 });
+  f.desktop!.checkUpdate.mockImplementation(async () => {
+    emit({ status: "downloading", current: "0.9.14", version: "0.9.16", progress: .4 });
+    return { status: "ready", current: "0.9.14", version: "0.9.16", progress: 1 };
+  });
+  await render();
+  const buttons = [...host.querySelectorAll("button")];
+  expect(buttons.map(b => b.textContent)).toEqual(["立即更新", "检查更新"]);
+  await act(async () => buttons[1]!.click());
+  expect(f.desktop!.checkUpdate).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("新版本 0.9.16 已就绪");
+});
+it("shows a re-check failure alongside a ready desktop update without losing install", async () => {
+  f.desktop!.updateState.mockResolvedValue({ status: "ready", current: "0.9.14", version: "0.9.15", error: "HTTP 503" });
+  await render();
+  expect(host.textContent).toContain("新版本 0.9.15 已就绪");
+  expect(host.textContent).toContain("检查更新失败：HTTP 503");
+  await click();
+  expect(f.desktop!.installUpdate).toHaveBeenCalledTimes(1);
+});

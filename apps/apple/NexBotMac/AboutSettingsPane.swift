@@ -26,9 +26,16 @@ struct AboutSettingsPane: View {
                         }
                         Spacer()
                         if case .ready = updater.status {
-                            MBButton(title: updater.installing ? "正在更新…" : "立即更新", kind: .primary, busy: updater.installing) {
-                                installError = nil
-                                Task { do { try await updater.install() } catch { installError = (error as? CoreError)?.message ?? "安装更新失败" } }
+                            HStack(spacing: 8) {
+                                MBButton(title: updater.installing ? "正在更新…" : "立即更新", kind: .primary, busy: updater.installing) {
+                                    installError = nil
+                                    Task { do { try await updater.install() } catch { installError = (error as? CoreError)?.message ?? "安装更新失败" } }
+                                }
+                                MBButton(title: "检查更新", busy: busy) {
+                                    installError = nil
+                                    Task { await updater.check(workspace.client) }
+                                }
+                                .disabled(updater.installing)
                             }
                         } else {
                             MBButton(title: "检查更新", busy: busy) { Task { await updater.check(workspace.client) } }
@@ -57,6 +64,9 @@ struct AboutSettingsPane: View {
                         .accessibilityIdentifier("update-status")
                     }
                     if let installError { Text(installError).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+                    else if case .ready = updater.status, let checkError = updater.checkError {
+                        Text("检查更新失败：\(checkError)").font(.system(size: 12)).foregroundStyle(Theme.danger)
+                    }
                 }
             }
         }
