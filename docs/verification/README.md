@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [Core 卡顿：记忆主题索引空转修复 · 仅 Core 部署（2026-12-08）](core-topic-index-loop-20261208.md)
 - [Codex 分叉接管与目录信任卡片、iOS 发送可靠性及近期优化 · 0.9.83 四端发布记录（2026-12-07）](codex-takeover-trust-ios-send-0983-release-20261207.md)
 - [NexAgent 设置侧栏、工作树命名、设备/配额优化与记忆 v2 · 0.9.82 四端发布记录（2026-12-07）](nexagent-settings-0982-release-20261207.md)
 - [NexAgent 文件预览与 HTML 原型 · 0.9.81 四端发布记录（2026-12-06）](nexagent-file-preview-0981-release-20261206.md)
