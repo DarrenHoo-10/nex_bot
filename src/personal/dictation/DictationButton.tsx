@@ -17,7 +17,7 @@ interface Props {
 }
 
 type Input = number | "keyboard" | "accessible";
-type Phase = "idle" | "connecting" | "recording" | "finishing";
+type Phase = "idle" | "recording" | "finishing";
 type Mode = "hold" | "handsfree" | "keyboard" | "accessible";
 
 interface Session {
@@ -26,12 +26,15 @@ interface Session {
   mode: Mode;
   editor: HTMLTextAreaElement;
   host: HTMLElement | null;
+  captureEl: HTMLButtonElement | null;
   original: string;
   selectionStart: number;
   selectionEnd: number;
   startedAt: number;
   startX: number;
   startY: number;
+  maxMove: number;
+  cancelling: boolean;
   released: boolean;
   sendAfter: boolean;
   final?: string;
@@ -43,8 +46,16 @@ const barEnvelope = Array.from({ length: WAVE_BARS }, (_, i) => 0.45 + 0.55 * Ma
 const cancelDistance = 64;
 const tapDurationMs = 260;
 const tapMovePx = 14;
+const waitingMicMs = 600;
+const slowConnectMs = 1800;
 const maxSeconds = Math.floor(DICTATION_MAX_MS / 1000);
 const warnSeconds = maxSeconds - 20;
+
+function isTouchPrimary() {
+  if (typeof window === "undefined") return false;
+  const bridge = (window as unknown as { nex?: { platform?: string } }).nex;
+  return bridge?.platform === "android" || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+}
 
 function formatElapsed(seconds: number) {
   const m = Math.floor(seconds / 60);
@@ -60,6 +71,10 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const [audioCache] = useState(() => new DictationAudioCache());
   const [phase, setPhase] = useState<Phase>("idle");
   const [mode, setMode] = useState<Mode>("hold");
+  const [micReady, setMicReady] = useState(false);
+  const [serviceReady, setServiceReady] = useState(false);
+  const [waitingMic, setWaitingMic] = useState(false);
+  const [slowConnect, setSlowConnect] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelProgress, setCancelProgress] = useState(0);
   const [levels, setLevels] = useState(restingLevels);
@@ -70,9 +85,33 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const callbacks = useRef({ change, error, activeChange, send });
   useLayoutEffect(() => { callbacks.current = { change, error, activeChange, send }; });
 
+  function releasePointer(session: Session | null) {
+    if (!session || typeof session.input !== "number" || !session.captureEl) return;
+    try {
+      if (session.captureEl.hasPointerCapture?.(session.input)) {
+        session.captureEl.releasePointerCapture(session.input);
+      }
+    } catch { /* Pointer already released. */ }
+    session.captureEl = null;
+  }
+
+  function promoteHandsfree(session: Session) {
+    releasePointer(session);
+    session.mode = "handsfree";
+    session.cancelling = false;
+    setMode("handsfree");
+    setCancelling(false);
+    setCancelProgress(0);
+  }
+
   function clear() {
+    releasePointer(hold.current);
     hold.current = null;
     setPhase("idle");
+    setMicReady(false);
+    setServiceReady(false);
+    setWaitingMic(false);
+    setSlowConnect(false);
     setCancelling(false);
     setCancelProgress(0);
     setPreview("");
@@ -126,8 +165,10 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     const session = hold.current;
     if (!session || session.released) return;
     if (discard) { cancel(); return; }
+    releasePointer(session);
     session.released = true;
     session.sendAfter = sendAfter;
+    session.cancelling = false;
     setCancelling(false);
     setCancelProgress(0);
     setPhase("finishing");
@@ -150,18 +191,44 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     if (!host) return;
     if (phase === "idle") {
       delete host.dataset.dictating;
+      delete host.dataset.dictationMode;
       return;
     }
     host.dataset.dictating = cancelling ? "cancelling" : phase === "finishing" ? "finishing" : "recording";
-    return () => { delete host.dataset.dictating; };
-  }, [host, phase, cancelling]);
+    host.dataset.dictationMode = mode;
+    return () => {
+      delete host.dataset.dictating;
+      delete host.dataset.dictationMode;
+    };
+  }, [host, phase, cancelling, mode]);
 
   // Elapsed recording clock while listening.
   useEffect(() => {
-    if (phase !== "connecting" && phase !== "recording") return;
+    if (phase !== "recording") return;
     const timer = setInterval(() => setElapsed(sec => sec + 1), 1000);
     return () => clearInterval(timer);
   }, [phase]);
+
+  // Only surface a weak status cue if mic startup or upstream handshake takes noticeably long.
+  useEffect(() => {
+    if (phase !== "recording") {
+      setWaitingMic(false);
+      setSlowConnect(false);
+      return;
+    }
+    if (!micReady) {
+      setSlowConnect(false);
+      const timer = setTimeout(() => setWaitingMic(true), waitingMicMs);
+      return () => clearTimeout(timer);
+    }
+    setWaitingMic(false);
+    if (serviceReady) {
+      setSlowConnect(false);
+      return;
+    }
+    const timer = setTimeout(() => setSlowConnect(true), slowConnectMs);
+    return () => clearTimeout(timer);
+  }, [phase, micReady, serviceReady]);
 
   // Keep live streaming transcript scrolled to the newest words.
   useEffect(() => {
@@ -172,7 +239,19 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   // Global lifecycle, Escape cancel, and window pointer tracking (so morphing never drops drag).
   useLayoutEffect(() => {
     const leave = () => { cancel(); audioCache.clear(); };
+    const onBlur = () => {
+      const session = hold.current;
+      // Do not abort when the OS/browser permission dialog temporarily steals focus.
+      if (session?.recording.awaitingPermission) {
+        if (session.mode === "hold") promoteHandsfree(session);
+        return;
+      }
+      leave();
+    };
     const hidden = () => { if (document.hidden) leave(); };
+    const onContextMenu = (event: Event) => {
+      if (hold.current?.mode === "hold") event.preventDefault();
+    };
     const escape = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape" && hold.current) {
         event.preventDefault();
@@ -189,9 +268,13 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     const onPointerMove = (event: globalThis.PointerEvent) => {
       const session = hold.current;
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.mode !== "hold" || session.released) return;
+      const moved = Math.hypot(event.clientX - session.startX, event.clientY - session.startY);
+      session.maxMove = Math.max(session.maxMove, moved);
       const dy = session.startY - event.clientY;
+      const nextCancelling = dy >= cancelDistance;
+      session.cancelling = nextCancelling;
       setCancelProgress(Math.max(0, Math.min(1, dy / cancelDistance)));
-      setCancelling(dy >= cancelDistance);
+      setCancelling(nextCancelling);
     };
     const onPointerUp = (event: globalThis.PointerEvent) => {
       const session = hold.current;
@@ -199,12 +282,9 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       const dy = session.startY - event.clientY;
       if (dy >= cancelDistance) { cancel(); return; }
       const heldMs = performance.now() - session.startedAt;
-      const moved = Math.hypot(event.clientX - session.startX, event.clientY - session.startY);
+      const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
       if (heldMs < tapDurationMs && moved < tapMovePx) {
-        session.mode = "handsfree";
-        setMode("handsfree");
-        setCancelling(false);
-        setCancelProgress(0);
+        promoteHandsfree(session);
         return;
       }
       release(false, false);
@@ -212,11 +292,14 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     const onPointerCancel = (event: globalThis.PointerEvent) => {
       const session = hold.current;
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.mode !== "hold" || session.released) return;
-      cancel();
+      if (session.cancelling || document.hidden) { cancel(); return; }
+      // Keep the recording alive in hands-free mode when Android WebView interrupts a hold gesture.
+      promoteHandsfree(session);
     };
 
-    window.addEventListener("blur", leave);
+    window.addEventListener("blur", onBlur);
     window.addEventListener("pagehide", leave);
+    window.addEventListener("contextmenu", onContextMenu, true);
     window.addEventListener("keydown", escape, true);
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("pointermove", onPointerMove);
@@ -224,8 +307,9 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     window.addEventListener("pointercancel", onPointerCancel);
     document.addEventListener("visibilitychange", hidden);
     return () => {
-      window.removeEventListener("blur", leave);
+      window.removeEventListener("blur", onBlur);
       window.removeEventListener("pagehide", leave);
+      window.removeEventListener("contextmenu", onContextMenu, true);
       window.removeEventListener("keydown", escape, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("pointermove", onPointerMove);
@@ -235,7 +319,11 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       clearTimeout(flashTimer.current);
       pendingSend.current = null;
       if (hold.current) {
-        if (hold.current.host) delete hold.current.host.dataset.dictating;
+        releasePointer(hold.current);
+        if (hold.current.host) {
+          delete hold.current.host.dataset.dictating;
+          delete hold.current.host.dataset.dictationMode;
+        }
         hold.current.recording.cancel();
         hold.current = null;
         callbacks.current.activeChange?.(false);
@@ -246,25 +334,33 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
 
   useLayoutEffect(() => { if (disabled) cancel(); }, [disabled]);
 
-  function begin(input: Input, startX = 0, startY = 0) {
+  function begin(input: Input, startX = 0, startY = 0, captureEl: HTMLButtonElement | null = null) {
     const editor = field.current;
     if (disabled || hold.current || !editor) return;
     const composerHost = editor.closest<HTMLElement>("form, .group-compose");
     const initialMode: Mode = typeof input === "number" ? "hold" : input;
     const recording = new DictationRecording({
+      listening: () => {
+        if (hold.current?.recording === recording && !hold.current.released) {
+          setMicReady(true);
+        }
+      },
       ready: () => {
         if (hold.current?.recording === recording && !hold.current.released) {
-          setPhase(current => (current === "connecting" ? "recording" : current));
+          setMicReady(true);
+          setServiceReady(true);
         }
       },
       preview: text => {
         if (hold.current?.recording === recording && !hold.current.released) {
-          setPhase(current => (current === "connecting" ? "recording" : current));
+          setMicReady(true);
+          setServiceReady(true);
           setPreview(text);
         }
       },
       level: value => {
         if (hold.current?.recording === recording && !hold.current.released) {
+          setMicReady(true);
           setLevels(history => [...history.slice(1), value]);
         }
       },
@@ -280,18 +376,22 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       },
     }, audioCache);
     hold.current = {
-      recording, input, mode: initialMode, editor, host: composerHost,
+      recording, input, mode: initialMode, editor, host: composerHost, captureEl,
       original: editor.value, selectionStart: editor.selectionStart, selectionEnd: editor.selectionEnd,
-      startedAt: performance.now(), startX, startY, released: false, sendAfter: false,
+      startedAt: performance.now(), startX, startY, maxMove: 0, cancelling: false, released: false, sendAfter: false,
     };
     setHost(composerHost);
     setLevels(restingLevels);
     setPreview("");
     setElapsed(0);
+    setMicReady(false);
+    setServiceReady(false);
+    setWaitingMic(false);
+    setSlowConnect(false);
     setCancelling(false);
     setCancelProgress(0);
     setMode(initialMode);
-    setPhase("connecting");
+    setPhase("recording");
     callbacks.current.activeChange?.(true);
     void recording.start();
   }
@@ -299,7 +399,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   function pointerDown(event: PointerEvent<HTMLButtonElement>) {
     if (!event.isPrimary || event.button !== 0 || disabled || hold.current) return;
     event.preventDefault();
-    begin(event.pointerId, event.clientX, event.clientY);
+    try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch { /* Synthetic events have no active pointer. */ }
+    begin(event.pointerId, event.clientX, event.clientY, event.currentTarget);
   }
 
   function key(event: KeyboardEvent<HTMLButtonElement>, down: boolean) {
@@ -311,6 +412,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
 
   const active = phase !== "idle";
   const finishing = phase === "finishing";
+  const showActions = mode === "handsfree" || mode === "accessible";
   const session = hold.current;
   const nearLimit = !finishing && elapsed >= warnSeconds;
   const remainSec = Math.max(0, maxSeconds - elapsed);
@@ -319,18 +421,23 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     ? "松开取消"
     : finishing
       ? "整理定稿中"
-      : phase === "connecting"
-        ? "连接中…"
-        : "聆听中";
+      : waitingMic
+        ? "等待麦克风"
+        : slowConnect
+          ? "聆听中 · 连接较慢"
+          : "聆听中";
   const hint = cancelling
     ? "放手丢弃本次录音"
     : finishing
       ? "正在完成识别"
       : mode === "hold"
-        ? "松开填入，上滑取消"
+        ? "松开填入 · 上滑取消"
         : mode === "keyboard"
-          ? "松开填入，Esc 取消"
-          : "Esc 取消";
+          ? "松开填入 · Esc 取消"
+          : isTouchPrimary()
+            ? ""
+            : "Esc 取消";
+  const placeholder = waitingMic ? "请允许使用麦克风…" : "请开始说话…";
 
   const beforeCaret = session ? session.original.slice(0, session.selectionStart) : "";
   const afterCaret = session ? session.original.slice(session.selectionEnd) : "";
@@ -342,7 +449,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         <span>{cancelling ? "松开取消" : "上滑取消"}</span>
       </div>
     )}
-    <div className="dictation-inline" role="region" aria-label="语音听写" data-phase={phase} data-cancelling={cancelling || undefined}>
+    <div className="dictation-inline" role="region" aria-label="语音听写" data-phase={phase} data-mode={mode} data-cancelling={cancelling || undefined}
+      onContextMenu={event => event.preventDefault()}>
       <div className="dictation-inline-head">
         <span className="dictation-status" role="status">
           <i className="dictation-dot" aria-hidden="true"/>
@@ -351,7 +459,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
             {nearLimit ? `剩余 ${remainSec}s` : formatElapsed(elapsed)}
           </span>
         </span>
-        <span className="dictation-hint">{hint}</span>
+        {hint && <span className="dictation-hint">{hint}</span>}
       </div>
 
       <div ref={previewRef} className="dictation-transcript">
@@ -362,19 +470,21 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
           {afterCaret && <span className="dictation-existing">{afterCaret}</span>}
         </> : <>
           {beforeCaret && <span className="dictation-existing">{beforeCaret}</span>}
-          <span className="dictation-placeholder">{phase === "connecting" ? "正在连接语音服务…" : "请开始说话…"}</span>
+          <span className="dictation-placeholder">{placeholder}</span>
           {!finishing && <span className="dictation-caret" aria-hidden="true"/>}
           {afterCaret && <span className="dictation-existing">{afterCaret}</span>}
         </>}
       </div>
 
-      <div className="dictation-inline-bar">
-        <button type="button" className="dictation-btn-cancel" aria-label="取消听写" title="取消 (Esc)" onClick={cancel}>
-          <X size={16} aria-hidden="true"/>
-        </button>
+      <div className="dictation-inline-bar" data-mode={mode}>
+        {showActions && (
+          <button type="button" className="dictation-btn-cancel" aria-label="取消听写" title="取消 (Esc)" onClick={cancel}>
+            <X size={16} aria-hidden="true"/>
+          </button>
+        )}
 
         <div className="dictation-wave-track" aria-hidden="true">
-          <div className="dictation-wave" data-connecting={phase === "connecting" || undefined}>
+          <div className="dictation-wave" data-connecting={!micReady || undefined}>
             {levels.map((level, i) => (
               <i key={i} style={{ height: `${Math.round(4 + 24 * level * barEnvelope[i])}px` }}/>
             ))}
@@ -386,12 +496,14 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
           )}
         </div>
 
-        <button type="button" className="dictation-btn-draft" aria-label="填入草稿" title="完成并填入草稿" disabled={finishing} onClick={() => release(false, false)}>
-          <Check size={14} aria-hidden="true"/>
-          <span>填入</span>
-        </button>
+        {showActions && (
+          <button type="button" className="dictation-btn-draft" aria-label="填入草稿" title="完成并填入草稿" disabled={finishing} onClick={() => release(false, false)}>
+            <Check size={14} aria-hidden="true"/>
+            <span>填入</span>
+          </button>
+        )}
 
-        {directSendSupported && (
+        {showActions && directSendSupported && (
           <button type="button" className="dictation-btn-send" aria-label="直接发送" title="完成并直接发送" disabled={finishing} onClick={() => release(false, true)}>
             <ArrowUp size={17} aria-hidden="true"/>
           </button>

@@ -4,7 +4,7 @@ import NexClientKit
 
 @MainActor
 final class DictationController: ObservableObject {
-    enum Phase: Equatable { case idle, connecting, recording, finishing }
+    enum Phase: Equatable { case idle, recording, finishing }
     enum InputMode: Equatable { case hold, handsFree, keyboard, accessible }
 
     nonisolated static let barCount = 24
@@ -13,9 +13,14 @@ final class DictationController: ObservableObject {
     private static let cancelDistance: CGFloat = 64
     private static let tapDuration: TimeInterval = 0.26
     private static let tapMove: CGFloat = 14
+    private static let waitingMicMs = 600
+    private static let slowConnectMs = 1800
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var inputMode: InputMode = .hold
+    @Published private(set) var micReady = false
+    @Published private(set) var waitingMic = false
+    @Published private(set) var slowConnect = false
     @Published private(set) var levels = Array(repeating: 0.0, count: barCount)
     @Published private(set) var preview = ""
     @Published private(set) var existingDraft = ""
@@ -26,6 +31,7 @@ final class DictationController: ObservableObject {
 
     var isActive: Bool { phase != .idle }
     var isFinishing: Bool { phase == .finishing }
+    private(set) var awaitingPermission = false
 
     private var id: UUID?
     private var socket: URLSessionCliSocket?
@@ -40,6 +46,7 @@ final class DictationController: ObservableObject {
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
+    private var statusCue: Task<Void, Never>?
     private var clock: Task<Void, Never>?
     private var onComplete: ((String, Bool) -> Void)?
     private var onError: ((String) -> Void)?
@@ -58,7 +65,11 @@ final class DictationController: ObservableObject {
         self.onError = onError
         self.existingDraft = existingDraft
         self.inputMode = mode
-        self.phase = .connecting
+        self.phase = .recording
+        self.micReady = false
+        self.waitingMic = false
+        self.slowConnect = false
+        self.awaitingPermission = false
         self.levels = Array(repeating: 0.0, count: Self.barCount)
         self.preview = ""
         self.cancelling = false
@@ -70,6 +81,12 @@ final class DictationController: ObservableObject {
         self.pointerStartedAt = Date()
         self.maxDragDistance = 0
 
+        statusCue = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(Self.waitingMicMs)) } catch { return }
+            guard let self, self.id == id, !self.released, !self.micReady else { return }
+            self.waitingMic = true
+        }
+
         clock = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -80,7 +97,14 @@ final class DictationController: ObservableObject {
 
         reader = Task { [self] in
             let permission = AVCaptureDevice.authorizationStatus(for: .audio)
-            let allowed = permission == .notDetermined ? await AVCaptureDevice.requestAccess(for: .audio) : permission == .authorized
+            let allowed: Bool
+            if permission == .notDetermined {
+                awaitingPermission = true
+                allowed = await AVCaptureDevice.requestAccess(for: .audio)
+                awaitingPermission = false
+            } else {
+                allowed = permission == .authorized
+            }
             guard self.id == id else { return }
             guard allowed else { fail(id, error: "请允许使用麦克风"); return }
             // The handshake runs while AVFoundation activates the microphone. Start the RPC only after capture succeeds.
@@ -92,10 +116,22 @@ final class DictationController: ObservableObject {
                 stream = try mic.start { [weak self] value in
                     Task { @MainActor in
                         guard let self, self.id == id, !self.released else { return }
+                        self.micReady = true
+                        self.waitingMic = false
                         self.levels = Array(self.levels.dropFirst()) + [value]
                     }
                 }
                 capturing = true
+                micReady = true
+                waitingMic = false
+                statusCue?.cancel()
+                if !ready {
+                    statusCue = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(Self.slowConnectMs)) } catch { return }
+                        guard let self, self.id == id, !self.released, !self.ready else { return }
+                        self.slowConnect = true
+                    }
+                }
             } catch { fail(id, error: "无法启动麦克风"); return }
 
             guard let socket else { fail(id, error: "无法连接语音识别服务"); return }
@@ -115,11 +151,14 @@ final class DictationController: ObservableObject {
                         guard !ready else { fail(id, error: "听写协议不兼容，请更新客户端"); return }
                         ready = true
                         deadline?.cancel()
-                        if phase == .connecting { phase = .recording }
+                        statusCue?.cancel(); statusCue = nil
+                        slowConnect = false
                         if released { timeout(id, seconds: 9) }
                         pump(stream, to: socket, id: id)
                     case .transcript(let words, let final):
                         guard ready else { fail(id, error: "听写协议不兼容，请更新客户端"); return }
+                        statusCue?.cancel(); statusCue = nil
+                        slowConnect = false
                         if final {
                             if released {
                                 deliver(id, text: words, send: sendAfter)
@@ -131,7 +170,6 @@ final class DictationController: ObservableObject {
                             }
                             return
                         } else {
-                            if phase == .connecting { phase = .recording }
                             preview = words
                         }
                     case .failure(let error):
@@ -153,6 +191,13 @@ final class DictationController: ObservableObject {
         cancelling = dy >= Self.cancelDistance
     }
 
+    func promoteHandsFree() {
+        guard id != nil, inputMode == .hold, !released else { return }
+        inputMode = .handsFree
+        cancelling = false
+        cancelProgress = 0
+    }
+
     func endHold(translation: CGSize) {
         guard id != nil, inputMode == .hold, !released else { return }
         let dy = -translation.height
@@ -160,9 +205,7 @@ final class DictationController: ObservableObject {
         let held = Date().timeIntervalSince(pointerStartedAt ?? Date())
         let moved = max(maxDragDistance, hypot(translation.width, translation.height))
         if held < Self.tapDuration && moved < Self.tapMove {
-            inputMode = .handsFree
-            cancelling = false
-            cancelProgress = 0
+            promoteHandsFree()
             return
         }
         finish(send: false)
@@ -174,7 +217,11 @@ final class DictationController: ObservableObject {
         sendAfter = send
         cancelling = false
         cancelProgress = 0
+        waitingMic = false
+        slowConnect = false
         phase = .finishing
+        statusCue?.cancel()
+        statusCue = nil
         clock?.cancel()
         clock = nil
         if let finalText {
@@ -191,6 +238,7 @@ final class DictationController: ObservableObject {
         guard id != nil || phase != .idle else { return }
         id = nil
         deadline?.cancel(); deadline = nil
+        statusCue?.cancel(); statusCue = nil
         clock?.cancel(); clock = nil
         reader?.cancel(); reader = nil
         writer?.cancel(); writer = nil
@@ -200,12 +248,16 @@ final class DictationController: ObservableObject {
         onError = nil
         capturing = false
         ready = false
+        awaitingPermission = false
         released = false
         sendAfter = false
         finalText = nil
         pointerStartedAt = nil
         maxDragDistance = 0
         phase = .idle
+        micReady = false
+        waitingMic = false
+        slowConnect = false
         cancelling = false
         cancelProgress = 0
         preview = ""
@@ -310,12 +362,22 @@ struct DictationButton: View {
             Task { @MainActor in
                 await Task.yield()
                 if controller.isActive && !dragging && controller.inputMode == .hold && !controller.isFinishing {
-                    controller.cancel()
+                    if controller.cancelling {
+                        controller.cancel()
+                    } else {
+                        controller.promoteHandsFree()
+                    }
                 }
             }
         }
         .onChange(of: disabled) { _, value in if value { controller.cancel() } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { controller.cancel() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive && controller.awaitingPermission {
+                if controller.inputMode == .hold { controller.promoteHandsFree() }
+                return
+            }
+            if phase != .active { controller.cancel() }
+        }
         .onDisappear { controller.cancel() }
     }
 

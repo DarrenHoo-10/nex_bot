@@ -20,6 +20,7 @@
   cursor: pointer;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
   -webkit-touch-callout: none;
   transition: background-color 140ms ease, color 140ms ease;
 }
@@ -60,9 +61,31 @@
     0 0 0 2px var(--dic-soft) !important;
 }
 
-/* Hide normal textarea & toolbar cleanly while keeping attachments, pixel pets, and errors */
+[data-dictating][data-dictation-mode="hold"] {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Visually hide normal textarea & toolbar without display:none so Android keeps IME focus and touch pointer capture alive */
 [data-dictating] > :not(.dictation-inline):not(.dictation-drag-pill):not([role="alert"]):not(.cli-composer-error):not(.cli-composer-note):not(.na-pets):not(.attachment-drafts):not(.na-files) {
-  display: none !important;
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: 1px !important;
+  max-height: 1px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  clip-path: inset(50%) !important;
 }
 
 /* Soft confirmation ring after text drops into draft */
@@ -117,8 +140,19 @@
   gap: 8px;
   padding: 4px 2px 2px;
   user-select: none;
+  -webkit-user-select: none;
   -webkit-touch-callout: none;
   animation: dictation-enter 180ms cubic-bezier(.22, 1, .36, 1) both;
+}
+
+.dictation-inline[data-mode="hold"] {
+  pointer-events: none;
+  touch-action: none;
+}
+
+.dictation-inline[data-mode="hold"] .dictation-transcript {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 @keyframes dictation-enter {
@@ -253,6 +287,8 @@
   cursor: pointer;
   flex: none;
   font: inherit;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 140ms ease, opacity 140ms ease, transform 120ms ease;
 }
 

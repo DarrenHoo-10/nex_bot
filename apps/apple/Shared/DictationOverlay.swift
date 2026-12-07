@@ -123,26 +123,29 @@ private struct DictationInlinePanel: View {
     private var nearLimit: Bool { !controller.isFinishing && controller.elapsedSeconds >= DictationController.warnSeconds }
     private var remainSeconds: Int { max(0, DictationController.maxSeconds - controller.elapsedSeconds) }
 
+    private var showActions: Bool {
+        controller.inputMode == .handsFree || controller.inputMode == .accessible
+    }
+
     private var statusText: String {
         if controller.cancelling { return "松开取消" }
-        switch controller.phase {
-        case .idle, .connecting: return "连接中…"
-        case .recording: return "聆听中"
-        case .finishing: return "整理定稿中"
-        }
+        if controller.isFinishing { return "整理定稿中" }
+        if controller.waitingMic { return "等待麦克风" }
+        if controller.slowConnect { return "聆听中 · 连接较慢" }
+        return "聆听中"
     }
 
     private var hintText: String {
         if controller.cancelling { return "放手丢弃本次录音" }
         if controller.isFinishing { return "正在完成识别" }
         switch controller.inputMode {
-        case .hold: return "松开填入，上滑取消"
-        case .keyboard: return "松开填入，Esc 取消"
+        case .hold: return "松开填入 · 上滑取消"
+        case .keyboard: return "松开填入 · Esc 取消"
         case .handsFree, .accessible:
             #if os(macOS)
             return "Esc 取消"
             #else
-            return "点击 ✓ 填入"
+            return ""
             #endif
         }
     }
@@ -169,10 +172,12 @@ private struct DictationInlinePanel: View {
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(nearLimit ? Theme.approval : Theme.muted)
                 Spacer(minLength: 8)
-                Text(hintText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
+                if !hintText.isEmpty {
+                    Text(hintText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, 4)
 
@@ -194,17 +199,19 @@ private struct DictationInlinePanel: View {
                 }
             }
 
-            // 3. Inline waveform + cancel / insert / direct send bar
+            // 3. Inline waveform + hands-free actions (hidden during hold so nothing appears under the thumb)
             HStack(spacing: 8) {
-                Button { controller.cancel() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.foreground)
-                        .frame(width: 34, height: 34)
-                        .background(Theme.wash, in: Circle())
+                if showActions {
+                    Button { controller.cancel() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.foreground)
+                            .frame(width: 34, height: 34)
+                            .background(Theme.wash, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消听写")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("取消听写")
 
                 ZStack {
                     Capsule()
@@ -213,10 +220,10 @@ private struct DictationInlinePanel: View {
                         ForEach(controller.levels.indices, id: \.self) { index in
                             let raw = controller.levels[index]
                             let shaped = raw * Self.barEnvelope[index]
-                            let connectingBoost = controller.phase == .connecting && !reduceMotion
+                            let waitingBoost = !controller.micReady && !reduceMotion
                                 ? (pulse ? (index.isMultiple(of: 2) ? 6.0 : 4.0) : (index.isMultiple(of: 2) ? 4.0 : 6.0))
                                 : 4.0
-                            let height = CGFloat(max(connectingBoost, 4 + 24 * shaped))
+                            let height = CGFloat(max(waitingBoost, 4 + 24 * shaped))
                             Capsule()
                                 .fill(LinearGradient(colors: [activeHiColor, activeColor], startPoint: .top, endPoint: .bottom))
                                 .frame(minWidth: 2, maxWidth: 3.5, minHeight: height, maxHeight: height)
@@ -246,35 +253,37 @@ private struct DictationInlinePanel: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
 
-                Button { controller.finish(send: false) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("填入")
-                            .font(.system(size: 12.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Theme.foreground)
-                    .padding(.horizontal, 12)
-                    .frame(height: 34)
-                    .background(Theme.wash, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.isFinishing)
-                .opacity(controller.isFinishing ? 0.45 : 1)
-                .accessibilityLabel("填入草稿")
-
-                if canSend {
-                    Button { controller.finish(send: true) } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .frame(width: 34, height: 34)
-                            .background(accent, in: Circle())
+                if showActions {
+                    Button { controller.finish(send: false) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("填入")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Theme.wash, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(controller.isFinishing)
                     .opacity(controller.isFinishing ? 0.45 : 1)
-                    .accessibilityLabel("直接发送")
+                    .accessibilityLabel("填入草稿")
+
+                    if canSend {
+                        Button { controller.finish(send: true) } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.primaryForeground)
+                                .frame(width: 34, height: 34)
+                                .background(accent, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.isFinishing)
+                        .opacity(controller.isFinishing ? 0.45 : 1)
+                        .accessibilityLabel("直接发送")
+                    }
                 }
             }
         }
@@ -308,7 +317,7 @@ private struct DictationInlinePanel: View {
         let existing = controller.existingDraft
         let live = controller.preview
         if live.isEmpty {
-            let prompt = controller.phase == .connecting ? "正在连接语音服务…" : "请开始说话…"
+            let prompt = controller.waitingMic ? "请允许使用麦克风…" : "请开始说话…"
             if existing.isEmpty {
                 return Text(prompt).foregroundStyle(Theme.muted)
             }

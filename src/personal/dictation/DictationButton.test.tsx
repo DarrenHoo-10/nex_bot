@@ -6,14 +6,16 @@ import { DictationButton } from "./DictationButton";
 
 type Callbacks = {
   level(value: number): void;
+  listening?(): void;
   ready?(): void;
   preview?(text: string): void;
   done(text: string, error?: string): void;
 };
-const capture = vi.hoisted(() => ({ current: null as Callbacks | null, stop: vi.fn(), cancel: vi.fn() }));
+const capture = vi.hoisted(() => ({ current: null as Callbacks | null, awaitingPermission: false, stop: vi.fn(), cancel: vi.fn() }));
 vi.mock("./recording", () => ({
   DictationRecording: class {
     constructor(events: Callbacks) { capture.current = events; }
+    get awaitingPermission() { return capture.awaitingPermission; }
     start() {}
     stop = capture.stop;
     cancel = capture.cancel;
@@ -39,6 +41,7 @@ function Composer({ initial = "前文后文" }: { initial?: string }) {
 beforeEach(async () => {
   vi.clearAllMocks();
   capture.current = null;
+  capture.awaitingPermission = false;
   nowMs = 1000;
   vi.spyOn(performance, "now").mockImplementation(() => nowMs);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -64,11 +67,22 @@ async function pointer(type: string, y: number, x = 100) {
   await act(async () => { target.dispatchEvent(event); });
 }
 
-it("morphs the composer inline without a full-screen overlay, streams preview text, and inserts once at the original caret on hold release", async () => {
+it("morphs the composer inline without a full-screen overlay, hides action buttons during hold, streams preview text, and inserts once at the original caret on hold release", async () => {
   await pointer("pointerdown", 300);
   expect(document.querySelector(".dictation-overlay")).toBeNull();
   expect(form.dataset.dictating).toBe("recording");
-  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("连接中…");
+  expect(form.dataset.dictationMode).toBe("hold");
+  expect(panel()?.dataset.mode).toBe("hold");
+  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+  expect(panel()?.querySelector(".dictation-placeholder")?.textContent).toBe("请开始说话…");
+  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).toBeNull();
+  expect(panel()?.querySelector('button[aria-label="取消听写"]')).toBeNull();
+  expect(panel()?.querySelector('button[aria-label="直接发送"]')).toBeNull();
+
+  await act(async () => {
+    capture.current!.listening?.();
+  });
+  expect(panel()?.querySelector(".dictation-wave")?.getAttribute("data-connecting")).toBeNull();
 
   await act(async () => {
     capture.current!.ready?.();
@@ -110,9 +124,12 @@ it("morphs the composer inline without a full-screen overlay, streams preview te
 
 it("promotes a quick tap into hands-free mode and supports direct send or draft insertion", async () => {
   await pointer("pointerdown", 300);
+  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).toBeNull();
   nowMs += 80;
   await pointer("pointerup", 300);
   expect(panel()).not.toBeNull();
+  expect(form.dataset.dictationMode).toBe("handsfree");
+  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).not.toBeNull();
   expect(capture.stop).not.toHaveBeenCalled();
 
   await act(async () => {
@@ -207,4 +224,57 @@ it("ignores a released recording's late result after switching conversations", a
   expect(container.querySelector("textarea")!.value).toBe("另一个草稿");
   expect(changed).not.toHaveBeenCalled();
   expect(sent).not.toHaveBeenCalled();
+});
+
+it("promotes a non-cancelling pointercancel to hands-free mode and cancels only when already in the cancel zone", async () => {
+  await pointer("pointerdown", 300);
+  // WebView pointercancel can arrive with clientY=0; it must not falsely trigger cancel.
+  await pointer("pointercancel", 0);
+  expect(capture.cancel).not.toHaveBeenCalled();
+  expect(form.dataset.dictationMode).toBe("handsfree");
+  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).not.toBeNull();
+
+  await act(async () => {
+    panel()!.querySelector<HTMLButtonElement>('button[aria-label="取消听写"]')!.click();
+  });
+  expect(capture.cancel).toHaveBeenCalledOnce();
+
+  await pointer("pointerdown", 300);
+  await pointer("pointermove", 220);
+  expect(form.dataset.dictating).toBe("cancelling");
+  await pointer("pointercancel", 220);
+  expect(capture.cancel).toHaveBeenCalledTimes(2);
+  expect(panel()).toBeNull();
+});
+
+it("keeps the session alive in hands-free mode when window blurs during a microphone permission prompt", async () => {
+  capture.awaitingPermission = true;
+  await pointer("pointerdown", 300);
+  await act(async () => { window.dispatchEvent(new Event("blur")); });
+  expect(capture.cancel).not.toHaveBeenCalled();
+  expect(panel()).not.toBeNull();
+  expect(form.dataset.dictationMode).toBe("handsfree");
+
+  capture.awaitingPermission = false;
+  await act(async () => { window.dispatchEvent(new Event("blur")); });
+  expect(capture.cancel).toHaveBeenCalledOnce();
+  expect(panel()).toBeNull();
+});
+
+it("shows a subtle slow-connection cue only after waiting on service readiness and clears it on ready", async () => {
+  vi.useFakeTimers();
+  try {
+    await pointer("pointerdown", 300);
+    await act(async () => { capture.current!.listening?.(); });
+    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+
+    await act(async () => { vi.advanceTimersByTime(1900); });
+    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中 · 连接较慢");
+    expect(panel()?.querySelector(".dictation-placeholder")?.textContent).toBe("请开始说话…");
+
+    await act(async () => { capture.current!.ready?.(); });
+    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -5,6 +5,7 @@ import type { SocketLike } from "../cli-agents/stream";
 
 interface Callbacks {
   level(value: number): void;
+  listening?(): void;
   ready?(): void;
   preview?(text: string): void;
   done(text: string, error?: string): void;
@@ -48,6 +49,7 @@ export class DictationRecording {
   private readonly packets: Uint8Array[] = [];
   private queuedBytes = 0;
   private ready = false;
+  private permissionPending = false;
   private startSent = false;
   private flushed = false;
   private stopRequested = false;
@@ -55,6 +57,8 @@ export class DictationRecording {
   private closed = false;
 
   constructor(private readonly events: Callbacks, private readonly audioCache: DictationAudioCache) {}
+
+  get awaitingPermission() { return this.permissionPending; }
 
   async start() {
     try {
@@ -64,7 +68,9 @@ export class DictationRecording {
       this.audio = audio;
       // Request access in the original gesture. A late permission grant must release its tracks.
       const resume = audio.resume();
+      this.permissionPending = true;
       const microphone = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }).then(stream => {
+        this.permissionPending = false;
         if (this.closed) stream.getTracks().forEach(track => track.stop());
         else {
           this.mic = stream;
@@ -73,6 +79,9 @@ export class DictationRecording {
           this.connect();
         }
         return stream;
+      }, error => {
+        this.permissionPending = false;
+        throw error;
       });
       const [, stream] = await Promise.all([resume, microphone, cached ? undefined : audio.audioWorklet.addModule(workletUrl)]);
       if (this.closed) return;
@@ -102,6 +111,7 @@ export class DictationRecording {
       this.source = audio.createMediaStreamSource(stream);
       this.source.connect(node);
       node.connect(audio.destination); // The worklet emits silence.
+      this.events.listening?.();
       this.startRecognition();
     } catch (error) {
       const reason = error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)
@@ -216,6 +226,7 @@ export class DictationRecording {
 
   private release() {
     this.closed = true;
+    this.permissionPending = false;
     clearTimeout(this.timer);
     clearTimeout(this.retryWrite);
     this.packets.length = 0;

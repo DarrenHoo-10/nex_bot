@@ -57,11 +57,12 @@ function fixture(permission = Promise.resolve(), processor = Promise.resolve()) 
   cleanups.push(() => { for (const hold of holds) hold.cancel(); cache.clear(); });
   function hold() {
     const done = vi.fn();
+    const listening = vi.fn();
     const ready = vi.fn();
     const preview = vi.fn();
-    const recording = new DictationRecording({ done, ready, preview, level: vi.fn() }, cache);
+    const recording = new DictationRecording({ done, listening, ready, preview, level: vi.fn() }, cache);
     holds.push(recording);
-    return { recording, done, ready, preview };
+    return { recording, done, listening, ready, preview };
   }
   return { hold, contexts, nodes, sockets, stopTrack, addModule, cache };
 }
@@ -69,15 +70,20 @@ function fixture(permission = Promise.resolve(), processor = Promise.resolve()) 
 it("overlaps the socket upgrade with processor setup only after the microphone is granted", async () => {
   const permission = gate(), processor = gate();
   const f = fixture(permission.promise, processor.promise);
-  const started = f.hold().recording.start();
+  const active = f.hold();
+  const started = active.recording.start();
+  expect(active.recording.awaitingPermission).toBe(true);
+  expect(active.listening).not.toHaveBeenCalled();
   expect(f.sockets).toHaveLength(0);
   permission.resolve();
   await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
+  expect(active.recording.awaitingPermission).toBe(false);
   f.sockets[0].open();
   expect(f.nodes).toHaveLength(0);
   expect(f.sockets[0].send).not.toHaveBeenCalled();
   processor.resolve();
   await started;
+  expect(active.listening).toHaveBeenCalledOnce();
   expect(f.sockets[0].send).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: "start", version: 1 }));
 });
 
