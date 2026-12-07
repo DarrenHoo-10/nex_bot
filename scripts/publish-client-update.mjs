@@ -10,6 +10,11 @@ import path from "node:path";
 
 const arg = (name) => process.argv.find((value) => value.startsWith(`--${name}=`))?.slice(name.length + 3);
 const dir = arg("dir"), tag = arg("tag"), notes = arg("notes") ?? "", dryRun = process.argv.includes("--dry-run");
+const testFlightUrl = arg("testflight-url");
+if (testFlightUrl && !/^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9]+$/.test(testFlightUrl)) throw new Error("TestFlight 邀请链接无效");
+const appStoreUrl = arg("app-store-url");
+if (appStoreUrl && !/^https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[^/?#]+\/)?id\d+$/.test(appStoreUrl)) throw new Error("App Store 链接无效");
+const macNotarized = process.argv.includes("--mac-notarized");
 const publishedAt = arg("published-at") ?? new Date().toISOString();
 if (Number.isNaN(Date.parse(publishedAt))) throw new Error("--published-at 不是有效时间");
 if (!dir || !tag || !/^[A-Za-z0-9._-]+$/.test(tag)) throw new Error("用法：--dir=<安装包目录> --tag=<发布标签> [--notes=<说明>] [--dry-run]");
@@ -61,7 +66,11 @@ for (const name of readdirSync(dir).sort()) {
     if (!match) continue;
     if (files.some((file) => file.platform === platform)) throw new Error(`同一平台有多个安装包：${platform}`);
     const bytes = readFileSync(path.join(dir, name));
-    files.push({ platform, version: match[1], file: name, key: `nexbot/releases/${tag}/${name}`, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), tag, notes, publishedAt, bytes });
+    files.push({ platform, version: match[1], file: name, key: `nexbot/releases/${tag}/${name}`, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), tag, notes, publishedAt, bytes,
+      ...(platform === "mac" && macNotarized ? { notarized: true } : {}),
+      ...(platform === "ios" && testFlightUrl ? { testFlightUrl } : {}),
+      ...(platform === "ios" && appStoreUrl ? { appStoreUrl } : {}),
+    });
   }
 }
 if (!files.length) throw new Error("目录里没有可发布的安装包");

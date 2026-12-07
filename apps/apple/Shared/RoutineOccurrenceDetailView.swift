@@ -299,6 +299,7 @@ func workDurationMs(steps: [ToolStep], endedAt: Date?) -> Int? {
 
 struct MoreContent<Content: View>: View {
     var durationMs: Int? = nil
+    var forceOpen: Bool = false
     @State private var expanded = false
     @ViewBuilder let content: () -> Content
 
@@ -320,6 +321,9 @@ struct MoreContent<Content: View>: View {
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { content() }
+        }
+        .onChange(of: forceOpen, initial: true) { _, open in
+            if open { expanded = true }
         }
     }
 }

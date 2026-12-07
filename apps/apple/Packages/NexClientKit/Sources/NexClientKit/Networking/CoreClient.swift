@@ -45,6 +45,15 @@ public struct CoreClient: Sendable {
     /// The same client with another bearer token (after a session refresh). Origin and URLSession are kept.
     public func withToken(_ token: String?) -> CoreClient { CoreClient(origin: origin, token: token, session: session) }
 
+    func authorizedWebSocketRequest(_ path: String) -> URLRequest? {
+        guard let token, var components = URLComponents(string: origin.string + path) else { return nil }
+        components.scheme = origin.isHTTPS ? "wss" : "ws"
+        guard let url = components.url else { return nil }
+        var r = URLRequest(url: url)
+        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return r
+    }
+
     /// `GET` of a non-JSON body. Returns the bytes and the response headers (lower-cased names).
     func getData(_ path: String, timeout: TimeInterval = 60) async throws -> (data: Data, headers: [String: String]) {
         let r = try request(path, query: [], body: nil, timeout: timeout)
@@ -143,6 +152,8 @@ struct RevokeApprovalRuleBody: Encodable { let id: String; let botId: String }
 struct SessionBody: Encodable { let token: String }
 struct StartBody: Encodable { let account: String; let name: String; let clientInstanceId: String? }
 struct RevokeBody: Encodable { let sessionId: String }
+struct DeleteDeviceBody: Encodable { let deviceId: String?; let sessionId: String? }
+struct CleanOfflineResult: Decodable, Sendable { let ok: Bool; let removed: Int }
 struct SecretPatchBody: Encodable {
     let expectedVersion: Int
     let scene: String?
@@ -212,6 +223,13 @@ extension CoreClient {
     public func clientSessions() async throws -> ClientSessionList { try await get("/api/clients") }
     public func authStatus() async throws -> AccountStatus { try await get("/api/auth/status") }
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
+    public func deleteDevice(deviceID: String?, sessionID: String?) async throws {
+        try await post("/api/devices/delete", body: DeleteDeviceBody(deviceId: deviceID, sessionId: sessionID))
+    }
+    public func cleanOfflineDevices() async throws -> Int {
+        let result: CleanOfflineResult = try await post("/api/devices/clean-offline", body: EmptyBody())
+        return result.removed
+    }
 
     // MARK: Secrets
 

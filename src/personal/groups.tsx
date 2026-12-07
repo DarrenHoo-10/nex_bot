@@ -1,3 +1,4 @@
+import { DictationButton } from "./dictation/DictationButton";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, AtSign, Menu, MoreHorizontal, Paperclip, Send } from "lucide-react";
 import { api, desktop, str, type RecordRow, type State } from "./api";
@@ -11,6 +12,7 @@ import {
   type GroupRules,
 } from "../../shared/personal-groups";
 import "./groups.css";
+import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
 
 type Input = Record<string, unknown>;
 async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal): Promise<T> {
@@ -421,7 +423,11 @@ function GroupChat({
   leave(): void;
 }) {
   const [before, setBefore] = useState<number | undefined>(focus ? focus + 1 : undefined);
+  const [selection,setSelection] = useState<Set<string> | null>(null);
+  const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before });
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [dictating, setDictating] = useState(false);
   const [editing, setEditing] = useState(false),
     [draft, setDraft] = useState(""),
     [targets, setTargets] = useState<string[]>([]);
@@ -488,7 +494,7 @@ function GroupChat({
         saved={(result) => (result ? setEditing(false) : leave())}
       />
     );
-  const messages = data.messages;
+  const messages = data.messages.filter(message => !deleted.includes(message.id));
   async function jumpToQuote(messageId: string) {
     const element = document.getElementById("group-message-" + messageId);
     if (element) {
@@ -519,6 +525,7 @@ function GroupChat({
     follow.current = true;
   };
   const send = () => {
+    if (dictating) return;
     if (assign) {
       void submit("mention", { messageId: assign.id, mentions: targets }, () => {
         setAssign(undefined);
@@ -614,7 +621,12 @@ function GroupChat({
           </button>
         )}
         {messages.map((m) => (
-          <article key={m.id} id={"group-message-" + m.id} data-mine={!m.senderId}>
+          <SelectableMessage key={m.id} id={m.id} selection={selection} toggle={id => setSelection(current => {
+            const next = new Set(current);
+            if (next.has(id)) next.delete(id); else next.add(id);
+            return next;
+          })}>
+          <article id={"group-message-" + m.id} data-mine={!m.senderId}>
             <strong className="group-author">
               {m.senderId && <AgentAvatar bot={bots.find((b) => b.id === m.senderId)} allBots={bots} size={22} />}{" "}
               {m.author}
@@ -692,9 +704,15 @@ function GroupChat({
               </button>
             )}
           </article>
+          </SelectableMessage>
         ))}
       </div>
-      {group.archived ? (
+      {selection ? <MessageSelectionBar groupId={id} ids={messages.filter(m => selection.has(m.id)).map(m => m.id)}
+        close={() => setSelection(null)} updated={refreshGroups} deleted={ids => {
+          setDeleted(previous => [...previous,...ids]);
+          if (quote && ids.includes(quote.id)) setQuote(undefined);
+          if (assign && ids.includes(assign.id)) setAssign(undefined);
+        }}/> : group.archived ? (
         <p>已归档</p>
       ) : (
         <div className="group-compose">
@@ -732,7 +750,7 @@ function GroupChat({
             </button>
           ))}
           {!assign && (
-            <textarea
+            <textarea ref={field}
               value={draft}
               placeholder={data.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手"}
               onChange={(e) => {
@@ -770,11 +788,13 @@ function GroupChat({
                 </button>
               </>
             )}
+            {!assign && <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={busy} activeChange={setDictating}
+              send={send} canSend={!discuss || Boolean(summary && targets.length)}/>}
             <button
               className="group-primary"
               aria-label="发送"
               disabled={
-                busy ||
+                dictating || busy ||
                 (assign
                   ? !targets.length
                   : (!draft.trim() && !files.length) || (discuss && (!summary || !targets.length)))

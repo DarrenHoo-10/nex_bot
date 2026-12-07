@@ -2,34 +2,6 @@ import SwiftUI
 import CoreImage.CIFilterBuiltins
 import NexClientKit
 
-/// 连接器页的飞书入口行：应用数量与异常数。
-struct FeishuSection: View {
-    let workspace: WorkspaceStore
-
-    var body: some View {
-        let feishu = workspace.state?.feishu
-        let apps = feishu?.apps ?? []
-        let issues = apps.filter { $0.status == "error" || $0.status == "busy" }.count
-        NavigationLink {
-            FeishuDetailView(workspace: workspace)
-        } label: {
-            HStack(spacing: 14) {
-                FeishuLogo(size: 44)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("飞书").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.foreground)
-                    Text(apps.isEmpty ? (feishu?.job?.isRunning == true ? "等待扫码" : "未连接") : issues > 0 ? "\(apps.count) 个应用 · \(issues) 个异常" : "\(apps.count) 个应用")
-                        .font(.system(size: 12.5)).foregroundStyle(issues > 0 ? Theme.danger : Theme.muted)
-                }
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-            }
-            .padding(.vertical, 12).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 14).cardStyle()
-    }
-}
-
 /// 飞书应用列表与添加应用。
 struct FeishuDetailView: View {
     let workspace: WorkspaceStore

@@ -182,8 +182,11 @@ export class TopicMemory {
     const own = this.assistantLeaves(botId).map((row) => this.item(row, embedding)), shared = legacy ? [] : this.userLeaves().map((row) => this.item(row, embedding));
     const topics = [...own, ...shared];
     const placed = new Map<string, Item[]>(), loose: Item[] = [], looseFacts: Item[] = [];
+    // A restricted fact (health, financial accounts, documents and credentials, family) only joins a restricted topic and a
+    // plain one only a plain topic, so a topic other assistants read never takes in what only the named ones may (memory-scope.ts).
+    const sensitivity = (row: Row) => row.sensitivity === 'restricted' ? 'restricted' : 'normal';
     for (const row of [...pending, ...foreign]) {
-      const item = this.item(row, embedding), fact = !legacy && row.kind === 'fact', topic = this.closest(item, fact ? shared : own);
+      const item = this.item(row, embedding), fact = !legacy && row.kind === 'fact', topic = this.closest(item, (fact ? shared : own).filter((one) => sensitivity(one.row) === sensitivity(row)));
       if (topic) {
         // The facts of a topic somebody else looks after are left for its steward.
         if (fact && !this.memory.access.stewards(String(topic.row.id)).includes(botId)) continue;
@@ -191,7 +194,8 @@ export class TopicMemory {
       } else if (row.bot_id === botId) (fact ? looseFacts : loose).push(item);
     }
     const group = (items: Item[]) => { const result: Item[][] = []; for (const item of items) { const home = result.find((one) => one.some((member) => this.related(item, member))); if (home) home.push(item); else result.push([item]); } return result; };
-    const groups = group(loose), factGroups = group(looseFacts);
+    const apart = (items: Item[]) => [items.filter((item) => sensitivity(item.row) === 'normal'), items.filter((item) => sensitivity(item.row) === 'restricted')].flatMap(group);
+    const groups = apart(loose), factGroups = apart(looseFacts);
     // What fits one request: the instruction, the topic's body and the facts, leaving room for the answer.
     const room = Math.max(1000, window - 2500);
     const fit = (items: Item[]) => {
@@ -284,6 +288,10 @@ export class TopicMemory {
         this.store.run('DELETE FROM assistant_topic_evidence WHERE topic_id=?', topicId);
         for (const row of rows) this.store.run('INSERT OR IGNORE INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', topicId, String(row.id), now());
         this.store.run('INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,maintainer) VALUES(?,?,?,?,?) ON CONFLICT(topic_id) DO UPDATE SET summary=excluded.summary,maintainer=excluded.maintainer', topicId, botId, entry.summary, job.user ? 'user' : 'bot', job.user ? botId : null);
+        // A topic is restricted once anything restricted rests on it, and stays so (only the user's grants open it further).
+        const sensitivity = existing?.sensitivity === 'restricted' || rows.some((row) => row.sensitivity === 'restricted') ? 'restricted' : 'normal';
+        this.store.run('UPDATE assistant_memories SET sensitivity=? WHERE id=?', sensitivity, topicId);
+        this.store.run('UPDATE assistant_topics SET sensitivity=? WHERE topic_id=?', sensitivity, topicId);
         // A new user topic is looked after by the assistant that wrote it, who gains nothing else by it.
         // A sub-topic split off a user topic can be read by whoever reads that topic; any other new user topic by its writer alone.
         if (job.user && !existing) { if (index > 0 && job.topic) this.memory.access.copyEffective(String(job.topic.row.id), topicId, botId); else this.memory.access.create(topicId, botId); }

@@ -64,13 +64,15 @@ export class FeishuApi {
     return token;
   }
   async request<T = Record<string, unknown>>(app: FeishuCredentials, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, beforeSend?: () => void): Promise<T> {
+    // Reactions have no idempotency key. Retry only a definitive rate-limit or token rejection.
+    const addingReaction = method === "POST" && path.endsWith("/reactions");
     for (let attempt = 0;; attempt++) {
       await this.gate(app.appId).wait();
       const token = await this.tenantToken(app);
       beforeSend?.();
       const response = await this.fetchImpl(`${feishuOrigins(app.brand).open}${path}${path.includes("?") ? "&" : "?"}lang=zh_cn`, {
         method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body),
-      }).catch(async (error) => { if (attempt >= 2) throw error; await sleep(500 * 2 ** attempt); return undefined; });
+      }).catch(async (error) => { if (addingReaction || attempt >= 2) throw error; await sleep(500 * 2 ** attempt); return undefined; });
       if (!response) continue;
       const data = await response.json().catch(() => ({})) as Record<string, unknown>;
       const code = Number(data.code ?? 0);

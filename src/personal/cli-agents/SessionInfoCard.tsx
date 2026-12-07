@@ -1,12 +1,17 @@
-import {useEffect,useMemo,useState} from "react";
-import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Network,RefreshCw,SquareTerminal} from "lucide-react";
-import type {CliItem,CliSessionView} from "../../../shared/cli-agents";
+import {useContext,useEffect,useMemo,useState} from "react";
+import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
+import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
 import {sessionActivity,type ActivityEntry} from "./session-activity";
 import {useReview} from "./WorkbenchReview";
-import { fetchGit, type CliGitInfo } from "./api";
+import type { SavedSessionSummary } from "../../../shared/cli-timeline";
+import { SummaryText } from "./SessionSummary";
+import type { CliStream } from "./stream";
+import { CliApiError, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
+import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
+import { CliFileOpenContext } from "./file-open";
 
-interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;source?:string;error?:string;project?:string}
+interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
   if (!entries.length) return null;
   return <details className="na-activity-group" data-compact={compact || undefined} open={title==="待办" || undefined}>
@@ -15,9 +20,51 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:CliSessionView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
-  const review=useReview(), checkout=review?.checkouts?.[session.cwd];
+export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
+  const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
+  const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
+  const [settingsRevision,setSettingsRevision] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    const refreshSettings = () => setSettingsRevision(value => value+1);
+    const off = stream.on(event => {
+      if (event.type !== "message") return;
+      const message = event.message;
+      if (message.type === "list") refreshSettings();
+      if (message.type === "list.delta") {
+        // Earlier summary-capable Cores used an empty delta for configuration changes.
+        const changed = message.summarySettingsChanged ?? (!message.devices && !message.upserts.length && !message.removes.length);
+        if (changed) refreshSettings();
+      }
+    });
+    window.addEventListener("nex-summary-settings",refreshSettings);
+    return () => { off(); window.removeEventListener("nex-summary-settings",refreshSettings); };
+  },[open,stream]);
+  useEffect(() => {
+    if (!open) { setSaved(undefined); return; }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let enabled = false;
+    const load = async () => {
+      try {
+        if (!enabled) {
+          enabled = (await fetchSummarySettings(controller.signal)).available;
+          if (controller.signal.aborted) return;
+          if (!enabled) { setSaved(undefined); return; }
+        }
+        const {summary} = await fetchSessionSummary(session.key,controller.signal);
+        if (!controller.signal.aborted) setSaved({key:session.key,summary});
+      } catch (failure) {
+        if (!controller.signal.aborted) setSaved(undefined);
+        if (failure instanceof CliApiError && failure.status === 404) return;
+      }
+      if (!controller.signal.aborted) timer = setTimeout(load,30_000);
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  },[open,session.key,settingsRevision]);
+  const summary = open && saved?.key === session.key && saved.summary;
   const [reading,setReading]=useState(false);
   const activity=useMemo(()=>sessionActivity(items,session.state,session.online),[items,session.state,session.online]);
   useEffect(()=>{
@@ -52,18 +99,36 @@ export function SessionInfoCard({session,items,open,onTerminalOpen}:{session:Cli
   const mainRoot=git?.project && (!session.repoRoot || !samePath(git.project, git.worktree ?? ""))
     ? git.project
     : session.repoRoot?.trim() || git?.project;
-  const worktree=git?.worktree
+  const worktree=git?.worktreeName
+    ? git.worktreeName
+    : git?.worktree
     ? (mainRoot && samePath(mainRoot,git.worktree) ? "主工作树" : folderLabel(git.worktree))
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
+  const deviceName = device?.name?.trim() || session.deviceId;
+  const deviceOnline = device ? device.online : session.online;
   return <aside className="na-info" aria-label="工作区信息">
+    {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
       <header><GitBranch size={15}/><strong>Git 工作区</strong><small>{AGENT_LABEL[session.engine]}</small>
         {open && <button disabled={reading} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>
+      <div className="na-info-row">
+        <Monitor size={15}/>
+        <span>设备</span>
+        <div className="na-info-device" title={deviceName || undefined}>
+          <i className="na-info-dot" data-online={deviceOnline ? "true" : "false"} aria-hidden="true"/>
+          <b>{deviceName || "—"}</b>
+        </div>
+        {!deviceOnline ? <small>离线</small> : null}
+      </div>
       <div className="na-info-row"><GitBranch size={15}/><span>分支</span><b>{branch || "—"}</b>{git?.head ? <code>{git.head}</code> : null}</div>
       <div className="na-info-row"><Layers size={15}/><span>工作树</span><b title={git?.worktree || linked || undefined}>{worktree || "—"}</b></div>
       {git ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b><em>+{git.added}</em><em>−{git.removed}</em></summary>
-        {git.files.length?<ul>{git.files.map(file=><li key={file}>{file}</li>)}</ul>:<p>工作树干净</p>}</details> :
+        {git.files.length?<ul>{git.files.map(file=>{
+          // porcelain names are relative to the worktree; a rename shows its new name
+          const ref=openFile?parseFileRef(file.split(" -> ").pop()!.replace(/^"|"$/g,""),{loose:true}):undefined;
+          return <li key={file}>{ref&&openFile?<button type="button" className="file-ref" title={"打开 "+ref.path} onClick={e=>openFile(session.key,{...ref,path:resolveFileRef(git.worktree||session.cwd,ref.path)},e.ctrlKey||e.metaKey)}>{file}</button>:file}</li>;
+        })}</ul>:<p>工作树干净</p>}</details> :
         <div className="na-info-row"><FileDiff size={15}/><span>更改</span><small>{reading ? "正在读取…" : error || "—"}</small></div>}
       {(activity.todos.length + activity.agents.length + activity.jobs.length > 0) && <div className="na-info-activity"><ActivityGroup title="待办" entries={activity.todos} icon={ListChecks}/>
         <ActivityGroup title="子代理" entries={activity.agents} icon={Network}/><ActivityGroup title="后台任务" entries={activity.jobs} icon={Activity} compact/></div>}

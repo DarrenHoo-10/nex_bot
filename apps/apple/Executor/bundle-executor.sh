@@ -14,7 +14,7 @@ if [ ! -d "$SOURCE" ]; then
 fi
 mkdir -p "$(dirname "$DEST")"
 ditto "$SOURCE" "$DEST"
-IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
 [ -n "$IDENTITY" ] || IDENTITY="-"
 STAMP="--timestamp=none"
 [ "$CONFIGURATION" = "Release" ] && [ "$IDENTITY" != "-" ] && STAMP="--timestamp"

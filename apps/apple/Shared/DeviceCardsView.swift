@@ -1,0 +1,601 @@
+import Foundation
+import SwiftUI
+import NexClientKit
+
+enum DevicePresentation {
+    static func symbol(for platform: String) -> String {
+        switch platform {
+        case "linux": "terminal"
+        case "windows": "display"
+        case "macos": "laptopcomputer"
+        case "mobile": "iphone"
+        case "web": "globe"
+        default: "laptopcomputer"
+        }
+    }
+
+    static func platformTag(for platform: String) -> String {
+        switch platform {
+        case "linux": "Linux"
+        case "windows": "Windows"
+        case "macos": "macOS"
+        case "mobile": "移动端"
+        case "web": "网页"
+        default: "设备"
+        }
+    }
+
+    static func engineLabel(_ raw: String) -> String {
+        switch raw {
+        case "claude": "Claude Code"
+        case "codex": "Codex"
+        case "zcode": "ZCode"
+        case "agy": "Antigravity"
+        default: raw
+        }
+    }
+
+    private static func trimDecimal(_ value: Double) -> String {
+        if value >= 100 {
+            return String(Int(value.rounded()))
+        }
+        let rounded = (value * 10).rounded() / 10
+        if rounded.truncatingRemainder(dividingBy: 1) == 0 {
+            return String(Int(rounded))
+        }
+        return String(format: "%.1f", rounded)
+    }
+
+    static func formatBytesCompact(_ bytes: Double) -> String {
+        guard bytes.isFinite && bytes > 0 else { return "0G" }
+        let gib = 1024.0 * 1024.0 * 1024.0
+        let tib = gib * 1024.0
+        if bytes >= tib { return "\(trimDecimal(bytes / tib))T" }
+        if bytes >= gib { return "\(trimDecimal(bytes / gib))G" }
+        return "\(max(1, Int((bytes / (1024.0 * 1024.0)).rounded())))M"
+    }
+
+    static func formatMemPair(used: Double, total: Double) -> String {
+        let gib = 1024.0 * 1024.0 * 1024.0
+        let tib = gib * 1024.0
+        if total >= tib {
+            return "\(trimDecimal(used / tib))/\(trimDecimal(total / tib))T"
+        }
+        if total >= gib {
+            return "\(trimDecimal(used / gib))/\(trimDecimal(total / gib))G"
+        }
+        let mib = 1024.0 * 1024.0
+        return "\(Int((used / mib).rounded()))/\(max(1, Int((total / mib).rounded())))M"
+    }
+
+    static func formatUptime(_ sec: Int) -> String {
+        let safe = max(0, sec)
+        let days = safe / 86_400
+        let hours = (safe % 86_400) / 3600
+        let mins = (safe % 3600) / 60
+        if days > 0 {
+            return hours > 0 ? "已运行 \(days)天 \(hours)小时" : "已运行 \(days)天"
+        }
+        if hours > 0 {
+            return "已运行 \(hours)小时 \(mins)分"
+        }
+        return "已运行 \(max(1, mins))分钟"
+    }
+
+    static func hardwareSubtitle(_ device: ManagedDevice) -> String {
+        var parts: [String] = []
+        let os = (device.osLabel?.isEmpty == false ? device.osLabel! : platformTag(for: device.platform))
+        parts.append(os)
+        if let model = device.telemetry?.cpuModel, !model.isEmpty {
+            parts.append(model)
+        }
+        if let cores = device.telemetry?.cpuCores, cores > 0 {
+            parts.append("\(cores) 核")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func toneColor(percent: Int) -> Color {
+        if percent >= 88 { return Theme.danger }
+        if percent >= 72 { return Theme.approval }
+        return Theme.brand
+    }
+
+    static func deletePrompt(for device: ManagedDevice) -> (title: String, detail: String) {
+        let title = device.isComputer ? "断开并删除设备？" : "删除设备？"
+        let detail = device.isComputer
+            ? "「\(device.name)」当前在线，删除后将断开连接并撤销其登录与设备凭据。"
+            : "删除后「\(device.name)」需要重新登录。"
+        return (title, detail)
+    }
+
+    /// Keeps only online devices and preserves the order of already-visible devices across polls,
+    /// so cards never jump positions while online (and disappear immediately when offline).
+    static func stabilizeOnlineDevices(
+        _ incoming: [ManagedDevice],
+        previousIDs: [String],
+        localDeviceID: String? = nil
+    ) -> [ManagedDevice] {
+        let online = incoming.filter(\.online)
+        let byID = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ordered: [ManagedDevice] = []
+        var seen = Set<String>()
+
+        for id in previousIDs {
+            if let device = byID[id] {
+                ordered.append(device)
+                seen.insert(id)
+            }
+        }
+
+        let isEffectiveCurrent: (ManagedDevice) -> Bool = { device in
+            device.isCurrent || (localDeviceID?.isEmpty == false && device.deviceId == localDeviceID)
+        }
+        let newcomers = online.filter { !seen.contains($0.id) }
+        let sortedNewcomers = newcomers.enumerated().sorted { lhs, rhs in
+            let a = lhs.element
+            let b = rhs.element
+            if a.isComputer != b.isComputer { return a.isComputer }
+            let aCur = isEffectiveCurrent(a)
+            let bCur = isEffectiveCurrent(b)
+            if aCur != bCur { return aCur }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        ordered.append(contentsOf: sortedNewcomers)
+        return ordered
+    }
+}
+
+struct DeviceSummaryBar: View {
+    let onlineCount: Int
+    let activeAgentCount: Int
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if onlineCount > 0 {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Theme.success)
+                        .frame(width: 7, height: 7)
+                    Text("\(onlineCount) 台在线")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.muted)
+                        .monospacedDigit()
+                    if activeAgentCount > 0 {
+                        Text("·")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                        Text("运行中 Agent \(activeAgentCount)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                            .monospacedDigit()
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+struct DeviceCpuSparkline: View {
+    let values: [Int]
+    let color: Color
+
+    private let width: CGFloat = 84
+    private let height: CGFloat = 18
+
+    var body: some View {
+        if values.count >= 2 {
+            ZStack {
+                areaPath.fill(color.opacity(0.15))
+                linePath.stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+                if let last = points.last {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 4.5, height: 4.5)
+                        .position(last)
+                }
+            }
+            .frame(width: width, height: height)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var points: [CGPoint] {
+        guard values.count >= 2 else { return [] }
+        let pad: CGFloat = 2
+        let step = (width - pad * 2) / CGFloat(values.count - 1)
+        return values.enumerated().map { index, raw in
+            let clamped = CGFloat(min(100, max(0, raw)))
+            let x = pad + CGFloat(index) * step
+            let y = height - pad - (clamped / 100.0) * (height - pad * 2)
+            return CGPoint(x: x, y: y)
+        }
+    }
+
+    private var linePath: Path {
+        Path { path in
+            let pts = points
+            guard let first = pts.first else { return }
+            path.move(to: first)
+            for pt in pts.dropFirst() {
+                path.addLine(to: pt)
+            }
+        }
+    }
+
+    private var areaPath: Path {
+        Path { path in
+            let pts = points
+            guard let first = pts.first, let last = pts.last else { return }
+            path.move(to: first)
+            for pt in pts.dropFirst() {
+                path.addLine(to: pt)
+            }
+            path.addLine(to: CGPoint(x: last.x, y: height))
+            path.addLine(to: CGPoint(x: first.x, y: height))
+            path.closeSubpath()
+        }
+    }
+}
+
+struct DeviceMetricBar: View {
+    let percent: Int
+    let color: Color
+
+    var body: some View {
+        let fraction = CGFloat(min(100, max(0, percent))) / 100.0
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Theme.foreground.opacity(0.09))
+                Capsule()
+                    .fill(color)
+                    .frame(width: max(fraction > 0 ? 4 : 0, proxy.size.width * fraction))
+                    .animation(.easeOut(duration: 0.35), value: percent)
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+struct DeviceComputerCard: View {
+    let device: ManagedDevice
+    let isCurrent: Bool
+    let isHost: Bool
+    let busy: Bool
+    let onDelete: () -> Void
+
+    private var canDelete: Bool { !isCurrent && !isHost }
+    private var subtitle: String { DevicePresentation.hardwareSubtitle(device) }
+
+    var body: some View {
+        let telemetry = device.telemetry
+        let cpuPct = telemetry?.cpuPercent ?? 0
+        let memPct = telemetry?.memPercent ?? 0
+        let highLoad = telemetry != nil && (cpuPct >= 85 || memPct >= 88)
+        let engines = device.engines.map(DevicePresentation.engineLabel)
+
+        return VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: DevicePresentation.symbol(for: device.platform))
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Theme.brand)
+                    .frame(width: 36, height: 36)
+                    .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(device.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(1)
+                        if isCurrent {
+                            Text("本机")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Theme.brandInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .fixedSize()
+                                .layoutPriority(1)
+                        }
+                        if highLoad {
+                            Text("高负载")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Theme.danger)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .fixedSize()
+                                .layoutPriority(1)
+                        }
+                    }
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Theme.success)
+                            .frame(width: 6, height: 6)
+                        Text("在线")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.success)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.successSoft, in: Capsule())
+
+                    if canDelete {
+                        Button(action: onDelete) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 28, height: 28)
+                                .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .opacity(busy ? 0.5 : 1)
+                        .help("断开并删除设备")
+                        .accessibilityLabel("删除 \(device.name)")
+                    }
+                }
+            }
+
+            if let t = telemetry {
+                telemetryBlock(t)
+            } else {
+                Text("等待负载上报…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if device.activeSessions > 0 {
+                        Text("\(device.activeSessions) 个 Agent 运行中")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.brandInk)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        Text("Agent 空闲")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    if !engines.isEmpty {
+                        Text("· \(engines.prefix(3).joined(separator: " / "))")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let t = telemetry {
+                    Text(DevicePresentation.formatUptime(t.uptimeSec))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.muted)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(highLoad ? Theme.danger.opacity(0.45) : Theme.borderStrong, lineWidth: 1)
+        )
+    }
+
+    private func telemetryBlock(_ t: DeviceTelemetry) -> some View {
+        let cpuTone = DevicePresentation.toneColor(percent: t.cpuPercent)
+        let memPct = t.memPercent
+        let memTone = DevicePresentation.toneColor(percent: memPct)
+        let diskPct = t.diskPercent
+        let diskFree = t.diskFreeBytes
+
+        return VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("CPU")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Theme.foreground.opacity(0.82))
+                        Text("\(t.cpuPercent)%")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(cpuTone)
+                            .monospacedDigit()
+                        if let avg = t.loadAvg, avg.count == 3 {
+                            let formatted = avg.map { String(format: "%.2f", $0) }.joined(separator: " ")
+                            Text("Load \(formatted)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if t.cpuHistory.count >= 2 {
+                        DeviceCpuSparkline(values: t.cpuHistory, color: cpuTone)
+                    }
+                }
+                DeviceMetricBar(percent: t.cpuPercent, color: cpuTone)
+            }
+
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("内存")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.muted)
+                        Spacer(minLength: 4)
+                        Text(DevicePresentation.formatMemPair(used: t.memUsedBytes, total: t.memTotalBytes))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Theme.foreground)
+                            .monospacedDigit()
+                    }
+                    DeviceMetricBar(percent: memPct, color: memTone)
+                }
+
+                if let diskPct, let diskFree {
+                    let diskTone = DevicePresentation.toneColor(percent: diskPct)
+                    let diskLabel = t.diskMount.flatMap { $0.isEmpty ? nil : "磁盘 \($0)" } ?? "磁盘"
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(diskLabel)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("余 \(DevicePresentation.formatBytesCompact(diskFree))")
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Theme.foreground)
+                                .monospacedDigit()
+                        }
+                        DeviceMetricBar(percent: diskPct, color: diskTone)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+struct DeviceClientRow: View {
+    let device: ManagedDevice
+    let deleting: Bool
+    let busy: Bool
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: DevicePresentation.symbol(for: device.platform))
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Theme.brand)
+                .frame(width: 32, height: 32)
+                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(device.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    if device.isCurrent {
+                        Text("当前设备")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Theme.brandInk)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Theme.success)
+                        .frame(width: 6, height: 6)
+                    Text("在线")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if !device.isCurrent {
+                Button(action: onDelete) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(deleting ? "删除中…" : "删除")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.danger)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .opacity(busy ? 0.5 : 1)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+    }
+}
+
+struct DevicesUnifiedList: View {
+    let devices: [ManagedDevice]
+    let localDeviceID: String?
+    let hostDeviceID: String?
+    let pendingDeleteID: String?
+    let onDelete: (ManagedDevice) -> Void
+
+    private var computers: [ManagedDevice] {
+        devices.filter { $0.online && $0.isComputer }
+    }
+
+    private var clients: [ManagedDevice] {
+        devices.filter { $0.online && !$0.isComputer }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !computers.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(computers) { device in
+                        let isCurrent = device.isCurrent || (localDeviceID?.isEmpty == false && device.deviceId == localDeviceID)
+                        let isHost = device.isHost || (hostDeviceID?.isEmpty == false && device.deviceId == hostDeviceID)
+                        DeviceComputerCard(
+                            device: device,
+                            isCurrent: isCurrent,
+                            isHost: isHost,
+                            busy: pendingDeleteID != nil,
+                            onDelete: { onDelete(device) }
+                        )
+                    }
+                }
+            }
+
+            if !clients.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(clients.enumerated()), id: \.element.id) { index, client in
+                        DeviceClientRow(
+                            device: client,
+                            deleting: pendingDeleteID == client.id,
+                            busy: pendingDeleteID != nil,
+                            onDelete: { onDelete(client) }
+                        )
+                        if index < clients.count - 1 {
+                            Divider().overlay(Theme.border).padding(.leading, 62)
+                        }
+                    }
+                }
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.borderStrong, lineWidth: 1)
+                )
+            }
+        }
+    }
+}

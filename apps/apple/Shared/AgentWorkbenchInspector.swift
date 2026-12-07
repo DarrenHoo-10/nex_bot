@@ -77,6 +77,7 @@ struct AgentWorkbenchInspector: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.nexAgentNav)
         }
+        .agentFileLinks(model: model, key: session.key)
     }
 }
 
@@ -86,13 +87,30 @@ private struct AgentGitInfoPane: View {
     let model: CliAgentsModel
     let session: CliSession
     var onOpenTerminal: (() -> Void)? = nil
+    @State private var summary: CliSessionSummary?
+    private struct SummaryQuery: Equatable { let key: String; let revision: Int }
+    @State private var summaryKey: String?
     @State private var git: CliGitInfo?
     @State private var loading = false
     @State private var error = ""
     @State private var filesExpanded = true
+    @Environment(\.agentOpenFile) private var openFile
 
     private var activity: CliSessionActivity {
         CliSessionActivity.extract(items: model.transcript(session.key).items, state: session.state, online: session.online)
+    }
+
+    private var device: CliDevice? {
+        model.devices.first { $0.id == session.deviceId }
+    }
+
+    private var deviceName: String {
+        let name = (device?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? session.deviceId : name
+    }
+
+    private var deviceOnline: Bool {
+        device?.online ?? session.online
     }
 
     private var branchName: String {
@@ -104,8 +122,12 @@ private struct AgentGitInfoPane: View {
         CliSessions.normalizePath(path)
     }
 
-    /// Compares the actual working tree (`git.worktree ?? session.cwd`) against the main repo root (`session.repoRoot`).
+    /// Compares the actual working tree (`git.worktree ?? session.cwd`) against the main repo root (`session.repoRoot`),
+    /// preferring the user's named worktree alias when present.
     private var worktreeLabel: String {
+        if let alias = git?.worktreeName?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
         let currentTree = git?.worktree ?? session.cwd
         if let mainRoot = session.repoRoot, !mainRoot.isEmpty, !currentTree.isEmpty {
             if normalizedPath(mainRoot) == normalizedPath(currentTree) {
@@ -120,6 +142,13 @@ private struct AgentGitInfoPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                if let summary, summaryKey == session.key {
+                    VStack(alignment:.leading,spacing:5) {
+                        Text("会话摘要").font(.subheadline.bold())
+                        Text(summary.lines.joined(separator:"\n")).font(.caption)
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
+                        .background(Theme.nexAgentSurface, in:RoundedRectangle(cornerRadius:10))
+                }
                 if CliSessions.canAttach(session), let onOpenTerminal {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
@@ -153,6 +182,24 @@ private struct AgentGitInfoPane: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("设备").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
+                        Circle()
+                            .fill(deviceOnline ? Theme.success : Theme.offline)
+                            .frame(width: 7, height: 7)
+                        Text(deviceName.isEmpty ? "—" : deviceName)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(deviceName)
+                        if !deviceOnline {
+                            Text("离线")
+                                .font(.caption)
+                                .foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        Spacer(minLength: 0)
+                    }
                     infoRow(label: "运行工具", value: agentName(session.engine))
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {
@@ -199,12 +246,19 @@ private struct AgentGitInfoPane: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(git.files, id: \.self) { file in
-                                        Text(file)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundStyle(Theme.nexAgentInk)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .help(file)
+                                        // Git lists paths from the top of the working tree
+                                        Button { openFile?.open(CliFileRef(path: CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file))) } label: {
+                                            Text(file)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundStyle(Theme.nexAgentInk)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(openFile == nil)
+                                        .help(file)
                                     }
                                 }
                                 .padding(.top, 4)
@@ -229,6 +283,28 @@ private struct AgentGitInfoPane: View {
             .padding(12)
         }
         .task(id: session.key) { await load() }
+        .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
+            var enabled = false
+            while !Task.isCancelled {
+                do {
+                    if !enabled {
+                        let settings = try await model.currentClient.cliTranslationSettings(summary: true)
+                        guard !Task.isCancelled else { return }
+                        enabled = settings.available
+                        if !enabled { summary = nil; return }
+                    }
+                    let value = try await model.currentClient.sessionSummary(key: session.key)
+                    guard !Task.isCancelled else { return }
+                    summary = value
+                    summaryKey = session.key
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    summary = nil
+                    if (error as? CoreError)?.status == 404 { return }
+                }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
     }
 
     private func activityCard(title: String, symbol: String, entries: [CliSessionActivity.Entry]) -> some View {
@@ -704,7 +780,10 @@ private struct AgentSideChatBody: View {
     let onSend: () -> Void
 
     var body: some View {
-        let items = model.transcript(side.key).items.filter { $0.kind == .user || $0.kind == .assistant }
+        let all = model.transcript(side.key).items
+        let items = all.filter { $0.kind == .user || $0.kind == .assistant }
+        let blocks = CliTranscript.group(all)
+        let pages = AgentFileTools.pagesByReply(blocks, tails: CliTranscript.replyTails(blocks))
         let cards = model.shownCards(side.key)
         VStack(spacing: 0) {
             ScrollView {
@@ -731,6 +810,7 @@ private struct AgentSideChatBody: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     AgentByline(engine: side.engine, ts: item.ts)
                                     MarkdownText(source: item.text, fontSize: 13)
+                                    if let paths = pages[item.id] { AgentPageCards(paths: paths) }
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -777,6 +857,7 @@ private struct AgentSideChatBody: View {
             .padding(10)
             .background(Theme.nexAgentSurface)
         }
+        .agentFileLinks(model: model, key: side.key)
         .onAppear { model.openSession(side.key) }
         .onDisappear { model.closeSession(side.key) }
     }

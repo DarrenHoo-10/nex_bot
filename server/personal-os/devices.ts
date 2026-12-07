@@ -6,9 +6,12 @@ import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { inferClientPlatform, parseDeviceTelemetry, type DeviceTelemetry, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
+import { isDeviceRead } from "./computer.ts";
+import { retentionKey } from "./call-retention.ts";
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
 export const DEVICE_LEASE_MS = 30_000;
@@ -28,13 +31,16 @@ export class DeviceGateway {
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
   vault?: Vault;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
-  isExternalTask?: (taskId: string) => boolean;
+  externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
   /** Transient in-memory mask entries keyed by in-flight callId (never persisted, bounded by TTL). */
   private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
+  /** In-memory host load metrics reported periodically by connected dev machines. */
+  private readonly telemetry = new Map<string, DeviceTelemetry>();
+  private readonly cpuHistories = new Map<string, number[]>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -54,6 +60,122 @@ export class DeviceGateway {
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
+  }
+  private recordTelemetry(deviceId: string, sample: DeviceTelemetry) {
+    const history = this.cpuHistories.get(deviceId) ?? [];
+    history.push(sample.cpuPercent);
+    if (history.length > 12) history.splice(0, history.length - 12);
+    this.cpuHistories.set(deviceId, history);
+    this.telemetry.set(deviceId, { ...sample, cpuHistory: [...history] });
+  }
+  telemetryOf(deviceId: string): DeviceTelemetry | undefined {
+    return this.telemetry.get(deviceId);
+  }
+  managedDevices(
+    sessions: readonly Row[],
+    currentSessionId: string,
+    workloads: ReadonlyMap<string, { activeSessions: number; engines: string[] }> = new Map(),
+  ): ManagedDeviceView[] {
+    const currentNow = now();
+    const sessionById = new Map<string, Row>();
+    for (const row of sessions) sessionById.set(String(row.session_id), row);
+    const claimedSessions = new Set<string>();
+    const entries: Array<{ item: ManagedDeviceView; createdAt: number }> = [];
+
+    const rows = this.store.all(
+      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
+      this.store.workspace,
+      this.store.owner,
+    );
+
+    const formatOsLabel = (platform: string, ident: Record<string, unknown> | undefined) => {
+      const base = platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows";
+      const arch = typeof ident?.architecture === "string" && ident.architecture ? ident.architecture : "";
+      const release = typeof ident?.release === "string" && ident.release ? ident.release.split("-")[0] : "";
+      if (platform === "macos") return [base, arch].filter(Boolean).join(" · ");
+      return [base, release ? release.slice(0, 20) : "", arch].filter(Boolean).join(" · ");
+    };
+
+    for (const row of rows) {
+      const deviceId = String(row.id);
+      const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
+      const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
+      let scope: { identity?: Record<string, unknown> } = {};
+      if (typeof row.scope_json === "string" && row.scope_json) {
+        try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
+      }
+      const platformRaw = String(row.platform);
+      const platform: ManagedDevicePlatform = platformRaw === "macos" || platformRaw === "linux" || platformRaw === "windows" ? platformRaw : "windows";
+      const online = this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+      const metrics = this.telemetry.get(deviceId);
+      const workload = workloads.get(deviceId);
+      const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
+      const lastSeenCandidates = [
+        typeof metrics?.sampledAt === "number" ? metrics.sampledAt : 0,
+        typeof row.last_seen_at === "number" ? row.last_seen_at : 0,
+        typeof linkedSession?.last_seen_at === "number" ? linkedSession.last_seen_at : 0,
+        createdAt,
+      ].filter((v) => v > 0);
+      const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
+      const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
+      entries.push({
+        createdAt,
+        item: {
+          id: deviceId,
+          kind: "computer",
+          deviceId,
+          ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
+          name: displayName,
+          platform,
+          osLabel: formatOsLabel(platform, scope.identity),
+          ...(hostname ? { hostname } : {}),
+          online,
+          isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
+          ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
+          ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
+          activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
+          engines: online ? (workload?.engines ?? []) : [],
+          ...(metrics ? { telemetry: metrics } : {}),
+        },
+      });
+    }
+
+    for (const row of sessions) {
+      const sessionId = String(row.session_id);
+      if (claimedSessions.has(sessionId)) continue;
+      const name = String(row.name || "未命名设备");
+      const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
+      const lastSeenAt = typeof row.last_seen_at === "number" ? row.last_seen_at : undefined;
+      const online = lastSeenAt !== undefined && currentNow - lastSeenAt < 90_000;
+      const platform = inferClientPlatform(name);
+      entries.push({
+        createdAt,
+        item: {
+          id: `session:${sessionId}`,
+          kind: "client",
+          sessionId,
+          name,
+          platform,
+          online,
+          isCurrent: sessionId === currentSessionId,
+          ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+          activeSessions: 0,
+          engines: [],
+        },
+      });
+    }
+
+    // Keep ordering deterministic and independent of volatile heartbeat/telemetry timestamps
+    // so online device cards never jump positions across polling ticks.
+    entries.sort((a, b) => {
+      if (a.item.kind !== b.item.kind) return a.item.kind === "computer" ? -1 : 1;
+      if (a.item.online !== b.item.online) return a.item.online ? -1 : 1;
+      if (a.item.isCurrent !== b.item.isCurrent) return a.item.isCurrent ? -1 : 1;
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.item.id.localeCompare(b.item.id);
+    });
+    return entries.map((entry) => entry.item);
   }
   inventory() {
     return this.store.all("SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at,d.id", this.store.workspace, this.store.owner).map((device) => {
@@ -118,6 +240,11 @@ export class DeviceGateway {
           this.cli.fromDevice(deviceId, event);
           return;
         }
+        if (event.type === "telemetry") {
+          const parsed = parseDeviceTelemetry(event.metrics, now());
+          if (parsed) this.recordTelemetry(deviceId, parsed);
+          return;
+        }
         if (event.type === "collector.bootstrap") {
           const handler = this.onCollectorBootstrap;
           const deviceRow = this.store.get("SELECT name FROM devices WHERE id=?", deviceId);
@@ -164,9 +291,19 @@ export class DeviceGateway {
         }
         if (event.type === "result") {
           const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
-          if (!call || event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
           const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
           if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
+          if (!call) {
+            const key = retentionKey("receipt",deviceId,callId,String(event.argumentHash),wireResultHash);
+            if (!this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",key)) throw new Error("Result source mismatch");
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
+          if (event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
+          if (call.received_at && (call.wire_hash ?? call.result_hash) === wireResultHash) {
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
           let maskEntries = this.callMasks.get(callId)?.entries;
           this.callMasks.delete(callId);
           if (!maskEntries && typeof call.arguments_json === "string") {
@@ -189,10 +326,22 @@ export class DeviceGateway {
           }
           const json = JSON.stringify(storedResult), resultHash = hash(json);
           if (call.result_hash && call.result_hash !== resultHash && call.result_hash !== wireResultHash) throw new Error("Immutable result conflict");
+          if (call.received_at) {
+            // Older gateways persisted only the masked hash. A verified resend
+            // can establish the wire proof, but must never restore expired data.
+            if (call.wire_hash) throw new Error("Immutable wire result conflict");
+            this.store.run("UPDATE device_calls SET wire_hash=? WHERE id=?",wireResultHash,callId);
+            ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            return;
+          }
           this.store.transaction(() => {
             if (call.status === "unknown" && storedResult && typeof storedResult === "object" && (storedResult as { reconciled?: boolean }).reconciled) this.store.insert("call_reconciliations", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: call.argument_hash, decision_key: resultHash, expected_call_version: call.version, source: "device_result", outcome: (storedResult as { outcome?: string }).outcome === "confirmed_not_executed" ? "confirmed_not_executed" : "confirmed_stopped", evidence_json: json, created_at: now() });
-            this.store.run("UPDATE device_calls SET status=?,result_json=?,result_hash=?,received_at=?,version=version+1 WHERE id=?", event.failed === true ? "failed" : "succeeded", json, resultHash, now(), callId);
-            this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('executing','unknown','ready')", event.failed === true ? "failed" : "succeeded", json, resultHash, callId);
+            const status = event.failed === true ? "failed" : "succeeded";
+            const updated = this.store.run("UPDATE tool_calls SET status=?,result_json=?,result_hash=?,version=version+1 WHERE id=? AND status IN ('executing','unknown','ready')", status, json, resultHash, callId);
+            // If cancellation won the race its tool record may have a different
+            // result. Keep that device's late receipt separately in that case.
+            const shared = Number(updated.changes)>0;
+            this.store.run("UPDATE device_calls SET status=?,result_json=?,result_in_tool=?,result_hash=?,wire_hash=?,received_at=?,version=version+1 WHERE id=?", status, shared ? "null" : json, Number(shared), resultHash,wireResultHash,now(),callId);
             this.store.run(
               "UPDATE tasks SET status='queued' WHERE id=(SELECT task_id FROM tool_calls WHERE id=?) AND status='needs_reconciliation' AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=tasks.id AND status='unknown')",
               callId,
@@ -208,8 +357,9 @@ export class DeviceGateway {
         if (event.type === "unknown") {
           const callId = text(event.callId, 100);
           this.callMasks.delete(callId);
-          this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=?", callId, deviceId);
-          this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=?", callId, deviceId);
+          const outstanding = this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=? AND received_at IS NULL", callId, deviceId);
+          if (!outstanding.changes) return;
+          this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=? AND result_json IS NULL", callId, deviceId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.reject(new Error("设备运行中断，执行结果未知；请在设备上核实")); }
           this.changed();
@@ -255,10 +405,19 @@ export class DeviceGateway {
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
     const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; identity?: { supported?: unknown } };
     if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
-    const old = this.store.get("SELECT * FROM device_calls WHERE id=?", call.id);
+    const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status='unknown' AND id!=?", deviceId, call.id)) throw new Error("设备上有一次结果未知的调用，需在设备上核实后才能继续执行");
+    // The original device journal fences retries on that computer. Changing the
+    // target must not let an automatic continuation repeat an uncertain write.
+    if (!isDeviceRead(String(call.tool_name), args)) {
+      const outstanding = this.store.all(`SELECT t.tool_name,t.arguments_json FROM tool_calls t
+        JOIN device_calls d ON d.id=t.id WHERE t.conversation_id=? AND d.device_id!=? AND d.status='unknown'`, call.conversation_id, deviceId);
+      if (outstanding.some(row => !isDeviceRead(String(row.tool_name), JSON.parse(String(row.arguments_json))))) {
+        throw new Error("原设备上的操作可能已经生效。请先核实其结果，再在另一台设备上执行更改。");
+      }
+    }
     if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status IN ('delivered','running') AND id!=?", deviceId, call.id)) throw new Error("设备仍在执行上一项调用，请稍后重试");
     const refs = secretRefsIn(args);
     let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
@@ -271,7 +430,7 @@ export class DeviceGateway {
       }
       const vault = this.vault ?? new Vault(this.store, this.changed);
       const sink = call.tool_name === "device.computer" ? "type" : "exec";
-      const channel = this.isExternalTask?.(String(call.task_id)) ? "feishu" : "app";
+      const channel = this.externalChannel?.(String(call.task_id)) ?? "app";
       const resolved = vault.resolve(refs, `bot:${String(call.bot_id)}`, sink, channel, String(call.id));
       maskEntries = resolved.mask;
       if (call.tool_name === "device.exec" && args.secretEnv && typeof args.secretEnv === "object" && !Array.isArray(args.secretEnv)) {
@@ -345,6 +504,8 @@ export class DeviceGateway {
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
     });
     this.sockets.get(deviceId)?.close();
+    this.telemetry.delete(deviceId);
+    this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
     this.changed();
   }

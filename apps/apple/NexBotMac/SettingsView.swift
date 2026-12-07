@@ -164,7 +164,10 @@ private struct AccountPane: View {
                     }
                 }
             }
-            if let workspace = model.workspace { SessionsSection(workspace: workspace) }
+            if let workspace = model.workspace {
+                DailyPanelToggle(workspace: workspace)
+                SessionsSection(workspace: workspace)
+            }
         }
     }
 }

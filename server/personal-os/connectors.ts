@@ -28,7 +28,7 @@ export function connectorAccess(store: CoreStore, args: Record<string, unknown>)
   const connectorId = text(args.connectorId, 100);
   // Connector tool grants were retired: every enabled connector serves every bot in the workspace.
   const row = store.get("SELECT * FROM personal_connectors WHERE id=? AND enabled=1 AND workspace_id=? AND owner_user_id=?", connectorId, store.workspace, store.owner);
-  if (!row) throw new Error("连接器不存在或已停用");
+  if (!row || row.kind === "wecom") throw new Error("连接器不存在或已停用");
   if (row.kind === "feishu" && !store.get("SELECT 1 FROM personal_feishu_apps WHERE connector_id=?", row.id)) throw new Error("飞书应用不存在或已失效");
   if (row.provider === "gmail" && !row.credential) throw new Error("Gmail 授权已失效，请重新连接");
   if (row.provider === "github" && !row.credential) throw new Error("GitHub 授权已失效，请重新连接");
@@ -63,12 +63,12 @@ export class ConnectorModule {
   }
   private row(connectorId: string) {
     const row = this.store.get("SELECT * FROM personal_connectors WHERE id=? AND workspace_id=? AND owner_user_id=?", connectorId, this.store.workspace, this.store.owner);
-    if (!row || row.kind === "feishu") throw new Error("连接器不存在");
+    if (!row || row.kind === "feishu" || row.kind === "wecom") throw new Error("连接器不存在");
     return row;
   }
   list(): ConnectorView[] {
     return this.store.all(
-      "SELECT c.* FROM personal_connectors c LEFT JOIN personal_feishu_apps a ON a.connector_id=c.id WHERE c.workspace_id=? AND c.owner_user_id=? AND (c.kind!='feishu' OR a.connector_id IS NOT NULL) ORDER BY c.created_at,c.id",
+      "SELECT c.* FROM personal_connectors c LEFT JOIN personal_feishu_apps a ON a.connector_id=c.id WHERE c.workspace_id=? AND c.owner_user_id=? AND c.kind!='wecom' AND (c.kind!='feishu' OR a.connector_id IS NOT NULL) ORDER BY c.created_at,c.id",
       this.store.workspace,
       this.store.owner,
     ).map((row) => ({

@@ -13,18 +13,40 @@ enum ChatLinks {
     static let scheme = "nexbot-file"
     static let attachmentScheme = "nexbot-attachment"
 
-    static func url(forPath path: String) -> URL? {
+    static func url(forPath path: String, line: Int? = nil, endLine: Int? = nil) -> URL? {
         var c = URLComponents()
         c.scheme = scheme
         c.host = "preview"
-        c.queryItems = [URLQueryItem(name: "path", value: path)]
+        var items = [URLQueryItem(name: "path", value: path)]
+        if let line {
+            items.append(URLQueryItem(name: "line", value: String(line)))
+            if let endLine, endLine >= line { items.append(URLQueryItem(name: "endLine", value: String(endLine))) }
+        }
+        c.queryItems = items
         return c.url
+    }
+
+    /// A NexAgent file reference as a chip link, carrying its line.
+    static func url(for ref: CliFileRef) -> URL? {
+        url(forPath: ref.path, line: ref.line, endLine: ref.endLine)
     }
 
     /// The file path of a chip link, nil for ordinary links.
     static func path(from url: URL) -> String? {
         guard url.scheme == scheme else { return nil }
         return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value
+    }
+
+    /// The file and lines of a chip link, nil for ordinary links.
+    static func fileRef(from url: URL) -> CliFileRef? {
+        guard let file = Self.path(from: url), !file.isEmpty else { return nil }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func number(_ name: String) -> Int? {
+            guard let value = items.first(where: { $0.name == name })?.value, let parsed = Int(value), parsed > 0 else { return nil }
+            return parsed
+        }
+        let line = number("line")
+        return CliFileRef(path: file, line: line, endLine: line == nil ? nil : number("endLine"))
     }
 
     static func url(forAttachment id: String, name: String) -> URL? {
@@ -45,6 +67,16 @@ enum ChatLinks {
         guard let id = items.first(where: { $0.name == "id" })?.value, !id.isEmpty else { return nil }
         let name = items.first(where: { $0.name == "name" })?.value ?? "附件"
         return AttachmentLink(id: id, name: name.isEmpty ? "附件" : name)
+    }
+}
+
+private struct ChatLocalFileLinksKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// NexAgent replies: inline code and Markdown links naming a file on the session's computer become
+    /// `nexbot-file` links (with their line) for the session's file viewer. Off in assistant chats.
+    var chatLocalFileLinks: Bool {
+        get { self[ChatLocalFileLinksKey.self] }
+        set { self[ChatLocalFileLinksKey.self] = newValue }
     }
 }
 
@@ -640,9 +672,10 @@ private struct ChatMarkdownInline: View {
     var lineSpacingFactor: CGFloat = 0.46
     @Environment(\.chatInk) private var ink
     @Environment(\.chatOnAccent) private var onAccent
+    @Environment(\.chatLocalFileLinks) private var localFiles
 
     var body: some View {
-        Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent))
+        Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
             .font(.system(size: fontSize))
             .foregroundStyle(ink)
             .lineSpacing(fontSize * lineSpacingFactor)
@@ -668,7 +701,8 @@ private struct ChatMarkdownInline: View {
         bold: Bool = false,
         boldWeight: Font.Weight = .semibold,
         italic: Bool = false,
-        onAccent: Bool = false
+        onAccent: Bool = false,
+        files: Bool = false
     ) -> AttributedString {
         var result = AttributedString()
         for node in nodes {
@@ -681,7 +715,11 @@ private struct ChatMarkdownInline: View {
             case .code(let text):
                 part = AttributedString(text)
                 part.font = .system(size: max(11, size * 0.87), weight: bold ? boldWeight : .regular, design: .monospaced)
-                if FilePathMatcher.isFilePath(text), let url = ChatLinks.url(forPath: text) {
+                // NexAgent follows the web's rule for code spans (`src/a.ts:42` included); assistant chats keep the catalog match.
+                let fileURL: URL? = files
+                    ? CliFileRefs.parse(text).flatMap { ChatLinks.url(for: $0) }
+                    : (FilePathMatcher.isFilePath(text) ? ChatLinks.url(forPath: text) : nil)
+                if let url = fileURL {
                     part.link = url
                     part.foregroundColor = onAccent ? .white : Theme.brandInk
                     part.backgroundColor = onAccent ? Color.white.opacity(0.22) : Theme.brandSoft
@@ -689,16 +727,17 @@ private struct ChatMarkdownInline: View {
                     part.backgroundColor = onAccent ? Color.white.opacity(0.20) : Theme.wash
                 }
             case .emphasis(let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent, files: files)
             case .strong(let children):
-                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
+                part = attributed(children, size: size, bold: true, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: files)
             case .strikethrough(let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: files)
                 part.strikethroughStyle = .single
             case .link(let destination, let children):
-                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent)
+                part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: italic, onAccent: onAccent, files: files)
                 // Preserve the URL policy; generated links from model text cannot acquire
-                // the app's private file-preview scheme, except validated Core attachments.
+                // the app's private file-preview scheme, except validated Core attachments
+                // and, in NexAgent, files on the session's computer.
                 part.link = nil
                 if let destination, let attachmentID = AttachmentLink.inlineID(from: destination),
                    let url = ChatLinks.url(forAttachment: attachmentID, name: plainText(children)) {
@@ -706,6 +745,12 @@ private struct ChatMarkdownInline: View {
                     part.foregroundColor = onAccent ? .white : Theme.brandInk
                     part.underlineStyle = .single
                 } else if let destination, let url = URL(string: destination), Markdown.isOpenable(url) {
+                    part.link = url
+                    part.foregroundColor = onAccent ? .white : Theme.brandInk
+                    part.underlineStyle = .single
+                } else if files, let destination, let ref = CliFileRefs.parse(destination, loose: true),
+                          let url = ChatLinks.url(for: ref) {
+                    // NexAgent: a link to a file on the session's computer opens the file viewer
                     part.link = url
                     part.foregroundColor = onAccent ? .white : Theme.brandInk
                     part.underlineStyle = .single

@@ -30,16 +30,19 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 
 <section id="zh">
 <h1>NexBot 隐私政策</h1>
-<p class="meta">最后更新：2026-10-24 · 运营方：NexorAI · 联系：<a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
+<p class="meta">最后更新：2026-12-04 · 运营方：NexorAI · 联系：<a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
 
-<p>NexBot（<code>bot.nexorai.com.cn</code>）是一个个人 AI 助理服务。本政策说明我们收集哪些信息、如何使用，以及你对它们的控制权，并特别说明连接 Gmail 时的处理方式。</p>
+<p>NexBot（<code>bot.nexorai.com.cn</code>）及其客户端（含 iOS、macOS、Windows、Android 与网页版）提供个人 AI 助理服务。本政策说明我们收集哪些信息、如何使用，以及你对它们的控制权，并说明语音听写与连接 Gmail 时的处理方式。</p>
 
 <h2>1. 我们处理的信息</h2>
 <ul>
-<li><strong>账号信息</strong>：你用 NexorAI 账号（<code>user.nexorai.com.cn</code>）登录时的账号标识和邮箱。</li>
-<li><strong>你的内容</strong>：对话、附件、记忆、例行任务，以及你配置的模型凭据和连接器凭据。凭据加密保存在你的工作区。</li>
+<li><strong>账号信息</strong>：你用 NexorAI 账号（<code>user.nexorai.com.cn</code>）登录时的账号标识和邮箱。登录令牌保存在本机系统安全存储（如 iOS 钥匙串）中。</li>
+<li><strong>你的内容</strong>：对话、上传的文件与图片、待办、记忆、例行任务，以及你配置的模型凭据和连接器凭据。凭据加密保存在你的工作区。</li>
+<li><strong>语音听写音频</strong>：仅当你主动按住输入框旁的麦克风按钮说话时采集，经加密连接实时传输至 Core 服务并转发给 Google Cloud Speech-to-Text 转为可编辑草稿。原始音频不在服务器持久化保存，也不用于训练模型。</li>
+<li><strong>照片与文件</strong>：仅当你主动选择附件上传或点击保存对话中的图片/视频到系统相册时访问对应内容，不会后台扫描你的相册。</li>
 <li><strong>运行记录</strong>：用于排错和安全的服务日志与审计记录。</li>
 </ul>
+<p>NexBot 不包含第三方广告或跨应用追踪 SDK，不出售你的个人数据，也不将你的数据用于个性化广告。</p>
 
 <h2>2. 连接 Gmail 时</h2>
 <p>只有你主动点击“连接 Gmail”并在 Google 页面同意后才会发生。</p>
@@ -71,7 +74,7 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 </ul>
 
 <h2>3. 服务商与存储位置</h2>
-<p>服务运行在日本东京的云服务器上，经 Cloudflare 提供 HTTPS 访问。登录由 NexorAI 账号服务提供。你选择的 AI 模型服务商会接收你发给模型的内容。</p>
+<p>托管服务运行在运营方维护的专用 Core 主机上，经 Cloudflare 与中继节点提供 HTTPS 加密访问；你也可以在客户端切换为你自行托管的 Core 服务地址。登录由 NexorAI 账号服务提供。你自行配置的 AI 模型服务商会接收你发送给该模型的对话与上下文内容，语音听写功能会将实时音频流发送至 Google Cloud Speech-to-Text 进行转写。</p>
 
 <h2>4. 保留与删除</h2>
 <ul>
@@ -92,16 +95,19 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 
 <section id="en">
 <h1>NexBot Privacy Policy</h1>
-<p class="meta">Last updated: 2026-10-24 · Operator: NexorAI · Contact: <a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
+<p class="meta">Last updated: 2026-12-04 · Operator: NexorAI · Contact: <a href="mailto:darrenhoomessi@gmail.com">darrenhoomessi@gmail.com</a></p>
 
-<p>NexBot (<code>bot.nexorai.com.cn</code>) is a personal AI assistant service. This policy explains what we collect, how we use it, and the controls you have, with specific detail on the Gmail connector.</p>
+<p>NexBot (<code>bot.nexorai.com.cn</code>) and its native/web clients (iOS, macOS, Windows, Android, and Web) provide a personal AI assistant service. This policy explains what we collect, how we use it, and the controls you have, including voice dictation and the Gmail connector.</p>
 
 <h2>1. Information we handle</h2>
 <ul>
-<li><strong>Account data</strong>: the identifier and email of the NexorAI account (<code>user.nexorai.com.cn</code>) you sign in with.</li>
-<li><strong>Your content</strong>: conversations, attachments, memories, routines, and the model and connector credentials you configure. Credentials are stored encrypted in your workspace.</li>
+<li><strong>Account data</strong>: the identifier and email of the NexorAI account (<code>user.nexorai.com.cn</code>) you sign in with. Session credentials are stored in your device’s secure storage (such as the iOS Keychain).</li>
+<li><strong>Your content</strong>: conversations, uploaded files and images, to-dos, memories, routines, and the model and connector credentials you configure. Credentials are stored encrypted in your workspace.</li>
+<li><strong>Voice dictation audio</strong>: captured only while you press and hold the microphone button. Audio is streamed over an encrypted connection through the Core server to Google Cloud Speech-to-Text solely to transcribe speech into an editable draft. Raw audio is not stored permanently on our servers and is not used to train models.</li>
+<li><strong>Photos and files</strong>: accessed only when you choose files/images to attach or save media from a conversation to your photo library. NexBot does not scan your photo library in the background.</li>
 <li><strong>Operational records</strong>: service logs and audit records used for troubleshooting and security.</li>
 </ul>
+<p>NexBot contains no advertising or cross-app tracking SDKs, does not sell personal data, and does not use your data for targeted advertising.</p>
 
 <h2>2. When you connect Gmail</h2>
 <p>This happens only if you choose “Connect Gmail” and approve access on Google’s consent screen.</p>
@@ -133,7 +139,7 @@ code{font:14px ui-monospace,Consolas,monospace;background:rgba(127,127,127,.15);
 </ul>
 
 <h2>3. Providers and location</h2>
-<p>The service runs on cloud servers in Tokyo, Japan, and is served over HTTPS through Cloudflare. Sign-in is provided by the NexorAI account service. The AI model provider you choose receives the content you send to the model.</p>
+<p>The hosted service runs on dedicated Core infrastructure operated by NexorAI and is served over HTTPS through Cloudflare and relay nodes; you may alternatively connect the client to your own self-hosted Core server. Sign-in is provided by the NexorAI account service. The AI model provider you configure receives the prompts and content you send to that model, and voice dictation streams audio to Google Cloud Speech-to-Text for transcription.</p>
 
 <h2>4. Retention and deletion</h2>
 <ul>

@@ -20,8 +20,11 @@ struct NativeGroupPanel: View {
     @State private var groupID: String
     @State private var before: Int?
     @State private var history: NativeGroupHistory?
+    @State private var messageSelection: Set<String>?
     @State private var editing: NativeGroup?
     @State private var draft = ""
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     @State private var targets: [String] = []
     @State private var reply: NativeGroupMessage?
     @State private var assigning: NativeGroupMessage?
@@ -75,7 +78,14 @@ struct NativeGroupPanel: View {
             } else if let history {
                 messages(history)
                 Divider()
-                if history.group.archived { Text("已归档").padding() } else { composer(history) }
+                if messageSelection != nil {
+                    ChatSelectionBar(workspace: workspace, groupID: groupID, selection: $messageSelection) { ids in
+                        self.history?.messages.removeAll { ids.contains($0.id) }
+                        if let reply, ids.contains(reply.id) { self.reply = nil }
+                        if let assigning, ids.contains(assigning.id) { self.assigning = nil }
+                        revision += 1
+                    }
+                } else if history.group.archived { Text("已归档").padding() } else { composer(history) }
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -146,7 +156,7 @@ struct NativeGroupPanel: View {
                                 Button { download(file) } label: { Label(file.name, systemImage: "paperclip") }
                             }
                             messageActions(message, page)
-                        }.id(message.id)
+                        }.chatSelectable(message.id, selection: $messageSelection).id(message.id)
                     }
                 }.padding().frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -194,34 +204,47 @@ struct NativeGroupPanel: View {
             }
             if !targets.isEmpty { Text(targets.map { "@" + name($0) }.joined(separator: " ")).font(.caption).foregroundStyle(Theme.brand) }
             ForEach(attachments) { file in Button(file.name + " ×") { attachments.removeAll { $0.id == file.id } } }
-            if assigning == nil {
-                TextField(page.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手", text: $draft, axis: .vertical)
-                    .lineLimit(1...5).textFieldStyle(.roundedBorder)
-            }
-            if discussion {
-                Picker("汇总人", selection: $summarizer) {
-                    Text("选择助手").tag("")
-                    ForEach(page.group.memberIds, id: \.self) { Text(name($0)).tag($0) }
+            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !busy && (!discussion || (!summarizer.isEmpty && !targets.isEmpty))) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if assigning == nil {
+                        TextField(page.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手", text: $draft, axis: .vertical)
+                            .lineLimit(1...5).textFieldStyle(.roundedBorder)
+                    }
+                    if discussion {
+                        Picker("汇总人", selection: $summarizer) {
+                            Text("选择助手").tag("")
+                            ForEach(page.group.memberIds, id: \.self) { Text(name($0)).tag($0) }
+                        }
+                    }
+                    if draft.hasSuffix("@") || assigning != nil || discussion {
+                        ScrollView(.horizontal) {
+                            HStack { ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } } }
+                        }
+                    }
+                    HStack {
+                        Menu {
+                            ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } }
+                        } label: { Image(systemName: "at") }.accessibilityLabel("点名助手")
+                        if assigning == nil {
+                            Button { importing = true } label: { Image(systemName: "paperclip") }.accessibilityLabel("添加群文件")
+                                .disabled(attachments.count >= 5)
+                            Button(discussion ? "取消讨论" : "讨论一轮") { discussion.toggle() }
+                        }
+                        Spacer()
+                        if assigning == nil {
+                            DictationButton(controller: dictation, client: workspace.client, draft: $draft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
+                        }
+                        Button("发送") { send() }
+                            .disabled(dictating)
+                            .disabled(assigning != nil ? targets.isEmpty : (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty) || (discussion && (summarizer.isEmpty || targets.isEmpty)))
+                    }
                 }
             }
-            if draft.hasSuffix("@") || assigning != nil || discussion {
-                ScrollView(.horizontal) {
-                    HStack { ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } } }
-                }
-            }
-            HStack {
-                Menu {
-                    ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } }
-                } label: { Image(systemName: "at") }.accessibilityLabel("点名助手")
-                if assigning == nil {
-                    Button { importing = true } label: { Image(systemName: "paperclip") }.accessibilityLabel("添加群文件")
-                        .disabled(attachments.count >= 5)
-                    Button(discussion ? "取消讨论" : "讨论一轮") { discussion.toggle() }
-                }
-                Spacer()
-                Button("发送") { send() }
-                    .disabled(assigning != nil ? targets.isEmpty : (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty) || (discussion && (summarizer.isEmpty || targets.isEmpty)))
-            }
+            .padding(dictating ? 10 : 0)
+            .background(dictating ? Theme.glassStrong : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 16)
+            .onChange(of: groupID) { dictation.cancel() }
+            .onChange(of: assigning?.id) { dictation.cancel() }
         }.padding().disabled(busy)
     }
 
@@ -246,6 +269,7 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
+        guard !dictating else { return }
         let fields: GroupFields = ["mentions": .array(targets.map(JSONValue.string))]
         if let assigning { submit("mention", fields.merging(["messageId": .string(assigning.id)]) { _, v in v }, clear: true); return }
         var body = fields

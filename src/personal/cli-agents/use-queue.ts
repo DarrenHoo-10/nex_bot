@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { fetchQueue, type CliQueue, type CliQueueEntry } from "./api";
 import type { CliStream } from "./stream";
+import { isLaunchKey } from "./launch-key";
 
 export const isVisibleQueueEntry = (entry: CliQueueEntry) => entry.status === "pending" || entry.status === "uncertain" || entry.status === "failed";
 
@@ -13,6 +14,7 @@ export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey) {
   const refresh = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
     setQueue(null);
+    if (isLaunchKey(sessionKey)) return;
     let live = true;
     let revision = 0;
     refresh.current = async () => {

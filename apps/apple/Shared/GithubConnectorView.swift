@@ -38,50 +38,41 @@ struct GithubCatalogButton: View {
         self.workspace = workspace; self.open = open
         _authorization = State(initialValue: authorization)
     }
-    private var added: Bool { workspace.state?.connectors.contains { $0.isGithub } == true }
-    private var direct: Bool { !added && workspace.state?.githubAvailable == true }
+    private var accounts: [ConnectorView] { workspace.state?.connectors.filter(\.isGithub) ?? [] }
+    private var direct: Bool { accounts.isEmpty && workspace.state?.githubAvailable == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Button(action: open) {
-                    HStack(spacing: 14) {
-                        GithubMark(size: 44)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("GitHub").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text("仓库、PR、CI 与 issue。").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+            Button(action: open) {
+                ConnectorAppLabel(name: "GitHub", description: "仓库、PR、CI 与 Issue", status: direct ? nil : .accounts(accounts),
+                                  count: accounts.isEmpty ? nil : "\(accounts.count) 个账户") { GithubMark(size: 36) }
+            }.buttonStyle(.plain).accessibilityIdentifier("github-catalog")
+            if direct {
+                VStack(alignment: .leading, spacing: 6) {
+                    Divider()
+                    if authorization.attempt == nil {
+                        Button {
+                            Task { if let url = await authorization.start() { launch(url) } }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if authorization.starting { ProgressView().controlSize(.small) }
+                                Text(authorization.starting ? "准备连接…" : "连接")
+                            }
+                            .font(.subheadline.weight(.medium)).foregroundStyle(Theme.brandInk)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
                         }
-                        Spacer(minLength: 8)
-                        if added {
-                            Image(systemName: "checkmark").foregroundStyle(Theme.success)
-                            Text("已添加").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                        } else if !direct {
-                            Image(systemName: "chevron.right").foregroundStyle(Theme.muted)
-                        }
+                        .buttonStyle(.plain).disabled(authorization.busy).accessibilityIdentifier("github-catalog-connect")
+                    } else {
+                        status
                     }
-                    .padding(.vertical, 12).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).accessibilityIdentifier("github-catalog")
-                if direct && authorization.attempt == nil {
-                    Button {
-                        Task { if let url = await authorization.start() { launch(url) } }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if authorization.starting { ProgressView().controlSize(.small) }
-                            Text(authorization.starting ? "准备连接…" : "连接")
-                        }
-                        .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Theme.secondary, in: Capsule())
-                    }
-                    .buttonStyle(.plain).disabled(authorization.busy).accessibilityIdentifier("github-catalog-connect")
-                }
+                }.padding(.horizontal, 14).padding(.bottom, 9)
             }
-            if authorization.attempt != nil { status }
             if let error = authorization.error {
-                Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.leading, 58).padding(.bottom, 8)
+                Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 14).padding(.bottom, 8)
             }
         }
+        .modifier(ConnectorCatalogCard())
         .task(id: "\(authorization.attempt?.id ?? "")-\(scenePhase == .active)") {
             if scenePhase == .active { await authorization.waitForCompletion() }
         }
@@ -112,12 +103,12 @@ struct GithubCatalogButton: View {
                 HStack(spacing: 14) { waiting; Spacer(minLength: 8); actions }
                 VStack(alignment: .leading, spacing: 8) { waiting; actions }
             }
-            .font(.system(size: 13)).buttonStyle(.borderless).padding(.leading, 58).padding(.bottom, 12)
+            .font(.subheadline).buttonStyle(.borderless)
             .accessibilityIdentifier("github-catalog-authorizing")
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 14) {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权").lineLimit(1).fixedSize() }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权") }
+                HStack(spacing: 12) {
                     if let url = authorization.deviceURL { Button("打开设备页") { launch(url) } }
                     Button("取消连接") { authorization.cancel() }
                 }
@@ -128,7 +119,7 @@ struct GithubCatalogButton: View {
                     }
                 }
             }
-            .font(.system(size: 13)).buttonStyle(.borderless).padding(.leading, 58).padding(.bottom, 12)
+            .font(.subheadline).buttonStyle(.borderless)
             .accessibilityIdentifier("github-catalog-authorizing")
         }
     }

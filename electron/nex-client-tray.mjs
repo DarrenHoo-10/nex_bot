@@ -8,8 +8,6 @@ export function createClientTray({
   nativeImage,
   iconPath,
   getWindow,
-  getDeviceState = () => ({ available: false }),
-  onTogglePause = () => {},
   onQuit = () => {},
   platform = process.platform,
 }) {
@@ -30,17 +28,9 @@ export function createClientTray({
 
   const refresh = () => {
     if (tray.isDestroyed?.()) return;
-    const state = getDeviceState() ?? { available: false };
-    const items = [{ label: "打开 NexBot", click: show }];
-    if (state.available) {
-      const nextPaused = !state.paused;
-      items.push({
-        label: state.paused ? "恢复本机控制" : "暂停本机控制",
-        click: () => { void onTogglePause(nextPaused); },
-      });
-    }
-    items.push({ type: "separator" }, { label: "退出 NexBot", click: onQuit });
-    tray.setToolTip(state.available && state.paused ? "NexBot · 已暂停本机控制" : "NexBot");
+    // Control of this computer follows the login, so the menu has no pause item.
+    const items = [{ label: "打开 NexBot", click: show }, { type: "separator" }, { label: "退出 NexBot", click: onQuit }];
+    tray.setToolTip("NexBot");
     tray.setContextMenu(Menu.buildFromTemplate(items));
   };
 

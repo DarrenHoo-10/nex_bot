@@ -1,5 +1,53 @@
 import Foundation
 
+public struct TodoSummary: Codable, Sendable, Equatable {
+    public let rev: Int?
+    public let date: String
+    public let overdue, dueToday, review, total: Int
+    public let attention, dailyPanel, dailyPanelEnabled: Bool
+}
+
+public enum DailyPanelAction: String, Encodable, Sendable { case shown, enable, disable }
+
+public struct MessageTodo: Sendable, Equatable {
+    public enum Action: String, Sendable { case save, delete }
+    public let id: String
+    public let action: Action
+
+    init?(row: Row?) {
+        guard let id = row?.string("id"), !id.isEmpty,
+              let action = row?.string("action").flatMap(Action.init(rawValue:)) else { return nil }
+        self.id = id
+        self.action = action
+    }
+}
+
+public enum DailyTodoGroup: String, CaseIterable, Sendable {
+    case overdue = "已过期", today = "今天", review = "待验收"
+
+    public static func snapshot(_ items: [TodoItem], on date: String) -> [Self: [String]] {
+        var groups: [Self: [TodoItem]] = [:]
+        for item in items {
+            if let group = item.dailyGroup(on: date) { groups[group, default: []].append(item) }
+        }
+        groups[.overdue]?.sort { $0.date < $1.date }
+        return groups.mapValues { $0.map(\.id) }
+    }
+}
+
+public struct TodoMoveResult: Sendable, Equatable {
+    public internal(set) var moved = 0
+    public internal(set) var failed = 0
+    public internal(set) var unattempted = 0
+
+    public var message: String {
+        var text = "已改到今天 \(moved) 项"
+        if failed > 0 { text += "，\(failed) 项未能修改" }
+        if unattempted > 0 { text += "，\(unattempted) 项需重试" }
+        return text
+    }
+}
+
 public struct TodoStep: Codable, Sendable, Hashable {
     public var text: String
     public var done: Bool
@@ -29,8 +77,39 @@ public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     public var statusTitle: String {
         switch status { case "running": "进行中"; case "review": "待验收"; case "done": "已完成"; default: "未开始" }
     }
+    public func dailyGroup(on today: String) -> DailyTodoGroup? {
+        if status == "review" { return .review }
+        guard status != "done", !date.isEmpty else { return nil }
+        if date < today { return .overdue }
+        return date == today ? .today : nil
+    }
+
+    public var runningAI: Bool { status == "running" && taskId != nil }
+    public func rescheduled(to date: String) -> Self {
+        var item = self
+        item.date = date
+        return item
+    }
     public func matches(_ filter: String) -> Bool { filter == "all" || (filter == "running" ? ["running", "review"].contains(status) : status == filter) }
 }
+/// The list model retains Core's string date. Only saves translate the inbox to JSON null.
+struct TodoSaveRequest: Encodable {
+    let item: TodoItem
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        try c.encode(item.id, forKey: .init("id"))
+        try c.encode(item.version, forKey: .init("version"))
+        try c.encode(item.title, forKey: .init("title"))
+        try c.encode(item.description, forKey: .init("description"))
+        try c.encode(item.owner, forKey: .init("owner"))
+        try c.encode(item.priority, forKey: .init("priority"))
+        try c.encode(item.steps, forKey: .init("steps"))
+        let date: String? = item.date.isEmpty ? nil : item.date
+        try c.encode(date, forKey: .init("date"))
+    }
+}
+
 public struct TodoList: Decodable, Sendable { public let items: [TodoItem] }
 public struct TodoAction: Encodable, Sendable {
     public let id: String
@@ -43,7 +122,32 @@ public struct TodoAction: Encodable, Sendable {
     }
 }
 public enum TodoDates {
-    public static var calendar: Calendar { var c = Calendar(identifier: .gregorian); c.firstWeekday = 2; c.minimumDaysInFirstWeek = 4; return c }
+    public static var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        calendar.firstWeekday = 2
+        calendar.minimumDaysInFirstWeek = 4
+        return calendar
+    }
+    /// One wake-up three seconds into the Shanghai day, then at most three retries if Core still reports yesterday.
+    @MainActor static func refreshAtMidnight(after now: Date, serverDate: @MainActor () -> String?,
+                                            sleep: @MainActor (TimeInterval) async throws -> Void,
+                                            refresh: @MainActor () async -> Void) async throws {
+        let previousDay = now.addingTimeInterval(-3)
+        let midnight = calendar.dateInterval(of: .day, for: previousDay)!.end
+        let previousDate = key(previousDay)
+        try await sleep(midnight.addingTimeInterval(3).timeIntervalSince(now))
+        try Task.checkCancellation()
+        await refresh()
+        for _ in 0..<3 {
+            guard serverDate() == previousDate else { return }
+            try await sleep(30)
+            try Task.checkCancellation()
+            guard serverDate() == previousDate else { return }
+            await refresh()
+        }
+    }
+
     public static func key(_ date: Date) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)

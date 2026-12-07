@@ -38,23 +38,16 @@ final class AgentUI {
     func editPolicy(_ botID: String) { policy = BotRef(id: botID) }
     func editMemory(botID: String, existing: Memory? = nil) { memory = MemoryRequest(botID: botID, existing: existing) }
 
-    /// Opens a file preview in the inspector 工作 tab.
-    func previewFile(_ path: String, botID: String, workspace: WorkspaceStore, ui: UIState) {
-        Task {
-            let item: PreviewItem
-            do { item = try await workspace.previewFile(path: path) }
-            catch {
-                item = PreviewItem(row: ["kind": "file", "path": .string(path), "title": .string((path as NSString).lastPathComponent),
-                                         "exists": false, "content": .string(message(of: error))])
-            }
-            show(item, botID: botID, ui: ui)
-        }
+    var reader: (botID: String, path: String)?
+
+    func previewFile(_ path: String, botID: String) {
+        reader = (botID, path)
     }
 
     /// Opens a tool step: device.read with a summary previews that path; otherwise the call record, falling back to the step's own preview.
     func previewStep(_ step: ToolStep, botID: String, workspace: WorkspaceStore, ui: UIState) {
         if step.toolName == "device.read", !step.summary.isEmpty {
-            previewFile(step.summary, botID: botID, workspace: workspace, ui: ui)
+            previewFile(step.summary, botID: botID)
             return
         }
         Task {

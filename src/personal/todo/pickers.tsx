@@ -6,7 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
-import { isoDate, monthDays, parseDate, shiftDate } from "./calendar-model";
+import { shanghaiDate, monthDays, parseDate, shiftDate } from "./calendar-model";
 
 // Native top-layer popovers stay above dialogs without escaping their focus scope.
 function Picker({
@@ -209,28 +209,29 @@ export function DatePicker({
   clearable = true,
   compact = false,
   disabled = false,
+  today = shanghaiDate(),
 }: {
   label: string;
   value?: string;
   defaultValue?: string;
-  onChange?: (value: string) => void;
+  onChange?: (value: string | null) => void;
   name?: string;
   clearable?: boolean;
   compact?: boolean;
   disabled?: boolean;
+  today?: string;
 }) {
   const [local, setLocal] = useState(defaultValue),
-    current = value ?? local,
-    today = isoDate(new Date()),
+    current = (value ?? local) || (clearable ? "" : today),
     [month, setMonth] = useState(current || today),
     [focusDay, setFocusDay] = useState(current || today),
     grid = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setMonth(current || today);
     setFocusDay(current || today);
-  }, [current]);
-  const pick = (date: string, close: () => void) => {
-    setLocal(date);
+  }, [current, today]);
+  const pick = (date: string | null, close: () => void) => {
+    setLocal(date ?? "");
     onChange?.(date);
     close();
   };
@@ -257,7 +258,7 @@ export function DatePicker({
               <span>
                 {current
                   ? `${current.slice(0, 4) !== today.slice(0, 4) ? current.slice(0, 4) + "年" : ""}${Number(current.slice(5, 7))}月${Number(current.slice(8))}日`
-                  : "未设置"}
+                  : "无日期"}
               </span>
             )}
           </span>
@@ -367,9 +368,9 @@ export function DatePicker({
                 <button
                   type="button"
                   className="picker-clear"
-                  onClick={() => pick("", close)}
+                  onClick={() => pick(null, close)}
                 >
-                  清除
+                  无日期
                 </button>
               )}
             </div>

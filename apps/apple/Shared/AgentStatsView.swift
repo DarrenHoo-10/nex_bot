@@ -2,27 +2,33 @@ import SwiftUI
 import NexClientKit
 
 /// Native macOS & iOS unified statistics dashboard (`NexAgent × TokenDance`).
-/// Consumes Core BFF `/api/cli-agents/stats/{overview,models,skills,quotas,activity}` and
+/// Consumes Core BFF `/api/cli-agents/stats/{overview,models,skills,quotas}` and
 /// tracks the selected `NexAgentSkin` live via `@AppStorage`.
 struct AgentStatsView: View {
     let client: CoreClient
     let devices: [CliDevice]
     var active: Bool = true
+    var embeddedInScrollView = false
 
     private enum StatsTab: String, CaseIterable, Identifiable {
         case overview = "总览"
         case models = "模型与效率"
         case quotas = "配额监控"
         case skills = "Skill"
-        case activity = "活动明细"
         var id: String { rawValue }
+        var shortLabel: String {
+            switch self {
+            case .models: "模型"
+            case .quotas: "配额"
+            default: rawValue
+            }
+        }
         var icon: String {
             switch self {
             case .overview: "waveform.path.ecg"
             case .models: "cpu"
             case .quotas: "gauge.with.dots.needle.67percent"
             case .skills: "sparkles"
-            case .activity: "list.bullet.rectangle"
             }
         }
     }
@@ -62,11 +68,17 @@ struct AgentStatsView: View {
     }
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var tab: StatsTab = .overview
     @State private var range: StatsRange = .d30
     @State private var selectedDevice = ""
     @State private var selectedAgent = ""
     @State private var selectedModel = ""
+    @State private var filtersOpen = false
     @State private var trendView: TrendView = .byModel
     @State private var selectedTrendIdx: Int? = nil
     @State private var refreshTick = 0
@@ -75,9 +87,6 @@ struct AgentStatsView: View {
     @State private var modelsData: CliStatsModelsResponse?
     @State private var quotasData: CliStatsQuotasResponse?
     @State private var skillsData: CliStatsSkillsResponse?
-    @State private var activityData: CliStatsActivityResponse?
-    @State private var activityItems: [CliStatsActivityItem] = []
-    @State private var loadingMoreActivity = false
     @State private var loading = false
     @State private var errorText = ""
 
@@ -85,6 +94,14 @@ struct AgentStatsView: View {
         (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
     }
     private var statsAccent: Color { Color(hex: 0x6366F1) }
+    private var compactLayout: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
+    private var horizontalInset: CGFloat { embeddedInScrollView ? 0 : 18 }
 
     private var deviceOptions: [CliStatsDeviceOption] {
         if let list = overview?.devices, !list.isEmpty { return list }
@@ -103,7 +120,12 @@ struct AgentStatsView: View {
 
     private var availableAgents: [String] { overview?.availableAgents ?? [] }
     private var availableModels: [String] { overview?.availableModels ?? [] }
-    private var hasFilters: Bool { !selectedDevice.isEmpty || !selectedAgent.isEmpty || !selectedModel.isEmpty }
+    private var usesModel: Bool { tab == .overview || tab == .models }
+    private var showDevice: Bool { !deviceOptions.isEmpty || !selectedDevice.isEmpty }
+    private var showAgent: Bool { !availableAgents.isEmpty || !selectedAgent.isEmpty }
+    private var showModel: Bool { usesModel && (!availableModels.isEmpty || !selectedModel.isEmpty) }
+    private var canFilter: Bool { tab != .quotas && (showDevice || showAgent || showModel) }
+    private var filterCount: Int { [!selectedDevice.isEmpty, !selectedAgent.isEmpty, usesModel && !selectedModel.isEmpty].filter { $0 }.count }
 
     private var activeConfigured: Bool? {
         switch tab {
@@ -111,7 +133,6 @@ struct AgentStatsView: View {
         case .models: modelsData?.configured
         case .quotas: quotasData?.configured
         case .skills: skillsData?.configured
-        case .activity: activityData?.configured
         }
     }
 
@@ -122,7 +143,6 @@ struct AgentStatsView: View {
         case .models: return modelsData?.error ?? ""
         case .quotas: return quotasData?.error ?? ""
         case .skills: return skillsData?.error ?? ""
-        case .activity: return activityData?.error ?? ""
         }
     }
 
@@ -133,36 +153,49 @@ struct AgentStatsView: View {
     var body: some View {
         let p = palette
         VStack(spacing: 0) {
-            header(p)
-            tabBar(p)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if activeConfigured == false {
-                        emptyCard(p, title: "统计服务未连接", subtitle: "Core 尚未配置 TokenDance 统计通道")
-                    } else if !activeError.isEmpty {
-                        errorCard(p, message: activeError)
-                    } else {
-                        switch tab {
-                        case .overview: overviewContent(p)
-                        case .models: modelsContent(p)
-                        case .quotas: quotasContent(p)
-                        case .skills: skillsContent(p)
-                        case .activity: activityContent(p)
-                        }
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-                .frame(maxWidth: 1120, alignment: .leading)
-                .frame(maxWidth: .infinity)
+            if compactLayout {
+                compactHeader(p)
+            } else {
+                header(p)
+                tabBar(p)
+            }
+            if embeddedInScrollView {
+                tabContent(p)
+            } else {
+                ScrollView { tabContent(p) }
             }
         }
         .background(p.canvas)
         .navigationTitle("用量统计")
-        .task(id: "\(active)|\(taskKey)") {
-            guard active else { return }
+        .task(id: "\(active)|\(taskKey)|\(tab != .quotas || scenePhase == .active)") {
+            guard active, tab != .quotas || scenePhase == .active else { return }
             await loadActiveTab()
+            while tab == .quotas && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                await loadActiveTab()
+            }
         }
+    }
+
+    private func tabContent(_ p: NexAgentPalette) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if activeConfigured == false {
+                emptyCard(p, title: "统计服务未连接", subtitle: "Core 尚未配置 TokenDance 统计通道")
+            } else if !activeError.isEmpty {
+                errorCard(p, message: activeError)
+            } else {
+                switch tab {
+                case .overview: overviewContent(p)
+                case .models: modelsContent(p)
+                case .quotas: quotasContent(p)
+                case .skills: skillsContent(p)
+                }
+            }
+        }
+        .padding(.horizontal, horizontalInset)
+        .padding(.vertical, compactLayout ? 10 : 16)
+        .frame(maxWidth: 1120, alignment: .leading)
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Header & Filters
@@ -170,44 +203,95 @@ struct AgentStatsView: View {
     private func header(_ p: NexAgentPalette) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text("用量统计")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(p.ink)
+                if !embeddedInScrollView { heading(p) }
                 Spacer(minLength: 8)
                 if tab != .quotas { rangePicker(p) }
                 refreshButton(p)
             }
-            if (!deviceOptions.isEmpty && tab != .activity) || (!availableAgents.isEmpty && tab != .quotas) || (!availableModels.isEmpty && (tab == .overview || tab == .models || tab == .activity)) || hasFilters {
+            if canFilter {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        if !deviceOptions.isEmpty && tab != .activity { deviceMenu(p) }
-                        if !availableAgents.isEmpty && tab != .quotas { agentMenu(p) }
-                        if !availableModels.isEmpty && (tab == .overview || tab == .models || tab == .activity) { modelMenu(p) }
-                        if hasFilters {
-                            Button {
-                                selectedDevice = ""
-                                selectedAgent = ""
-                                selectedModel = ""
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
-                                    Text("重置").font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(Color(hex: 0xE11D48))
-                                .padding(.horizontal, 9)
-                                .frame(height: 26)
-                                .background(Color(hex: 0xF43F5E).opacity(0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color(hex: 0xF43F5E).opacity(0.28)))
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        if showDevice { deviceMenu(p) }
+                        if showAgent { agentMenu(p) }
+                        if showModel { modelMenu(p) }
+                        if filterCount > 0 { resetButton(p) }
                     }
                 }
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, horizontalInset)
         .padding(.vertical, 12)
         .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+    }
+
+    private func heading(_ p: NexAgentPalette) -> some View {
+        Text("用量统计").font(.headline).foregroundStyle(p.ink).accessibilityAddTraits(.isHeader)
+    }
+
+    private func selectTab(_ next: StatsTab) {
+        tab = next
+        filtersOpen = false
+    }
+
+    private func resetButton(_ p: NexAgentPalette) -> some View {
+        Button {
+            selectedDevice = ""
+            selectedAgent = ""
+            if usesModel { selectedModel = "" }
+        } label: {
+            Label("重置", systemImage: "xmark").font(.caption)
+                .foregroundStyle(p.muted).padding(.horizontal, 8).frame(minHeight: compactLayout ? 40 : 26)
+        }
+        .buttonStyle(.plain).accessibilityLabel("清除筛选")
+    }
+
+    private func compactHeader(_ p: NexAgentPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !embeddedInScrollView { heading(p) }
+            HStack(spacing: 8) {
+                tabBar(p)
+                refreshButton(p)
+            }
+            if tab != .quotas {
+                HStack(spacing: 8) {
+                    rangePicker(p)
+                    if canFilter {
+                        Button { filtersOpen.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "slider.horizontal.3")
+                                Text("筛选")
+                                if filterCount > 0 { Text(String(filterCount)).monospacedDigit().bold() }
+                            }
+                            .font(.subheadline).foregroundStyle(p.ink).fixedSize()
+                            .padding(.horizontal, 9).frame(minHeight: 40)
+                            .background(filtersOpen || filterCount > 0 ? statsAccent.opacity(0.12) : p.surface, in: RoundedRectangle(cornerRadius: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("筛选")
+                        .accessibilityValue("\(filtersOpen ? "已展开" : "已折叠")，已选 \(filterCount) 项")
+                    }
+                }
+                if canFilter && filtersOpen {
+                    VStack(spacing: 4) {
+                        if showDevice { filterRow("设备", p) { deviceMenu(p) } }
+                        if showAgent { filterRow("Agent", p) { agentMenu(p) } }
+                        if showModel { filterRow("模型", p) { modelMenu(p) } }
+                        if filterCount > 0 { resetButton(p).frame(maxWidth: .infinity, alignment: .trailing) }
+                    }
+                    .padding(8).background(p.inset, in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+        .padding(.horizontal, horizontalInset).padding(.bottom, 6)
+        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+    }
+
+    private func filterRow<Control: View>(_ label: String, _ p: NexAgentPalette, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 8) {
+            Text(label).font(.caption).foregroundStyle(p.muted)
+            Spacer(minLength: 4)
+            control()
+        }
     }
 
     private func rangePicker(_ p: NexAgentPalette) -> some View {
@@ -216,13 +300,16 @@ struct AgentStatsView: View {
                 let isSel = range == item
                 Button { range = item } label: {
                     Text(item.label)
-                        .font(.system(size: 11.5, weight: isSel ? .semibold : .medium))
+                        .font(.system(size: compactLayout ? 13 : 11.5, weight: isSel ? .semibold : .medium))
                         .foregroundStyle(isSel ? p.ink : p.muted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .padding(.horizontal, compactLayout ? 2 : 8)
+                        .frame(maxWidth: compactLayout ? .infinity : nil, minHeight: compactLayout ? 36 : nil)
+                        .padding(.vertical, compactLayout ? 0 : 5)
                         .background(isSel ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSel ? .isSelected : [])
             }
         }
         .padding(3)
@@ -238,7 +325,7 @@ struct AgentStatsView: View {
         }
         .foregroundStyle(p.ink)
         .padding(.horizontal, 9)
-        .frame(height: 26)
+        .frame(height: compactLayout ? 40 : 26)
         .background(active ? statsAccent.opacity(0.10) : p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? statsAccent.opacity(0.4) : p.border))
     }
@@ -249,7 +336,7 @@ struct AgentStatsView: View {
             if let match = deviceOptions.first(where: { $0.deviceId == selectedDevice || $0.installationId == selectedDevice }) {
                 return deviceLabel(match)
             }
-            return "全部设备"
+            return selectedDevice
         }()
         return Menu {
             Button("全部设备") { selectedDevice = "" }
@@ -308,41 +395,47 @@ struct AgentStatsView: View {
                 }
             }
             .foregroundStyle(p.muted)
-            .frame(width: 28, height: 28)
+            .frame(width: compactLayout ? 40 : 28, height: compactLayout ? 40 : 28)
             .background(p.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border))
         }
         .buttonStyle(.plain)
         .disabled(loading)
-        .help("刷新")
+        .accessibilityLabel("刷新统计").help("刷新")
     }
 
-    private func tabBar(_ p: NexAgentPalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(StatsTab.allCases) { item in
-                    let isSel = tab == item
-                    Button { tab = item } label: {
-                        VStack(spacing: 6) {
-                            HStack(spacing: 5) {
-                                Image(systemName: item.icon).font(.system(size: 12))
-                                Text(item.rawValue).font(.system(size: 12.5, weight: isSel ? .semibold : .medium))
-                            }
-                            .foregroundStyle(isSel ? statsAccent : p.muted)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 8)
-                            Rectangle()
-                                .fill(isSel ? statsAccent : .clear)
-                                .frame(height: 2)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
+    @ViewBuilder private func tabBar(_ p: NexAgentPalette) -> some View {
+        if compactLayout {
+            tabButtons(p)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                tabButtons(p).padding(.horizontal, horizontalInset)
             }
-            .padding(.horizontal, 18)
+            .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
         }
-        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+    }
+
+    private func tabButtons(_ p: NexAgentPalette) -> some View {
+        HStack(spacing: compactLayout ? 0 : 6) {
+            ForEach(StatsTab.allCases) { item in
+                let selected = tab == item
+                Button { selectTab(item) } label: {
+                    HStack(spacing: 5) {
+                        if !compactLayout { Image(systemName: item.icon).font(.system(size: 12)) }
+                        Text(compactLayout ? item.shortLabel : item.rawValue)
+                            .font(.system(size: compactLayout ? 14 : 12.5, weight: selected ? .semibold : .medium)).lineLimit(1)
+                    }
+                    .foregroundStyle(selected ? statsAccent : p.muted)
+                    .padding(.horizontal, compactLayout ? 2 : 10)
+                    .frame(maxWidth: compactLayout ? .infinity : nil, minHeight: compactLayout ? 44 : 34)
+                    .contentShape(Rectangle())
+                    .overlay(alignment: .bottom) {
+                        Capsule().fill(selected ? statsAccent : .clear).frame(height: 2).padding(.horizontal, 6)
+                    }
+                }
+                .buttonStyle(.plain).accessibilityLabel(item.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
     }
 
     // MARK: - Overview Tab
@@ -350,54 +443,17 @@ struct AgentStatsView: View {
     @ViewBuilder
     private func overviewContent(_ p: NexAgentPalette) -> some View {
         if let data = overview, let summary = data.summary {
-            let cachePct = ratePercent(summary.cacheHitRate)
-            let tpsKnown = summary.outputTps.knownCount ?? 0
             let savings = formatCost(summary.estimatedSavings)
-            let inputCtx = summary.inputContextTokens ?? summary.inputTokens
             let genLines = summary.generatedCodeLines ?? summary.codeAddedLines
 
-            contextStrip(p, data: data, summary: summary)
+            if !compactLayout { contextStrip(p, data: data, summary: summary) }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 10)], spacing: 10) {
-                kpiCard(
-                    p,
-                    title: "输出速度 (TPS)",
-                    badge: summary.outputTps.p50 != nil ? "中位数" : nil,
-                    icon: "bolt.fill",
-                    value: formatTps(summary.outputTps),
-                    unit: "tok/s",
-                    sub: tpsKnown > 0 ? "流式采样 \(tpsKnown) 次 · 输出 \(formatTokens(summary.outputTokens))" : "输出 \(formatTokens(summary.outputTokens))",
-                    highlight: Color(hex: 0x8B5CF6),
-                    tpsDist: hasTpsDistribution(summary.outputTps) ? summary.outputTps : nil
-                )
-                kpiCard(
-                    p,
-                    title: "缓存命中率",
-                    icon: "cylinder.split.1x2.fill",
-                    value: formatRate(summary.cacheHitRate),
-                    unit: nil,
-                    sub: "读 \(formatTokens(summary.cacheReadTokens)) · 写 \(formatTokens(summary.cacheWriteTokens))",
-                    highlight: Color(hex: 0x0EA5E9),
-                    progress: cachePct / 100.0
-                )
-                kpiCard(
-                    p,
-                    title: "总 Tokens",
-                    icon: "square.stack.3d.up",
-                    value: formatTokens(summary.totalTokens),
-                    unit: nil,
-                    sub: "输入上下文 \(formatTokens(inputCtx)) · 输出 \(formatTokens(summary.outputTokens))",
-                    iconColor: Color(hex: 0x6366F1)
-                )
-                kpiCard(
-                    p,
-                    title: "会话与消息",
-                    icon: "clock",
-                    value: "\(summary.sessionCount > 0 ? summary.sessionCount : (summary.messageCount ?? 0))",
-                    unit: summary.sessionCount > 0 ? "会话" : "消息",
-                    sub: "\(summary.messageCount.map { "\($0) 消息" } ?? "\(summary.modelRequestCount) 请求")\(summary.userMessageCount.map { $0 > 0 ? " (\($0) 用户)" : "" } ?? "") · \(formatDuration(summary.activeTimeMs))",
-                    iconColor: Color(hex: 0xEC4899)
-                )
+            let spacing: CGFloat = compactLayout ? 8 : 10
+            let minimum: CGFloat = typeSize.isAccessibilitySize ? 260 : (compactLayout ? 138 : 165)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: spacing, alignment: .top)], spacing: spacing) {
+                if compactLayout { usageKpis(p, summary) }
+                performanceKpis(p, summary)
+                if !compactLayout { usageKpis(p, summary) }
                 kpiCard(
                     p,
                     title: "估算费用",
@@ -436,6 +492,8 @@ struct AgentStatsView: View {
                 )
             }
 
+            if compactLayout { contextStrip(p, data: data, summary: summary) }
+
             AgentTrajectoryCard(
                 points: data.trendPoints ?? [],
                 period: data.period,
@@ -469,45 +527,95 @@ struct AgentStatsView: View {
         }
     }
 
+    @ViewBuilder private func usageKpis(_ p: NexAgentPalette, _ summary: CliStatsSummary) -> some View {
+        let inputCtx = summary.inputContextTokens ?? summary.inputTokens
+        kpiCard(
+            p,
+            title: "总 Tokens",
+            icon: "square.stack.3d.up",
+            value: formatTokens(summary.totalTokens),
+            unit: nil,
+            sub: "输入上下文 \(formatTokens(inputCtx)) · 输出 \(formatTokens(summary.outputTokens))",
+            iconColor: Color(hex: 0x6366F1)
+        )
+        kpiCard(
+            p,
+            title: "会话与消息",
+            icon: "clock",
+            value: "\(summary.sessionCount > 0 ? summary.sessionCount : (summary.messageCount ?? 0))",
+            unit: summary.sessionCount > 0 ? "会话" : "消息",
+            sub: "\(summary.messageCount.map { "\($0) 消息" } ?? "\(summary.modelRequestCount) 请求")\(summary.userMessageCount.map { $0 > 0 ? " (\($0) 用户)" : "" } ?? "") · \(formatDuration(summary.activeTimeMs))",
+            iconColor: Color(hex: 0xEC4899)
+        )
+    }
+
+    @ViewBuilder private func performanceKpis(_ p: NexAgentPalette, _ summary: CliStatsSummary) -> some View {
+        let cachePct = ratePercent(summary.cacheHitRate)
+        let tpsKnown = summary.outputTps.knownCount ?? 0
+        kpiCard(
+            p,
+            title: compactLayout ? "输出速度" : "输出速度 (TPS)",
+            badge: summary.outputTps.p50 != nil ? "中位数" : nil,
+            icon: "bolt.fill",
+            value: formatTps(summary.outputTps),
+            unit: "tok/s",
+            sub: tpsKnown > 0 ? "流式采样 \(tpsKnown) 次 · 输出 \(formatTokens(summary.outputTokens))" : "输出 \(formatTokens(summary.outputTokens))",
+            highlight: Color(hex: 0x8B5CF6),
+            tpsDist: hasTpsDistribution(summary.outputTps) ? summary.outputTps : nil
+        )
+        kpiCard(
+            p,
+            title: "缓存命中率",
+            icon: "cylinder.split.1x2.fill",
+            value: formatRate(summary.cacheHitRate),
+            unit: nil,
+            sub: "读 \(formatTokens(summary.cacheReadTokens)) · 写 \(formatTokens(summary.cacheWriteTokens))",
+            highlight: Color(hex: 0x0EA5E9),
+            progress: cachePct / 100.0
+        )
+    }
+
     private func contextStrip(_ p: NexAgentPalette, data: CliStatsOverviewResponse, summary: CliStatsSummary) -> some View {
         let rankText = data.ranking?.rank.map { "#\($0)" } ?? "暂未上榜"
         let delta = data.ranking?.delta
         let syncLabel = data.sync?.lastCommittedAt != nil ? "已同步至 TokenDance" : "等待首次同步"
         let watermark = shortWatermark(data.sync?.watermarkAt ?? data.range?.to)
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
-                HStack(spacing: 5) {
-                    Image(systemName: "trophy.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0xF59E0B))
-                    Text("社区排名").foregroundStyle(p.muted)
-                    Text(rankText).fontWeight(.semibold).foregroundStyle(p.ink)
-                    if let delta, delta != 0 {
-                        deltaChip(delta > 0 ? Double(delta) : Double(delta), isPercent: false)
+        let rank = HStack(spacing: 5) {
+            Image(systemName: "trophy.fill").foregroundStyle(Color(hex: 0xF59E0B))
+            Text("社区排名")
+            Text(rankText).fontWeight(.semibold).foregroundStyle(p.ink)
+            if let delta, delta != 0 { deltaChip(Double(delta), isPercent: false) }
+        }
+        let streak = HStack(spacing: 5) {
+            Image(systemName: "flame.fill").foregroundStyle(Color(hex: 0xF43F5E))
+            Text("连续活跃")
+            Text("\(summary.currentStreakDays) 天").fontWeight(.semibold).foregroundStyle(p.ink)
+            if summary.longestStreakDays > 0 { Text("（最长 \(summary.longestStreakDays) 天）") }
+        }
+        let sync = Label(syncLabel, systemImage: "checkmark.shield.fill")
+        let time = Text(watermark.isEmpty ? "" : "\(watermark) · UTC+8").monospacedDigit()
+
+        return Group {
+            if compactLayout {
+                VStack(alignment: .leading, spacing: 5) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) { rank.fixedSize(); streak.fixedSize() }
+                        VStack(alignment: .leading, spacing: 4) { rank; streak }
                     }
-                }
-                HStack(spacing: 5) {
-                    Image(systemName: "flame.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0xF43F5E))
-                    Text("连续活跃").foregroundStyle(p.muted)
-                    Text("\(summary.currentStreakDays) 天").fontWeight(.semibold).foregroundStyle(p.ink)
-                    if summary.longestStreakDays > 0 {
-                        Text("(最长 \(summary.longestStreakDays) 天)").foregroundStyle(p.muted)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { sync.fixedSize(); Spacer(minLength: 6); time.fixedSize() }
+                        VStack(alignment: .leading, spacing: 4) { sync; time }
                     }
-                }
-                HStack(spacing: 5) {
-                    Image(systemName: "checkmark.shield.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0x0EA5E9))
-                    Text(syncLabel).foregroundStyle(p.muted)
-                }
-                if !watermark.isEmpty {
-                    Text("\(watermark) · UTC+8")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(p.muted)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) { rank; streak; sync; time }
                 }
             }
-            .font(.system(size: 11.5))
-            .monospacedDigit()
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
         }
+        .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(p.muted)
+        .padding(.horizontal, compactLayout ? 10 : 13).padding(.vertical, 8)
         .background(
             LinearGradient(
                 colors: [Color(hex: 0x6366F1).opacity(0.08), Color(hex: 0x0EA5E9).opacity(0.06), Color(hex: 0xF43F5E).opacity(0.05)],
@@ -521,7 +629,7 @@ struct AgentStatsView: View {
 
     private func topSkillsSection(_ p: NexAgentPalette, skills: [CliStatsSkillItem]) -> some View {
         sectionCard(p, title: "Skill 排行", trailing: {
-            Button { tab = .skills } label: {
+            Button { selectTab(.skills) } label: {
                 HStack(spacing: 3) {
                     Text("全部")
                     Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold))
@@ -670,9 +778,13 @@ struct AgentStatsView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
                         .background((highlight ?? statsAccent).opacity(0.14), in: Capsule())
+                        .fixedSize()
                 }
-                Spacer()
-                Image(systemName: icon).font(.system(size: 12)).foregroundStyle(highlight ?? iconColor ?? p.muted)
+                Spacer(minLength: 0)
+                if !compactLayout || badge == nil {
+                    Image(systemName: icon).font(.system(size: 12)).foregroundStyle(highlight ?? iconColor ?? p.muted)
+                        .accessibilityHidden(true)
+                }
             }
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
@@ -710,9 +822,10 @@ struct AgentStatsView: View {
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundStyle(p.muted)
-                .lineLimit(1)
+                .lineLimit(compactLayout ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
+        .padding(compactLayout ? 11 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if let highlight {
@@ -1186,34 +1299,17 @@ struct AgentStatsView: View {
     @ViewBuilder
     private func quotasContent(_ p: NexAgentPalette) -> some View {
         if let data = quotasData {
-            if data.devices.isEmpty {
-                emptyCard(p, title: "暂无配额快照", subtitle: "设备上报 Claude Code / Codex / Antigravity 配额后将自动显示")
+            let groups = data.harnesses
+            if groups.isEmpty {
+                emptyCard(p, title: "暂无账号额度", subtitle: nil)
             } else {
-                ForEach(data.devices) { group in
-                    let title = group.deviceName ?? "\(group.osType) (\(String(group.installationId.prefix(6))))"
-                    let statusTag = group.online == true ? "\(group.osType) · 在线" : group.online == false ? "\(group.osType) · 离线" : group.osType
-                    sectionCard(p, title: title, badge: statusTag) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
-                            ForEach(group.agents) { agent in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(spacing: 8) {
-                                        harnessBadge(p, harnessId: agent.harnessId)
-                                        Text(agent.harnessId)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(p.ink)
-                                        Spacer()
-                                        if let plan = agent.plan, !plan.isEmpty {
-                                            badgePill(p, text: plan)
-                                        }
-                                        badgePill(p, text: quotaStatusLabel(agent.status))
-                                    }
-                                    ForEach(agent.windows) { win in
-                                        quotaWindowRow(p, window: win, showProvider: agent.harnessId == "antigravity")
-                                    }
-                                }
-                                .padding(12)
-                                .background(p.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border))
+                ForEach(groups) { group in
+                    sectionCard(p, title: group.title, trailing: { harnessBadge(p, harnessId: group.id) }) {
+                        if group.accounts.isEmpty {
+                            Text(quotaStatusLabel(group.unreadStatus ?? "unavailable")).font(.caption).foregroundStyle(p.muted)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+                                ForEach(group.accounts) { account in quotaAccountCard(p, account: account) }
                             }
                         }
                     }
@@ -1224,43 +1320,59 @@ struct AgentStatsView: View {
         }
     }
 
+    private func quotaAccountCard(_ p: NexAgentPalette, account: CliStatsQuotaAccount) -> some View {
+        let agent = account.agent
+        let status = agent.displayStatus(at: Date())
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(agent.accountId.map { "账号 " + $0.prefix(8).uppercased() } ?? "待识别账号")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                if let plan = agent.plan, !plan.isEmpty {
+                    badgePill(p, text: plan)
+                }
+                badgePill(p, text: quotaStatusLabel(status))
+            }
+            if let sampled = agent.sampledAt, let stamp = formatQuotaTime(sampled.timeIntervalSince1970) {
+                Text("采样于 \(stamp)").font(.caption).foregroundStyle(p.muted)
+            }
+            Text("来源 \(account.sources.map(\.name).joined(separator: "、"))")
+                .font(.caption).foregroundStyle(p.muted)
+            let showProvider = agent.harnessId == "antigravity" || Set(agent.windows.compactMap(\.provider)).count > 1
+            ForEach(agent.windows) { win in
+                quotaWindowRow(p, window: win, showProvider: showProvider,
+                               fresh: status == "ready" || status == "ok")
+            }
+        }
+        .padding(12)
+        .background(p.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border))
+    }
+
     private func quotaStatusLabel(_ status: String) -> String {
         switch status {
         case "ready", "ok": "正常"
-        case "stale": "数据较旧"
-        case "expired": "已过期"
-        case "unavailable", "no_quota": "暂无额度"
+        case "stale": "历史读数"
+        case "expired": "快照已过期"
+        case "unavailable": "未读取到配额"
+        case "network_error": "读取失败"
+        case "no_quota": "无配额"
         case "auth_required": "需要登录"
         case "unlimited": "不限额度"
         default: status
         }
     }
 
-    private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool) -> some View {
+    private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool, fresh: Bool) -> some View {
         let pct = max(0, min(100, window.usedPercent))
         let provider = showProvider ? window.provider.flatMap { $0 == "Google" || $0.isEmpty ? nil : " · " + $0 } ?? "" : ""
-        let color: Color = switch window.pace {
-        case "exhaust": p.danger
-        case "tight": p.warn
-        case "ok": Color(hex: 0x6366F1)
-        default: p.muted
+        let color = !fresh ? p.muted : pct == 100 ? p.danger : pct >= 80 ? p.warn : statsAccent
+        let paceText: String? = switch window.cyclePace {
+        case "ahead": "用量快于时间进度"
+        case "behind": "用量慢于时间进度"
+        default: nil
         }
-        let paceText: String = switch window.pace {
-        case "exhaust": "即将耗尽"
-        case "tight": "偏紧"
-        case "ok": "正常"
-        default: "低速"
-        }
-        let burnText = window.burnRatePerHour.flatMap { $0 > 0 ? String(format: " · %.1f%%/h", $0) : nil } ?? ""
-        let rightText: String = {
-            if window.pace == "exhaust", let ex = formatQuotaTime(window.projectedExhaustAt) {
-                return "预计 \(ex) 耗尽"
-            }
-            if let rs = formatQuotaTime(window.resetsAt) {
-                return "\(rs) 重置"
-            }
-            return ""
-        }()
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
@@ -1268,7 +1380,7 @@ struct AgentStatsView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(p.ink)
                 Spacer()
-                Text(String(format: "%.0f%%", pct))
+                Text("已用 \(pct.formatted(.number.precision(.fractionLength(0...2))))%")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(p.ink)
@@ -1281,9 +1393,10 @@ struct AgentStatsView: View {
             }
             .frame(height: 6)
             HStack {
-                Text("\(paceText)\(burnText)")
+                if fresh, pct == 100 { Text("已用尽") }
+                else if fresh, let paceText { Text(paceText) }
                 Spacer()
-                if !rightText.isEmpty { Text(rightText) }
+                if let reset = formatQuotaTime(window.resetsAt) { Text("\(reset) 重置") }
             }
             .font(.system(size: 10.5))
             .monospacedDigit()
@@ -1354,79 +1467,12 @@ struct AgentStatsView: View {
         }
     }
 
-    // MARK: - Activity Tab
-
-    @ViewBuilder
-    private func activityContent(_ p: NexAgentPalette) -> some View {
-        if let data = activityData {
-            if data.supported == false {
-                emptyCard(p, title: "TokenDance 服务端尚未开启内部活动明细接口", subtitle: "升级 TokenDance 服务端启用 /api/internal/nex/activity 后将自动展示逐条调用记录")
-            } else if activityItems.isEmpty {
-                emptyCard(p, title: loading ? "正在加载活动明细…" : "本周期暂无活动明细记录", subtitle: nil)
-            } else {
-                sectionCard(p, title: "最近活动明细", badge: "\(activityItems.count) 条记录") {
-                    VStack(spacing: 7) {
-                        ForEach(Array(activityItems.enumerated()), id: \.offset) { _, row in
-                            HStack(spacing: 10) {
-                                harnessBadge(p, harnessId: row.agentId)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(row.agentId)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(p.ink)
-                                        if let model = row.modelId, !model.isEmpty {
-                                            Text(model)
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(p.muted)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    HStack(spacing: 8) {
-                                        Text(row.date).font(.system(size: 10.5, design: .monospaced))
-                                        if let msgs = row.messageCount, msgs > 0 { Text("\(msgs) 消息") }
-                                        if let dur = row.activeDurationMs, dur > 0 { Text(formatDuration(dur)) }
-                                        if row.generatedCodeLines > 0 { Text("+\(formatTokens(row.generatedCodeLines)) 行") }
-                                    }
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(p.muted)
-                                }
-                                Spacer()
-                                Text("\(formatTokens(row.totalTokens)) tok")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(p.ink)
-                            }
-                            .padding(.horizontal, 11).padding(.vertical, 8)
-                            .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-
-                        if let cursor = data.nextCursor, !cursor.isEmpty {
-                            Button {
-                                Task { await loadMoreActivity(cursor: cursor) }
-                            } label: {
-                                Text(loadingMoreActivity ? "加载中…" : "加载更多记录")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(statsAccent)
-                                    .padding(.horizontal, 14).padding(.vertical, 7)
-                                    .background(statsAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(loadingMoreActivity)
-                            .padding(.top, 4)
-                        }
-                    }
-                }
-            }
-        } else {
-            emptyCard(p, title: loading ? "正在加载活动明细…" : "暂无活动明细", subtitle: nil)
-        }
-    }
-
     // MARK: - Helpers & Loading
 
     private func loadActiveTab() async {
         loading = true
         errorText = ""
-        defer { loading = false }
+        defer { if !Task.isCancelled { loading = false } }
 
         let matched = deviceOptions.first { $0.deviceId == selectedDevice || $0.installationId == selectedDevice }
         let devId = matched?.deviceId
@@ -1437,40 +1483,23 @@ struct AgentStatsView: View {
         do {
             switch tab {
             case .overview:
-                overview = try await client.cliStatsOverview(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model)
+                let result = try await client.cliStatsOverview(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model)
+                try Task.checkCancellation()
+                overview = result
             case .models:
                 let mode = trendView == .byHarness ? "by_harness" : "by_model"
-                modelsData = try await client.cliStatsModels(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model, mode: mode)
+                let result = try await client.cliStatsModels(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent, model: model, mode: mode)
+                try Task.checkCancellation()
+                modelsData = result
             case .quotas:
-                quotasData = try await client.cliStatsQuotas(deviceId: devId, installationId: instId)
+                let result = try await client.cliStatsQuotas()
+                try Task.checkCancellation()
+                quotasData = result
             case .skills:
-                skillsData = try await client.cliStatsSkills(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent)
-            case .activity:
-                let res = try await client.cliStatsActivity(range: range.rawValue, agent: agent, model: model, limit: 50)
-                activityData = res
-                activityItems = res.items
+                let result = try await client.cliStatsSkills(range: range.rawValue, deviceId: devId, installationId: instId, agent: agent)
+                try Task.checkCancellation()
+                skillsData = result
             }
-        } catch {
-            if !Task.isCancelled {
-                errorText = CliErrorText.text(for: error)
-            }
-        }
-    }
-
-    private func loadMoreActivity(cursor: String) async {
-        guard !loadingMoreActivity else { return }
-        loadingMoreActivity = true
-        defer { loadingMoreActivity = false }
-        do {
-            let next = try await client.cliStatsActivity(
-                range: range.rawValue,
-                agent: selectedAgent.isEmpty ? nil : selectedAgent,
-                model: selectedModel.isEmpty ? nil : selectedModel,
-                cursor: cursor,
-                limit: 50
-            )
-            activityData = next
-            activityItems.append(contentsOf: next.items)
         } catch {
             if !Task.isCancelled {
                 errorText = CliErrorText.text(for: error)
@@ -2660,18 +2689,20 @@ struct AgentTokenCalendarView: View {
                     Text("Token 活跃热力图")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(p.ink)
+                    // the streak sits beside the title, as on the web
+                    if streak > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill").font(.system(size: 10))
+                            Text(verbatim: "连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        }
+                        .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color(hex: 0xF59E0B).opacity(dark ? 0.16 : 0.11), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color(hex: 0xD97706).opacity(dark ? 0.28 : 0.20), lineWidth: 1))
+                        .padding(.leading, 2)
+                    }
                 }
                 Spacer()
-                if streak > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "flame.fill").font(.system(size: 10))
-                        Text("连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                    }
-                    .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color(hex: 0xF59E0B).opacity(dark ? 0.16 : 0.11), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(hex: 0xD97706).opacity(dark ? 0.28 : 0.20), lineWidth: 1))
-                }
                 if !compact, let activeDays, activeDays > 0 {
                     Text("累计活跃 \(activeDays) 天")
                         .font(.system(size: 11)).monospacedDigit()
@@ -2683,7 +2714,8 @@ struct AgentTokenCalendarView: View {
 
             HStack {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("\(meta.year) 年 \(meta.monthNum) 月")
+                    // verbatim: a localized Int would group the year as "2,026"
+                    Text(verbatim: "\(meta.year) 年 \(meta.monthNum) 月")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(p.ink)
                     Text("已点亮 \(litDays) 天")

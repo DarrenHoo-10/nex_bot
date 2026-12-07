@@ -114,6 +114,10 @@ final class FeishuTests: XCTestCase {
         XCTAssertEqual(jevGroup.summary, "普通群 · 6 人 · 智能插话（Jev） · 直接回复")
         XCTAssertEqual(jevGroup.jevConfig.aliases, ["Man"])
         XCTAssertEqual(jevGroup.jevConfig.botContextCount, 8)
+        XCTAssertEqual(jevGroup.jevConfig.interactionStyle, "natural")
+        XCTAssertFalse(jevGroup.jevConfig.observeSocial)
+        let social = FeishuJevConfig(interactionStyle: "quiet", observeSocial: true)
+        XCTAssertEqual(try JSONDecoder().decode(FeishuJevConfig.self, from: JSONEncoder().encode(social)), social)
     }
 
     func testFeishuGuardsWithoutApp() async throws {

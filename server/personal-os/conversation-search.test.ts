@@ -4,6 +4,7 @@ import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
+import { ChatFiles } from './chat-files.ts';
 const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const cleanup of cleanups.splice(0))await cleanup();});
 async function fixture(){
@@ -35,4 +36,53 @@ it('protects archived/forgotten records and validates authenticated search reque
  const found=await get('agents/search?q=test');expect(found.status).toBe(200);expect(await found.json()).toMatchObject({results:[],nextBefore:null,sync:{coreId:expect.any(String)}});
  const id=app.store.get('SELECT id FROM agent_messages WHERE bot_id=?',a)!.id;
  expect((await get('agents/messages?bot='+a+'&around='+id)).ok).toBe(false);
+});
+
+it('exports in sequence order, forwards once per request and hides a deleted selection across history views',async()=>{
+  const {app,a,b}=await fixture();
+  const topic=app.agents.createTopic(a,{title:'合成话题',audience:'private'}).id;
+  const files=new ChatFiles(app.store);
+  const file=files.upload({botId:a,name:'示例.txt',data:Buffer.from('fixture').toString('base64')},app.store.session);
+  const first=app.agents.publish(a,'user','message',`第一条 [示例](/api/attachments/${file.id})`,'selection-first',null,null,1000,topic)!;
+  app.store.run('UPDATE chat_attachments SET message_id=? WHERE id=?',first,file.id);
+  const last=app.agents.publish(a,'assistant','message','第二条','selection-last',null,null,2000,topic)!;
+  const request=(action:string,fields:Record<string,unknown>)=>fetch(app.origin+'/api/agents/messages/'+action,{
+    method:'POST',headers:{Authorization:'Bearer synthetic-search','Content-Type':'application/json'},body:JSON.stringify(fields)
+  });
+  const batch={botId:a,messageIds:[last,first]};
+  const exported=await request('export',batch);
+  expect(exported.ok).toBe(true);
+  expect((await exported.json() as {text:string}).text).toMatch(/第一条[\s\S]+第二条/);
+  for(const mode of ['individual','merged']){
+    const forward={...batch,mode,targetBotId:b,clientId:'selection-'+mode};
+    const replies=await Promise.all([request('forward',forward),request('forward',forward)]);
+    expect(replies.every(reply=>reply.ok)).toBe(true);
+  }
+  const copies=app.agents.messages(b);
+  expect(copies).toHaveLength(3);
+  expect(copies[2].content).toMatch(/第一条[\s\S]+第二条/);
+  const epoch=app.store.get('SELECT privacy_epoch FROM sync_state')!.privacy_epoch;
+  expect((await request('delete',{botId:b,messageIds:[first,copies[0].id]})).ok).toBe(false);
+  expect(app.agents.messages(b)).toHaveLength(3);
+  expect((await request('delete',batch)).status).toBe(202);
+  expect((await request('delete',batch)).status).toBe(202);
+  expect(app.store.all('SELECT id FROM message_deletion_jobs')).toHaveLength(1);
+  expect(app.store.get('SELECT privacy_epoch FROM sync_state')!.privacy_epoch).toBe(Number(epoch)+1);
+  expect(app.agents.topicMessages(a,topic)).toEqual([]);
+  expect(app.agents.topics(a,true)[0]).toMatchObject({message_count:0,unread_count:0,messages:[]});
+  expect(app.agents.search(a,'第一条')).toEqual([]);
+  expect(()=>app.agents.messagesAround(a,last)).toThrow();
+  expect((await request('export',batch)).ok).toBe(false);
+  expect(()=>files.authorize(file.id)).toThrow();
+  const copy=app.store.get('SELECT id FROM chat_attachments WHERE message_id=?',copies[0].id)!;
+  expect((await files.file(String(copy.id),b)).bytes.toString()).toBe('fixture');
+  const actor={session:app.store.session};
+  const group=app.groups.handle('create',{clientId:'fixture-group',name:'合成群聊',memberIds:[b]},actor) as {id:string};
+  expect((await request('forward',{botId:b,messageIds:[copies[0].id],targetGroupId:group.id,clientId:'to-group',mode:'individual'})).ok).toBe(true);
+  const grouped=app.store.get('SELECT id FROM group_messages WHERE group_id=?',group.id)!;
+  const groupBatch={groupId:group.id,messageIds:[grouped.id]};
+  expect((await (await request('export',groupBatch)).json() as {text:string}).text).toContain('附件：示例.txt');
+  expect((await request('forward',{...groupBatch,targetBotId:a,clientId:'from-group',mode:'individual'})).ok).toBe(true);
+  expect((await request('delete',groupBatch)).status).toBe(202);
+  expect(app.groups.handle('history',{groupId:group.id},actor)).toMatchObject({messages:[],group:{unread:0,preview:''}});
 });

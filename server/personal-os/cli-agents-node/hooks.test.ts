@@ -433,6 +433,11 @@ describe("the plugin files", () => {
     const hooks = read("hooks", "hooks.json").hooks;
     expect(Object.keys(hooks).sort()).toEqual(["PermissionRequest", "PostToolUse", "PreToolUse", "Stop"]);
     expect(hooks.PreToolUse[0]).toMatchObject({ matcher: "AskUserQuestion", hooks: [{ type: "command", timeout: 1800 }] });
+    for (const manifest of [hooks, JSON.parse(windowsHooksJson()).hooks]) {
+      for (const tool of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) {
+        expect(manifest.PreToolUse.some(({ matcher }: { matcher: string }) => new RegExp(matcher).test(tool))).toBe(false);
+      }
+    }
     expect(hooks.PermissionRequest[0]).toMatchObject({ matcher: "*" });
     expect(hooks.PermissionRequest[0].hooks[0]).toMatchObject({ type: "command", timeout: 1800 });
     for (const [event, mode] of [["PreToolUse", "question"], ["PermissionRequest", "permission"], ["PostToolUse", "post"], ["Stop", "stop"]] as const) {
@@ -505,6 +510,24 @@ describe("hook.mjs", () => {
     r.state.link = false;
     expect(await runHook("question", input, hookEnv(r.server)).stdout).toBe("");
     expect(r.server.pendingCount).toBe(0);
+  });
+
+  it("keeps waiting while its shell lives and leaves once the shell is gone, which closes the card", async () => {
+    const r = await started();
+    // a stand-in for the shell Claude Code runs the hook in: it starts hook.mjs, hands it the question and lives on
+    const shell = spawn(process.execPath, ["-e", [
+      'const { spawn } = require("node:child_process");',
+      'const hook = spawn(process.execPath, [process.argv[1], "question"], { stdio: ["pipe", "ignore", "ignore"], env: process.env });',
+      "hook.stdin.end(process.argv[2]);",
+      "setInterval(() => {}, 1000);",
+    ].join(" "), HOOK, JSON.stringify({ ...QUESTION, hook_event_name: "PreToolUse" })], { env: { PATH: process.env.PATH, ...hookEnv(r.server) }, stdio: "ignore" });
+    const request = await until(() => r.requests()[0], "question");
+    // past the first parent checks the card is still open
+    await wait(2500);
+    expect(r.messages.some((m) => m.type === "cli.request.resolved")).toBe(false);
+    shell.kill();
+    await until(() => r.messages.find((m) => m.type === "cli.request.resolved"), "resolved", 8000);
+    expect(r.messages.at(-1)).toEqual({ type: "cli.request.resolved", id: request.id, by: "terminal" });
   });
 
   it("dismisses a pre-tool question without executing it", async () => {

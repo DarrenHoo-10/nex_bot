@@ -207,7 +207,7 @@ final class CliAgentsTests: XCTestCase {
         func parse(_ object: [String: Any]) -> CliServerMessage? { CliServerMessage.parse(try! JSONSerialization.data(withJSONObject: object)) }
         guard case .list(let devices, let sessions)? = parse(["type": "list", "devices": [["id": "d1", "name": "A", "online": true]], "sessions": [cliSessionJSON()]]) else { return XCTFail("list") }
         XCTAssertEqual(devices.count, 1); XCTAssertEqual(sessions.count, 1)
-        guard case .listDelta(let up, let rm, let dev)? = parse(["type": "list.delta", "upserts": [cliSessionJSON()], "removes": ["x"]]) else { return XCTFail("delta") }
+        guard case .listDelta(let up, let rm, let dev, _)? = parse(["type": "list.delta", "upserts": [cliSessionJSON()], "removes": ["x"]]) else { return XCTFail("delta") }
         XCTAssertEqual(up.count, 1); XCTAssertEqual(rm, ["x"]); XCTAssertNil(dev)
         guard case .items(let key, _, let reset, let more)? = parse(["type": "items", "key": "k", "items": [], "reset": true]) else { return XCTFail("items") }
         XCTAssertEqual(key, "k"); XCTAssertTrue(reset); XCTAssertNil(more)

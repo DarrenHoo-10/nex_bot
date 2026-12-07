@@ -84,6 +84,17 @@ struct MessageRow: View {
     private var isMarker: Bool { message.a2aDirection.map { ["sent", "returned", "received"].contains($0) } ?? false }
 
     var body: some View {
+        if message.todos.isEmpty {
+            messageBody
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                messageBody
+                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+            }
+        }
+    }
+
+    private var messageBody: some View {
         Group {
             if message.isJobStart {
                 JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { if let id = message.jobID { onOpenJob(id) } }

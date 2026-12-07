@@ -80,15 +80,23 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             header
             if nav.agentMode {
-                AgentSessionsView(model: agents, workspace: workspace) { id in
+                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
                     nav.agentMode = false
                     workspace.select(id)
                     preferences.selectedAgentID = id
                     if !isSplit { nav.openChat(id) }
                 }
+                AgentDirectoryAccountButton(workspace: workspace)
             } else {
-                Button { nav.push(.todos) } label: {
-                    HStack { Label("待办", systemImage: "checklist"); Spacer(); Image(systemName: "chevron.right").font(.caption) }
+                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                    HStack {
+                        Label("待办", systemImage: "checklist")
+                        Spacer()
+                        if let summary = workspace.state?.todoSummary {
+                            TodoCountBadge(count: summary.total, attention: summary.attention)
+                        }
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
                         .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
                 }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
@@ -133,13 +141,16 @@ struct ContactsView: View {
             if workspace.pendingApprovalCount > 0 {
                 approvalBanner.listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)).plainRow()
             }
-            HStack {
-                Text("对话").font(.footnote).foregroundStyle(Theme.muted)
-                Spacer()
-                Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+            // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("对话").font(.footnote).foregroundStyle(Theme.muted)
+                    Spacer()
+                    Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+                }
+                NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
-            NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
@@ -227,10 +238,10 @@ struct ContactsView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("添加联系人")
+                Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace)) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("账号菜单")
             }
-            Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace), agentMode: nav.agentMode) }
-                .buttonStyle(.plain)
-                .accessibilityLabel("账号菜单")
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }

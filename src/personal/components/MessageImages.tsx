@@ -394,7 +394,7 @@ function MessageVideoTile({ image, fitImage, onDelete }: { image: MessageImage; 
   </>;
 }
 
-export function MessageImages({ images, fitImage = false, onDelete }: { images: readonly MessageImage[]; fitImage?: boolean; onDelete?: (image: MessageImage) => Promise<void> }) {
+export function MessageImages({ images, fitImage = true, onDelete }: { images: readonly MessageImage[]; fitImage?: boolean; onDelete?: (image: MessageImage) => Promise<void> }) {
   if (!images.length) return null;
   return <div className="message-media">{images.map((image) => image.kind === "video"
     ? <MessageVideoTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>

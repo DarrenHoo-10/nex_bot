@@ -2,6 +2,7 @@
   "scopes": {
     "tenant": [
       "ai:llpp:task_execute",
+      "application:application:patch",
       "application:application:self_manage",
       "application:bot.menu:write",
       "audio_video_ai:meeting_assistance",

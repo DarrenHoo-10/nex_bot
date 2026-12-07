@@ -2,6 +2,11 @@ export const CHAT_ARCHIVE_MAX_BYTES = 100 * 1024 * 1024;
 // Full parts end on a base64 boundary, so they can be joined without re-encoding.
 export const CHAT_ARCHIVE_PART_BYTES = 6 * 1024 * 1024;
 
+export function chatAttachmentReference(name: string, id: string): string {
+  const label = name.replace(/[[\]\\]/g, "_");
+  return `[${label}](/api/attachments/${id})`;
+}
+
 const archiveMimes = {
   zip: "application/zip",
   rar: "application/vnd.rar",

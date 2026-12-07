@@ -116,7 +116,7 @@ export class StockFinance {
     const tools = validTools(await this.request("tools", { method: "GET", grant: grant.delegationToken }));
     const starts = await this.initialReportCursors(grant);
     const token = "stock_" + randomBytes(32).toString("base64url"), sessionId = id(), storedLease = this.store.encrypt(grant.delegationToken);
-    this.store.transaction(() => {
+    const botId = this.store.transaction(() => {
       const provider = this.store.get("SELECT * FROM identity_provider WHERE id=1")!;
       const owner = this.store.get("SELECT * FROM external_identities WHERE id=? AND status='active'", provider.external_identity_id);
       if (!owner) {
@@ -125,24 +125,26 @@ export class StockFinance {
         this.store.insert("external_identities", { id: externalId, user_id: this.store.owner, protocol: "native-v1", issuer: grant.issuer, subject: grant.subject, status: "active", created_at: now() });
         this.store.run("UPDATE identity_provider SET connected=1,external_identity_id=?,version=version+1 WHERE id=1", externalId);
       } else if (owner.issuer !== grant.issuer || owner.subject !== grant.subject || owner.user_id !== this.store.owner) throw new IdentityError(403, "Stock 用户与此工作区不匹配");
-    });
-    const botId = defaultBot();
-    this.store.transaction(() => {
       const previous = this.store.get("SELECT * FROM stock_finance_bindings WHERE instance_id=?", grant.instanceId);
       if (previous && (previous.issuer !== grant.issuer || previous.subject !== grant.subject)) throw new IdentityError(403, "金融实例绑定了其他用户");
       const connectorId = String(previous?.connector_id ?? id());
-      if (!previous || (!this.store.get("SELECT id FROM personal_connectors WHERE id=?", connectorId) && previous.grant_id !== grant.delegationId)) {
+      const connector = this.store.get("SELECT enabled FROM personal_connectors WHERE id=? AND kind='stock-finance' AND workspace_id=? AND owner_user_id=?", connectorId, this.store.workspace, this.store.owner);
+      if (!connector && (!previous || previous.grant_id !== grant.delegationId)) {
         this.store.insert("personal_connectors", { id: connectorId, ...this.store.scope(), name: "nex_stock 金融服务", url: this.origin!, transport: "http", kind: "stock-finance", enabled: 1, created_at: now() });
+      } else if (!connector?.enabled) {
+        throw new IdentityError(403, "请先连接并启用 nex_stock 连接器");
       }
       this.store.run(`INSERT INTO stock_finance_bindings(instance_id,issuer,subject,grant_id,lease,expires_at,connector_id) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(instance_id) DO UPDATE SET grant_id=excluded.grant_id,lease=excluded.lease,expires_at=excluded.expires_at`, grant.instanceId, grant.issuer, grant.subject, grant.delegationId, storedLease, grant.expiresAt, connectorId);
       this.store.run("UPDATE stock_finance_bindings SET renewal=? WHERE instance_id=?", this.store.encrypt(grant.refreshToken), grant.instanceId);
+      const botId = defaultBot();
       this.saveDirectory(connectorId, botId, tools);
       for (const [table, cursor] of starts) {
         this.store.run(`INSERT OR IGNORE INTO ${table}(instance_id,cursor) VALUES(?,?)`, grant.instanceId, cursor);
       }
       this.store.insert("user_sessions", { id: sessionId, workspace_id: this.store.workspace, user_id: this.store.owner, token_hash: hash(token), protocol: "local", revocation_mode: "local", created_at: now(), expires_at: grant.expiresAt });
       this.store.insert("stock_finance_sessions", { session_id: sessionId, instance_id: grant.instanceId, grant_id: grant.delegationId, lease: storedLease });
+      return botId;
     });
     this.onHistorySession?.(sessionId);
     return { token, expiresAt: grant.expiresAt, botId };
@@ -180,6 +182,19 @@ export class StockFinance {
   }
   hasSession(sessionId: string) { return !!this.store.get("SELECT 1 AS ok FROM stock_finance_sessions WHERE session_id=?", sessionId); }
   hasBinding() { return !!this.config && !!this.store.get("SELECT 1 AS ok FROM stock_finance_bindings WHERE instance_id=?", this.config.instanceId); }
+  /** Older clients created role rows on login. Only a connected Stock workspace uses a topic-first assistant. */
+  connectedAssistantId(): string | undefined {
+    if (!this.config) return undefined;
+    const row = this.store.get(`SELECT r.bot_id FROM stock_finance_bindings s
+      JOIN personal_connectors c ON c.id=s.connector_id AND c.kind='stock-finance' AND c.enabled=1
+      JOIN identity_provider p ON p.id=1 AND p.connected=1
+      JOIN external_identities e ON e.id=p.external_identity_id AND e.status='active'
+        AND e.user_id=c.owner_user_id AND e.issuer=s.issuer AND e.subject=s.subject
+      JOIN agent_roles r ON r.workspace_id=c.workspace_id AND r.owner_user_id=c.owner_user_id AND r.role='finance_assistant'
+      JOIN bots b ON b.id=r.bot_id AND b.workspace_id=r.workspace_id AND b.owner_user_id=r.owner_user_id AND b.status='active'
+      WHERE s.instance_id=? AND c.workspace_id=? AND c.owner_user_id=?`, this.config.instanceId, this.store.workspace, this.store.owner);
+    return row ? String(row.bot_id) : undefined;
+  }
   async authorizeBoundOwner() {
     if (!this.config) return false;
     const binding = this.store.get(`SELECT b.* FROM stock_finance_bindings b

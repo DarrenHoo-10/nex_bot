@@ -1,6 +1,9 @@
 // Agent mode hub: capability gating, session list, item cache, operations,
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
+import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { CliAgentRoutes } from "./routes.ts";
+import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -1072,6 +1075,80 @@ describe("summary", () => {
     return { hub, changes: () => changes, sent };
   }
 
+  it("records state transitions, closes spans offline and resumes the same state after reconnect", () => {
+    const { hub } = standalone();
+    const cap = { version: 1 as const, engines: ["claude" as const], terminal: { name: "herdr-core" as const, version: "1", ready: true } };
+    hub.deviceOnline("dev1", cap);
+    const send = (state: string, seq: number) => hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq, removes: [], upserts: [wire("a", {state})] });
+    send("running", 1);
+    send("running", 2);
+    send("waiting", 3);
+    hub.deviceOffline("dev1");
+    expect(hub.store.all("SELECT state FROM cli_agent_spans WHERE ended_at IS NOT NULL ORDER BY id").map(s => s.state)).toEqual(["running","waiting"]);
+    hub.deviceOnline("dev1", cap);
+    send("waiting", 1);
+    expect(hub.store.get("SELECT count(*) AS n FROM cli_agent_spans WHERE ended_at IS NULL")?.n).toBe(1);
+    hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq: 2, upserts: [], removes: [] });
+    expect(hub.store.all("SELECT * FROM cli_agent_spans")).toHaveLength(0);
+  });
+
+  it("closes interrupted spans on restart, prunes expired history and restricts timeline reads", async () => {
+    const { hub } = standalone(), at = Date.now();
+    hub.deviceOnline("dev1", { version:1, engines:["claude"], terminal:{name:"herdr-core",version:"1",ready:true} });
+    hub.fromDevice("dev1",{ type:"cli.sessions",seq:1,full:true,upserts:[wire("a",{state:"running",lastActivityAt:at-3000})],removes:[] });
+    hub.store.run("UPDATE cli_agent_spans SET started_at=?",at-5000);
+    const old = at-9*DAY_MS;
+    hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","running",old,old+100);
+    hub.store.run("INSERT INTO cli_agent_turns VALUES(?,?,?,?,?,?,?)","dev1:claude:a","old",old,old+100,"end",hub.store.encrypt("{}"),old);
+    hub.close();
+    const restarted = new CliAgentHub(hub.store,hub.link,()=>{});
+    try {
+      expect(hub.store.all("SELECT ended_at FROM cli_agent_spans")).toEqual([{ended_at:at-3000}]);
+      expect(hub.store.all("SELECT * FROM cli_agent_turns")).toHaveLength(0);
+      const routes = new CliAgentRoutes(restarted,hub.store);
+      const request = { method:"GET",pathname:"/api/cli-agents/timeline",owner:false,sessionId:"fixture",search:new URLSearchParams({from:"1",to:"2"}) };
+      expect((await routes.handle(request))?.status).toBe(403);
+      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"]])
+        expect((await routes.handle({...request,method,pathname:"/api/cli-agents/"+path}))?.status).toBe(403);
+      expect((await routes.handle({...request,owner:true}))?.status).toBe(200);
+      expect((await routes.handle({...request,owner:true,search:new URLSearchParams()}))?.status).toBe(400);
+    } finally { restarted.close(); }
+  });
+
+  it("corrects device time, keeps excerpts encrypted and aggregates Shanghai days without excerpts", () => {
+    const { hub } = standalone(), at = Date.now(), deviceNow = at - 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+    try {
+      hub.deviceOnline("dev1", { version: 1, engines: ["claude"], terminal: { name: "herdr-core", version: "1", ready: true }, turnLedger: 1 });
+      hub.fromDevice("dev1", { type: "cli.sessions", full: true, seq: 1, upserts: [wire("a")], removes: [] });
+      const turn = { turnId: "t1", startedAt: deviceNow-200, endedAt: deviceNow-100, prompt: "private excerpt", reply: "",
+        outcome: "end", plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
+      const send = (t: typeof turn) => hub.fromDevice("dev1", { type: "cli.turns", ref: "claude:a", deviceNow, turns: [t] });
+      send(turn); send(turn); send({ ...turn, turnId: "old", startedAt: 1 });
+      const rows = hub.store.all("SELECT * FROM cli_agent_turns");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].digest_json).not.toContain(turn.prompt);
+      expect(rows[0].started_at).toBe(at-200);
+      expect(readTimeline(hub, at-1000, at)).toMatchObject({ level: "hours", sessions: [{ turns: [{ prompt: turn.prompt }] }] });
+      hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","waiting",at-180,at-150);
+      hub.store.insert("cli_agent_requests",{id:"fixture",session_key:"dev1:claude:a",kind:"permission",tool:"Bash",summary_json:hub.store.encrypt(JSON.stringify({summary:"确认请求"})),
+        status:"pending",created_at:at-175,expires_at:at+1000});
+      const hours = readTimeline(hub, at-1000,at);
+      expect(hours).toMatchObject({sessions:[{turns:[{kind:"run",e:at-180},{kind:"wait",prompt:"确认请求"},{kind:"run",s:at-150}]}]});
+      const days = readTimeline(hub, at-3*DAY_MS, at);
+      expect(days).toMatchObject({ level: "days", sessions: [{ days: [{ activeMs: 100 }] }] });
+      expect(JSON.stringify(days)).not.toContain(turn.prompt);
+      hub.store.run("INSERT INTO cli_agent_spans(session_key,state,started_at,ended_at) VALUES(?,?,?,?)","dev1:claude:a","running",at-250,at-50);
+      const partial = readTimeline(hub,at-300,at);
+      if (partial.level !== "hours") throw new Error("expected hours");
+      const [leading,run,wait,resumed,trailing] = partial.sessions[0].turns;
+      expect([leading.s, leading.e, leading.prompt]).toEqual([at-250,at-200,undefined]);
+      expect([run.prompt,wait.kind,resumed.prompt]).toEqual([turn.prompt,"wait",turn.prompt]);
+      expect([trailing.s,trailing.e,trailing.prompt]).toEqual([at-100,at-50,undefined]);
+      expect(timelineRange(new URLSearchParams({ from: "1", to: String(8*DAY_MS) }))).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
+
   it("wakes clients only when the waiting or running count moves", () => {
     const { hub, changes } = standalone();
     const cap = { version: 1 as const, engines: ["claude" as const], terminal: null };
@@ -1460,7 +1537,7 @@ describe("search, launch options and attachments", () => {
     };
 
     const listed = await f.call(`cli-agents/branches?deviceId=${device.id}&cwd=${encodeURIComponent("C:\\proj")}`);
-    expect(listed).toEqual({ status: 200, data: { git: true, current: "main", dirty: true, branches: ["main", "dev"] } });
+    expect(listed).toEqual({ status: 200, data: { git: true, current: "main", dirty: true, branches: ["main", "dev"], repoRoot: "C:\\proj", namedWorktrees: [] } });
     expect(device.ops("branches").at(-1)!.args).toEqual({ cwd: "C:\\proj" });
     expect((await f.call(`cli-agents/branches?deviceId=${device.id}&cwd=relative`)).status).toBe(400);
     expect((await f.call(`cli-agents/branches?deviceId=${old.id}&cwd=${encodeURIComponent("C:\\proj")}`)).status).toBe(400);

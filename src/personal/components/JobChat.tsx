@@ -1,3 +1,4 @@
+import { DictationButton } from "../dictation/DictationButton";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronLeft } from "lucide-react";
@@ -40,6 +41,8 @@ export function parseJobUserMessage(raw: string): { kind: "user" | "notice"; con
 export function JobChat({ id, botName, avatar, back, renderContent }: { id: string; botName: string; avatar: ReactNode; back: () => void; renderContent: (content: string, pending?: boolean) => ReactNode }) {
   const [detail, setDetail] = useState<JobDetail>();
   const [error, setError] = useState("");
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [dictating, setDictating] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [outgoing, setOutgoing] = useState<Array<{ id: string; text: string; at: number }>>([]);
@@ -157,7 +160,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
   const send = async (event: FormEvent) => {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || sending || !job || job.stage === "stopped") return;
+    if (!text || dictating || sending || !job || job.stage === "stopped") return;
     const clientId = crypto.randomUUID();
     setSending(true); setDraft(""); setOutgoing((items) => [...items, { id: clientId, text, at: Date.now() }]);
     try { await api("jobs/input", { jobId: job.id, text, clientId }); setRefresh((value) => value + 1); }
@@ -212,10 +215,11 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     <div className="composer-dock">
       <div className="composer-area">
         <form className="composer conversation-input glass" onSubmit={(event) => void send(event)}>
-          <textarea aria-label="发送给子代理的消息" placeholder={job ? `给「${job.title}」发消息…` : ""} value={draft} disabled={!job || job.stage === "stopped"} rows={Math.min(5, Math.max(1, draft.split("\n").length))}
+          <textarea ref={field} aria-label="发送给子代理的消息" placeholder={job ? `给「${job.title}」发消息…` : ""} value={draft} disabled={!job || job.stage === "stopped"} rows={Math.min(5, Math.max(1, draft.split("\n").length))}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}/>
-          <button className="send" aria-label="发送消息" disabled={sending || !draft.trim() || !job || job.stage === "stopped"}><ArrowUp size={19}/></button>
+          <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={sending || !job || job.stage === "stopped"} activeChange={setDictating}/>
+          <button className="send" aria-label="发送消息" disabled={dictating || sending || !draft.trim() || !job || job.stage === "stopped"}><ArrowUp size={19}/></button>
         </form>
       </div>
     </div>

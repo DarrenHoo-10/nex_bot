@@ -1,0 +1,117 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { api, desktop } from "../api";
+import { userErrorText } from "../../lib/http-errors";
+import "./message-selection.css";
+
+export function SelectableMessage({ id, selection, toggle, children, disabled }: {
+  id: string; selection: Set<string> | null; toggle: (id: string) => void; children: ReactNode; disabled?: boolean;
+}) {
+  const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
+  const held = useRef(false);
+  const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
+  useEffect(() => cancel, []);
+  const selecting = !!selection && !disabled;
+  return <div className={selecting ? "selectable-message selecting" : "selectable-message"}
+    onPointerDown={event => {
+      cancel(); held.current = false;
+      if (disabled || selection || event.button !== 0 || !event.isPrimary) return;
+      press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(() => {
+        held.current = true; toggle(id); window.getSelection()?.removeAllRanges(); cancel();
+      }, 500) };
+    }}
+    onPointerMove={event => {
+      if (press.current && Math.hypot(event.clientX - press.current.x, event.clientY - press.current.y) > 10) cancel();
+    }}
+    onPointerCancel={cancel} onPointerLeave={cancel} onPointerUp={cancel}
+    onContextMenu={event => {
+      if (disabled) return;
+      event.preventDefault(); cancel();
+      if (!selection && !held.current) { held.current = true; toggle(id); }
+    }}
+    onClickCapture={event => {
+      if (disabled || (!selection && !held.current)) return;
+      event.preventDefault(); event.stopPropagation();
+      if (!held.current) toggle(id);
+      held.current = false;
+    }}
+    onKeyDown={event => {
+      if (!disabled && event.target === event.currentTarget && (event.key === " " || event.key === "Enter")) {
+        event.preventDefault(); toggle(id);
+      }
+    }} tabIndex={disabled || selection ? undefined : 0} aria-label={disabled || selection ? undefined : "选择消息"}>
+    {selecting && <input type="checkbox" aria-label="选择消息" checked={selection.has(id)} readOnly/>}
+    <div className="selectable-message-content" inert={selecting}>{children}</div>
+  </div>;
+}
+
+type Destination = { botId: string | null; groupId: string | null; conversationId: string | null; name: string };
+type Mode = "individual" | "merged";
+
+async function exportPdf(content: string) {
+  if (desktop?.platform === "android" && desktop.saveTranscriptPdf) { await desktop.saveTranscriptPdf(content); return; }
+  const page = document.createElement("article");
+  page.className = "history-print";
+  page.textContent = content;
+  const cleanup = () => page.remove();
+  document.body.append(page);
+  if (desktop?.saveTranscriptPdf) {
+    try { await desktop.saveTranscriptPdf(content); } finally { cleanup(); }
+    return;
+  }
+  window.addEventListener("afterprint", cleanup, { once: true });
+  try { window.print(); } catch (error) { cleanup(); throw error; }
+}
+
+export function MessageSelectionBar({ botId, groupId, ids, close, deleted, updated }: {
+  botId?: string; groupId?: string; ids: string[]; close: () => void; deleted: (ids: string[]) => void; updated: () => void | Promise<unknown>;
+}) {
+  const [mode, setMode] = useState<Mode | "delete" | null>(null);
+  const [targets,setTargets] = useState<Destination[]>([]);
+  const [target,setTarget] = useState("");
+  const [busy,setBusy] = useState(false), [error,setError] = useState("");
+  const request = useRef<{ key: string; id: string } | null>(null);
+  const perform = async (action: () => Promise<void>) => {
+    setError(""); setBusy(true);
+    try { await action(); } catch (failure) { setError(userErrorText(failure, "操作失败")); }
+    finally { setBusy(false); }
+  };
+  const forward = (kind: Mode) => perform(async () => {
+    const result = await api<{destinations: Destination[]}>("agents/messages/destinations");
+    setTargets(result.destinations); setTarget(""); setMode(kind);
+  });
+  const submit = () => perform(async () => {
+    if (mode === "delete") {
+      await api("agents/messages/delete", { botId, groupId, messageIds:ids });
+      deleted(ids);
+    } else {
+      const destination = targets[Number(target)];
+      if (!destination || !target) return;
+      const key = JSON.stringify([ids,mode,destination]);
+      if (request.current?.key !== key) request.current = { key, id:crypto.randomUUID() };
+      await api("agents/messages/forward", { botId, groupId, messageIds:ids, mode, targetBotId:destination.botId, targetGroupId:destination.groupId,
+        targetConversationId:destination.conversationId, clientId:request.current.id });
+    }
+    await updated(); close();
+  });
+  return <div className="message-selection-bar" role="toolbar" aria-label="聊天记录操作">
+    <span>已选 {ids.length} 条</span>
+    {mode ? <>
+      {mode !== "delete" && <select aria-label="目标会话" value={target} onChange={e => setTarget(e.target.value)}>
+        <option value="">选择目标会话</option>
+        {targets.map((item,index) => <option key={JSON.stringify([item.botId,item.conversationId,item.groupId])} value={index}>{item.name}</option>)}
+      </select>}
+      <button disabled={busy || !ids.length || (mode !== "delete" && !target)} onClick={() => void submit()}>{mode === "delete" ? "确认删除" : "确认转发"}</button>
+      <button disabled={busy} onClick={() => setMode(null)}>返回</button>
+    </> : <>
+      <button disabled={busy || !ids.length} onClick={() => setMode("delete")}>删除</button>
+      <button disabled={busy || !ids.length} onClick={() => void perform(async () => {
+        const result = await api<{ text:string }>("agents/messages/export", { botId,groupId,messageIds:ids });
+        await exportPdf(result.text);
+      })}>导出 PDF</button>
+      <button disabled={busy || !ids.length} onClick={() => void forward("individual")}>{ids.length > 1 ? "逐条转发" : "单条转发"}</button>
+      <button disabled={busy || !ids.length} onClick={() => void forward("merged")}>合并转发</button>
+      <button disabled={busy} onClick={close}>取消</button>
+    </>}
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}

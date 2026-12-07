@@ -27,11 +27,13 @@ import { CLI_LIMITS, SUMMARY_MAX, type CliEngine, type CliSessionRef, type Devic
 import { clipUnits } from "./items.ts";
 
 export interface ScreenOption {
-  /** the number shown before the label */
+  /** the number shown before the label (empty for unnumbered cursor menus) */
   number: string;
   label: string;
-  /** the key that picks it: the hotkey in parentheses when the dialog shows one, else the number */
+  /** the key that picks it: the hotkey in parentheses when the dialog shows one, else the number or "enter" */
   key: string;
+  /** exact key sequence sent to herdr-core (e.g. ["2"] for tool dialogs, ["down", "enter"] for startup dialogs) */
+  keys: string[];
 }
 
 export interface ScreenPrompt {
@@ -56,6 +58,12 @@ const NO_RE = /^(no|deny|reject|decline|cancel|否|拒绝|取消|不)\b|without 
 const ALWAYS_RE = /don.?t ask again|during this session|for (?:this|the) session|for the rest of|always allow|本次会话|本会话|不再询问/iu;
 const NOT_ALWAYS_RE = /auto mode|switch to|bypass|自动模式/iu;
 const QUESTION_RE = /[?？]\s*$/u;
+const INLINE_QUESTION_RE = /[?？](?:\s|$)/u;
+const CURSOR_PREFIX_RE = /^\s*[❯›>▶►→]\s*/u;
+const UNNUMBERED_OPTION_RE = /^\s*(?:([❯›>▶►→])\s+)?(.+?)\s*$/u;
+const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing workspace|quick safety check|warning:)\b|信任此文件夹|跳过权限/iu;
+const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit)\b|信任|退出/iu;
+const CURSOR_OPTION_RE = /^\s*[❯›>▶►→]\s*(?:\d{1,2}[.)]\s+)?/u;
 const NOISE_RE = /^(tip:|esc to cancel|enter to confirm|tab to amend|press enter|↑\/↓|ctrl\+)/iu;
 /** How far above the bottom of the screen the last option may sit (a footer and blank lines follow it). */
 const TAIL_LINES = 8;
@@ -68,6 +76,13 @@ function clean(line: string): string {
 function keyOf(number: string, label: string): string {
   const hotkey = /\((esc|[a-z])\)\s*$/iu.exec(label);
   return hotkey ? hotkey[1]!.toLowerCase() : number;
+}
+
+function cursorKeys(cursorIndex: number, targetIndex: number): string[] {
+  const delta = targetIndex - cursorIndex;
+  if (delta > 0) return [...Array<string>(delta).fill("down"), "enter"];
+  if (delta < 0) return [...Array<string>(-delta).fill("up"), "enter"];
+  return ["enter"];
 }
 
 /** The approval dialog at the bottom of a screen, or null when there is none. */
@@ -84,21 +99,64 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
       break;
     }
   }
-  if (last < 0) return null;
-  // walk up over consecutive options: n, n-1, ... 1
-  const found: Array<{ number: string; label: string }> = [];
+  const found: Array<{ number: string; label: string; selected: boolean }> = [];
   let first = last;
-  for (let i = last; i >= 0; i -= 1) {
-    const match = OPTION_RE.exec(lines[i]!);
-    if (!match) break;
-    const expected = found.length ? Number(found[0]!.number) - 1 : undefined;
-    if (expected !== undefined && Number(match[1]) !== expected) break;
-    found.unshift({ number: match[1]!, label: match[2]!.trim() });
-    first = i;
-    if (match[1] === "1") break;
+  let numbered = true;
+  if (last >= 0) {
+    // walk up over consecutive numbered options: n, n-1, ... 1
+    for (let i = last; i >= 0; i -= 1) {
+      const match = OPTION_RE.exec(lines[i]!);
+      if (!match) break;
+      const expected = found.length ? Number(found[0]!.number) - 1 : undefined;
+      if (expected !== undefined && Number(match[1]) !== expected) break;
+      found.unshift({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[i]!) });
+      first = i;
+      if (match[1] === "1") break;
+    }
+    if (found.length < 2 || found[0]!.number !== "1") found.length = 0;
   }
-  if (found.length < 2 || found[0]!.number !== "1") return null;
-  const options = found.map((entry) => ({ ...entry, key: keyOf(entry.number, entry.label) }));
+  if (found.length === 0) {
+    // Fallback for unnumbered cursor-selected startup dialogs (e.g. Claude's `> No, exit` / `  Yes, I accept`).
+    numbered = false;
+    let cursorLine = -1;
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - TAIL_LINES); i -= 1) {
+      const line = lines[i]!;
+      if (!CURSOR_PREFIX_RE.test(line)) continue;
+      const label = line.replace(CURSOR_PREFIX_RE, "").trim();
+      if (label && (YES_RE.test(label) || NO_RE.test(label))) {
+        cursorLine = i;
+        break;
+      }
+    }
+    if (cursorLine < 0) return null;
+    const isUnnumberedOption = (line: string): { label: string; selected: boolean } | null => {
+      if (!line.trim() || RULE_RE.test(line) || NOISE_RE.test(line.trim())) return null;
+      const match = UNNUMBERED_OPTION_RE.exec(line);
+      if (!match) return null;
+      const label = match[2]!.trim();
+      if (!label || label.length > 100 || !(YES_RE.test(label) || NO_RE.test(label))) return null;
+      return { label, selected: Boolean(match[1]) };
+    };
+    first = cursorLine;
+    last = cursorLine;
+    while (first > 0 && isUnnumberedOption(lines[first - 1]!)) first -= 1;
+    while (last + 1 < lines.length && isUnnumberedOption(lines[last + 1]!)) last += 1;
+    if (last - first + 1 < 2 || last - first + 1 > 4) return null;
+    for (let i = first; i <= last; i += 1) {
+      const parsed = isUnnumberedOption(lines[i]!);
+      if (!parsed) return null;
+      found.push({ number: String(i - first + 1), label: parsed.label, selected: parsed.selected });
+    }
+    if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
+  }
+  const cursorIndex = found.findIndex((entry) => entry.selected);
+  const hasStartupOption = found.some((entry) => STARTUP_OPTION_RE.test(entry.label));
+  const useCursorNav = cursorIndex >= 0 && (!numbered || hasStartupOption);
+  const options: ScreenOption[] = found.map((entry, index) => {
+    const key = numbered ? keyOf(entry.number, entry.label) : "enter";
+    const keys = useCursorNav ? cursorKeys(cursorIndex, index) : [key];
+    return { number: numbered ? entry.number : "", label: entry.label, key, keys };
+  });
   // Standard prompts put Yes first; workspace trust dialogs (e.g. Claude new worktree) put "1. No, exit" before "2. Yes, I trust this folder".
   const allow = YES_RE.test(options[0]!.label)
     ? options[0]!
@@ -122,9 +180,25 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     above.unshift(line.trim());
   }
   const meaningful = above.filter((line) => !NOISE_RE.test(line));
-  // Claude asks right above the options; Codex asks first and shows the command below the question
+  // Claude asks right above the options; Codex asks first and shows the command below the question.
+  // Workspace trust / bypass-permissions startup dialogs may wrap a question mid-line or show a
+  // WARNING banner without a trailing `?`, paired with explicit trust/accept/exit options and a cursor or footer.
   let q = meaningful.length - 1;
   while (q >= 0 && !QUESTION_RE.test(meaningful[q]!)) q -= 1;
+  if (q < 0) {
+    let inline = meaningful.length - 1;
+    while (inline >= 0 && !INLINE_QUESTION_RE.test(meaningful[inline]!)) inline -= 1;
+    if (inline >= 0) {
+      q = inline;
+    } else {
+      const hasCursor = lines.slice(first, last + 1).some((line) => CURSOR_OPTION_RE.test(line));
+      const hasFooter = lines.slice(last + 1).some((line) => NOISE_RE.test(line.trim()));
+      const hasStartupOption = options.some((option) => STARTUP_OPTION_RE.test(option.label));
+      if (meaningful.length > 0 && hasStartupOption && (hasCursor || hasFooter) && meaningful.some((line) => STARTUP_WARNING_RE.test(line))) {
+        q = 0;
+      }
+    }
+  }
   if (q < 0) return null;
   const question = meaningful[q]!;
   const after = meaningful.slice(q + 1);
@@ -170,12 +244,12 @@ export interface ScreenPromptsOptions {
   /** whether the session may be waiting on a dialog (herdr says blocked, or the CLI's status says waiting) */
   maybeWaiting: (terminal: ScreenTerminal) => Promise<boolean>;
   read: (address: string) => Promise<string>;
-  press: (address: string, key: string) => Promise<void>;
+  press: (address: string, keys: string[]) => Promise<void>;
   emit: (message: DeviceCliMessage) => boolean;
   linked: () => boolean;
   now?: () => number;
   /** A dialog must stay this long before it becomes a card, so a hook that reports it wins. Default 4 s (Claude), 1 s (Codex). */
-  graceMs?: (engine: CliEngine) => number;
+  graceMs?: (engine: CliEngine, ref: CliSessionRef) => number;
   ttlMs?: number;
   log?: (message: string) => void;
 }
@@ -256,7 +330,7 @@ export class ScreenPrompts {
     }
     if (this.open.get(terminal.ref)?.prompt.fingerprint === prompt.fingerprint) return;
     const now = this.now();
-    const grace = this.options.graceMs?.(terminal.engine) ?? (terminal.engine === "claude" ? 4000 : 1000);
+    const grace = this.options.graceMs?.(terminal.engine, terminal.ref) ?? (terminal.engine === "claude" ? 4000 : 1000);
     const seen = this.seen.get(terminal.ref);
     if (!seen || seen.fingerprint !== prompt.fingerprint) {
       this.seen.set(terminal.ref, { fingerprint: prompt.fingerprint, at: now });
@@ -308,7 +382,7 @@ export class ScreenPrompts {
     // Core closes its copy when this answer succeeds; while the key is on its way no scan may take the dialog again
     this.open.delete(open.terminal.ref);
     try {
-      await this.options.press(open.terminal.address, option.key);
+      await this.options.press(open.terminal.address, option.keys);
     } catch (error) {
       if (!this.open.has(open.terminal.ref)) this.open.set(open.terminal.ref, open);
       throw error;

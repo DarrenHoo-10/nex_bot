@@ -119,6 +119,31 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         return MediaStream(response.code, response.header("Content-Type").orEmpty(), headers, closingStream)
     }
 
+    /** A NexAgent file for the viewer, or a file of a sandboxed page preview, with Core's own
+     * security headers (the page's CSP sandbox must reach the WebView unchanged). */
+    fun streamFile(path: String): MediaStream {
+        val route = path.substringBefore('?')
+        require(isCliSite(route) || isCliFileRaw(route)) { "不支持的请求地址" }
+        val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
+        val response = longHttp.newCall(Request.Builder().url(origin.trimEnd('/') + path).header("Authorization", "Bearer $bearer").get().build()).execute()
+        val body = response.body
+        val headers = linkedMapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff")
+        for (name in listOf("Content-Security-Policy", "Access-Control-Allow-Origin", "Cross-Origin-Resource-Policy", "Referrer-Policy", "Content-Disposition", "Content-Length")) {
+            response.header(name)?.let { headers[name] = it }
+        }
+        if (body == null) {
+            val status = response.code
+            response.close()
+            return MediaStream(status, "text/plain", headers, java.io.ByteArrayInputStream(ByteArray(0)))
+        }
+        val closingStream = object : FilterInputStream(body.byteStream()) {
+            override fun close() {
+                try { super.close() } finally { response.close() }
+            }
+        }
+        return MediaStream(response.code, response.header("Content-Type").orEmpty(), headers, closingStream)
+    }
+
     /** Returns an already cached image preview without touching the network. */
     fun cachedImageOnly(path: String, directory: File): Reply? {
         val cli = isCliImage(path)
@@ -223,6 +248,8 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/attach",
             "/api/cli-agents/git",
             "/api/cli-agents/items",
+            "/api/cli-agents/file",
+            "/api/cli-agents/file/site",
         )
         fun usesLongTimeout(route: String, query: String?, method: String) =
             (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route))) ||
@@ -231,6 +258,10 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp", "image/gif" to "gif")
         private val cliImagePath = Regex("^/api/cli-agents/images/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
         fun isCliImage(path: String) = cliImagePath.matches(path)
+        /** A sandboxed NexAgent page preview: the token in the path is its credential; segments stay percent-encoded. */
+        fun isCliSite(encodedPath: String) = encodedPath.startsWith("/api/cli-agents/site/") && !encodedPath.contains("..") &&
+            !encodedPath.contains('\\') && !encodedPath.contains("//") && encodedPath.none { it.code < 32 }
+        fun isCliFileRaw(path: String) = path == "/api/cli-agents/file/raw"
         private val botAvatarPath = Regex("^/api/bots/avatars/[A-Za-z0-9_-]{8,64}$")
         fun isBotAvatar(path: String) = botAvatarPath.matches(path)
         private val attachmentPreview = Regex("^/api/attachments/[a-zA-Z0-9-]+$")

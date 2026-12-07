@@ -16,6 +16,7 @@ public struct FinanceTopic: RowBacked, Identifiable {
     public var source: Row { row["sourceContext"]?.objectValue ?? [:] }
     /// Compact source label aligned with Web `topicSource()` (`飞书 · <群名>` / `飞书私聊` / `飞书话题` / `私人话题`).
     public var sourceLabel: String {
+        if source.string("channel") == "wecom" { return source.string("chatType") == "group" ? "企业微信群聊" : "企业微信私聊" }
         if source.string("channel") == "feishu" {
             if let name = source.string("chatName"), !name.isEmpty { return "飞书 · \(name)" }
             if source.string("chatType") == "p2p" { return "飞书私聊" }
@@ -25,6 +26,7 @@ public struct FinanceTopic: RowBacked, Identifiable {
     }
     /// Subtitle shown in the in-place topic context bar (`回复到飞书话题 · <群名>` / `私人话题`).
     public var contextSubtitle: String {
+        if source.string("channel") == "wecom" { return sourceLabel }
         if audience == "public" {
             if let name = source.string("chatName"), !name.isEmpty { return "回复到飞书话题 · \(name)" }
             return "回复到飞书话题"
@@ -42,13 +44,14 @@ public struct FinanceTopic: RowBacked, Identifiable {
         return String(singleLine.prefix(139)) + "…"
     }
     public var destinationLabel: String {
+        if source.string("channel") == "wecom" { return sourceLabel }
         if source.string("chatType") == "group" { return "飞书 · \(source.string("chatName") ?? source.string("chatId") ?? "群聊")" }
         if source.string("channel") == "feishu" { return "飞书私聊" }
         return audience == "public" ? "公开话题" : "本人私人话题"
     }
 }
 public struct FinanceTopicList: Decodable, Sendable { public let topics: [FinanceTopic] }
-public struct FinanceAssistant: Decodable, Sendable { public let botId: String }
+public struct FinanceAssistant: Decodable, Sendable { public let botId: String? }
 public struct FinanceTopicTasks: Decodable, Sendable {public let tasks:[AgentTask]}
 public struct TopicInputResult: Decodable, Sendable { public let taskId: String?; public let conversationId: String; public let messageId: String; public let queued: Bool? }
 public struct TopicSourceContext: Encodable, Sendable, Equatable {

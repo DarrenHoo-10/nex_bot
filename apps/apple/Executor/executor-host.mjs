@@ -4,7 +4,7 @@
 //   Swift -> host  {op:"init", key:<base64 32 bytes>}                       first line, once
 //                  {id, op:"start", session:{origin,name,token,coreId,sessionId,expiresAt}}
 //                  {id, op:"updateSession", session:{origin,name,token,coreId,sessionId,expiresAt}}
-//                  {id, op:"stop", revoke:bool} | {id, op:"pause", paused:bool}
+//                  {id, op:"stop", revoke:bool}
 //                  {id, op:"reconcile", callId, version} | {id, op:"state"}
 //                  {id, op:"cliAgents", enabled:bool}                         the Agent session switch
 //   host -> Swift  {id, ok:true, state} | {id, ok:false, error}  and unsolicited {event:"state", state}
@@ -167,8 +167,8 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
       case "start": await loginReady; await device.start(validSession(message.session)); return device.state();
       case "updateSession": {
         const next = validSession(message.session);
-        // Rotate token in place when the same session is already running or intentionally paused so active commands and CLI agents are not interrupted.
-        if (device.session && (device.runtime || device.consent?.paused) && device.session.origin === next.origin && device.session.coreId === next.coreId && device.session.sessionId === next.sessionId) {
+        // Rotate the token in place when the same session is already running so active commands and CLI agents are not interrupted.
+        if (device.session && device.runtime && device.session.origin === next.origin && device.session.coreId === next.coreId && device.session.sessionId === next.sessionId) {
           device.session = { ...device.session, token: next.token, expiresAt: next.expiresAt };
           return device.state();
         }
@@ -179,7 +179,6 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
       case "cliAgents": if (typeof message.enabled !== "boolean") throw new Error("invalid enabled"); return device.setCliAgentsEnabled(message.enabled);
       case "computer": if (typeof message.enabled !== "boolean") throw new Error("invalid enabled"); return device.setComputerEnabled(message.enabled);
       case "stop": await device.stop({ revoke: message.revoke === true }); return device.state();
-      case "pause": if (typeof message.paused !== "boolean") throw new Error("invalid paused"); return device.setPaused(message.paused);
       case "reconcile": return device.reconcile(text(message.callId, "callId"), Number(message.version));
       case "state": return device.state();
       default: throw new Error("unknown op");
@@ -191,7 +190,7 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
     let message;
     try { message = JSON.parse(line); } catch { log("ignored malformed line"); continue; }
     const id = message?.id;
-    // Requests run concurrently so pause can interrupt a running start; ClientDevice serializes internally.
+    // Requests run concurrently so stop can interrupt a running start; ClientDevice serializes internally.
     const work = handle(message).then(
       (state) => send({ id, ok: true, state }),
       (error) => send({ id, ok: false, error: error instanceof Error ? error.message : String(error) }));

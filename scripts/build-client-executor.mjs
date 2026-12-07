@@ -3,7 +3,7 @@ import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { createRequire } from "node:module";
-import { cpSync, existsSync, mkdirSync, copyFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, copyFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { htmlPreviewShell } from "../shared/html-preview-shell.mjs";
@@ -33,9 +33,14 @@ if (process.platform === "win32") {
   cpSync(herdrCore, path.join(output, "herdr-core"), { recursive: true });
   // Bundled TokenDance headless collector sidecar (Windows desktop only; yields cleanly if standalone TokenDance runs).
   const tdCollector = await prepareTokenDanceCollector({ root, platform: "win32", arch: "x64" });
+  const collectorDir = path.join(output, "tokendance-collector");
   if (tdCollector.staged && tdCollector.binaryPath) {
-    mkdirSync(path.join(output, "tokendance-collector"), { recursive: true });
-    copyFileSync(tdCollector.binaryPath, path.join(output, "tokendance-collector", "tokendance-collector.exe"));
+    mkdirSync(collectorDir, { recursive: true });
+    copyFileSync(tdCollector.binaryPath, path.join(collectorDir, "tokendance-collector.exe"));
+    copyFileSync(tdCollector.versionFile, path.join(collectorDir, ".version"));
+  } else {
+    rmSync(path.join(collectorDir, "tokendance-collector.exe"), { force: true });
+    rmSync(path.join(collectorDir, ".version"), { force: true });
   }
 }
 const pdfRoot = realpathSync(path.join(root, "node_modules/pdfjs-dist"));

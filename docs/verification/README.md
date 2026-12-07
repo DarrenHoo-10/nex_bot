@@ -1,5 +1,15 @@
 # Verifying OpenMausBot
 
+- [NexAgent 设置侧栏、工作树命名、设备/配额优化与记忆 v2 · 0.9.82 四端发布记录（2026-12-07）](nexagent-settings-0982-release-20261207.md)
+- [NexAgent 文件预览与 HTML 原型 · 0.9.81 四端发布记录（2026-12-06）](nexagent-file-preview-0981-release-20261206.md)
+- [记忆排查与第 0 期修复：Hindsight 密钥、本机向量与 Core 切换（2026-12-06）](memory-audit-20261206.md)
+- [时间线按工作段重做、提问卡片与工作树命名 · 0.9.80 四端发布记录（2026-12-06）](timeline-0980-release-20261206.md)
+- [待办收件箱、会话时间线与会话摘要 · 0.9.79 四端发布记录（2026-12-05）](todo-timeline-0979-release-20261205.md)
+- [四端按住听写、Google 连接预热与采音延迟 · 0.9.78 发布记录（2026-12-04）](press-dictation-0978-release-20261204.md)
+- [Android 麦克风听写与 Google 实测 · 0.2.76 发布记录（2026-12-04）](android-dictation-0276-release-20261204.md)
+- [四端语音听写、Apple 正式签名与 TestFlight · 0.9.77 发布记录（2026-12-04）](dictation-0977-release-20261204.md)
+- [跨设备账号配额、桌面采集器与 Apple 原生界面 · 0.9.76 四端发布记录（2026-12-02）](quota-accounts-0976-release-20261202.md)
+- [跨设备配额、连接器和手机统计页 · Core 和网页部署（2026-12-02）](quota-connectors-mobile-stats-core-20261202.md)
 - [删除助手后重连被锁 · 0.9.75 四端与生产 Core 发布记录（2026-12-01）](deleted-assistant-reconnect-0975-release-20261201.md)
 - [Codex 中断后续发与运行中引导 · 0.9.74 四端与生产 Core 发布记录（2026-12-01）](codex-delivery-0974-release-20261201.md)
 

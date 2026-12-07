@@ -11,7 +11,8 @@ export const updatePlatforms = ["windows", "android", "mac", "ios"] as const;
 export type UpdatePlatform = typeof updatePlatforms[number];
 const manifestPlatforms = [...updatePlatforms, "windows-setup"] as const;
 /** One installer. `tag`, `notes` and `publishedAt` belong to the release that shipped it, which differs per platform after a partial release. */
-export interface ReleaseFile { version: string; file: string; key: string; size: number; sha256: string; tag: string; notes: string; publishedAt: string }
+interface AppleDistribution { notarized?: true; testFlightUrl?: string; appStoreUrl?: string }
+export interface ReleaseFile extends AppleDistribution { version: string; file: string; key: string; size: number; sha256: string; tag: string; notes: string; publishedAt: string }
 export interface ReleaseManifest { version: 1; tag: string; publishedAt: string; notes: string; platforms: Partial<Record<typeof manifestPlatforms[number], ReleaseFile>> }
 export interface ClientUpdate { platform: UpdatePlatform; current: string; available: boolean; version?: string; file?: string; size?: number; sha256?: string; url?: string; notes?: string; tag?: string; publishedAt?: string }
 
@@ -51,6 +52,9 @@ export function parseManifest(value: unknown): ReleaseManifest | undefined {
     const tag = typeof entry.tag === "string" && tagPattern.test(entry.tag) ? entry.tag : keyTag, own = tag === raw.tag;
     platforms[platform] = {
       version, file, key, size: size as number, sha256, tag,
+      ...(platform === "mac" && entry.notarized === true ? { notarized: true } : {}),
+      ...(platform === "ios" && typeof entry.testFlightUrl === "string" && /^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9]+$/.test(entry.testFlightUrl) ? { testFlightUrl: entry.testFlightUrl } : {}),
+      ...(platform === "ios" && typeof entry.appStoreUrl === "string" && /^https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[^/?#]+\/)?id\d+$/.test(entry.appStoreUrl) ? { appStoreUrl: entry.appStoreUrl } : {}),
       notes: typeof entry.notes === "string" ? entry.notes.slice(0, 2000) : own ? notes : "",
       publishedAt: typeof entry.publishedAt === "string" ? entry.publishedAt : own ? publishedAt : "",
     };
@@ -138,10 +142,14 @@ export class ClientUpdateSource {
   async downloads(origin?: string) {
     const manifest = await this.manifest();
     if (!manifest) return undefined;
-    const result: Partial<Record<UpdatePlatform, { name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
+    const result: Partial<Record<UpdatePlatform, AppleDistribution & { name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
     for (const platform of updatePlatforms) {
       const entry = platform === "windows" ? manifest.platforms["windows-setup"] ?? manifest.platforms.windows : manifest.platforms[platform];
-      if (entry) result[platform] = { name: entry.file, url: this.url(platform, entry, origin), size: entry.size, version: entry.version, tag: entry.tag, publishedAt: entry.publishedAt, sha256: entry.sha256 };
+      if (entry) result[platform] = { name: entry.file, url: this.url(platform, entry, origin), size: entry.size, version: entry.version, tag: entry.tag, publishedAt: entry.publishedAt, sha256: entry.sha256,
+        ...(entry.notarized ? { notarized: true } : {}),
+        ...(entry.testFlightUrl ? { testFlightUrl: entry.testFlightUrl } : {}),
+        ...(entry.appStoreUrl ? { appStoreUrl: entry.appStoreUrl } : {}),
+      };
     }
     return result;
   }

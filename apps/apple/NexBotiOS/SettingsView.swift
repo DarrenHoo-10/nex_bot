@@ -72,7 +72,7 @@ struct SettingsDetailView: View {
                 case .model: SettingsModelView(workspace: workspace, form: modelForm)
                 case .memory: SettingsMemoryView(workspace: workspace)
                 case .team: AgentTeamSettingsView(workspace: workspace)
-                case .stats: AgentStatsView(client: workspace.client, devices: [])
+                case .stats: AgentStatsView(client: workspace.client, devices: [], embeddedInScrollView: true)
                 case .connectors: ConnectorsView(workspace: workspace)
                 case .secrets: SecretsManagementView(workspace: workspace)
                 case .devices: DevicesView(workspace: workspace)
@@ -129,6 +129,7 @@ struct SettingsDetailView: View {
                 FactRow(title: "本次登录有效期", value: model.credential.map { Self.date(Date(timeIntervalSince1970: $0.expiresAt / 1000)) } ?? "—")
             }
             .padding(.horizontal, 14).cardStyle()
+            DailyPanelToggle(workspace: workspace)
             HStack {
                 Text("登录设备").font(.subheadline.weight(.semibold))
                 Spacer()

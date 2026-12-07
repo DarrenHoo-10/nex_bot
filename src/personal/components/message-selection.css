@@ -1,0 +1,13 @@
+.selectable-message.selecting { display: flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; }
+.selectable-message.selecting > input { flex: none; width: 18px; height: 18px; cursor: pointer; }
+.selectable-message-content { min-width: 0; flex: 1; }
+.message-selection-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px; }
+.message-selection-bar button, .message-selection-bar select { padding: 6px 10px; font: inherit; }
+.message-selection-bar select { max-width: 100%; }
+.history-print { display: none; }
+@media print {
+  body:has(> .history-print) { display: block !important; overflow: visible !important; height: auto !important; }
+  body:has(> .history-print) > :not(.history-print) { display: none !important; }
+  html:has(.history-print) { height: auto !important; overflow: visible !important; }
+  .history-print { display: block; white-space: pre-wrap; overflow-wrap: anywhere; color: black; background: white; font: 11pt/1.6 sans-serif; }
+}

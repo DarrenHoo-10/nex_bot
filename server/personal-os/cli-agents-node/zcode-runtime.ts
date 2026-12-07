@@ -699,7 +699,8 @@ export class ZcodeRuntime {
     clearTimeout(session.idle);
     if (this.disposed) return;
     session.idle = setTimeout(() => {
-      if (session.active) return;
+      // a turn still running when the timer fires: look again after another idle period
+      if (session.active) return this.armSessionIdle(session);
       void this.releaseSession(session).catch(() => {});
     }, IDLE_MS);
     session.idle.unref();
@@ -738,11 +739,8 @@ export class ZcodeRuntime {
     const managed = this.sessions.get(id);
     if (managed?.active) throw new ZcodeError("busy", "会话正在运行，请先停止后再删除");
     if (managed) await this.releaseSession(managed);
-    const ignorePids = this.ownPids();
-    for (const db of this.dbs) {
-      if (db.isRunningExternally(id, ignorePids)) {
-        throw new ZcodeError("open_elsewhere", "会话正在 ZCode 中运行，请先关闭后再删除");
-      }
+    if (this.isOpenElsewhere(id)) {
+      throw new ZcodeError("open_elsewhere", "会话正在 ZCode 中运行，请先关闭后再删除");
     }
     let deleted = false;
     for (const db of this.dbs) {
@@ -987,9 +985,6 @@ export class ZcodeRuntime {
       return;
     }
 
-    if (this.isOpenElsewhere(row.nativeId)) {
-      throw new ZcodeError("open_elsewhere", "请先关闭电脑上打开此会话的 ZCode");
-    }
     const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(row.cwd);
     const session: Session = {
@@ -1171,7 +1166,6 @@ export class ZcodeRuntime {
 
     const server = await this.ensureServer();
     if (!session.subscribed) {
-      if (!steer && this.isOpenElsewhere(id)) throw new ZcodeError("open_elsewhere", "请先关闭电脑上打开此会话的 ZCode");
       await this.attachExisting(server, session, session.settings);
     }
 

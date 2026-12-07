@@ -12,8 +12,8 @@ if (process.platform === "win32" && process.isMainFrame) {
 }
 contextBridge.exposeInMainWorld("nex", {
   mode: "client",
+  saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
   deviceState: () => ipcRenderer.invoke("client:device-state"),
-  setDevicePaused: (paused) => ipcRenderer.invoke("client:device-paused", paused),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),
   setComputerEnabled: (enabled) => ipcRenderer.invoke("client:computer-enabled", enabled),
   reconcileDevice: (id, version) => ipcRenderer.invoke("client:device-reconcile", id, version),
@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("nex", {
   cancelResume: () => ipcRenderer.invoke("client:cancel-resume"),
   disconnect: () => ipcRenderer.invoke("client:disconnect"),
   openExternal: (url) => ipcRenderer.invoke("client:external", url),
+  openPath: (target) => ipcRenderer.invoke("client:open-path", target),
+  revealPath: (target) => ipcRenderer.invoke("client:reveal-path", target),
   preferences: () => Promise.resolve({ openAtLogin: false, notifications: false }),
   quit: () => ipcRenderer.invoke("client:quit"),
   closeWindow: () => ipcRenderer.invoke("client:quit"),

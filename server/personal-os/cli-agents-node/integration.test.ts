@@ -192,11 +192,10 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   const desktopId = "c75d00aa-0000-4000-8000-000000000003";
   const desktopLog = path.join(desktopDir, "brain", desktopId, ".system_generated", "logs", "transcript_full.jsonl");
   const transcript = path.join(agyDir, "brain", nativeId, ".system_generated", "logs", "transcript_full.jsonl");
-  let writerOpen = true;
   const s = await stack({
     agyDir, agyDesktopDir: desktopDir, binary: null,
     resolveCli: async (engine: string) => engine === "agy" ? executable : null,
-    agyWriters: async () => ({ sessions: new Set(writerOpen ? [nativeId] : []), unknown: false }),
+    agyWriters: async () => ({ sessions: new Set([nativeId]), unknown: false }),
   }, ({ workDir }) => {
     mkdirSync(path.dirname(transcript), { recursive: true });
     const at = new Date(Date.now() - 60_000).toISOString();
@@ -229,13 +228,12 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   await until(() => readFileSync(desktopLog, "utf8").includes("context desktop context"), "desktop reply in original profile");
   const key = `${s.deviceId}:agy:${nativeId}`;
   expect(s.hub.list().sessions).toContainEqual(expect.objectContaining({ key, state: "idle", liveIn: "terminal" }));
-  const refused = await s.call("cli-agents/continue", { key });
-  expect(refused.data.code).toBe("open_elsewhere");
+  const deleteRefused = await s.call("cli-agents/sessions/delete", { key });
+  expect(deleteRefused.data.code).toBe("open_elsewhere");
 
   const models = await s.call(`cli-agents/models?deviceId=${s.deviceId}&engine=agy`);
   expect(models.data.models).toEqual([{ id: "gemini-fixture", label: "Gemini Fixture", efforts: ["low", "high"] }]);
 
-  writerOpen = false;
   const continued = await s.call("cli-agents/continue", { key });
   expect(continued).toEqual({ status: 200, data: { key } });
   const payload = { key, text: "continue in NexAgent", delivery: "send", clientMessageId: "agy-message", requestId: "agy-request" };

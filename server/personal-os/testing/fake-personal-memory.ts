@@ -44,6 +44,19 @@ export async function startFakePersonalMemory() {
         const lines=[...(data.topic?.body.split('\n')??[]),...data.facts.map(fact=>fact.content)].filter((line,index,all)=>all.indexOf(line)===index);
         while(lines.length>1&&tokens(lines.join('\n'))>380)lines.shift();
         answer=JSON.stringify({topics:[{...(data.topic?{id:data.topic.id}:{}),title:data.topic?.title??data.facts[0].content.slice(0,12),summary:data.facts.at(-1)!.content.slice(0,40),body:lines.join('\n'),facts:data.facts.map(fact=>fact.id)}]});
+      }else if(instruction.includes('从编码会话的轮次里提取')){
+        // NexAgent decisions: a prompt that sets something for the future ("以后…") is a decision, the rest are requests.
+        const data=JSON.parse(input) as {turns:Array<{ref:string;prompt:string}>};
+        answer=JSON.stringify({items:data.turns.filter(turn=>turn.prompt.includes('以后')).map(turn=>({ref:turn.ref,statement:turn.prompt}))});
+      }else if(instruction.includes('重新判断已有记忆的归类')){
+        // Memory v2 cleanup (classes-v1): an item that cites the user is the user's word; a lesson or way of working is about the
+        // assistant itself, everything else about the world; health words make it restricted.
+        const data=JSON.parse(input) as {items:Array<{id:string;title:string;content:string;roles:string[]}>};
+        answer=JSON.stringify({items:data.items.map(item=>({id:item.id,speaker:item.roles.includes('user')?'user':'assistant',about:/教训|做法/.test(item.title+item.content)?'assistant':'world',category:/过敏|健康/.test(item.content)?'health':'rule'}))});
+      }else if(instruction.includes('判断两个主题是否是同一件事')){
+        // Memory v2 cleanup (dedupe-v1): one subject unless the other says it is another matter; the bodies are joined.
+        const data=JSON.parse(input) as {topic:{id:string;title:string;body:string};other:{title:string;body:string};facts:Array<{id:string}>};
+        answer=JSON.stringify(data.other.body.includes('另一回事')?{same:false}:{same:true,topics:[{id:data.topic.id,title:data.topic.title,summary:data.topic.title,body:[data.topic.body,data.other.body].join('\n'),facts:data.facts.map(fact=>fact.id)}]});
       }else if(instruction.includes('筛选旧记忆')){
         const data=JSON.parse(input) as {items:Array<{id:string;content:string}>};
         answer=JSON.stringify({retire:data.items.filter(item=>!worthKeeping('user',item.content)).map(item=>({id:item.id,reason:'助手自述或一次性过程细节'}))});

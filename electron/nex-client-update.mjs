@@ -89,6 +89,16 @@ async function renameWithRetry(from, to, attempts = 5, delayMs = 200) {
   }
 }
 
+/** -1, 0 or 1 for dotted numeric versions ("0.9.79" vs "0.9.8"). */
+export function compareVersions(a, b) {
+  const left = String(a).split(".").map(Number), right = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const diff = (left[i] || 0) - (right[i] || 0);
+    if (diff) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
 /**
  * Checks Core for a newer Windows client, downloads it in the background and
  * verifies its size and SHA-256 before offering it. Continues checking even
@@ -140,6 +150,28 @@ export class ClientUpdater {
     this.readyOffer = undefined;
     this.readyFile = undefined;
     this.file = undefined;
+  }
+  /**
+   * Deletes installers this client no longer needs: any setup at or below the
+   * running version (already installed or older), leftover partial downloads
+   * and unknown files. Only the newest installer above the running version is
+   * kept, since it may still be offered. Call before the first check.
+   */
+  pruneDownloads() {
+    if (this.busy) return [];
+    let entries;
+    try { entries = readdirSync(this.directory, { withFileTypes: true }); } catch { return []; }
+    const newer = entries
+      .map((entry) => ({ entry, match: entry.isFile() ? setupPattern.exec(entry.name) : null }))
+      .filter(({ match }) => match && compareVersions(match[1], this.version) > 0)
+      .sort((a, b) => compareVersions(b.match[1], a.match[1]));
+    const keep = newer[0]?.entry.name;
+    const removed = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name === keep) continue;
+      try { rmSync(path.join(this.directory, entry.name), { force: true }); removed.push(entry.name); } catch { /* in use: next start */ }
+    }
+    return removed;
   }
   restoreReady(error) {
     if (!this.hasReadyFile()) return false;

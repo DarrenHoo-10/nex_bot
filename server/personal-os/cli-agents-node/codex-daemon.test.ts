@@ -375,6 +375,41 @@ describe("approvals", () => {
     expect(found[0].summary.length).toBeLessThanOrEqual(1000);
   });
 
+  it("asks request_user_input as a question card and files each answer under its id", async () => {
+    const { server, emitted, daemons } = await ready();
+    server.push({
+      id: "q1",
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: THREAD, turnId: "t", itemId: "i",
+        questions: [
+          { id: "scope", header: "范围", question: "这次改哪些端？", isOther: true, options: [{ label: "四端", description: "全部" }, { label: "仅 Web" }] },
+          { id: "when", header: "时间", question: "什么时候发？", options: [] },
+        ],
+      },
+    });
+    const [request] = requests(emitted);
+    expect(request.kind).toBe("question");
+    expect(request.tool).toBe("request_user_input");
+    expect(request.questions).toEqual([
+      { question: "这次改哪些端？", header: "范围", options: [{ label: "四端", description: "全部" }, { label: "仅 Web" }] },
+      { question: "什么时候发？", header: "时间", options: [] },
+    ]);
+    expect(() => daemons.answer({ id: request.id, decision: "allow", answers: { "这次改哪些端？": "四端" } })).toThrow();
+    expect(daemons.answer({ id: request.id, decision: "allow", answers: { "这次改哪些端？": "四端", "什么时候发？": "今晚" } })).toBe("ok");
+    expect(server.received.at(-1)).toEqual({ id: "q1", result: { answers: { scope: { answers: ["四端"] }, when: { answers: ["今晚"] } } } });
+  });
+
+  it("answers no question when the card is dismissed, and leaves a question without ids to the other clients", async () => {
+    const { server, emitted, daemons } = await ready();
+    server.push({ id: "q2", method: "item/tool/requestUserInput", params: { threadId: THREAD, turnId: "t", itemId: "i", questions: [{ question: "没有 id？", options: [] }] } });
+    expect(requests(emitted)).toHaveLength(0);
+    server.push({ id: "q3", method: "item/tool/requestUserInput", params: { threadId: THREAD, turnId: "t", itemId: "j", questions: [{ id: "a", question: "继续吗？", options: [{ label: "继续" }] }] } });
+    const [request] = requests(emitted);
+    daemons.answer({ id: request.id, decision: "deny" });
+    expect(server.received.at(-1)).toEqual({ id: "q3", result: { answers: {} } });
+  });
+
   it("closes the request as terminal when the daemon says another client resolved it", async () => {
     const { server, emitted, daemons } = await ready();
     server.push({ id: "srv-2", method: "item/commandExecution/requestApproval", params: { threadId: THREAD, turnId: "t", itemId: "i", command: "ls" } });
@@ -482,6 +517,22 @@ describe("the proxy connector", () => {
 
     const unsafe = proxyConnector({ codexPath: async () => "C:\\a&b\\codex.cmd", platform: "win32", spawnFn: spawnFn as never });
     await expect(unsafe("C:\\h")).rejects.toMatchObject({ code: "cli_missing" });
+  });
+
+  it("ends the whole cmd.exe tree when a Windows shim peer closes", async () => {
+    const { child } = fakeChild();
+    child.pid = 4242;
+    child.exitCode = null;
+    const spawnFn = vi.fn(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+    const killTreeFn = vi.fn();
+    const connect = proxyConnector({ codexPath: async () => "C:\\npm\\codex.cmd", env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" }, platform: "win32", spawnFn: spawnFn as never, killTreeFn });
+    const peer = await connect("C:\\Users\\u\\.codex");
+    peer.close();
+    expect(killTreeFn).toHaveBeenCalledWith(4242);
+    expect(child.kill).not.toHaveBeenCalled();
   });
 
   it("fails as cli_missing when Codex is not installed", async () => {

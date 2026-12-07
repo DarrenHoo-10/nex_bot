@@ -41,10 +41,13 @@ export class ClientUpdater {
   set(status: string, extra?: Partial<ClientUpdateSnapshot>): void;
   clearReady(): void;
   restoreReady(error?: string): boolean;
+  pruneDownloads(): string[];
   check(origin: string, options?: { background?: boolean; prefetchedOffer?: ClientUpdateOffer }): Promise<ClientUpdateSnapshot>;
   checkIfStale(origin: string, options?: { minIntervalMs?: number; background?: boolean }): Promise<ClientUpdateSnapshot>;
   prepareInstall(origin?: string, options?: { freshnessTimeoutMs?: number }): Promise<PrepareInstallResult>;
 }
+
+export function compareVersions(a: string, b: string): -1 | 0 | 1;
 
 export interface InstallerLauncherProcess {
   once(event: "error", listener: (error: Error) => void): unknown;

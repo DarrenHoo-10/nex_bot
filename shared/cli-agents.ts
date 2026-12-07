@@ -16,6 +16,7 @@ import {
   type CliTeamRunView,
   type CliTeamStartMeta,
 } from "./cli-team.ts";
+import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
@@ -665,11 +666,12 @@ export interface CliError {
  * (`models`). Older executors send none. */
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
- * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`). */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team";
+ * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`). */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files"];
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -692,6 +694,7 @@ export function isCliBranchName(value: unknown): value is string {
 export const CLI_OUTDATED_TEXT = "电脑端版本过旧，升级后可用";
 
 export interface CliAgentsCapability {
+  turnLedger?: 1;
   version: 1;
   engines: CliEngine[];
   terminal: { name: "herdr-core"; version: string; ready: boolean; error?: string };
@@ -916,6 +919,10 @@ export const CLI_HISTORY_VIDEO_MAX = 25 * 1024 * 1024;
 export const HISTORY_IMAGE_LOCATOR = /^history:(\d{1,16}):[0-9a-f]{64}$/;
 export const CLI_ATTACH_NAME_MAX = 200;
 const ATTACH_BASE64_MAX = Math.ceil(CLI_ATTACH_MAX_BYTES / 3) * 4;
+/** The most of one file `file` returns: enough for a prototype's images and scripts,
+ * small enough for one device message (base64 is 4/3 of it). */
+export const CLI_FILE_MAX_BYTES = 8 * 1024 * 1024;
+const FILE_BASE64_MAX = Math.ceil(CLI_FILE_MAX_BYTES / 3) * 4;
 /** The largest message the executor takes from Core: one attachment plus its envelope. */
 export const CLI_LINK_FRAME_MAX = 12 * 1024 * 1024;
 
@@ -958,6 +965,7 @@ export const CLI_OPS = [
   "branches",
   "archive",
   "delete",
+  "file",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
@@ -984,6 +992,8 @@ export interface CliOpArgs {
      * dirty tree would refuse: discard them, or let git carry them over; absent
      * refuses the switch (the composer asks the user first) */
     branchDirty?: "discard" | "keep";
+    /** create `branch` via `git switch -c` inside `cwd` when it does not exist yet */
+    branchCreate?: boolean;
     /** a real context fork of this session (same device and engine as `engine`):
      * the CLI resumes it into a new session id instead of starting blank. A device
      * that does not list the engine in `capability.forkEngines` must not be sent it. */
@@ -1026,6 +1036,9 @@ export interface CliOpArgs {
   archive: { ref: CliSessionRef; archived: boolean };
   /** permanently delete a native session on the computer */
   delete: { ref: CliSessionRef };
+  /** read-only: the first `maxBytes` of a file. `path` is absolute or relative to the
+   * session's folder; with `root` (an absolute folder) the file must lie inside it. */
+  file: { ref: CliSessionRef; path: string; root?: string; maxBytes: number };
 }
 
 export interface CliSearchHit {
@@ -1041,6 +1054,8 @@ export interface CliGitInfo {
   project?: string;
   /** the working tree the session runs in */
   worktree?: string;
+  /** user-defined alias for `worktree`, populated by Core when bound */
+  worktreeName?: string;
   branch?: string;
   head?: string;
   /** changed files, porcelain names relative to the worktree */
@@ -1049,6 +1064,85 @@ export interface CliGitInfo {
   removed?: number;
   /** set when source is "failed": the short reason, no absolute paths */
   error?: string;
+}
+
+export interface CliGitWorktree {
+  path: string;
+  /** Display name only. Absent when HEAD is detached. */
+  branch?: string;
+}
+
+export const CLI_WORKTREE_NAME_MAX = 60;
+export const CLI_NAMED_WORKTREES_LIMIT = 200;
+
+export interface CliNamedWorktree {
+  id: string;
+  deviceId: string;
+  repoRoot: string;
+  path: string;
+  name: string;
+  /** Live branch checked out in this worktree when present on disk. */
+  branch?: string;
+  /** True when `git worktree list` no longer reports this path. */
+  stale?: boolean;
+  lastUsedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CliWorktreeClassification {
+  kind: "local" | "tool";
+  tool?: string;
+  folder: string;
+}
+
+/** Canonical comparison key for worktree & repo paths across separators, long-path prefixes, and case. */
+export function normalizeWorktreePathKey(raw: string): string {
+  const clean = raw
+    .trim()
+    .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+    .replace(/^\\\\\?\\/, "")
+    .replace(/[\\/]+/g, "/");
+  if (clean === "/") return "/";
+  if (/^[a-zA-Z]:\/?$/.test(clean)) return `${clean[0].toLowerCase()}:/`;
+  return clean.replace(/\/+$/, "").toLowerCase();
+}
+
+/** Classifies a git worktree path into user-managed local worktrees vs third-party / temp / team tool worktrees. */
+export function classifyWorktreePath(rawPath: string): CliWorktreeClassification {
+  const key = normalizeWorktreePathKey(rawPath);
+  const parts = rawPath.replace(/^\\\\\?\\/, "").split(/[\\/]+/).filter(Boolean);
+  const base = parts[parts.length - 1] || rawPath;
+  const tail2 = parts.length >= 2 ? `${parts[parts.length - 2]}/${base}` : base;
+
+  if (/\/\.codex\/worktrees\//.test(key)) return { kind: "tool", tool: "Codex", folder: tail2 };
+  if (/\/\.gemini\/antigravity\/worktrees\//.test(key)) return { kind: "tool", tool: "Gemini", folder: base };
+  if (/\/\.claude\/worktrees\//.test(key)) return { kind: "tool", tool: "Claude", folder: base };
+  if (/\/\.zcode\/worktrees\//.test(key)) return { kind: "tool", tool: "ZCode", folder: tail2 };
+  if (/\/appdata\/local\/temp\/|^\/(?:private\/)?tmp\//.test(key)) return { kind: "tool", tool: "临时", folder: base };
+  if (/-team-[a-z0-9]+$/i.test(base) || /\/\.nexbot-worktrees\/.*\/\.nexbot-worktrees\//.test(key)) {
+    return { kind: "tool", tool: "协作", folder: base };
+  }
+  return { kind: "local", folder: base };
+}
+
+/** Suggests a concise editable display name when binding an existing worktree. */
+export function suggestWorktreeAlias(tree: { path: string; branch?: string }): string {
+  const { folder } = classifyWorktreePath(tree.path);
+  const raw = (tree.branch?.split("/").pop() || folder || "").replace(/[-_]+/g, " ").trim();
+  return (raw || folder).slice(0, CLI_WORKTREE_NAME_MAX);
+}
+
+/** Default display name for a newly created worktree when the user leaves the name blank. */
+export function randomWorktreeName(): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return `工作树-${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("")}`;
 }
 
 export interface CliGitBranches {
@@ -1060,6 +1154,12 @@ export interface CliGitBranches {
   dirty?: boolean;
   /** local branches of the repository, current / main / master first */
   branches: string[];
+  /** Existing checkouts on this device. Older executors omit this field. */
+  worktrees?: CliGitWorktree[];
+  /** Main repository root derived from `worktrees[0]`. */
+  repoRoot?: string;
+  /** User-named favorite worktrees for this repository on this device. */
+  namedWorktrees?: CliNamedWorktree[];
 }
 
 export interface CliOpResult {
@@ -1082,6 +1182,17 @@ export interface CliOpResult {
   branches: CliGitBranches;
   archive: Record<string, never>;
   delete: Record<string, never>;
+  file: CliFileRead;
+}
+
+/** A file the device read for `file`: its resolved absolute path, its full size and
+ * modification time, and the first bytes (base64; `truncated` when there were more). */
+export interface CliFileRead {
+  path: string;
+  size: number;
+  mtime: number;
+  data: string;
+  truncated: boolean;
 }
 
 export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
@@ -1105,6 +1216,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   branches: 8000,
   archive: 20_000,
   delete: 20_000,
+  file: 30_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1185,6 +1297,7 @@ export interface CliQueueView {
 // Device -> Core (DCP)
 
 export type DeviceCliMessage =
+  | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
@@ -1206,7 +1319,7 @@ export type CoreCliMessage =
   | { type: "cli.term.resize"; sid: number; cols: number; rows: number }
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
-  | { type: "cli.resync"; reconcileOps?: string[] }
+  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
   | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
@@ -1227,7 +1340,7 @@ export type ClientMessage =
 
 export type ServerMessage =
   | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[] }
-  | { type: "list.delta"; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
+  | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
   | { type: "items"; key: CliSessionKey; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
@@ -1576,7 +1689,7 @@ function capability(value: unknown): CliAgentsCapability {
     }
   }
   const agyNeedsUpdate = optBool(o, "agyNeedsUpdate");
-  return { version: 1, engines, terminal, ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
+  return { version: 1, engines, terminal, ...(o.turnLedger === 1 ? { turnLedger: 1 } : {}), ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
 }
 
 function deviceView(value: unknown): CliDeviceView {
@@ -1812,8 +1925,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       // a fork resumes a session of the engine being started, never another one
       if (!forkFrom.startsWith(`${engine}:`)) fail();
     }
+    const branchDirty = present(o, "branchDirty") ? oneOf(o.branchDirty, ["discard", "keep"] as const) : undefined;
+    const branchCreate = present(o, "branchCreate") ? bool(o.branchCreate) || undefined : undefined;
     const createDir = present(o, "createDir") ? bool(o.createDir) || undefined : undefined;
     if (branch && (worktree || forkFrom || createDir)) fail();
+    if ((branchDirty || branchCreate) && !branch) fail();
     let team: CliTeamStartMeta | undefined;
     if (present(o, "team")) {
       const parsed = parseTeamStartMeta(o.team);
@@ -1827,6 +1943,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       rows: present(o, "rows") ? rows(o.rows) : undefined,
       worktree,
       branch,
+      branchDirty,
+      branchCreate,
       forkFrom,
       createDir,
       team,
@@ -1867,6 +1985,12 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   archive: (o) => ({ ref: ref(o.ref), archived: bool(o.archived) }),
   delete: (o) => ({ ref: ref(o.ref) }),
+  file: (o) => {
+    const path = str(o.path, CLI_LIMITS.cwd, 1);
+    const root = optStr(o, "root", CLI_LIMITS.cwd, 1);
+    if (path.includes("\0") || (root !== undefined && !isAbsoluteCwd(root))) fail();
+    return pick({ ref: ref(o.ref), path, root, maxBytes: int(o.maxBytes, 1, CLI_FILE_MAX_BYTES) });
+  },
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -1946,6 +2070,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       source,
       project: optStr(o, "project", CLI_LIMITS.cwd, 1),
       worktree: optStr(o, "worktree", CLI_LIMITS.cwd, 1),
+      worktreeName: optStr(o, "worktreeName", CLI_WORKTREE_NAME_MAX, 1),
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
@@ -1977,6 +2102,12 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   branches: (o) => gitBranches(o),
   archive: () => ({}),
   delete: () => ({}),
+  file: (o) => {
+    const path = str(o.path, CLI_LIMITS.cwd, 1);
+    const data = str(o.data, FILE_BASE64_MAX);
+    if (!isAbsoluteCwd(path) || base64DecodedLength(data) < 0) fail();
+    return { path, size: int(o.size, 0, Number.MAX_SAFE_INTEGER), mtime: int(o.mtime, 0, Number.MAX_SAFE_INTEGER), data, truncated: bool(o.truncated) };
+  },
 };
 
 export interface SkillOption { name: string; description: string }
@@ -2015,6 +2146,35 @@ export function parseCliDirListing(value: unknown): CliDirListing | null {
   return guard(() => dirListing(rec(value)));
 }
 
+function namedWorktree(value: unknown): CliNamedWorktree {
+  const o = rec(value);
+  const repoRoot = o.repoRoot;
+  const path = o.path;
+  if (!isAbsoluteCwd(repoRoot) || !isAbsoluteCwd(path)) fail();
+  const name = str(o.name, CLI_WORKTREE_NAME_MAX, 1).trim();
+  if (!name) fail();
+  return pick({
+    id: str(o.id, 128, 1),
+    deviceId: deviceIdOf(o.deviceId),
+    repoRoot,
+    path,
+    name,
+    branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
+    stale: o.stale === true ? true : undefined,
+    lastUsedAt: optInt(o, "lastUsedAt", 0, COUNTER_MAX),
+    createdAt: int(o.createdAt, 0, COUNTER_MAX),
+    updatedAt: int(o.updatedAt, 0, COUNTER_MAX),
+  });
+}
+
+export function parseCliNamedWorktree(value: unknown): CliNamedWorktree | null {
+  return guard(() => namedWorktree(value));
+}
+
+export function parseCliNamedWorktrees(value: unknown): CliNamedWorktree[] | null {
+  return guard(() => arr(value, CLI_NAMED_WORKTREES_LIMIT).map(namedWorktree));
+}
+
 export function parseCliGitBranches(value: unknown): CliGitBranches | null {
   return guard(() => gitBranches(rec(value)));
 }
@@ -2029,11 +2189,25 @@ function gitBranches(o: Rec): CliGitBranches {
     branches.push(entry);
   }
   const current = present(o, "current") && isCliBranchName(o.current) ? o.current : undefined;
+  const worktrees = Array.isArray(o.worktrees) ? arr(o.worktrees, CLI_BRANCH_LIMIT).flatMap((entry) => {
+    const tree = rec(entry);
+    return isAbsoluteCwd(tree.path) ? [pick({ path: tree.path, branch: optStr(tree, "branch", CLI_LIMITS.gitBranch, 1) })] : [];
+  }) : undefined;
+  const repoRoot = present(o, "repoRoot") && isAbsoluteCwd(o.repoRoot) ? o.repoRoot : undefined;
+  const namedWorktrees = Array.isArray(o.namedWorktrees)
+    ? arr(o.namedWorktrees, CLI_NAMED_WORKTREES_LIMIT).flatMap((entry) => {
+        const parsed = parseCliNamedWorktree(entry);
+        return parsed ? [parsed] : [];
+      })
+    : undefined;
   return pick({
     git,
     current,
     dirty: o.dirty === true ? true : undefined,
     branches,
+    worktrees,
+    repoRoot,
+    namedWorktrees,
   });
 }
 
@@ -2124,10 +2298,36 @@ function plainJson(value: unknown, depth: number): unknown {
 // ---------------------------------------------------------------------------
 // Parsers: messages
 
+function turnDigest(value: unknown): TurnDigest {
+  if (new TextEncoder().encode(JSON.stringify(value)).length > TURN_BYTES) fail();
+  const o = rec(value), plan = rec(o.plan);
+  const time = (v: unknown) => int(v, 0, Number.MAX_SAFE_INTEGER);
+  const outcome = oneOf(o.outcome, ["open", "end", "error", "interrupted"] as const);
+  const startedAt = time(o.startedAt), endedAt = o.endedAt === null ? null : time(o.endedAt);
+  if ((outcome === "open") !== (endedAt === null) || (endedAt !== null && endedAt < startedAt)) fail();
+  return {
+    turnId: str(o.turnId, 256, 1), startedAt, endedAt, outcome,
+    prompt: str(o.prompt, 400), reply: str(o.reply, 800),
+    plan: { done: arr(plan.done, 128).map(v => str(v, 512)), doing: plan.doing === null ? null : str(plan.doing, 512),
+      completed: int(plan.completed, 0, COUNTER_MAX), total: int(plan.total, 0, COUNTER_MAX) },
+    events: arr(o.events, 64).map(v => {
+      const e = rec(v);
+      return { ts: time(e.ts), kind: oneOf(e.kind, ["commit", "push"] as const), label: str(e.label, 256) };
+    }),
+    tools: arr(o.tools, 5).map(v => {
+      const [name, count] = arr(v, 2);
+      return [str(name, 128, 1), int(count, 1, COUNTER_MAX)];
+    }),
+  };
+}
+
 export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
   return guard((): DeviceCliMessage => {
     const o = rec(value);
     switch (o.type) {
+      case "cli.turns":
+        return { type: "cli.turns", ref: ref(o.ref), deviceNow: int(o.deviceNow, 1, Number.MAX_SAFE_INTEGER),
+          turns: arr(o.turns, 32).flatMap(value => { const digest = guard(() => turnDigest(value)); return digest ? [digest] : []; }) };
       case "cli.sessions":
         return {
           type: "cli.sessions",
@@ -2259,6 +2459,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
       case "cli.resync":
         return pick({
           type: "cli.resync" as const,
+          turnLedger: o.turnLedger === 1 ? 1 as const : undefined,
           reconcileOps: present(o, "reconcileOps")
             ? arr(o.reconcileOps, 50).map((entry) => str(entry, CLI_LIMITS.opId, 1))
             : undefined,
@@ -2365,6 +2566,7 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
       case "list.delta":
         return pick({
           type: "list.delta" as const,
+          summarySettingsChanged: optBool(o, "summarySettingsChanged"),
           upserts: arr(o.upserts, CLI_LIMITS.listSessions).map(sessionView),
           removes: arr(o.removes, CLI_LIMITS.listSessions).map(key),
           devices: present(o, "devices") ? arr(o.devices, CLI_LIMITS.devices).map(deviceView) : undefined,

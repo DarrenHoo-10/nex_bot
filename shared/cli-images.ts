@@ -85,6 +85,14 @@ export function videoExtensionForMime(mime: string): string {
   return "mp4";
 }
 
+export function imageExtensionForMime(mime: string): string {
+  const normalized = mime.split(";", 1)[0]!.trim().toLowerCase();
+  if (normalized === "image/jpeg") return "jpg";
+  if (normalized === "image/webp") return "webp";
+  if (normalized === "image/gif") return "gif";
+  return "png";
+}
+
 export const CLI_IMAGE_PREFIX = "/api/cli-agents/images/";
 const imageId = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 export const cliImageId = (path: string) => new RegExp(`^${CLI_IMAGE_PREFIX}(${imageId})$`).exec(path)?.[1];
@@ -97,6 +105,34 @@ export function mapCliImageLinks(text: string, href: (id: string, original: stri
 
 export function privateCliImageLinks(text: string): string {
   return text.replace(new RegExp(`https?://[^/\\s()"'<>]+${CLI_IMAGE_PREFIX}(${imageId})\\?ticket=[0-9]+\\.[0-9a-f]{64}`, "g"), CLI_IMAGE_PREFIX + "$1");
+}
+
+/** Strips signed tickets and appends the device-local media path right under each downloaded NexAgent image/video link,
+ * so terminal-based CLIs (Claude Code, Codex) can read the file directly via local file tools without seeing tickets. */
+export function localizeCliImageReferences(
+  text: string,
+  localMedia: (id: string) => { kind: "image" | "video"; path: string } | undefined,
+): string {
+  return text.replace(
+    new RegExp(`(!\\[[^\\]\\n]*\\]\\()((?:https?://[^/\\s()]+)?${CLI_IMAGE_PREFIX}(${imageId})(?:\\?ticket=[0-9]+\\.[0-9a-f]{64})?)\\)`, "g"),
+    (match, before: string, _original: string, id: string) => {
+      const entry = localMedia(id);
+      if (!entry) return match;
+      const label = entry.kind === "video" ? "本地视频" : "本地图片";
+      return `${before}${CLI_IMAGE_PREFIX}${id})\n${label}：${entry.path}`;
+    },
+  );
+}
+
+const LOCAL_CLI_MEDIA_HINT = new RegExp(
+  `(!\\[[^\\]\\n]*\\]\\(${CLI_IMAGE_PREFIX}(${imageId})\\))\\r?\\n本地(?:图片|视频)：[^\\r\\n]*\\2\\.[a-z0-9]+`,
+  "gi",
+);
+
+/** Removes the device-local path hints added by `localizeCliImageReferences` when reading transcripts back for UI display. */
+export function stripLocalCliMediaHints(text: string): string {
+  if (!text.includes("本地图片：") && !text.includes("本地视频：")) return text;
+  return text.replace(LOCAL_CLI_MEDIA_HINT, "$1");
 }
 
 export const cliImageReference = (name: string, path: string) => `![${name.replace(/[\\[\]\\\\\r\n]/g, "_")}](${path})`;

@@ -32,12 +32,23 @@ If Xcode reports "iOS 18.5 is not installed" (no iOS platform/simulator runtime 
 
 The built Mac app is `/tmp/nexbot-dd/Build/Products/Debug/NexBot.app`. The Mac app is not sandboxed.
 
-### Mac signing
+### Mac & iOS signing, notarization and TestFlight/App Store
 
-`Config/Mac.xcconfig` signs ad-hoc by default. macOS then treats every rebuild as a new app and asks for the login keychain
-password before it can read the saved login. For a stable identity, copy `Config/Signing.local.xcconfig.example` to
-`Config/Signing.local.xcconfig` (git-ignored) and set your Apple Development identity and team
-(`security find-identity -v -p codesigning`). Developer ID signing and notarization are not set up yet.
+`Config/Mac.xcconfig` and `Config/iOS.xcconfig` sign ad-hoc by default so local builds and simulator tests work without an Apple Developer team. On macOS, ad-hoc signing makes every rebuild look like a new app and prompts for the login keychain password before reading saved credentials. For a stable local dev identity, copy `Config/Signing.local.xcconfig.example` to `Config/Signing.local.xcconfig` (git-ignored) and set `DEVELOPMENT_TEAM`.
+
+For formal distribution with a paid Apple Developer account:
+
+1. Copy `Config/Release.local.env.example` to `Config/Release.local.env` (git-ignored) on the Mac build host and fill in `APPLE_TEAM_ID`, your `Developer ID Application` identity, and your App Store Connect API Key (`APPLE_ASC_KEY_PATH` / `APPLE_ASC_KEY_ID` / `APPLE_ASC_ISSUER_ID`).
+2. Verify tools, opaque RGB iOS `AppIcon.png`, privacy manifests (`PrivacyInfo.xcprivacy`), certificates and credentials:
+   ```sh
+   apps/apple/scripts/release-signed.sh --check-only
+   ```
+3. Build, sign and notarize the Mac DMG (`Developer ID Application` + `notarytool` + `stapler` + `spctl`), and/or archive and upload iOS to TestFlight / App Store Connect:
+   ```sh
+   apps/apple/scripts/release-signed.sh --mac-only
+   apps/apple/scripts/release-signed.sh --ios-only
+   ```
+   TestFlight / App Store builds set `NEXBOT_DISTRIBUTION_CHANNEL=appstore`, which disables in-app external `.ipa` update prompts (`AboutSettingsView.swift`, `ConnectedView.swift`). Pass `BUILD_NUMBER=<n>` to increment `CURRENT_PROJECT_VERSION` when uploading another TestFlight build for the same version.
 
 ## Device executor (macOS)
 

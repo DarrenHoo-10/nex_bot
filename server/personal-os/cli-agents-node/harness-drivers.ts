@@ -262,7 +262,12 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
         const result = await host.zcodeHost.submit(route.sessionId, args.text);
         return { turn: 0, started: result.accepted === true };
       }
-      throw host.fail(row.liveIn ? "open_elsewhere" : "stopped");
+      if (row.liveIn) {
+        await validateCwd(row.cwd, { platform: host.platform, env: host.env });
+        await host.zcode.resume(row, {});
+        return host.zcode.send(row.nativeId, args.text);
+      }
+      throw host.fail("stopped");
     },
     async steer(args, row, managedAddress) {
       if (managedAddress) return null;
@@ -347,7 +352,11 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       return { ref: args.ref };
     },
     async sendOutside(args, row) {
-      if (row.sendVia !== "acp") throw host.fail(row.writerUnknown || row.liveIn ? "open_elsewhere" : "stopped");
+      if (row.sendVia !== "acp") {
+        if (!row.writerUnknown && !row.liveIn) throw host.fail("stopped");
+        await validateCwd(row.cwd, { platform: host.platform, env: host.env });
+        await host.agy.resume(row, {});
+      }
       return host.agy.send(row.nativeId, args.text);
     },
     async steer(args, row, managedAddress) {

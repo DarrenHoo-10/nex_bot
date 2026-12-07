@@ -12,6 +12,7 @@ import {
   CLI_ERROR_TEXT,
   CLI_LIMITS,
   CLI_SEARCH,
+  CLI_WORKTREE_NAME_MAX,
   MAX_SEND_TEXT,
   isAbsoluteCwd,
   isCliBranchName,
@@ -20,6 +21,7 @@ import {
   isCliEngine,
   isCliModel,
   parseCliKey,
+  randomWorktreeName,
   utf8ByteLength,
   type CliDeliveryAction,
   type CliEngine,
@@ -30,8 +32,10 @@ import {
 import type { CoreStore } from "../store.ts";
 import { forkToTopic, type ForkAgents } from "./fork.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
+import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
 import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
+import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
@@ -41,6 +45,8 @@ import {
   type StatsQueryParams,
   type TokenDanceClient,
 } from "./tokendance-client.ts";
+
+import { readTimeline, timelineRange } from "./timeline.ts";
 
 export interface CliRouteRequest {
   method: string;
@@ -109,12 +115,19 @@ export interface CliRouteExtras {
 
 export class CliAgentRoutes {
   private readonly translation: CliTranslation;
+  private readonly worktreeAliases: CliWorktreeAliasStore;
+  /** the file viewer and page previews; index.ts serves their raw bytes */
+  readonly files: CliFiles;
 
   constructor(
     private readonly hub: CliAgentHub,
     private readonly store: CoreStore,
     private readonly extras: CliRouteExtras = {},
-  ) { this.translation = new CliTranslation(store); }
+  ) {
+    this.translation = new CliTranslation(store);
+    this.worktreeAliases = new CliWorktreeAliasStore(store);
+    this.files = new CliFiles(hub, store);
+  }
 
   /** Null when the path is not an Agent mode route. */
   async handle(request: CliRouteRequest): Promise<CliRouteResult | null> {
@@ -131,6 +144,12 @@ export class CliAgentRoutes {
     try {
       if (get) {
         switch (pathname) {
+          case "/api/cli-agents/summary-settings": return { status: 200, body: this.hub.summaries.settings() };
+          case "/api/cli-agents/session-summary": {
+            const key = request.search.get("key") ?? "";
+            if (!this.hub.session(key)) return cliErrorResult("not_found");
+            return { status: 200, body: this.hub.summaries.detail(key) };
+          }
           case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.settings() };
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
@@ -139,12 +158,19 @@ export class CliAgentRoutes {
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
+          case "/api/cli-agents/file": return await this.fileView(request);
           case "/api/cli-agents/notes": return this.notes(request);
           case "/api/cli-agents/search": return await this.search(request);
           case "/api/cli-agents/skills": return await this.skills(request);
           case "/api/cli-agents/models": return await this.models(request);
           case "/api/cli-agents/dirs": return await this.dirs(request);
           case "/api/cli-agents/branches": return await this.branches(request);
+          case "/api/cli-agents/worktrees": return this.listWorktrees(request);
+          case "/api/cli-agents/timeline": {
+            const range = timelineRange(request.search);
+            if (!range) return { status: 400, body: { error: "时间范围无效" } };
+            return { status: 200, body: readTimeline(this.hub, range.from, range.to) };
+          }
           case "/api/cli-agents/stats/overview": return await this.statsOverview(request);
           case "/api/cli-agents/stats/models": return await this.statsModels(request);
           case "/api/cli-agents/stats/skills": return await this.statsSkills(request);
@@ -163,6 +189,7 @@ export class CliAgentRoutes {
       }
       const data = request.data ?? {};
       if (put) {
+        if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
         return this.putSupervision(data);
       }
@@ -178,6 +205,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/open-local": return { status: 410, body: { error: "「在电脑上打开」已下线，请使用远程终端并更新客户端", code: "unsupported" } };
         case "/api/cli-agents/answer": return await this.answer(request, data);
         case "/api/cli-agents/fork": return await this.fork(request, data);
+        case "/api/cli-agents/file/site": return await this.fileSite(request, data);
         case "/api/cli-agents/fork-message": return await this.fork(request, data, true);
         case "/api/cli-agents/queue/edit": return await this.queueEdit(data);
         case "/api/cli-agents/queue/withdraw": return await this.queueWithdraw(data);
@@ -191,6 +219,9 @@ export class CliAgentRoutes {
         case "/api/cli-agents/notes": return this.createNote(request, data);
         case "/api/cli-agents/notes/update": return this.updateNote(data);
         case "/api/cli-agents/notes/delete": return this.deleteNote(data);
+        case "/api/cli-agents/worktrees": return this.saveWorktree(request, data);
+        case "/api/cli-agents/worktrees/rename": return this.renameWorktree(request, data);
+        case "/api/cli-agents/worktrees/delete": return this.deleteWorktree(request, data);
         case "/api/cli-agents/attach": return await this.attach(request);
         case "/api/cli-agents/images": return await this.uploadImage(request);
         default: return this.hide(data);
@@ -396,7 +427,11 @@ export class CliAgentRoutes {
     if (!key) return cliErrorResult("invalid");
     this.store.audit("cli.git", "cli_session", key, { sessionId: request.sessionId });
     const result = await this.hub.git(request.sessionId, key);
-    return { status: 200, body: result };
+    const parsed = parseCliKey(key);
+    const session = this.hub.session(key);
+    const targetPath = result.worktree ?? session?.cwd;
+    const alias = parsed && targetPath ? this.worktreeAliases.findByPath(parsed.deviceId, targetPath) : null;
+    return { status: 200, body: alias ? { ...result, worktreeName: alias.name } : result };
   }
 
   private requests(request: CliRouteRequest): CliRouteResult {
@@ -503,6 +538,22 @@ export class CliAgentRoutes {
     return typeof value === "string" && parseCliKey(value) ? value : null;
   }
 
+  /** `GET /file?key=&path=`: a file on the session's computer for the viewer. */
+  private async fileView(request: CliRouteRequest): Promise<CliRouteResult> {
+    const key = this.key(request.search.get("key"));
+    const path = request.search.get("path") ?? "";
+    if (!key || !path || path.length > CLI_LIMITS.cwd) return cliErrorResult("invalid");
+    return { status: 200, body: await this.files.view(request.sessionId, key, path) };
+  }
+
+  /** `POST /file/site {key, path}`: a sandboxed page address for an HTML file. */
+  private async fileSite(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const key = this.key(data.key);
+    const path = typeof data.path === "string" ? data.path : "";
+    if (!key || !path || path.length > CLI_LIMITS.cwd) return cliErrorResult("invalid");
+    return { status: 200, body: await this.files.site(request.sessionId, key, path) };
+  }
+
   private async items(request: CliRouteRequest): Promise<CliRouteResult> {
     const key = this.key(request.search.get("key"));
     if (!key) return cliErrorResult("invalid");
@@ -576,12 +627,63 @@ export class CliAgentRoutes {
     return { status: 200, body: await this.hub.dirs(request.sessionId, deviceId, path) };
   }
 
-  /** `GET /branches?deviceId=&cwd=`: local Git branches and cleanliness of `cwd` on the computer. */
+  /** `GET /branches?deviceId=&cwd=`: local Git branches and cleanliness of `cwd` on the computer,
+   * enriched with Core's saved named worktrees for that repository. */
   private async branches(request: CliRouteRequest): Promise<CliRouteResult> {
     const deviceId = request.search.get("deviceId");
     const cwd = request.search.get("cwd") ?? "";
     if (!isCliDeviceId(deviceId) || !isAbsoluteCwd(cwd)) return cliErrorResult("invalid");
-    return { status: 200, body: await this.hub.branches(request.sessionId, deviceId, cwd) };
+    const result = await this.hub.branches(request.sessionId, deviceId, cwd);
+    if (!result.git) return { status: 200, body: result };
+    const repoRoot = result.worktrees?.[0]?.path ?? cwd;
+    const namedWorktrees = this.worktreeAliases.listForRepo(deviceId, repoRoot, result.worktrees);
+    return { status: 200, body: { ...result, repoRoot, namedWorktrees } };
+  }
+
+  /** `GET /worktrees?deviceId=&repoRoot=`: user-named favorite worktrees for this account. */
+  private listWorktrees(request: CliRouteRequest): CliRouteResult {
+    const deviceId = request.search.get("deviceId");
+    const repoRoot = request.search.get("repoRoot");
+    if (deviceId !== null && !isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    if (repoRoot !== null && (!deviceId || !isAbsoluteCwd(repoRoot))) return cliErrorResult("invalid");
+    const worktrees = deviceId && repoRoot
+      ? this.worktreeAliases.listForRepo(deviceId, repoRoot)
+      : this.worktreeAliases.listAll(deviceId ?? undefined);
+    return { status: 200, body: { worktrees } };
+  }
+
+  /** `POST /worktrees`: bind or update a user-named favorite worktree alias. */
+  private saveWorktree(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    const { deviceId, repoRoot, path, name } = data;
+    if (!isCliDeviceId(deviceId) || !isAbsoluteCwd(repoRoot) || !isAbsoluteCwd(path)) return cliErrorResult("invalid");
+    if (typeof name !== "string" || !name.trim() || name.trim().length > CLI_WORKTREE_NAME_MAX) {
+      return cliErrorResult("invalid", "工作树名称不能为空且不能超过 60 个字");
+    }
+    this.store.audit("cli.worktree_save", "device", deviceId, { sessionId: request.sessionId, repoRoot, path });
+    const worktree = this.worktreeAliases.upsert({ deviceId, repoRoot, path, name });
+    return { status: 200, body: { worktree } };
+  }
+
+  /** `POST /worktrees/rename`: rename an existing worktree alias. */
+  private renameWorktree(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    const { id, name } = data;
+    if (typeof id !== "string" || id.length < 1 || id.length > 128) return cliErrorResult("invalid");
+    if (typeof name !== "string" || !name.trim() || name.trim().length > CLI_WORKTREE_NAME_MAX) {
+      return cliErrorResult("invalid", "工作树名称不能为空且不能超过 60 个字");
+    }
+    const worktree = this.worktreeAliases.rename(id, name);
+    if (!worktree) return cliErrorResult("not_found");
+    this.store.audit("cli.worktree_rename", "cli_worktree_alias", id, { sessionId: request.sessionId });
+    return { status: 200, body: { worktree } };
+  }
+
+  /** `POST /worktrees/delete`: remove a worktree alias mapping (never touches disk). */
+  private deleteWorktree(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    const { id } = data;
+    if (typeof id !== "string" || id.length < 1 || id.length > 128) return cliErrorResult("invalid");
+    if (!this.worktreeAliases.remove(id)) return cliErrorResult("not_found");
+    this.store.audit("cli.worktree_delete", "cli_worktree_alias", id, { sessionId: request.sessionId });
+    return { status: 200, body: { ok: true } };
   }
 
   /** `POST /attach?key=&name=` with the file itself as the body. */
@@ -625,12 +727,23 @@ export class CliAgentRoutes {
     if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
     const worktreeBranch = data.worktreeBranch;
     const worktreeBaseBranch = data.worktreeBaseBranch;
+    const worktreeNameRaw = data.worktreeName;
     const requestId = data.requestId;
     const switchBranch = data.branch;
     const branchDirtyRaw = data.branchDirty;
+    if (data.branchCreate !== undefined && typeof data.branchCreate !== "boolean") return cliErrorResult("invalid");
+    const branchCreate = data.branchCreate === true;
     if (data.createDir !== undefined && typeof data.createDir !== "boolean") return cliErrorResult("invalid");
     const createDir = data.createDir === true;
-    const withWorktree = worktreeBranch !== undefined || requestId !== undefined || worktreeBaseBranch !== undefined;
+    if (worktreeNameRaw !== undefined) {
+      if (typeof worktreeNameRaw !== "string" || worktreeNameRaw.trim().length > CLI_WORKTREE_NAME_MAX) {
+        return cliErrorResult("invalid", "工作树名称不能超过 60 个字");
+      }
+    }
+    const worktreeName = typeof worktreeNameRaw === "string" && worktreeNameRaw.trim()
+      ? worktreeNameRaw.trim()
+      : undefined;
+    const withWorktree = worktreeBranch !== undefined || requestId !== undefined || worktreeBaseBranch !== undefined || worktreeNameRaw !== undefined;
     if (withWorktree) {
       if (!isCliBranchName(worktreeBranch)) return cliErrorResult("invalid");
       if (worktreeBaseBranch !== undefined && !isCliBranchName(worktreeBaseBranch)) return cliErrorResult("invalid");
@@ -641,7 +754,7 @@ export class CliAgentRoutes {
     if (switchBranch !== undefined) {
       if (!isCliBranchName(switchBranch) || withWorktree || createDir) return cliErrorResult("invalid");
     }
-    if (branchDirty && switchBranch === undefined) return cliErrorResult("invalid");
+    if ((branchDirty || branchCreate) && switchBranch === undefined) return cliErrorResult("invalid");
     // A fork is a session of the same device and engine, one this Core knows; the device
     // gets its ref and decides how to resume it (a worktree start and a fork do not mix)
     let forkRef: CliSessionRef | undefined;
@@ -659,13 +772,42 @@ export class CliAgentRoutes {
       ...(createDir ? { createDir: true } : {}),
       ...(switchBranch ? { branch: switchBranch } : {}),
       ...(switchBranch && branchDirty ? { branchDirty } : {}),
+      ...(switchBranch && branchCreate ? { branchCreate: true } : {}),
       ...(withWorktree ? { worktree: worktreeBranch, ...(worktreeBaseBranch ? { worktreeBaseBranch } : {}) } : {}),
       ...(forkRef ? { forkFrom: forkRef } : {}),
       ...launch, sessionId: request.sessionId,
     });
-    const started = withWorktree && this.extras.workbench
+    const started = withWorktree && (this.extras.workbench || typeof this.hub.startWorktree === "function")
       ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined)
-      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty);
+      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate);
+    if (withWorktree) {
+      if (started.cwd) {
+        try {
+          const existing = this.worktreeAliases.findByPath(deviceId, started.cwd);
+          if (existing && !worktreeName) {
+            this.worktreeAliases.touchPath(deviceId, started.cwd);
+          } else {
+            const aliasRepoRoot = this.hub.session?.(started.key)?.repoRoot
+              ?? this.worktreeAliases.findByPath(deviceId, cwd)?.repoRoot
+              ?? cwd;
+            this.worktreeAliases.upsert({
+              deviceId,
+              repoRoot: aliasRepoRoot,
+              path: started.cwd,
+              name: worktreeName ?? randomWorktreeName(),
+            });
+          }
+        } catch {
+          // Non-fatal: the worktree session has already started.
+        }
+      }
+    } else {
+      try {
+        this.worktreeAliases.touchPath(deviceId, cwd);
+      } catch {
+        // Non-fatal: recency ordering is best-effort.
+      }
+    }
     // A start that belongs to a pending branch row binds it, so the tree shows
     // the child as soon as the device has the session.
     const parentId = this.workbenchRef(data);
@@ -679,6 +821,17 @@ export class CliAgentRoutes {
     return { status: 200, body: { key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) } };
   }
 
+  private touchWorktreeForSession(key: string): void {
+    try {
+      const session = this.hub.session?.(key);
+      if (session?.deviceId && session.cwd) {
+        this.worktreeAliases.touchPath(session.deviceId, session.cwd);
+      }
+    } catch {
+      // Non-fatal: recency ordering is best-effort.
+    }
+  }
+
   private async continueSession(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const key = this.key(data.key);
     if (!key) return cliErrorResult("invalid");
@@ -686,6 +839,7 @@ export class CliAgentRoutes {
     if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
     this.store.audit("cli.continue", "cli_session", key, { sessionId: request.sessionId, ...launch });
     const continued = await this.hub.continueSession(request.sessionId, key, launch);
+    this.touchWorktreeForSession(continued.key);
     return { status: 200, body: { key: continued.key } };
   }
 
@@ -735,11 +889,13 @@ export class CliAgentRoutes {
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
       });
+      this.touchWorktreeForSession(key);
       return { status: 200, body: { ...result, messageId: result.messageId } };
     }
     const deviceId = parseCliKey(key)!.deviceId;
     this.extras.images?.publish(text, deviceId);
     const result = await this.hub.send(request.sessionId, key, this.extras.images?.delivery(text, deviceId) ?? text);
+    this.touchWorktreeForSession(key);
     return {
       status: 200,
       body: {
@@ -892,6 +1048,7 @@ export class CliAgentRoutes {
 }
 
 const POST_ROUTES = new Set([
+  "/api/cli-agents/file/site",
   "/api/cli-agents/translation-settings",
   "/api/cli-agents/translate",
   "/api/cli-agents/start",
@@ -916,11 +1073,17 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/notes",
   "/api/cli-agents/notes/update",
   "/api/cli-agents/notes/delete",
+  "/api/cli-agents/worktrees",
+  "/api/cli-agents/worktrees/rename",
+  "/api/cli-agents/worktrees/delete",
   "/api/cli-agents/attach",
   "/api/cli-agents/images",
 ]);
 
 const GET_ROUTES = new Set([
+  "/api/cli-agents/file",
+  "/api/cli-agents/session-summary",
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",
   "/api/cli-agents",
   "/api/cli-agents/items",
@@ -936,6 +1099,8 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/skills",
   "/api/cli-agents/dirs",
   "/api/cli-agents/branches",
+  "/api/cli-agents/worktrees",
+  "/api/cli-agents/timeline",
   "/api/cli-agents/stats/overview",
   "/api/cli-agents/stats/models",
   "/api/cli-agents/stats/skills",
@@ -944,6 +1109,7 @@ const GET_ROUTES = new Set([
 ]);
 
 const PUT_ROUTES = new Set([
+  "/api/cli-agents/summary-settings",
   "/api/cli-agents/supervision",
   "/api/cli-agents/team-settings",
 ]);

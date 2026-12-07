@@ -1,0 +1,490 @@
+/* NexBot Devices Page — Scheme A: Dev Machine Load Cards + Unified Client List */
+
+.nb-devices-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.nb-devices-page .nb-devices-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 18px;
+}
+
+.nb-devices-heading-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nb-devices-page .nb-devices-heading-text h2 {
+  margin: 0;
+}
+
+.nb-devices-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.nb-devices-summary-online {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nb-dev-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted-foreground);
+}
+
+.nb-dev-dot[data-state="online"] {
+  background: var(--success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
+}
+
+.nb-devices-error {
+  margin: 0;
+  color: var(--destructive);
+  font-size: 12.5px;
+}
+
+/* Single-column full-row cards for online Linux / Windows / macOS dev machines */
+.nb-dev-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.nb-dev-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 13px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.nb-dev-card.is-high-load {
+  border-color: color-mix(in srgb, var(--destructive) 42%, var(--border-strong));
+}
+
+.nb-dev-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.nb-dev-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.nb-dev-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+
+.nb-dev-icon.is-compact {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+
+.nb-dev-title-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.nb-dev-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nb-dev-name-row strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nb-dev-sub {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nb-dev-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.nb-dev-tag.is-brand {
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.nb-dev-tag.is-danger {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+  font-weight: 600;
+}
+
+.nb-dev-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.nb-dev-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.nb-dev-status[data-state="online"] {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success-ink);
+}
+
+.nb-dev-status[data-state="online"] .nb-dev-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+}
+
+.nb-devices-page .nb-dev-delete-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: var(--wash);
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.nb-devices-page .nb-dev-delete-icon:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+}
+
+.nb-devices-page .nb-dev-delete-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--destructive) 11%, transparent);
+  color: var(--destructive);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.nb-devices-page .nb-dev-delete-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 18%, transparent);
+}
+
+.nb-devices-page .nb-dev-delete-pill.is-subtle {
+  background: var(--wash);
+  color: var(--destructive);
+}
+
+.nb-devices-page .nb-dev-delete-pill.is-subtle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 13%, transparent);
+}
+
+/* Telemetry block */
+.nb-dev-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--wash);
+}
+
+.nb-dev-telemetry.is-pending {
+  align-items: center;
+  justify-content: center;
+  min-height: 62px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.nb-dev-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.nb-dev-metric-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.nb-dev-cpu-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.nb-dev-metric-label {
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.nb-dev-metric-label.is-strong {
+  color: var(--secondary-foreground);
+  font-weight: 600;
+}
+
+.nb-dev-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.nb-dev-mono.is-strong {
+  font-weight: 600;
+}
+
+.nb-dev-mono.is-muted {
+  color: var(--muted-foreground);
+}
+
+.nb-dev-load-avg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nb-dev-mono[data-tone="ok"] {
+  color: var(--brand);
+}
+
+.nb-dev-mono[data-tone="warn"] {
+  color: var(--warning-ink);
+}
+
+.nb-dev-mono[data-tone="danger"] {
+  color: var(--destructive);
+}
+
+.nb-dev-sparkline {
+  flex-shrink: 0;
+  overflow: visible;
+  color: var(--brand);
+}
+
+.nb-dev-sparkline[data-tone="warn"] {
+  color: var(--warning);
+}
+
+.nb-dev-sparkline[data-tone="danger"] {
+  color: var(--destructive);
+}
+
+.nb-dev-spark-area {
+  fill: currentColor;
+  fill-opacity: 0.14;
+}
+
+.nb-dev-spark-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.nb-dev-spark-dot {
+  fill: currentColor;
+}
+
+.nb-dev-bar-track {
+  height: 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  overflow: hidden;
+}
+
+.nb-dev-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--brand);
+  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.2s ease;
+}
+
+.nb-dev-bar-fill[data-tone="warn"] {
+  background: var(--warning);
+}
+
+.nb-dev-bar-fill[data-tone="danger"] {
+  background: var(--destructive);
+}
+
+.nb-dev-submetrics {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.nb-dev-submetrics.has-disk {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* Footers */
+.nb-dev-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.nb-dev-agent-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nb-dev-engines {
+  color: var(--muted-foreground);
+}
+
+.nb-dev-uptime {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Mobile & Web Companion Client Rows */
+.nb-client-list {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.nb-client-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.nb-client-row:last-child {
+  border-bottom: 0;
+}
+
+.nb-client-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.nb-client-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.nb-client-presence .nb-dev-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+}
+
+@media (max-width: 480px) {
+  .nb-dev-submetrics.has-disk {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nb-dev-bar-fill {
+    transition: none;
+  }
+}

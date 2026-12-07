@@ -63,7 +63,7 @@ export class GroupFiles {
   }
   async read(group: string, file: string, download: boolean) {
     const row = this.store.get(
-      "SELECT * FROM group_files WHERE group_id=? AND id=? AND message_id IS NOT NULL",
+      "SELECT * FROM group_files WHERE group_id=? AND id=? AND message_id IN (SELECT id FROM group_messages WHERE deleted_at IS NULL)",
       group,
       file,
     );
@@ -71,7 +71,7 @@ export class GroupFiles {
     const data = this.store.decrypt(String(row.ciphertext));
     if (download) return { name: row.name, mime: row.mime, data };
     const result = await readChatFile(row, Buffer.from(data, "base64"));
-    if (!this.store.get("SELECT 1 FROM group_files WHERE id=?", file)) throw new Error("群文件已删除");
+    if (!this.store.get("SELECT 1 FROM group_files f JOIN group_messages m ON m.id=f.message_id WHERE f.id=? AND m.deleted_at IS NULL", file)) throw new Error("群文件已删除");
     return result;
   }
 }

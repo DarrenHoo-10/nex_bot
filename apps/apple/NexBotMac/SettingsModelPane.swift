@@ -41,6 +41,10 @@ struct SettingsModelPane: View {
             }
             .padding(.top, 16)
             MBCard {
+                SummaryModelSection(workspace: workspace, active: active)
+            }
+            .padding(.top, 16)
+            MBCard {
                 RetrievalSection(workspace: workspace, active: active)
             }
             .padding(.top, 16)

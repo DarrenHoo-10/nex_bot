@@ -38,52 +38,6 @@ private struct AgentChip: View {
     }
 }
 
-/// A session being started: the first message and that it is being handled, or why it did not start.
-struct AgentLaunchDetail: View {
-    let model: CliAgentsModel
-    let launch: CliLaunch
-
-    var body: some View {
-        let row = CliLaunches.row(launch)
-        let preview = CliLaunches.messagePreview(launch.request.message, images: launch.request.images)
-        let localImages = launch.request.images.filter { !$0.isVideo }
-        let status: String = switch launch.phase {
-        case .starting: "正在启动"
-        case .sending: "正在发送"
-        case .sent: "等待会话同步"
-        case .failed: launch.target == nil ? "未启动" : "发送失败"
-        }
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(row.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                if case .failed = launch.phase { CliChip(text: status, tone: .stopped) } else { CliChip(text: status, tone: .running) }
-            }
-            .padding(14)
-            // laid out like any conversation: the message, then the agent's reply slot
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if !preview.isEmpty || !localImages.isEmpty {
-                        AgentEchoBubble(text: preview, localImages: localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo)
-                    }
-                    if case .failed(let reason) = launch.phase {
-                        VStack(alignment: .leading, spacing: 6) {
-                            AgentByline(engine: launch.request.engine)
-                            Text(reason).font(.footnote).foregroundStyle(Theme.danger)
-                            HStack(spacing: 10) {
-                                Button("重试") { model.retryLaunch(launch.id) }.buttonStyle(ConversationActionButtonStyle())
-                                Button("关闭") { model.dismissLaunch(launch.id) }.buttonStyle(ConversationActionButtonStyle(tone: .dark))
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 14).padding(.vertical, 6)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
 /// The agent's name over the first message of a reply, with its official harness badge and optional time.
 struct AgentByline: View {
     let engine: CliEngine

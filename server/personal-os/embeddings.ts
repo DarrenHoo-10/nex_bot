@@ -6,6 +6,24 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 32_000_000;
 /** One request carries at most this many texts. */
 export const EMBED_BATCH = 32;
+/**
+ * And at most about this many characters, so a batch of long texts still finishes within the request timeout on a
+ * local model (Qwen3-Embedding-0.6B on the Mac encodes roughly 2,000 tokens a second; 32 texts of 3,000 characters
+ * would take longer than REQUEST_TIMEOUT_MS). A single text longer than this goes alone.
+ */
+export const EMBED_REQUEST_CHARS = 24_000;
+
+/** Splits items, in order, into requests of at most `maxTexts` texts and about `maxChars` characters. */
+export function embedRequests<T extends { input: string }>(items: T[], maxTexts = EMBED_BATCH, maxChars = EMBED_REQUEST_CHARS): T[][] {
+  const requests: T[][] = [];
+  let current: T[] = [], chars = 0;
+  for (const item of items) {
+    if (current.length && (current.length >= maxTexts || chars + item.input.length > maxChars)) { requests.push(current); current = []; chars = 0; }
+    current.push(item); chars += item.input.length;
+  }
+  if (current.length) requests.push(current);
+  return requests;
+}
 
 /** The body of a successful response, bounded; the connection is released on every path. */
 export async function boundedJson(response: Response, what: string): Promise<unknown> {

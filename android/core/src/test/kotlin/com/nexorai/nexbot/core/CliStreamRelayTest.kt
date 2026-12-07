@@ -48,6 +48,7 @@ class CliStreamRelayTest {
     @Test fun `stream url follows the origin scheme and never takes a page path`() {
         assertEquals("wss://core.example/api/cli-agents/stream", CliStreamRelay.streamUrl("https://core.example/"))
         assertEquals("ws://127.0.0.1:3000/api/cli-agents/stream", CliStreamRelay.streamUrl("http://127.0.0.1:3000"))
+        assertEquals("wss://core.example/api/dictation/stream", CliStreamRelay.streamUrl("https://core.example", dictation = true))
         assertFailsWith<IllegalArgumentException> { CliStreamRelay.streamUrl("ftp://core.example") }
     }
 

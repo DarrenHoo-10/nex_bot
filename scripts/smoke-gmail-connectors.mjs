@@ -104,7 +104,7 @@ try {
   await until(() => evaluate("document.querySelector('.connector-detail')?.textContent.includes('reader@example.test')&&!document.querySelector('.gmail-authorization')"), "connected mailbox");
   cases.push("denial-retry-callback-polling-account-display");
   await click(".connector-back");
-  if (!await evaluate("document.querySelector('[data-connector=gmail]').textContent.includes('已添加')&&!document.querySelector('.grant-editor')")) throw new Error("Connected catalog status missing");
+  if (!await evaluate("document.querySelector('[data-connector=gmail] .connector-catalog-state')?.textContent==='已连接'&&!document.querySelector('.grant-editor')")) throw new Error("Connected catalog status missing");
   await screenshot("gmail-catalog-added-light"); await click("[data-connector=gmail]");
   await screenshot("gmail-connected-light");
   await click(".connector-tool-disclosure summary");
@@ -163,12 +163,12 @@ try {
   await until(() => evaluate("!document.querySelector('.connector-account')&&document.querySelector('.connector-account-add')?.textContent.includes('连接 Gmail')"), "disconnected");
   if (core.connectors.list().length || google.revocations !== 2) throw new Error("Disconnect failed");
   await click(".connector-back");
-  if (await evaluate("document.querySelector('[data-connector=gmail]').textContent.includes('已添加')")) throw new Error("Removed mailbox still appears connected");
+  if (await evaluate("document.querySelector('[data-connector=gmail] .connector-catalog-state')?.textContent==='已连接'")) throw new Error("Removed mailbox still appears connected");
   cases.push("disconnect-revocation-and-empty-state");
   // The catalog row offers Connect directly; opening the detail page first is not required.
-  const rowConnect = ".connector-catalog-item > .gmail-connect";
+  const rowConnect = "[data-connector=gmail] + .gmail-connect";
   const onCatalog = "!!document.querySelector('.connector-catalog')&&!document.querySelector('.connector-profile')";
-  if (!await evaluate(`(()=>{const el=document.querySelector('${rowConnect} button');return !!el&&el.textContent.trim()==='连接'&&!el.disabled&&el.getClientRects().length>0&&!document.querySelector('[data-connector=gmail]').textContent.includes('已添加')})()`)) throw new Error("Catalog row has no direct Connect button");
+  if (!await evaluate(`(()=>{const el=document.querySelector('${rowConnect} button');return !!el&&el.textContent.trim()==='连接'&&!el.disabled&&el.getClientRects().length>0})()`)) throw new Error("Catalog row has no direct Connect button");
   if (await evaluate("!!document.querySelector('[data-connector=gmail] button')")) throw new Error("Interactive control nested inside the catalog row button");
   await geometry(); await screenshot("gmail-catalog-connect-light");
   await evaluate("window.fixtureOriginalOpen=window.open;window.open=()=>null");
@@ -204,7 +204,7 @@ try {
   const exchanges = google.exchanges;
   await button("连接", rowConnect);
   await until(() => google.exchanges > exchanges, "catalog popup callback");
-  await until(() => evaluate("document.querySelector('[data-connector=gmail]').textContent.includes('已添加')&&!document.querySelector('.connector-catalog-item > .gmail-connect')"), "catalog connected state");
+  await until(() => evaluate(`document.querySelector('[data-connector=gmail] .connector-catalog-state')?.textContent==='已连接'&&!document.querySelector('${rowConnect}')`), "catalog connected state");
   if (!await evaluate(onCatalog)) throw new Error("Catalog connection navigated away");
   if (core.connectors.list().length !== 1) throw new Error("Catalog connection created extra records");
   await screenshot("gmail-catalog-connected-direct-light");

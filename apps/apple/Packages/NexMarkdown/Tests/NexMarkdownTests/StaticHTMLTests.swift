@@ -59,5 +59,41 @@ final class StaticHTMLTests: XCTestCase {
         let html = StaticHTML.document(fragment: "<b>安全</b>", fontSize: 14, dark: true)
         for policy in ["default-src 'none'", "script-src 'none'", "connect-src 'none'", "form-action 'none'", "base-uri 'none'"] { XCTAssertTrue(html.contains(policy)) }
         XCTAssertTrue(html.contains("color-scheme:dark"))
+        XCTAssertTrue(html.contains("overflow:hidden"))
+        XCTAssertTrue(html.contains("display:flow-root"))
+    }
+
+    func testPlaceholdersAndLineBreaksStayNativeMarkdown() {
+        let source = "运行 gui/<uid>/cn.nexorai.nexbot-core，传入 <TeamID> 和 <apple-id>（泛型 Array<String>）。"
+        let placeholders = ChatDocument(source)
+        XCTAssertNil(placeholders.staticHTML)
+        if case .paragraph(let inlines) = placeholders.blocks.first {
+            let joined = inlines.compactMap { if case .text(let s) = $0 { return s }; return nil }.joined()
+            XCTAssertEqual(joined, source)
+        } else {
+            XCTFail("Expected native paragraph")
+        }
+
+        let lineBreak = ChatDocument("第一行<br>第二行<br />第三行")
+        XCTAssertNil(lineBreak.staticHTML)
+        if case .paragraph(let inlines) = lineBreak.blocks.first {
+            let joined = inlines.compactMap { if case .text(let s) = $0 { return s }; return nil }.joined()
+            XCTAssertEqual(joined, "第一行\n第二行\n第三行")
+        } else {
+            XCTFail("Expected native paragraph with line breaks")
+        }
+
+        let tableWithBreak = ChatDocument("步骤 | 说明\n--- | ---\n签名 | 第一步<br>第二步")
+        XCTAssertNil(tableWithBreak.staticHTML)
+        if case .table(let table) = tableWithBreak.blocks.first, let cell = table.rows.first?.last {
+            let joined = cell.compactMap { if case .text(let s) = $0 { return s }; return nil }.joined()
+            XCTAssertEqual(joined, "第一步\n第二步")
+        } else {
+            XCTFail("Expected native GFM table")
+        }
+
+        // Real static HTML tags still activate the sanitized renderer.
+        XCTAssertNotNil(ChatDocument("提示：<mark>重点</mark>").staticHTML)
+        XCTAssertNil(ChatDocument("<!-- <b>commented</b> -->\n\n普通段落").staticHTML)
     }
 }

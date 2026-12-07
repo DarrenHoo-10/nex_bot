@@ -1,11 +1,11 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X } from "lucide-react";
+import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
-import { summarizeUserMessage, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, sessionTitle, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -40,6 +40,7 @@ export interface SessionListProps {
   selectedKey: CliSessionKey | null;
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
+  timeline?: { open(): void; waiting: number; selected: boolean };
   /** logical-session rows from Core; absent in the isolated preview */
   workbench?: ReadonlyMap<CliSessionKey, WorkbenchMeta>;
   /** collaboration runs index (leads and workers) */
@@ -86,7 +87,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -154,8 +155,7 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   const isWorker=(s:CliSessionView)=>meta(s.key)?.kind==="worker" || !!workerBinding(s.key);
   const label=(s:CliSessionView)=>{
     const own=meta(s.key);
-    const custom=own&&"title" in own&&own.title?summarizeUserMessage(own.title):"";
-    return custom || workerBinding(s.key)?.worker.title || sessionTitle(s);
+    return listTitle(s,own&&"title" in own?own.title:undefined,workerBinding(s.key)?.worker.title);
   };
   const deviceOf=(deviceId:string)=>groups.find(group=>group.device.id===deviceId)?.device;
   // Native archive state from `sessionManage`-capable devices is authoritative; legacy hidden/workbench flags remain as fallback.
@@ -442,6 +442,9 @@ export function SessionList({groups,selectedKey,pending,workbench,teams,onWorkbe
   const single=groups.length===1&&groups[0].device.online;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
+    {timeline && <button type="button" className="na-timeline-entry" aria-pressed={timeline.selected} onClick={timeline.open}>
+      <ChartGantt size={15} aria-hidden/><span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
+    </button>}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">
         {skin&&onSkinChange?<SkinPicker skin={skin} onChange={onSkinChange} companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}

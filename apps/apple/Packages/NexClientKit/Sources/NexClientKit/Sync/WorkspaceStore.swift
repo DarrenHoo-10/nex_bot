@@ -44,10 +44,11 @@ public final class WorkspaceStore {
     public private(set) var connection: ConnectionStatus = .connecting
     /// Human-readable status such as "正在重新同步…"; nil when healthy.
     public private(set) var notice: String?
+    public var financeBotID: String? { bots.first(where: \.startsNewTopic)?.id }
     /// The bot whose conversation is kept in sync. Set with ``select(_:)``.
-    public private(set) var financeBotID: String?
     public private(set) var selectedBotID: String?
     public private(set) var sessions: [ClientSession] = []
+    public private(set) var managedDevices: [ManagedDevice] = []
     public private(set) var currentSessionID: String?
     /// The signed-in NexorAI account (display name), loaded when the store starts; nil until then or if unavailable.
     public private(set) var account: AccountStatus?
@@ -137,6 +138,10 @@ public final class WorkspaceStore {
     }
 
     func clearLocalAssets() {
+        cancelTodoRead()
+        invalidateTodoList()
+        publishedTodoRevision = nil
+        publishedTodos = nil
         assetEpoch += 1
         localAssets.removeAll()
         botAvatars.removeAll()
@@ -144,6 +149,121 @@ public final class WorkspaceStore {
         for task in botAvatarInFlight.values { task.cancel() }
         botAvatarInFlight.removeAll()
         feishuGroupLists.removeAll()
+    }
+
+    public struct TodoListRevision: Equatable, Sendable {
+        let sync: SyncIdentity
+        let date: String
+        let todoRev: Int?
+        let invalidation: Int
+
+        func sameDay(as other: Self) -> Bool { sync.sameGeneration(as: other.sync) && date == other.date }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sameDay(as: rhs) && lhs.invalidation == rhs.invalidation && lhs.todoRev == rhs.todoRev
+                && (lhs.todoRev != nil || lhs.sync.cursor == rhs.sync.cursor)
+        }
+    }
+
+    // Drafts live with this signed-in account, including while its state snapshot is offline.
+    public var todoSearch = ""
+    public var todoQuickTitle = ""
+    public var todoQuickDate: String?
+    @ObservationIgnored private var todoDraftIdentity: SyncIdentity?
+
+    func clearTodoDrafts() {
+        todoSearch = ""
+        todoQuickTitle = ""
+        todoQuickDate = nil
+        todoDraftIdentity = nil
+    }
+
+    private func scopeTodoDrafts(to next: SyncIdentity) {
+        if let old = todoDraftIdentity, old.coreId != next.coreId || old.privacyEpoch != next.privacyEpoch {
+            clearTodoDrafts()
+        }
+        todoDraftIdentity = next
+    }
+
+    public var supportsTodoInbox: Bool { state?.todoSummary != nil }
+    public var todoToday: String { state?.todoSummary?.date ?? TodoDates.key(now()) }
+    public var todoListRevision: TodoListRevision? {
+        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation) }
+    }
+    private var publishedTodos: [TodoItem]?
+    public private(set) var todoPublication = 0
+    public private(set) var todoLoadError: String?
+    private var todoInvalidation = 0
+    private var loadedTodoRevision: TodoListRevision?
+    private var publishedTodoRevision: TodoListRevision?
+    @ObservationIgnored private var todoLoad: (revision: TodoListRevision, task: Task<Void, Error>)?
+    @ObservationIgnored private var midnightTask: Task<Void, Never>?
+
+    public var currentTodoItems: [TodoItem]? {
+        guard let revision = todoListRevision, loadedTodoRevision == revision else { return nil }
+        return todoItems
+    }
+
+    public var todoItems: [TodoItem]? {
+        guard let revision = todoListRevision, publishedTodoRevision?.sameDay(as: revision) == true else { return nil }
+        return publishedTodos
+    }
+
+    private func cancelTodoRead() {
+        todoLoad?.task.cancel()
+        todoLoad = nil
+    }
+
+    func invalidateTodoList() {
+        todoInvalidation += 1
+        loadedTodoRevision = nil
+        todoLoadError = nil
+    }
+
+    public func loadTodos() async throws {
+        guard let generation = sync else { throw CancellationError() }
+        while let latest = todoListRevision, generation.sameGeneration(as: latest.sync) {
+            try Task.checkCancellation()
+            if loadedTodoRevision == latest { return }
+            guard let pending = todoLoad else { return try await startTodoRead(latest).value }
+            if pending.revision == latest { return try await pending.task.value }
+            // Only a still-interested caller starts a follow-up. Re-read the key after the await.
+            do { try await pending.task.value }
+            catch {
+                let failure = CoreError.wrap(error)
+                if failure.isCancellation || failure.endsSession || failure.status == 403 { throw error }
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func startTodoRead(_ requested: TodoListRevision) -> Task<Void, Error> {
+        todoLoadError = nil
+        let task = Task { [client] in
+            defer { if !Task.isCancelled { todoLoad = nil } }
+            do {
+                let items = try await client.todos()
+                try Task.checkCancellation()
+                guard let latest = todoListRevision, requested.sameDay(as: latest) else { return }
+                publishedTodos = items
+                publishedTodoRevision = requested
+                todoPublication += 1
+                loadedTodoRevision = requested == latest ? requested : nil
+            } catch {
+                guard !Task.isCancelled, let latest = todoListRevision,
+                      requested.sync.sameGeneration(as: latest.sync) else { throw CancellationError() }
+                let failure = report(error)
+                if failure.status == 403 {
+                    publishedTodos = nil
+                    publishedTodoRevision = nil
+                    loadedTodoRevision = nil
+                }
+                if !failure.isCancellation && (latest == requested || failure.endsSession || failure.status == 403) { todoLoadError = failure.message }
+                throw failure
+            }
+        }
+        todoLoad = (requested, task)
+        return task
     }
 
     public var bots: [Bot] { state?.bots ?? [] }
@@ -199,17 +319,7 @@ public final class WorkspaceStore {
         self.client = client; self.timing = timing
     }
 
-    public func loadFinanceAssistant() async {
-        guard connection == .connected else { return }
-        let token = client.token
-        do {
-            let assistant = try await client.financeAssistant()
-            guard !ended, token == client.token, connection == .connected else { return }
-            financeBotID = assistant.botId
-            await refresh()
-            if selectedBotID == nil { select(assistant.botId) }
-        } catch { if selectedBotID == nil { select(bots.first?.id) } }
-    }
+    deinit { midnightTask?.cancel() }
 
     /// The (cached) conversation for a bot. Drafts and the send retry record live as long as the store.
     public func conversation(for botID: String) -> ConversationStore {
@@ -311,6 +421,15 @@ public final class WorkspaceStore {
         started = true
         if state == nil { connection = .connecting }
         openStream()
+        midnightTask = Task { [weak self] in
+            while !Task.isCancelled, let now = self?.now() {
+                do {
+                    try await TodoDates.refreshAtMidnight(after: now, serverDate: { self?.state?.todoSummary?.date },
+                        sleep: { try await Task.sleep(for: .seconds($0)) },
+                        refresh: { await self?.refresh() })
+                } catch { return }
+            }
+        }
         let interval = timing.fallbackInterval
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -418,6 +537,7 @@ public final class WorkspaceStore {
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
         started = false; serial += 1
+        midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
         streamTask = nil; timerTask = nil; debounceTask = nil
     }
@@ -494,6 +614,7 @@ public final class WorkspaceStore {
     }
 
     func handleChange(_ change: ChangeEvent) {
+        scopeTodoDrafts(to: change.sync)
         if (change.reset && change.sync.revision == nil)
             || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
         if needsLiveCatchUp || change.sync.revision == nil || sync != change.sync { scheduleRefresh() }
@@ -506,7 +627,7 @@ public final class WorkspaceStore {
             diskCacheScope = nil
             Task { await LocalContentCache.shared.clear(scope) }
         }
-        state = nil; sync = nil; sessions = []; financeBotID = nil
+        state = nil; sync = nil; sessions = []; managedDevices = []
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         for c in conversations.values { c.reset() }
@@ -529,7 +650,7 @@ public final class WorkspaceStore {
     func endSession(_ end: SessionEnd) {
         guard !ended else { return }
         ended = true
-        stop(); clearContent()
+        stop(); clearTodoDrafts(); clearContent()
         for c in conversations.values { c.discardDraft() }
         connection = .resyncing; notice = end.message
         onSessionEnded?(end)
@@ -553,13 +674,14 @@ public final class WorkspaceStore {
     private func performReload() async throws {
         serial += 1
         let request = serial, current = selectedBotID
-        let showingChat = chatVisible && activeTopic == nil && (current == nil || current != financeBotID)
-        let conv = showingChat ? current.map(conversation(for:)) : nil
-        let target = conv?.focusedMessageID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
         guard request == serial else { return }
+        let nextBot = next.bots.first(where: { $0.id == current })
+        let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
+        let conv = showingChat ? current.map(conversation(for:)) : nil
+        let target = conv?.focusedMessageID
         if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty, !next.sync.bootId.isEmpty {
             let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.bootId):\(next.sync.privacyEpoch)")
             if diskCacheScope != scope {
@@ -568,6 +690,7 @@ public final class WorkspaceStore {
                 diskCacheScope = scope
             }
         }
+        scopeTodoDrafts(to: next.sync)
         let nextEpochs = Dictionary(uniqueKeysWithValues: next.bots.map { ($0.id, $0.row.int("memory_epoch") ?? 0) })
         for (id, epoch) in memoryEpochs where nextEpochs[id] != epoch {
             conversations[id]?.discardDraft()
@@ -580,7 +703,7 @@ public final class WorkspaceStore {
             for c in conversations.values { c.reset() }
         }
         if let current, let conv {
-            if !next.bots.contains(where: { $0.id == current }) {
+            if nextBot == nil {
                 state = next; sync = next.sync; connection = .connected
                 conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
@@ -619,7 +742,6 @@ public final class WorkspaceStore {
                 feed = try await client.feed(bot: current, after: lastRow.seq, at: lastRow.row.int("created_at") ?? 0)
             }
             guard request == serial, selectedBotID == current else { return }
-            let nextBot = next.bots.first(where: { $0.id == current })
             let needsTopics = target == nil && (
                 hasTopics(for: current)
                 || (nextBot?.topicCount ?? 0) > 0
@@ -724,14 +846,43 @@ public final class WorkspaceStore {
         await refresh()
     }
 
-    /// Loads `/api/clients` into ``sessions``.
+    /// Loads `/api/clients` into ``sessions`` and ``managedDevices``.
     public func loadSessions() async throws {
-        do { let list = try await client.clientSessions(); sessions = list.sessions; currentSessionID = list.currentSessionId }
-        catch { throw report(error) }
+        do {
+            let list = try await client.clientSessions()
+            sessions = list.sessions
+            currentSessionID = list.currentSessionId
+            managedDevices = list.devices ?? ManagedDevice.synthesize(from: list.sessions, currentSessionID: list.currentSessionId)
+        } catch {
+            throw report(error)
+        }
     }
 
     public func revokeSession(_ id: String) async throws {
         do { try await client.revoke(sessionID: id) } catch { throw report(error) }
         try await loadSessions()
+    }
+
+    public func deleteDevice(_ device: ManagedDevice) async throws {
+        do {
+            try await client.deleteDevice(deviceID: device.deviceId, sessionID: device.sessionId)
+        } catch let error as CoreError where error.status == 404 {
+            if let sessionID = device.sessionId {
+                do { try await client.revoke(sessionID: sessionID) } catch { throw report(error) }
+            } else {
+                throw report(error)
+            }
+        } catch {
+            throw report(error)
+        }
+        try await loadSessions()
+    }
+
+    @discardableResult
+    public func cleanOfflineDevices() async throws -> Int {
+        let removed: Int
+        do { removed = try await client.cleanOfflineDevices() } catch { throw report(error) }
+        try await loadSessions()
+        return removed
     }
 }

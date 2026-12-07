@@ -39,22 +39,207 @@ public struct CliDirListing: Sendable, Hashable, Decodable {
     }
 }
 
-/// `GET /api/cli-agents/branches`: local branches and dirty state of a Git folder.
+public struct CliGitWorktree: Sendable, Hashable, Decodable {
+    public let path: String
+    public let branch: String?
+    public init(path: String, branch: String? = nil) {
+        self.path = path
+        self.branch = branch
+    }
+}
+
+public struct CliNamedWorktree: Sendable, Hashable, Identifiable, Decodable {
+    public var id: String
+    public var deviceId: String
+    public var repoRoot: String
+    public var path: String
+    public var name: String
+    public var branch: String?
+    public var stale: Bool
+    public var lastUsedAt: Int?
+    public var createdAt: Int
+    public var updatedAt: Int
+
+    public init(
+        id: String,
+        deviceId: String,
+        repoRoot: String,
+        path: String,
+        name: String,
+        branch: String? = nil,
+        stale: Bool = false,
+        lastUsedAt: Int? = nil,
+        createdAt: Int = 0,
+        updatedAt: Int = 0
+    ) {
+        self.id = id
+        self.deviceId = deviceId
+        self.repoRoot = repoRoot
+        self.path = path
+        self.name = name
+        self.branch = branch
+        self.stale = stale
+        self.lastUsedAt = lastUsedAt
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, deviceId, repoRoot, path, name, branch, stale, lastUsedAt, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        repoRoot = try c.decode(String.self, forKey: .repoRoot)
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decode(String.self, forKey: .name)
+        branch = try? c.decodeIfPresent(String.self, forKey: .branch)
+        stale = (try? c.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+        lastUsedAt = try? c.decodeIfPresent(Int.self, forKey: .lastUsedAt)
+        createdAt = (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0
+        updatedAt = (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0
+    }
+}
+
+public struct CliWorktreeClassification: Sendable, Hashable {
+    public enum Kind: Sendable, Hashable { case local, tool }
+    public var kind: Kind
+    public var tool: String?
+    public var folder: String
+
+    public init(kind: Kind, tool: String? = nil, folder: String) {
+        self.kind = kind
+        self.tool = tool
+        self.folder = folder
+    }
+}
+
+public enum CliWorktrees {
+    public static let nameMaxLength = 60
+
+    public static func normalizePathKey(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix(#"\\?\unc\"#) {
+            s = #"\\"# + s.dropFirst(8)
+        } else if s.hasPrefix(#"\\?\"#) {
+            s = String(s.dropFirst(4))
+        }
+        var out = ""
+        var prevSlash = false
+        for ch in s {
+            if ch == "\\" || ch == "/" {
+                if !prevSlash { out.append("/") }
+                prevSlash = true
+            } else {
+                out.append(ch)
+                prevSlash = false
+            }
+        }
+        if out == "/" { return "/" }
+        let chars = Array(out)
+        if chars.count == 2 && chars[0].isLetter && chars[1] == ":" {
+            return String(chars[0]).lowercased() + ":/"
+        }
+        if chars.count == 3 && chars[0].isLetter && chars[1] == ":" && chars[2] == "/" {
+            return String(chars[0]).lowercased() + ":/"
+        }
+        while out.count > 1 && out.hasSuffix("/") { out.removeLast() }
+        return out.lowercased()
+    }
+
+    public static func classifyPath(_ rawPath: String) -> CliWorktreeClassification {
+        let key = normalizePathKey(rawPath)
+        var cleaned = rawPath
+        if cleaned.hasPrefix(#"\\?\"#) { cleaned = String(cleaned.dropFirst(4)) }
+        let parts = cleaned.split { $0 == "/" || $0 == "\\" }.map(String.init).filter { !$0.isEmpty }
+        let base = parts.last ?? rawPath
+        let tail2 = parts.count >= 2 ? "\(parts[parts.count - 2])/\(base)" : base
+
+        if key.contains("/.codex/worktrees/") { return CliWorktreeClassification(kind: .tool, tool: "Codex", folder: tail2) }
+        if key.contains("/.gemini/antigravity/worktrees/") { return CliWorktreeClassification(kind: .tool, tool: "Gemini", folder: base) }
+        if key.contains("/.claude/worktrees/") { return CliWorktreeClassification(kind: .tool, tool: "Claude", folder: base) }
+        if key.contains("/.zcode/worktrees/") { return CliWorktreeClassification(kind: .tool, tool: "ZCode", folder: tail2) }
+        if key.contains("/appdata/local/temp/") || key.hasPrefix("/private/tmp/") || key.hasPrefix("/tmp/") {
+            return CliWorktreeClassification(kind: .tool, tool: "临时", folder: base)
+        }
+        if base.range(of: #"-team-[a-z0-9]+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || key.range(of: #"/.nexbot-worktrees/.*/.nexbot-worktrees/"#, options: .regularExpression) != nil {
+            return CliWorktreeClassification(kind: .tool, tool: "协作", folder: base)
+        }
+        return CliWorktreeClassification(kind: .local, tool: nil, folder: base)
+    }
+
+    public static func suggestAlias(path: String, branch: String?) -> String {
+        let info = classifyPath(path)
+        let leaf = branch?.split(separator: "/").last.map(String.init) ?? info.folder
+        let raw = leaf.replacingOccurrences(of: #"[-_]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String((raw.isEmpty ? info.folder : raw).prefix(nameMaxLength))
+    }
+
+    public static func occupiedBranchLabel(
+        branch: String,
+        activePath: String?,
+        worktrees: [CliGitWorktree],
+        repoRoot: String?,
+        namedWorktrees: [CliNamedWorktree]
+    ) -> String? {
+        guard !branch.isEmpty, let activePath, !activePath.isEmpty, !worktrees.isEmpty else { return nil }
+        let activeKey = normalizePathKey(activePath)
+        guard let holder = worktrees.first(where: { $0.branch == branch && normalizePathKey($0.path) != activeKey }) else { return nil }
+        let holderKey = normalizePathKey(holder.path)
+        let mainKey = normalizePathKey(repoRoot ?? worktrees[0].path)
+        if holderKey == mainKey { return "主工作树占用" }
+        if let alias = namedWorktrees.first(where: { normalizePathKey($0.path) == holderKey }) {
+            return "\(alias.name)占用"
+        }
+        return "其他工作树占用"
+    }
+
+    public static func sortByRecency(_ items: [CliNamedWorktree]) -> [CliNamedWorktree] {
+        items.sorted { a, b in
+            let aTime = a.lastUsedAt ?? a.createdAt
+            let bTime = b.lastUsedAt ?? b.createdAt
+            if aTime != bTime { return aTime > bTime }
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.id > b.id
+        }
+    }
+}
+
+/// Branches, registered checkouts and dirty state reported by the device.
 public struct CliGitBranches: Sendable, Hashable, Decodable {
     public var git: Bool
     public var current: String?
     public var dirty: Bool
     public var branches: [String]
-    public init(git: Bool = false, current: String? = nil, dirty: Bool = false, branches: [String] = []) {
+    public var worktrees: [CliGitWorktree] = []
+    public var repoRoot: String?
+    public var namedWorktrees: [CliNamedWorktree] = []
+    public init(
+        git: Bool = false,
+        current: String? = nil,
+        dirty: Bool = false,
+        branches: [String] = [],
+        worktrees: [CliGitWorktree] = [],
+        repoRoot: String? = nil,
+        namedWorktrees: [CliNamedWorktree] = []
+    ) {
         self.git = git; self.current = current; self.dirty = dirty; self.branches = branches
+        self.worktrees = worktrees; self.repoRoot = repoRoot; self.namedWorktrees = namedWorktrees
     }
-    enum CodingKeys: String, CodingKey { case git, current, dirty, branches }
+    enum CodingKeys: String, CodingKey { case git, current, dirty, branches, worktrees, repoRoot, namedWorktrees }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         git = (try? c.decodeIfPresent(Bool.self, forKey: .git)) ?? false
         current = try? c.decodeIfPresent(String.self, forKey: .current)
         dirty = (try? c.decodeIfPresent(Bool.self, forKey: .dirty)) ?? false
         branches = (try? c.decodeIfPresent([String].self, forKey: .branches)) ?? []
+        worktrees = (try? c.decodeIfPresent(LossyList<CliGitWorktree>.self, forKey: .worktrees))?.values ?? []
+        repoRoot = try? c.decodeIfPresent(String.self, forKey: .repoRoot)
+        namedWorktrees = (try? c.decodeIfPresent(LossyList<CliNamedWorktree>.self, forKey: .namedWorktrees))?.values ?? []
     }
 }
 

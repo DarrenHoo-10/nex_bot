@@ -1,3 +1,4 @@
+import { ownerSocketLogin, refuseUpgrade, type OwnerSocketAccess } from "../owner-socket.ts";
 import { createHash } from "node:crypto";
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
 // Browser WebSocket for Agent mode (`/api/cli-agents/stream`): the live session
@@ -20,14 +21,9 @@ import {
 import { TERM_INPUT, decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliOpError, errorCodeOf, type CliAgentHub, type StreamSink } from "./hub.ts";
 
-export type StreamAuth = { ok: true; sessionId: string } | { ok: false; status: 401 | 403 | 503 };
+export type { StreamAuth } from "../owner-socket.ts";
 
-export interface StreamOptions {
-  hostAllowed(host: string | undefined): boolean;
-  /** The Origin a browser page served for this Host has. */
-  originFor(host: string): string;
-  /** Resolves a session token: the owner's session, or the HTTP status to refuse with. */
-  authorize(token: string): Promise<StreamAuth>;
+export interface StreamOptions extends OwnerSocketAccess {
   pingMs?: number;
   pongTimeoutMs?: number;
   /** How often live sockets are re-authorized. */
@@ -39,7 +35,6 @@ const MAX_SUBSCRIPTIONS = 50;
 /** One JSON message stays well under the 1 MiB that proxies and browsers handle comfortably. */
 const MESSAGE_BYTES = 900_000;
 const SOCKET_BUFFER_MAX = 16 * 1024 * 1024;
-const HTTP_TEXT: Record<number, string> = { 401: "Unauthorized", 403: "Forbidden", 429: "Too Many Requests", 503: "Service Unavailable" };
 
 interface Subscription {
   ready: boolean;
@@ -103,30 +98,17 @@ export class CliAgentStream {
 
   readonly handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on("error", () => socket.destroy());
-    void this.upgrade(request, socket, head).catch(() => this.refuse(socket, 503));
+    void this.upgrade(request, socket, head).catch(() => refuseUpgrade(socket, 503));
   };
 
-  private refuse(socket: Duplex, status: number) {
-    if (socket.destroyed) return;
-    socket.end(`HTTP/1.1 ${status} ${HTTP_TEXT[status] ?? "Error"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  }
-
   private async upgrade(request: IncomingMessage, socket: Duplex, head: Buffer) {
-    const host = request.headers.host;
-    if (this.closed || !host || !this.options.hostAllowed(host)) return this.refuse(socket, 403);
-    const header = request.headers.authorization;
-    const bearer = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "";
-    const cookie = request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
-    // A browser cannot set Authorization on a WebSocket, so a cookie login must come with this Core's own Origin.
-    const origin = request.headers.origin;
-    if (origin !== undefined ? origin !== this.options.originFor(host) : !bearer) return this.refuse(socket, 403);
-    const token = bearer || cookie;
-    if (!token || token.length > 200) return this.refuse(socket, 401);
-    const auth = await this.options.authorize(token);
-    if (!auth.ok) return this.refuse(socket, auth.status);
+    if (this.closed) return refuseUpgrade(socket, 403);
+    const auth = await ownerSocketLogin(request, this.options);
+    if (!auth.ok) return refuseUpgrade(socket, auth.status);
+    const token = auth.token;
     let sameSession = 0;
     for (const connection of this.connections) if (connection.sessionId === auth.sessionId) sameSession++;
-    if (sameSession >= MAX_SOCKETS_PER_SESSION) return this.refuse(socket, 429);
+    if (sameSession >= MAX_SOCKETS_PER_SESSION) return refuseUpgrade(socket, 429);
     if (this.closed || socket.destroyed) return;
     this.wss.handleUpgrade(request, socket, head, (ws) => this.attach(ws, auth.sessionId, token));
   }

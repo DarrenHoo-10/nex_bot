@@ -1,8 +1,10 @@
 import { MoreContent } from "../components/MoreContent";
+import { applyTranscriptHighlights, clearTranscriptHighlights, SessionFindBar, useSessionFindShortcut } from "../components/SessionFindBar";
+import { searchTranscriptEntries, type SearchableEntry } from "../transcript-search";
 import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
@@ -17,12 +19,16 @@ import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
 import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
 import type { CliStream } from "./stream";
+import { isLaunchKey } from "./launch-key";
 import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
 import type { CliQueueEntry } from "./api";
 import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, toolSummary, userTurns, type ActivityItem, type Block } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
+import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
+import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { PageCards } from "./PageCard";
 
 type StoredTail = { marks: string[]; items: CliItem[]; translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 
@@ -81,7 +87,8 @@ function toolCategory(item: ActivityItem): ToolCategory {
   const name = item.name.toLowerCase();
   if (/^(bash|shell|exec|terminal|command|run_command|device\.exec)/.test(name)) return "shell";
   if (/^(read|view|cat|ls|list|glob|file_read|read_file)/.test(name)) return "read";
-  if (/^(edit|write|multiedit|patch|replace|create|edit_file|write_file)/.test(name)) return "edit";
+  // Codex reports its file changes as `apply_patch`
+  if (/^(edit|write|multiedit|notebookedit|patch|apply_patch|replace|create|edit_file|write_file)/.test(name)) return "edit";
   if (/^(grep|search|find|websearch|web_search|ripgrep)/.test(name)) return "search";
   if (/^(mcp|connector\.)/.test(name)) return "mcp";
   return "other";
@@ -192,21 +199,26 @@ function Activity({ items }: { items: ActivityItem[] }) {
             );
           }
           const isShell = category === "shell";
-          const line = toolSummary(item.input) || item.name;
-          const cardTitle = isShell ? "Shell" : item.name;
           const inputText = item.input.trim();
+          const line = toolSummary(item.input) || item.name;
+          const lineRef = category === "read" || category === "edit" ? parseFileRef(line, { loose: true }) : undefined;
+          // a Codex patch lists every changed path, one per line
+          const inputRefs = category === "edit" && inputText.includes("\n") ? inputText.split("\n").map((entry) => parseFileRef(entry.trim(), { loose: true })) : undefined;
+          const cardTitle = isShell ? "Shell" : item.name;
           const outputText = item.output?.trim() ?? "";
           return (
             <details key={item.id} className="cli-step na-step" data-status={item.status}>
               <summary>
                 <StepIcon size={13.5} strokeWidth={1.75} className="na-step-icon" aria-hidden="true" />
-                <code className="na-step-line">{item.status === "error" && isShell ? `Command failed (${line})` : line}</code>
+                <code className="na-step-line">{item.status === "error" && isShell ? `Command failed (${line})` : lineRef ? <FileRefInline fileRef={lineRef}>{line}</FileRefInline> : line}</code>
                 <ChevronRight size={13} className="na-step-chevron" aria-hidden="true" />
               </summary>
               <div className="na-step-card">
                 <div className="na-step-card-head">{cardTitle}</div>
                 <div className="na-step-card-body">
-                  {inputText ? <pre className="na-step-input">{isShell ? `$ ${inputText}` : inputText}</pre> : null}
+                  {inputText ? <pre className="na-step-input">{isShell ? `$ ${inputText}` : inputRefs?.every(Boolean)
+                    ? inputRefs.map((ref, index) => <span key={index}>{index ? "\n" : ""}<FileRefInline fileRef={ref!}>{ref!.path}</FileRefInline></span>)
+                    : inputText}</pre> : null}
                   {outputText ? <pre className="na-step-output">{outputText}</pre> : null}
                 </div>
                 <div className="na-step-card-foot" data-status={item.status}>
@@ -223,13 +235,37 @@ function Activity({ items }: { items: ActivityItem[] }) {
   );
 }
 
+/** The HTML pages each turn wrote or changed, keyed by the turn's final reply (its page cards). */
+export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<string>): Map<string, string[]> {
+  const byReply = new Map<string, string[]>();
+  let pages: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "user") pages = [];
+    else if (block.kind === "activity") {
+      for (const item of block.items) {
+        if (item.kind !== "tool" || toolCategory(item) !== "edit" || item.status === "error") continue;
+        for (const line of item.input.split("\n")) {
+          const ref = parseFileRef(line.trim(), { loose: true });
+          if (!ref || !/\.html?$/i.test(ref.path)) continue;
+          const same = pages.findIndex((page) => page.toLowerCase() === ref.path.toLowerCase());
+          if (same >= 0) pages.splice(same, 1);
+          pages.push(ref.path);
+        }
+      }
+    } else if (block.kind === "assistant" && tails.has(block.id) && pages.length) byReply.set(block.id, [...pages].reverse());
+  }
+  return byReply;
+}
+
 /** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
 export const CORE_STREAM_STABLE_MS = 1500;
 
 interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
 
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch }: {
+export function ReplyText({ source, supplied, local = true, core, actions, onBranch, after }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void;
+  /** shown under the text, above copy and branch (the turn's page cards) */
+  after?: ReactNode;
 }) {
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
@@ -310,9 +346,10 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
   const text = media.images.length ? media.text : shown;
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
+  const openFile = useSessionFileOpener();
   return <>
     <MessageImages images={media.images} fitImage/>
-    {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text}/></Suspense> : null}
+    {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
     {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginalSource(original ? "" : source)}>
       <Languages size={12}/>{original ? "查看中文" : "查看原文"}
     </button> : status !== "idle" ? <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
@@ -320,6 +357,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     </button> : offerManual ? <button type="button" className="text-button na-original" onClick={triggerManual}>
       <Languages size={12}/>翻译成中文
     </button> : manualEmpty ? <span className="na-original">无需翻译</span> : null}
+    {after}
     {actions && <div className="na-reply-actions">
       <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
         <CopyIcon size={15} aria-hidden="true" />
@@ -352,16 +390,21 @@ function progressTimestamp(blocks: readonly Block[]): number | undefined {
   return latest > 0 ? latest : undefined;
 }
 
-function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false }: { block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean }) {
+function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false, findHit = false, findActive = false, pages }: { pages?: { key: CliSessionKey; paths: readonly string[] }; block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean; findHit?: boolean; findActive?: boolean }) {
   // onEdit is passed only for a message that may still be revised
+  const findAttrs = {
+    "data-find-id": block.id,
+    "data-find-hit": findHit ? "1" : undefined,
+    "data-find-active": findActive ? "1" : undefined,
+  };
   switch (block.kind) {
     case "user": {
       if(isInterruptRecord(block.item.text))return <div className="cli-notice">你已中断本次请求</div>;
       const teamCard = parseTeamCard(block.item.text);
-      if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
+      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
       return (
-        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} data-timeline-flash={flash ? "1" : undefined}>
+        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs} data-timeline-flash={flash ? "1" : undefined}>
           <UserMessageContent text={fullUserText}/>
           {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
           {guideStatus && <small>{guideStatus}</small>}
@@ -370,9 +413,10 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       );
     }
     case "assistant": {
-      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}/>;
+      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
+        after={pages?.paths.length ? <PageCards sessionKey={pages.key} paths={pages.paths}/> : undefined}/>;
       return (
-        <div className="cli-msg is-assistant markdown" data-testid="cli-assistant">
+        <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
           {progress}
           {annotate ? annotate(reply) : reply}
@@ -380,11 +424,11 @@ function BlockView({ block, engine, translations, onEdit, onSelectSession, guide
       );
     }
     case "activity":
-      return <div className="cli-msg is-activity"><Activity items={block.items} /></div>;
+      return <div className="cli-msg is-activity" {...findAttrs}><Activity items={block.items} /></div>;
     case "notice": {
       const teamCard = parseTeamCard(block.text);
-      if (teamCard) return <TeamMessageCard card={teamCard} onSelectSession={onSelectSession} />;
-      return <div className="cli-notice" data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>;
+      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
+      return <div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>;
     }
   }
 }
@@ -586,9 +630,27 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string; at?:number; known?:ReadonlySet<string>})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
   const review=useReview(), details=review?.records[sessionKey];
+  const openFileIn = useContext(CliFileOpenContext);
+  // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
+  const touchedFiles = useRef(new Map<string, string>());
+  const openFile = useMemo(() => openFileIn ? (ref: FileRef, external: boolean) => {
+    const known = /[\\/]/.test(ref.path) || ref.path.startsWith("~") ? undefined : touchedFiles.current.get(ref.path.toLowerCase());
+    openFileIn(sessionKey, known ? { ...ref, path: known } : ref, external);
+  } : undefined, [openFileIn, sessionKey]);
   const [items, setItems] = useState<CliItem[]>([]);
+  useEffect(() => {
+    const byName = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind !== "tool") continue;
+      for (const line of item.input.split("\n")) {
+        const ref = parseFileRef(line.trim(), { loose: true });
+        if (ref && /[\\/]/.test(ref.path)) byName.set(fileName(ref.path).toLowerCase(), ref.path);
+      }
+    }
+    touchedFiles.current = byName;
+  }, [items]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>({});
   useEffect(()=>{onItems?.(items)},[items,onItems]);
@@ -690,6 +752,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
       if (stopped || release) return;
+      if (isLaunchKey(sessionKey)) { setLoading(false); return; }
       clearTimeout(fallback);
       localTail.current = cached;
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks ?? [] : undefined);
@@ -895,7 +958,27 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [items, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
-  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, items) : items, guides ?? []), [items, details?.history, guides]);
+  const { itemsWithPending, tailPending } = useMemo(() => {
+    const inline: Array<MessageEcho & { id: string; at?: number; known: ReadonlySet<string> }> = [];
+    const tail: Array<MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> }> = [];
+    for (const entry of pending) {
+      if (entry.known && !entry.images?.length && items.some((item) => !entry.known!.has(item.id))) {
+        inline.push(entry as MessageEcho & { id: string; at?: number; known: ReadonlySet<string> });
+      } else {
+        tail.push(entry);
+      }
+    }
+    if (!inline.length) return { itemsWithPending: items, tailPending: tail };
+    const merged: CliItem[] = [...items];
+    for (const entry of inline) {
+      const insertAt = merged.findIndex((item) => !item.id.startsWith("pending:") && !entry.known.has(item.id));
+      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text };
+      if (insertAt < 0) merged.push(synthetic);
+      else merged.splice(insertAt, 0, synthetic);
+    }
+    return { itemsWithPending: merged, tailPending: tail };
+  }, [items, pending]);
+  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
   const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
   useEffect(() => {
@@ -906,8 +989,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const rows = useMemo(() => transcriptRows(timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [timeline, active, hidden]);
   const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
-  const completed = useMemo(() => completedCliReplies(items, active), [items, active]);
-  const translatable = useMemo(() => translatableCliReplies(items, running), [items, running]);
+  const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
+  const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
+  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
   const echoShown = !!echo && !items.some((item) => item.kind === "user");
   // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
   const [now, setNow] = useState(() => Date.now());
@@ -918,8 +1002,172 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => clearTimeout(timer);
   }, [editable.next]);
   useEffect(() => { setNow(Date.now()); }, [items]);
+  const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
+
+  // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
+  const [findSelectedId, setFindSelectedId] = useState<string | null>(null);
+  const [findNavNonce, setFindNavNonce] = useState(0);
+  const lastScrolledFindRef = useRef<{ id: string | null; nav: number; query: string }>({ id: null, nav: -1, query: "" });
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindSelectedId(null);
+    clearTranscriptHighlights();
+  }, []);
+
+  useEffect(() => {
+    closeFind();
+  }, [sessionKey, closeFind]);
+
+  useEffect(() => () => clearTranscriptHighlights(), []);
+
+  useSessionFindShortcut(!compact, (selected) => {
+    if (selected) setFindQuery(selected);
+    setFindOpen(true);
+    setFindFocusNonce((n) => n + 1);
+  });
+
+  useEffect(() => {
+    if (!findOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      closeFind();
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [findOpen, closeFind]);
+
+  const searchableEntries = useMemo<SearchableEntry[]>(() => {
+    if (!findOpen || !findQuery.trim()) return [];
+    const domTextById = new Map<string, string>();
+    const scroller = scrollRef.current;
+    if (scroller) {
+      for (const el of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+        const id = el.dataset.findId;
+        if (id && el.textContent) domTextById.set(id, el.textContent);
+      }
+    }
+    const pushBlock = (out: SearchableEntry[], block: Block, progressId?: string) => {
+      switch (block.kind) {
+        case "user": {
+          if (isInterruptRecord(block.item.text)) return;
+          const text = unwrapPastedContent(block.item.text);
+          if (text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text });
+          return;
+        }
+        case "assistant": {
+          const text = block.item.text;
+          const supplied = translations && Object.hasOwn(translations, text) ? translations[text] : undefined;
+          const domText = domTextById.get(block.id);
+          const altText = supplied || (domText && domText !== text ? domText : undefined);
+          if (text.trim() || altText?.trim()) {
+            out.push({ id: block.id, ...(progressId ? { progressId } : {}), text, ...(altText ? { altText } : {}) });
+          }
+          return;
+        }
+        case "activity": {
+          const parts: string[] = [];
+          for (const item of block.items) {
+            if (item.kind === "thinking") {
+              if (item.text.trim()) parts.push(item.text);
+            } else {
+              const line = [item.name, item.input, item.output ?? ""].filter((s) => s.trim()).join("\n");
+              if (line) parts.push(line);
+            }
+          }
+          if (parts.length) {
+            out.push({ id: block.id, ...(progressId ? { progressId } : {}), activityId: block.id, text: parts.join("\n") });
+          }
+          return;
+        }
+        case "notice": {
+          if (block.text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text: block.text });
+        }
+      }
+    };
+    const entries: SearchableEntry[] = [];
+    for (const row of visibleRows) {
+      if (row.kind === "progress") {
+        for (const block of row.blocks) pushBlock(entries, block, row.id);
+      } else {
+        pushBlock(entries, row);
+      }
+    }
+    return entries;
+  }, [findOpen, findQuery, visibleRows, translations]);
+
+  const findMatches = useMemo(
+    () => (findOpen ? searchTranscriptEntries(searchableEntries, findQuery) : []),
+    [findOpen, searchableEntries, findQuery],
+  );
+  const findMatchedIds = useMemo(() => new Set(findMatches.map((m) => m.id)), [findMatches]);
+  const findIndex = useMemo(() => {
+    if (!findMatches.length) return 0;
+    if (findSelectedId) {
+      const existing = findMatches.findIndex((m) => m.id === findSelectedId);
+      if (existing >= 0) return existing;
+    }
+    return findMatches.length - 1;
+  }, [findMatches, findSelectedId]);
+  const activeFindMatch = findMatches[findIndex] ?? null;
+
+  const stepFind = useCallback((dir: 1 | -1) => {
+    if (!findMatches.length) return;
+    const nextIndex = (findIndex + dir + findMatches.length) % findMatches.length;
+    setFindSelectedId(findMatches[nextIndex]!.id);
+    setFindNavNonce((n) => n + 1);
+  }, [findMatches, findIndex]);
+
+  useEffect(() => {
+    if (!findOpen || !findQuery.trim() || !findMatches.length) {
+      clearTranscriptHighlights();
+      lastScrolledFindRef.current = { id: null, nav: -1, query: "" };
+      return;
+    }
+    const activeId = activeFindMatch?.id ?? null;
+    const raf = requestAnimationFrame(() => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      let activeEl: HTMLElement | null = null;
+      if (activeId) {
+        for (const el of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+          if (el.dataset.findId === activeId) { activeEl = el; break; }
+        }
+      }
+      if (activeEl) {
+        let cur: HTMLElement | null = activeEl;
+        while (cur && cur !== scroller) {
+          if (cur.tagName === "DETAILS") (cur as HTMLDetailsElement).open = true;
+          cur = cur.parentElement;
+        }
+        if (activeFindMatch?.activityId) {
+          const outer = activeEl.querySelector<HTMLDetailsElement>("details.na-activity");
+          if (outer) outer.open = true;
+          for (const step of activeEl.querySelectorAll<HTMLDetailsElement>("details.cli-step")) {
+            if (searchTranscriptEntries([{ id: "step", text: step.textContent ?? "" }], findQuery).length > 0) {
+              step.open = true;
+            }
+          }
+        }
+      }
+      const anchor = applyTranscriptHighlights(scroller, findMatchedIds, activeId, findQuery);
+      const last = lastScrolledFindRef.current;
+      if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
+        lastScrolledFindRef.current = { id: activeId, nav: findNavNonce, query: findQuery };
+        followingRef.current = false;
+        (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce]);
+
   function renderBlock(block: Block, folded: boolean, progress?: ReactNode) {
-          const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:");
+          const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
           const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
           const complete = sameSource && completed.has(block.id);
           const settled = sameSource && translatable.has(block.id);
@@ -935,11 +1183,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const annotate = onNotes && !localOnly
             ? (node: ReactNode) => <AnnotatedMessage onSide={onSide} key={block.id} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
             : undefined;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id}/>;
+          const isFindHit = findOpen && findMatchedIds.has(block.id);
+          const isFindActive = findOpen && activeFindMatch?.id === block.id;
+          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id} findHit={isFindHit} findActive={isFindActive} pages={!folded && turnPages.has(block.id) ? { key: sessionKey, paths: turnPages.get(block.id)! } : undefined}/>;
           // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
           return annotate && block.kind !== "assistant" ? annotate(message) : message;
   }
-  const visibleRows = rows.filter(row => row.kind !== "progress" || row.blocks.length > 0);
   const renderedRows: ReactNode[] = [];
   let seenAssistant = false;
   for (let i = 0; i < visibleRows.length; i++) {
@@ -949,7 +1198,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (next && next.kind === "assistant" && heads.has(next.id)) continue;
       const showByline = !seenAssistant;
       seenAssistant = true;
-      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs}>{() => row.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id}>{() => row.blocks.map(block => renderBlock(block, true))}</MoreContent>;
       renderedRows.push(showByline
         ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
         : disclosure);
@@ -960,14 +1209,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (row.kind === "assistant" && heads.has(row.id)) {
       const previous = visibleRows[i - 1];
       if (previous?.kind === "progress") {
-        attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs}>{() => previous.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+        attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id}>{() => previous.blocks.map(block => renderBlock(block, true))}</MoreContent>;
       }
       seenAssistant = true;
     }
     renderedRows.push(renderBlock(row, false, attachedProgress));
   }
   return (
-    <>
+    <SessionFileContext.Provider value={openFile}>
+      {!compact && findOpen ? (
+        <SessionFindBar
+          query={findQuery}
+          onQuery={setFindQuery}
+          index={findIndex}
+          total={findMatches.length}
+          focusNonce={findFocusNonce}
+          onStep={stepFind}
+          onClose={closeFind}
+          hasOlder={more}
+          loadingOlder={loadingOlder}
+          onLoadOlder={() => void loadOlder()}
+        />
+      ) : null}
       <div className="cli-transcript" ref={scrollRef} onScroll={onScroll} data-testid="cli-transcript">
         <div className="cli-transcript-list" ref={listRef}>
           {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>
@@ -976,15 +1239,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
           {renderedRows}
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
-          {pending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
+          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || pending.length > 0 || !replying}/> : null}
+          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || tailPending.length > 0 || !replying}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
           {!loading && !error && !items.length && !echo && !pending.length ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
-    </>
+    </SessionFileContext.Provider>
   );
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import { imageDimensions } from "../../../shared/provider-icon.ts";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CliOp, CliOpArgs, DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import type { CliOp, CliOpArgs, CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
 import { FakeHc } from "./fake-hc.ts";
@@ -110,6 +110,8 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
     pluginDir: null,
     // hermetic: never read this machine's system proxy; the network tests pass their own
     systemProxy: async () => ({}),
+    // never signal a real process: the fake terminals' pids belong to nobody
+    endProcess: async (pid) => hc.killPid(pid),
     ...extra,
   });
   bridges.push(bridge);
@@ -1267,7 +1269,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -1303,7 +1305,7 @@ describe("launch options, search and attachments", () => {
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });
     await t.start();
     const started = await t.call("start", { engine: "claude", cwd: workDir, permissions: "ask" });
-    const { ref, terminal } = started.result as { ref: string; terminal: string };
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
     const fake = hc.terminals.get(terminal)!;
     fake.status = "blocked";
     fake.screen = [
@@ -1423,5 +1425,172 @@ describe("launch options, search and attachments", () => {
       ok: true,
       result: { ref, terminal: address },
     });
+  });
+});
+
+describe("idle hibernation", () => {
+  const HOUR = 3_600_000;
+  const teamConfig = (activeTeamRuns: string[], activeLeadRefs: string[] = []) => ({
+    type: "cli.team.config" as const,
+    config: { dispatchMode: "prompt" as const, allowNexInAsk: false, activeLeadRefs, activeTeamRuns },
+  });
+
+  const seed = (...ns: number[]) => { for (const n of ns) claudeTranscript(CID(n), `session ${n}`, 10 * HOUR); };
+  async function resumed(t: ReturnType<typeof setup>, n: number) {
+    const reply = await t.call("continue", { ref: `claude:${CID(n)}` });
+    expect(reply.ok).toBe(true);
+    await listed();
+    return (reply.result as { terminal: string }).terminal;
+  }
+  /** The bridge counts a terminal once herdr-core has listed it (a refresh follows each event). */
+  const listed = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+  it("ends an idle terminal's CLI after the idle time, and the next continue resumes the session", async () => {
+    seed(1);
+    const t = setup();
+    await t.start();
+    const address = await resumed(t, 1);
+    const pid = hc.terminals.get(address)!.pid!;
+    expect(await t.bridge.sweepIdleSessions(Date.now() + 1.5 * HOUR)).toEqual([]);
+    expect(await t.bridge.sweepIdleSessions(Date.now() + 3 * HOUR)).toEqual([`claude:${CID(1)}`]);
+    expect(hc.killed).toEqual([pid]);
+    await until(() => t.sessions().find((row) => row.nativeId === CID(1))?.state === "stopped");
+    const again = await t.call("continue", { ref: `claude:${CID(1)}` });
+    expect(again.ok).toBe(true);
+    expect((again.result as { terminal: string }).terminal).not.toBe(address);
+  });
+
+  it("keeps a terminal someone uses or watches, and the lead of an open collaboration", async () => {
+    seed(1, 2, 3);
+    const t = setup();
+    await t.start();
+    await resumed(t, 1);
+    await resumed(t, 2);
+    await resumed(t, 3);
+    t.bridge.handle({ type: "cli.term.open", sid: 7, ref: `claude:${CID(2)}`, cols: 100, rows: 30, observe: true });
+    await until(() => t.messages.some((m) => m.type === "cli.term.opened" && m.sid === 7));
+    t.bridge.handle(teamConfig([], [`claude:${CID(3)}`]));
+    const later = Date.now() + 3 * HOUR;
+    // a message sent "now" (in the test's future) counts as use
+    expect(await t.bridge.sweepIdleSessions(later)).toEqual([`claude:${CID(1)}`]);
+    expect(hc.killed).toHaveLength(1);
+  });
+
+  it("retires a worker soon after its collaboration closes, and keeps it while the run is open", async () => {
+    claudeWritesTranscript();
+    const t = setup();
+    await t.start();
+    const reply = await t.call("start", { engine: "claude", cwd: workDir, team: { runId: "run-1", workerName: "w1" } });
+    expect(reply.ok).toBe(true);
+    const { ref, terminal } = reply.result as { ref: string; terminal: string };
+    expect(hc.terminals.get(terminal)!.labels["nexbot.team-run"]).toBe("run-1");
+    await listed();
+    const soon = Date.now() + 20 * 60_000;
+    // an older Core says nothing about runs: workers stay
+    expect(await t.bridge.sweepIdleSessions(soon)).toEqual([]);
+    t.bridge.handle(teamConfig(["run-1"]));
+    expect(await t.bridge.sweepIdleSessions(soon)).toEqual([]);
+    t.bridge.handle(teamConfig([]));
+    expect(await t.bridge.sweepIdleSessions(Date.now() + 5 * 60_000)).toEqual([]);
+    expect(await t.bridge.sweepIdleSessions(soon)).toEqual([ref]);
+  });
+
+  it("above the live limit ends the longest-idle terminals first, never one used in the last minutes", async () => {
+    seed(1, 2, 3, 4);
+    const t = setup({ hibernate: { maxLive: 2 } });
+    await t.start();
+    for (const n of [1, 2, 3, 4]) await resumed(t, n);
+    const now = Date.now();
+    expect(await t.bridge.sweepIdleSessions(now + 5 * 60_000)).toEqual([]);
+    const ended = await t.bridge.sweepIdleSessions(now + HOUR);
+    expect(ended).toHaveLength(2);
+    expect(hc.killed).toHaveLength(2);
+    expect([...hc.terminals.values()].filter((terminal) => terminal.state === "live")).toHaveLength(2);
+  });
+
+  it("is off with hibernate: false", async () => {
+    seed(1);
+    const t = setup({ hibernate: false });
+    await t.start();
+    await resumed(t, 1);
+    expect(await t.bridge.sweepIdleSessions(Date.now() + 100 * HOUR)).toEqual([]);
+  });
+});
+
+describe("media localization and startup prompts", () => {
+  it("downloads Core signed images locally for Claude and drops the ticket before sending to the terminal", async () => {
+    claudeWritesTranscript();
+    const imageId = "12345678-0000-4000-8000-000000000001";
+    const foreignId = "12345678-0000-4000-8000-000000000002";
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const fetched: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetched.push(url);
+      return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } });
+    }) as typeof fetch;
+
+    const t = setup({ fetch: fakeFetch, attachDir: path.join(root, "attachments") });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+
+    const ticket = `1799999999999.${"a".repeat(64)}`;
+    const foreignTicket = `1799999999999.${"b".repeat(64)}`;
+    const message = [
+      `![shot.png](https://core.test/api/cli-agents/images/${imageId}?ticket=${ticket})`,
+      `![foreign.png](https://evil.test/api/cli-agents/images/${foreignId}?ticket=${foreignTicket})`,
+      "看下为什么",
+    ].join("\n\n");
+    const sent = await t.call("send", { ref, text: message });
+    expect(sent.ok).toBe(true);
+    expect(fetched).toEqual([`https://core.test/api/cli-agents/images/${imageId}?ticket=${ticket}`]);
+
+    const delivered = hc.terminals.get(terminal)!.sent.at(-1)!.text;
+    expect(delivered).toContain(`![shot.png](/api/cli-agents/images/${imageId})\n本地图片：`);
+    expect(delivered).not.toContain("core.test/api/cli-agents/images");
+    const match = /\n本地图片：([^\r\n]+)/.exec(delivered);
+    expect(match).not.toBeNull();
+    const savedPath = match![1]!;
+    expect(existsSync(savedPath)).toBe(true);
+    expect(new Uint8Array(readFileSync(savedPath))).toEqual(pngBytes);
+  });
+
+  it("fails start immediately when the managed terminal exits before the session is discovered", async () => {
+    hc.onRun = (terminal) => { hc.exit(terminal.address, 1, "startup crash"); };
+    const t = setup({ rowWaitMs: 500 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started).toMatchObject({ ok: false, error: { code: "stopped" } });
+  });
+
+  it("surfaces a Claude workspace-trust startup prompt even before discovery finds a transcript", async () => {
+    hc.onRun = (terminal) => {
+      terminal.screen = [
+        "Accessing workspace:",
+        "",
+        "D:\\projects\\nexbotcode",
+        "",
+        "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).",
+        "",
+        "❯ 1. Yes, I trust this folder",
+        "  2. No, exit",
+        "",
+        "Enter to confirm · Esc to cancel",
+      ].join("\n");
+    };
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, rowWaitMs: 60 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    await until(() => t.messages.some((m) => m.type === "cli.request" && m.ref === ref));
+    const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref)!;
+    expect(card.kind).toBe("permission");
+    const fake = hc.terminals.get(terminal)!;
+    hc.onKeys = (term) => { term.screen = "❯ "; };
+    expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    expect(fake.pressed).toEqual(["enter"]);
   });
 });

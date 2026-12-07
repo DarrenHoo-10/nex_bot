@@ -9,12 +9,15 @@ import { cp, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
+import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
 
 const EDGE_BYTES = 64 * 1024;
+const CONTEXT_SCAN_STEP = 256 * 1024;
+const MAX_CONTEXT_LOOKBACK = 4 * 1024 * 1024;
 const TITLE_CHARS = 60;
 const DAY_MS = 86_400_000;
 const SOCKET_PATH_MAX = 512;
@@ -409,7 +412,7 @@ function userText(record: Rec): string | undefined {
   }
   const kept = parts.filter((p) => p.trim() !== "" && !NOISE.test(p));
   if (kept.length === 0) return undefined;
-  return summarizeUserMessage(kept.join("\n")) || undefined;
+  return summarizeUserMessage(stripLocalCliMediaHints(kept.join("\n"))) || undefined;
 }
 
 function shortTitle(raw: string): string {
@@ -445,7 +448,9 @@ function jsonLines(buf: Buffer, dropFirst: boolean): Rec[] {
   return out;
 }
 
-/** Head 64 KB and tail 64 KB of one transcript. Null for a sidechain file. */
+/** Head 64 KB and tail 64 KB of one transcript, walking further back (up to 4 MiB)
+ * if large trailing attachments or system records push the latest assistant usage past 64 KB.
+ * Null for a sidechain file. */
 export async function parseTranscriptEdges(
   file: string,
   sessionId: string,
@@ -455,60 +460,98 @@ export async function parseTranscriptEdges(
 ): Promise<ClaudeHistoryEntry | null> {
   let head: Rec[] = [];
   let tail: Rec[] = [];
+  let tailBuf: Buffer | null = null;
+  let tailFrom = 0;
   let handle;
   try {
     handle = await open(file, "r");
     const headBuf = await readRange(handle, 0, Math.min(size, EDGE_BYTES));
     head = jsonLines(headBuf, false);
     if (size > EDGE_BYTES) {
-      const from = Math.max(0, size - EDGE_BYTES);
-      tail = jsonLines(await readRange(handle, from, size - from), from > 0);
+      tailFrom = Math.max(0, size - EDGE_BYTES);
+      tailBuf = await readRange(handle, tailFrom, size - tailFrom);
+      tail = jsonLines(tailBuf, tailFrom > 0);
     } else tail = head;
+    if (head[0]?.isSidechain === true) return null;
+    const entry: ClaudeHistoryEntry = { sessionId, transcript: file, mtimeMs, size, bornMs };
+    for (const rec of head) {
+      if (!entry.forkedFrom) {
+        const parent = asRec(rec.forkedFrom)?.sessionId;
+        if (typeof parent === "string" && parent !== sessionId && isCliNativeId(parent)) entry.forkedFrom = parent;
+      }
+      if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
+      if (!entry.entrypoint && text(rec.entrypoint)) entry.entrypoint = text(rec.entrypoint);
+      if (!entry.version && text(rec.version)) entry.version = text(rec.version);
+      if (!entry.firstUser && rec.type === "user" && rec.isMeta !== true && rec.isSidechain !== true) {
+        const t = userText(rec);
+        if (t) entry.firstUser = shortTitle(t);
+      }
+      if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
+    }
+    let lastTs: number | undefined;
+    for (const rec of tail) {
+      if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
+      if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
+      else if (rec.type === "agent-name" && typeof rec.agentName === "string") entry.agentName = rec.agentName.trim() || undefined;
+      else if (rec.type === "mode" && typeof rec.mode === "string") entry.mode = rec.mode;
+      else if (rec.type === "assistant") {
+        const model = text(asRec(rec.message)?.model);
+        if (model && model !== "<synthetic>") entry.model = model;
+        // a subagent's request counts against its own context, not the session's
+        const used = rec.isSidechain === true ? 0 : claudeUsed(asRec(rec.message)?.usage);
+        if (used) entry.contextUsed = used;
+      }
+      if (typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts)) lastTs = ts;
+      }
+      if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
+    }
+    // Large trailing attachment/system records can push the latest assistant record past EDGE_BYTES.
+    if (tailFrom > 0 && tailBuf && (!entry.contextUsed || !entry.model)) {
+      const firstNl = tailBuf.indexOf(0x0a);
+      let carry: Buffer = firstNl >= 0 ? tailBuf.subarray(0, firstNl) : tailBuf;
+      let cursor = tailFrom;
+      const stopAt = Math.max(0, size - MAX_CONTEXT_LOOKBACK);
+      while (cursor > stopAt && (!entry.contextUsed || !entry.model)) {
+        const nextFrom = Math.max(stopAt, cursor - CONTEXT_SCAN_STEP);
+        const chunk = await readRange(handle, nextFrom, cursor - nextFrom);
+        const combined = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+        const nl = nextFrom > 0 ? combined.indexOf(0x0a) : -1;
+        if (nextFrom > 0 && nl < 0) {
+          carry = combined;
+          cursor = nextFrom;
+          continue;
+        }
+        const parseSlice = nextFrom > 0 ? combined.subarray(nl + 1) : combined;
+        carry = nextFrom > 0 ? combined.subarray(0, nl) : Buffer.alloc(0);
+        const recs = jsonLines(parseSlice, false);
+        for (let i = recs.length - 1; i >= 0; i -= 1) {
+          const rec = recs[i];
+          if (rec.type !== "assistant") continue;
+          if (!entry.model) {
+            const model = text(asRec(rec.message)?.model);
+            if (model && model !== "<synthetic>") entry.model = model;
+          }
+          if (!entry.contextUsed && rec.isSidechain !== true) {
+            const used = claudeUsed(asRec(rec.message)?.usage);
+            if (used) entry.contextUsed = used;
+          }
+          if (entry.contextUsed && entry.model) break;
+        }
+        cursor = nextFrom;
+      }
+    }
+    if (lastTs !== undefined) entry.lastTimestamp = lastTs;
+    if (isClaudeOneShot(entry)) return null;
+    return entry;
   } catch {
     return null;
   } finally {
     await handle?.close().catch(() => {});
   }
-  if (head[0]?.isSidechain === true) return null;
-  const entry: ClaudeHistoryEntry = { sessionId, transcript: file, mtimeMs, size, bornMs };
-  for (const rec of head) {
-    if (!entry.forkedFrom) {
-      const parent = asRec(rec.forkedFrom)?.sessionId;
-      if (typeof parent === "string" && parent !== sessionId && isCliNativeId(parent)) entry.forkedFrom = parent;
-    }
-    if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
-    if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
-    if (!entry.entrypoint && text(rec.entrypoint)) entry.entrypoint = text(rec.entrypoint);
-    if (!entry.version && text(rec.version)) entry.version = text(rec.version);
-    if (!entry.firstUser && rec.type === "user" && rec.isMeta !== true && rec.isSidechain !== true) {
-      const t = userText(rec);
-      if (t) entry.firstUser = shortTitle(t);
-    }
-    if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
-  }
-  let lastTs: number | undefined;
-  for (const rec of tail) {
-    if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
-    if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
-    else if (rec.type === "agent-name" && typeof rec.agentName === "string") entry.agentName = rec.agentName.trim() || undefined;
-    else if (rec.type === "mode" && typeof rec.mode === "string") entry.mode = rec.mode;
-    else if (rec.type === "assistant") {
-      const model = text(asRec(rec.message)?.model);
-      if (model && model !== "<synthetic>") entry.model = model;
-      // a subagent's request counts against its own context, not the session's
-      const used = rec.isSidechain === true ? 0 : claudeUsed(asRec(rec.message)?.usage);
-      if (used) entry.contextUsed = used;
-    }
-    if (typeof rec.timestamp === "string") {
-      const ts = Date.parse(rec.timestamp);
-      if (Number.isFinite(ts)) lastTs = ts;
-    }
-    if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
-    if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
-  }
-  if (lastTs !== undefined) entry.lastTimestamp = lastTs;
-  if (isClaudeOneShot(entry)) return null;
-  return entry;
 }
 
 // ---------------------------------------------------------------------------

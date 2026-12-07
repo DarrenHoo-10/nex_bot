@@ -2,7 +2,7 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X } from "lucide-react";
+import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
@@ -14,26 +14,34 @@ import { CliApiError, answerRequest, cliErrorText, fetchSnapshot, hideSession, h
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
-import { LaunchPane } from "./LaunchPane";
-import { isLaunchKey, launchRow, useLaunches } from "./use-launches";
+import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
-import { pendingCounts, pendingViews } from "./requests";
-import { groupSessions, recentCwds, sessionTitle } from "./session-model";
+import { cardState, pendingCounts, pendingViews } from "./requests";
+import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
 import { useWorkbenchTree } from "./use-workbench";
 import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { useCliRequests } from "./use-requests";
+import { TimelinePane } from "./timeline/TimelinePane";
+import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer } from "./Composer";
+import { Composer, transferComposerDraft } from "./Composer";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
+import { FileTab } from "./FileTab";
+import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
+import { resolveFileRef } from "../../../shared/cli-files";
 import { CLOSE_UNAUTHORIZED, CliStream, type StreamStatus } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
+const SIDE_WIDTH_KEY = "nexagent.sideWidth";
+/** The right panel and the conversation never get narrower than these while dragging. */
+const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 
-function readSelected(): CliSessionKey | null {
+type Selection = CliSessionKey | "timeline" | null;
+function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
     if (fromQuery) return fromQuery;
@@ -41,7 +49,7 @@ function readSelected(): CliSessionKey | null {
   } catch { return null; }
 }
 
-function writeSelected(key: CliSessionKey | null): void {
+function writeSelected(key: Selection): void {
   try {
     if (key) localStorage.setItem(SELECTED_KEY, key);
     else localStorage.removeItem(SELECTED_KEY);
@@ -125,15 +133,21 @@ export interface CliAgentsWorkspaceProps {
   sidebar: ReactNode | ((slot: CliSidebarSlot) => ReactNode);
   /** false on narrow screens: the list keeps its own full-width view and the sidebar drawer leaves it out */
   sidebarList?: boolean;
+  directoryFooter?: ReactNode;
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
+  onModelSettings?(): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
+  /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
+  settingsView?: ReactNode;
+  /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
+  onExitSettings?(): void;
   /** tests pass their own stream */
   stream?: CliStream;
 }
@@ -141,7 +155,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSwitchMode, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -190,6 +204,12 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     }
     return map;
   }, [tree]);
+  /** The session list's names and nesting for the timeline, as one map that stays the same while they do. */
+  const timelineNameList = useMemo(() => JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
+    const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
+    return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
+  })), [sessions, listMeta, teams.index]);
+  const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
   const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number } }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
@@ -221,8 +241,15 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setReloadToken(token => token + 1);
     return {};
   }, [reload]);
-  const [selectedKey, setSelectedKey] = useState<CliSessionKey | null>(readSelected);
-  const launcher = useLaunches(sessions, () => { setReloadToken(token => token + 1); void reload(); });
+  const [selection, setSelectedKey] = useState<Selection>(readSelected);
+  const selectedKey = selection === "timeline" ? null : selection;
+  const requestsRef = useRef(requests);
+  requestsRef.current = requests;
+  const launcher = useLaunches(
+    sessions,
+    () => { setReloadToken(token => token + 1); void reload(); },
+    (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
+  );
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -232,11 +259,12 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setCreating(null);
     setSelectedKey(key);
     if (key) setMobileView("pane");
-  }, []);
+    onExitSettings?.();
+  }, [onExitSettings]);
 
   useEffect(() => {
-    if (!isLaunchKey(selectedKey)) writeSelected(selectedKey);
-  }, [selectedKey]);
+    if (!isLaunchKey(selection)) writeSelected(selection);
+  }, [selection]);
 
   const replaceSelection = useCallback((previous: CliSessionKey, next: CliSessionKey) => {
     setSelectedKey((current) => current === previous ? next : current);
@@ -254,15 +282,19 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); }, []);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
-    if (moved?.target) replaceSelection(moved.key, moved.target);
+    if (!moved?.target) return;
+    transferComposerDraft(moved.key, moved.target);
+    replaceSelection(moved.key, moved.target);
   }, [launcher.done, selectedKey, replaceSelection]);
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
+  // a session being started opens as itself; the computer starts it in the background
+  const paneSession = launching ? launchRow(launching) : selected;
   const openComposer = () => {
-    if (!sidebarList && creating) setMobileView("pane");
+    if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected?.cwd });
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: () => { setReloadToken(token => token + 1); void reload(); } }, [review, listMeta, reload]);
@@ -270,7 +302,28 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
-  const {draft:sideDraft,session:side}=sideChats;
+  const {draft:sideDraft,session:side,file:sideFile}=sideChats;
+  const localDeviceId=useLocalDeviceId();
+  const openFileTab=sideChats.openFile;
+  const openFile=useCallback<CliOpenFile>((key,ref,external)=>{
+    const owner=sessions.find(s=>s.key===key);
+    // Ctrl/⌘ on the session's own computer: straight to the file's default app
+    if(external && owner && owner.deviceId===localDeviceId && desktop?.openPath){
+      void desktop.openPath(resolveFileRef(owner.cwd,ref.path)).then(result=>{if(!result.ok)openFileTab(key,ref)},()=>openFileTab(key,ref));
+      return;
+    }
+    openFileTab(key,ref);
+  },[sessions,localDeviceId,openFileTab]);
+  // the right panel's width, dragged on its left edge; remembered, double-click restores the default
+  const bodyRef=useRef<HTMLDivElement>(null);
+  const [sideWidth,setSideWidth]=useState<number|null>(()=>{try{const value=Number(localStorage.getItem(SIDE_WIDTH_KEY));return value>=SIDE_MIN?value:null}catch{return null}});
+  const [resizing,setResizing]=useState(false);
+  const resizeSide=useCallback((clientX:number)=>{
+    const box=bodyRef.current?.getBoundingClientRect();
+    if(!box)return;
+    setSideWidth(Math.round(Math.max(SIDE_MIN,Math.min(box.right-clientX,box.width-CONVERSATION_MIN))));
+  },[]);
+  const saveSideWidth=useCallback(()=>{setSideWidth(width=>{try{if(width)localStorage.setItem(SIDE_WIDTH_KEY,String(width))}catch{}return width})},[]);
   const terminalActive=sideChats.selected?.id===sideChats.terminalId;
   const terminalMounted=sideChats.tabs.some(t=>t.id===sideChats.terminalId);
   useEffect(()=>{
@@ -283,7 +336,14 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     setRailWidth(width);try{localStorage.setItem("nexagent.railWidth",String(width))}catch{}
   }
 
-  const pending = useMemo(() => pendingCounts(requests.store, requests.now), [requests.store, requests.now]);
+  const pending = useMemo(() => {
+    const counts = pendingCounts(requests.store, requests.now);
+    for (const launch of launcher.launches) {
+      const count = launch.target ? counts.get(launch.target) : undefined;
+      if (count) counts.set(launch.key, count);
+    }
+    return counts;
+  }, [requests.store, requests.now, launcher.launches]);
 
   // one notification per new request, and per session that starts waiting, while the page is hidden
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
@@ -352,10 +412,13 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   // first (the app-wide handler does that), then the side panel, the page's own panel, the open page back to the
   // list, the list's search or archive, and last the app goes to the background.
   const listBack = useRef<(() => boolean) | null>(null) as BackStep, paneBack = useRef<(() => boolean) | null>(null) as BackStep;
+  const showingSettings = Boolean(settingsView);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
-    // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture
+    // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
+    // while Settings is open on top of NexAgent, AgentDesktop owns back navigation through Settings.
     const back = () => {
+      if (showingSettings) return;
       if (closeTopLayer()) return;
       if (forking) { setForking(null); return; }
       if (sideChats.selected) { sideChats.select(null); return; }
@@ -366,7 +429,7 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [forking, sideChats, sidebarList, mobileView]);
+  }, [showingSettings, forking, sideChats, sidebarList, mobileView]);
 
   const list = (
     <>
@@ -375,7 +438,9 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
       <SessionList
         back={listBack}
         groups={groups}
-        selectedKey={selectedKey}
+        selectedKey={showingSettings ? null : selectedKey}
+        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
+          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
@@ -418,13 +483,14 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
   const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
   const linkText = status === "connecting" ? "正在连接" : status === "reconnecting" ? "正在重新连接" : status === "closed" ? "连接已断开" : "";
-  const showDirectoryHeader = !sidebarList && mobileView === "list";
+  const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   return (
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
-      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page="cli" data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
+      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page={showingSettings ? "settings" : "cli"} data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
         {sidebarNode}
         {!collapsed&&slotted?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(e.clientX)}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();resize(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
         <main className="cli-main">
+          {showingSettings ? settingsView : <>
           {(showDirectoryHeader || linkText) && <header className="na-workspace-status">
             {showDirectoryHeader && <button type="button" className="na-directory-brand" aria-label="切换到 NexBot" title="切换到 NexBot" onClick={onSwitchMode}><BrandMark agent size={23}/><strong>NexAgent</strong></button>}
             {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
@@ -435,7 +501,10 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
               <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
             </div>
           ) : null}
-          <div className="cli-body" data-side={sideChats.selected?"open":undefined}>
+          <CliFileOpenContext.Provider value={openFile}>
+          <div className="cli-body" ref={bodyRef} data-side={sideChats.selected?(sideFile?"file":"open"):undefined}
+            data-side-sized={sideChats.selected && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
+            style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
             <div className="cli-content glass">
               {creating ? (
@@ -451,34 +520,40 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => select(launcher.launch(request).key)}
                 />
-              ) : launching ? (
-                <LaunchPane key={launching.id} launch={launching} onBack={() => setMobileView("list")}
-                  onRetry={() => launcher.retry(launching.id)}
-                  onDismiss={() => { launcher.dismiss(launching.id); if (launching.target) select(launching.target); else select(null); }}/>
-              ) : selected ? (() => {
-                const selectedWorker = teams.index.workerBySession.get(selected.key);
+              ) : selection === "timeline" ? (
+                <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
+              ) : paneSession ? (() => {
+                const selectedWorker = teams.index.workerBySession.get(paneSession.key);
                 const selectedLead = selectedWorker ? sessions.find((entry) => entry.key === selectedWorker.run.leadKey) : undefined;
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
-                const selectedTeamRuns = teams.index.runsByLead.get(selected.key);
+                const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
+                const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
                 return (
                 <SessionPane
-                  key={selected.key}
-                  session={selected}
-                  title={listMeta.get(selected.key)?.title || selectedWorker?.worker.title || (selected.title.trim() ? undefined : launcher.echo(selected.key)?.text.split("\n")[0])}
+                  key={paneSession.key}
+                  session={paneSession}
+                  device={selectedDevice}
+                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
-                  onSideOpen={canSide(selected)?(q,m)=>sideChats.open(selected,q,m):undefined}
+                  onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   sideCount={sideChats.selected?0:sideChats.tabs.filter(t=>t.id!==sideChats.terminalId).length}
                   stream={stream}
-                  onKeyChange={(next) => replaceSelection(selected.key, next)}
+                  onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onBack={() => setMobileView("list")}
                   back={paneBack}
-                  requests={requests.store.get(selected.key)}
+                  requests={requests.store.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
-                  onAnswer={(id, decision, answers, always) => answer(selected.key, id, decision, answers, always)}
-                  onFork={bots?.length && onOpenTopic ? () => setForking({ session: selected }) : undefined}
-                  onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: selected, itemId }) : undefined}
-                  features={devices.find(d => d.id===selected.deviceId)?.cliAgents?.features}
-                  echo={launcher.echo(selected.key)}
+                  onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
+                  onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
+                  onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
+                  features={selectedDevice?.cliAgents?.features}
+                  echo={launcher.echo(paneSession.key)}
+                  status={launching ? launchStatus(launching) : undefined}
+                  startFailure={launching?.phase === "failed" ? {
+                    error: launching.error ?? "没能启动",
+                    onRetry: () => launcher.retry(launching.id),
+                    onDismiss: () => { launcher.dismiss(launching.id); select(launching.target ?? null); },
+                  } : undefined}
                   teamRuns={selectedTeamRuns}
                   workerBinding={selectedWorker}
                   leadTitle={leadTitle}
@@ -496,6 +571,19 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
               )}
             </div>
             {sideChats.selected && selected && !creating && <aside className="na-side" aria-label="右侧工作区">
+              <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
+                onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
+                onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
+                onPointerUp={e=>{e.currentTarget.releasePointerCapture?.(e.pointerId);setResizing(false);saveSideWidth()}}
+                onPointerCancel={()=>{setResizing(false);saveSideWidth()}}
+                onDoubleClick={()=>{setSideWidth(null);try{localStorage.removeItem(SIDE_WIDTH_KEY)}catch{}}}
+                onKeyDown={e=>{
+                  if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
+                  e.preventDefault();
+                  const box=bodyRef.current?.getBoundingClientRect(),side=e.currentTarget.parentElement?.getBoundingClientRect();
+                  if(!box||!side)return;
+                  resizeSide(box.right-(side.width+(e.key==="ArrowLeft"?24:-24)));saveSideWidth();
+                }}/>
               <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
                 if(!(e.target instanceof HTMLButtonElement) || e.target.getAttribute("role")!=="tab")return;
                 if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
@@ -505,21 +593,29 @@ function Workspace({ sidebar, sidebarList = true, overlay, dark, collapsed, onSw
                 e.preventDefault();tabs[next].click();tabs[next].focus();
               }}>
                 {sideChats.tabs.map(t=><div key={t.id} className="na-chat-tab" data-active={t.id===sideChats.selected?.id}>
-                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
+                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:"page" in t&&t.page?<CodeXml size={13}/>:"file" in t?<FileText size={13}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
                   <button aria-label={t.id===sideChats.terminalId?"关闭远程终端":"关闭标签："+t.title} disabled={t.id===sideDraft?.id && sideDraft.busy} onClick={()=>sideChats.close(t.id)}><X size={12}/></button>
                 </div>)}
               </div>{canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
               <button className="na-side-hide" aria-label={terminalActive?"收起侧边栏":"关闭侧边会话"} title="收起侧边栏" onClick={()=>sideChats.select(null)}><PanelLeftOpen size={15}/></button></header>
               {terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
-              {!terminalActive && (side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: side, itemId }) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
+              {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
+                  deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
+                  local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
+                  onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
+                  onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
+                : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: side, itemId }) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
                 : sideDraft && <section className="na-side-blank"><Composer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}
             </aside>}
           </div>
+          </CliFileOpenContext.Provider>
+          {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
+          </>}
         </main>
       </div>
-      {forking && bots && onOpenTopic ? (
+      {!showingSettings && forking && bots && onOpenTopic ? (
         <ForkDialog
           session={forking.session}
           itemId={forking.itemId}

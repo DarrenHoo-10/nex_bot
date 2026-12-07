@@ -4,6 +4,8 @@ import {useReview} from "./WorkbenchReview";
 import {CliApiError,branchSession,deleteWorkbenchSession,sendMessage,startSession} from "./api";
 import {transferGoal} from "./composer-additions";
 import {discardComposerDraft} from "./Composer";
+import {resolveFileRef,type FileRef} from "../../../shared/cli-files";
+import {fileTabTitle,type FileTabTarget} from "./FileTab";
 
 interface Draft {
   id:string; parent:CliSessionKey; source:CliSessionView; quote:string; message:string;
@@ -25,6 +27,7 @@ interface Attempt {
   row?:{id:string;version:number}; key?:CliSessionKey;
 }
 
+const MAX_FILE_TABS=3;
 export const quotedText=(quote:string,text:string)=>"引用「"+quote+"」\n\n"+text;
 const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 
@@ -34,6 +37,8 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const [active,setActive]=useState<string|null>(null);
   const [closed,setClosed]=useState<string[]>([]);
   const [terminals,setTerminals]=useState<CliSessionKey[]>([]);
+  // file viewer tabs, kept per main session like side chats
+  const [files,setFiles]=useState<(FileTabTarget&{parent:CliSessionKey;title?:string})[]>([]);
   const terminalId="terminal:"+parent;
   const sending=useRef(new Set<string>());
   const attempts=useRef(new Map<string,Attempt>());
@@ -48,9 +53,12 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const tabs=[
     ...remote.filter(s=>!closed.includes(s.key) && !local.some(d=>d.target===s.key)).map(s=>({id:s.key,title:remoteTitle(s.key)})),
     ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||"侧边聊天"})),
+    ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
     ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[])
   ];
   const selected=tabs.find(t=>t.id===active);
+  const file=files.find(f=>f.id===active && f.parent===parent);
+  const isChatTab=(t:{id:string;file?:boolean})=>t.id!==terminalId && !t.file;
   const draft=local.find(d=>d.id===active);
   const session=draft ? (draft.sent ? sessions.find(s=>s.key===draft.target) : undefined) : remote.find(s=>s.key===active);
   function patch(id:string,delta:Partial<Draft>) {
@@ -62,8 +70,8 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     const side=review ? record?.kind==="side" ? record.parent : undefined : sideOf(source.key);
     const owner=side ?? source.key;
     if(!fresh && !quote && owner===parent) {
-      if(selected && selected.id!==terminalId)return;
-      const existing=tabs.filter(t=>t.id!==terminalId).at(-1)?.id ?? remote[0]?.key;
+      if(selected && isChatTab(selected))return;
+      const existing=tabs.filter(isChatTab).at(-1)?.id ?? remote[0]?.key;
       if(existing){setClosed(c=>c.filter(k=>k!==existing));setActive(existing);return}
     }
     const id=crypto.randomUUID();
@@ -76,7 +84,30 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     setTerminals(current=>current.includes(parent)?current:[...current,parent]);
     setActive(terminalId);
   }
+  /** Opens a file `key`'s session named, or shows its tab again at the new line. `base` is the
+   * folder a relative link inside a viewed Markdown file is relative to. */
+  function openFile(key:CliSessionKey,ref:FileRef,base?:string) {
+    if(!parent)return;
+    // relative to the Markdown file that links it, else to the session's folder: one tab per file
+    const resolved:FileRef={...ref,path:resolveFileRef(base ?? byKey.get(key)?.cwd,ref.path)};
+    const windows=/^[a-z]:[\\/]/i.test(resolved.path);
+    const id="file:"+parent+"|"+key+"|"+(windows?resolved.path.replace(/\//g,"\\").toLowerCase():resolved.path);
+    // at most MAX_FILE_TABS per session: the oldest file tab gives way, so tab titles stay readable
+    setFiles(current=>{
+      if(current.some(f=>f.id===id))return current.map(f=>f.id===id?{...f,ref:resolved,nonce:f.nonce+1}:f);
+      const mine=current.filter(f=>f.parent===parent);
+      const drop=new Set(mine.slice(0,Math.max(0,mine.length-MAX_FILE_TABS+1)).map(f=>f.id));
+      return [...current.filter(f=>!drop.has(f.id)),{id,parent,key,ref:resolved,nonce:0}];
+    });
+    setClosed(c=>c.filter(k=>k!==id));
+    setActive(id);
+  }
   function close(id:string) {
+    if(files.some(f=>f.id===id)) {
+      setFiles(current=>current.filter(f=>f.id!==id));
+      if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
+      return;
+    }
     if(id===terminalId) {
       setTerminals(current=>current.filter(key=>key!==parent));
       if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
@@ -155,5 +186,9 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   function changeSession(key:CliSessionKey) {
     if(draft)patch(draft.id,{target:key});else setActive(key);
   }
-  return {selected,tabs,draft,session,open,openTerminal,terminalId,close,send,patch,select:setActive,changeSession};
+  /** An HTML page names its tab with its own <title>. */
+  function titleFile(id:string,title:string) {
+    setFiles(current=>current.some(f=>f.id===id && f.title!==title)?current.map(f=>f.id===id?{...f,title}:f):current);
+  }
+  return {selected,tabs,draft,session,file,open,openFile,titleFile,openTerminal,terminalId,close,send,patch,select:setActive,changeSession};
 }

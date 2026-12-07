@@ -221,6 +221,8 @@ struct JobDetailView: View {
     @State private var stopping = false
     @State private var draft = ""
     @State private var pendingSend: (text: String, clientID: String)?
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     @State private var sending = false
     @State private var outgoing: [(id: String, text: String, at: Double)] = []
     @State private var refreshNonce = 0
@@ -230,7 +232,7 @@ struct JobDetailView: View {
     private var bot: Bot? { job.flatMap { workspace.bot($0.botID) } }
     private var working: Bool { job?.isBusy == true }
     private var canSend: Bool {
-        !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && job != nil && job?.stage != "stopped"
+        !dictating && !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && job != nil && job?.stage != "stopped"
     }
 
     private enum EntryKind {
@@ -608,44 +610,51 @@ struct JobDetailView: View {
 
     private var composerBar: some View {
         let stopped = job?.stage == "stopped"
-        return HStack(alignment: .bottom, spacing: 8) {
-            TextField(
-                stopped ? "后台任务已停止" : (job.map { "给「\($0.title)」发消息…" } ?? "发消息…"),
-                text: $draft,
-                axis: .vertical
-            )
-            .lineLimit(1...5)
-            .textFieldStyle(.plain)
-            .font(.system(size: 14))
-            .disabled(job == nil || stopped)
-            .onSubmit {
-                #if os(macOS)
-                if canSend { Task { await send() } }
-                #endif
-            }
-            .onChange(of: draft) { _, next in
-                let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, let pendingSend, pendingSend.text != trimmed {
-                    self.pendingSend = nil
+        return DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && job != nil && !stopped) {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(
+                    stopped ? "后台任务已停止" : (job.map { "给「\($0.title)」发消息…" } ?? "发消息…"),
+                    text: $draft,
+                    axis: .vertical
+                )
+                .lineLimit(1...5)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .disabled(job == nil || stopped)
+                .onSubmit {
+                    #if os(macOS)
+                    if canSend { Task { await send() } }
+                    #endif
                 }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 8)
+                .onChange(of: draft) { _, next in
+                    let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, let pendingSend, pendingSend.text != trimmed {
+                        self.pendingSend = nil
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
 
-            Button { Task { await send() } } label: {
-                Group {
-                    if sending { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)) }
+                DictationButton(controller: dictation, client: workspace.client, draft: $draft,
+                                disabled: sending || job == nil || stopped,
+                                onSend: { Task { await send() } }) { error = $0 }.id(jobID)
+                Button { Task { await send() } } label: {
+                    Group {
+                        if sending { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)) }
+                    }
+                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
+                    .frame(width: 34, height: 34)
+                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                 }
-                .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                .frame(width: 34, height: 34)
-                .background(canSend ? Theme.primary : Theme.wash, in: Circle())
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("发送消息")
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .accessibilityLabel("发送消息")
         }
         .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
         .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
+        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+        .onChange(of: jobID) { dictation.cancel() }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity)
@@ -653,7 +662,7 @@ struct JobDetailView: View {
 
     private func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending, let job, job.stage != "stopped" else { return }
+        guard !dictating, !text.isEmpty, !sending, let job, job.stage != "stopped" else { return }
         if pendingSend?.text != text {
             pendingSend = (text: text, clientID: UUID().uuidString)
         }

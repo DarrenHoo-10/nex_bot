@@ -1,20 +1,182 @@
-import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, openSync, fstatSync, closeSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, statfsSync, openSync, fstatSync, closeSync } from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { isIP } from "node:net";
 import { WebSocket } from "ws";
 import { hash, now, text, type CoreStore } from "./store.ts";
 import os from "node:os";
-import { ComputerExecutor } from "./computer.ts";
+import { ComputerExecutor, isDeviceRead } from "./computer.ts";
+import { nodeRetentionSchema, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
 import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import type { DeviceTelemetry } from "../../shared/device-telemetry.ts";
 import { StreamMasker, maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
+
+interface CpuSnapshot { idle: number; total: number }
+
+function snapshotCpu(): CpuSnapshot {
+  let idle = 0, total = 0;
+  for (const cpu of os.cpus()) {
+    idle += cpu.times.idle;
+    total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+  }
+  return { idle, total };
+}
+
+function cleanCpuModel(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/\(R\)|\(TM\)|\(C\)/gi, "")
+    .replace(/\b(?:Processor|CPU)\b/gi, "")
+    .replace(/@\s*[\d.]+\s*[GM]Hz/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned ? cleaned.slice(0, 80) : undefined;
+}
+
+function linuxAvailableMemBytes(): number | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const raw = readFileSync("/proc/meminfo", "utf8");
+    const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(raw);
+    if (match) return Number(match[1]) * 1024;
+  } catch { /* fallback to os.freemem */ }
+  return undefined;
+}
+
+/**
+ * Parses macOS `vm_stat` output using Activity Monitor's "Memory Used" formula:
+ *   App Memory (max(0, Anonymous - Purgeable)) + Wired + Occupied by Compressor.
+ * Excludes reclaimable file-backed cache and purgeable pages so a healthy Mac
+ * with large Cached Files is not misreported at 95%+ memory usage.
+ */
+export function parseMacosVmStatUsedBytes(raw: string, memTotalBytes: number): number | undefined {
+  const pageMatch = /page size of (\d+) bytes/i.exec(raw);
+  const pageSize = pageMatch ? Number(pageMatch[1]) : 0;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return undefined;
+
+  const readPages = (label: string): number | undefined => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = new RegExp(`^${escaped}:\\s+(\\d+)\\.?\\s*$`, "m").exec(raw);
+    if (!match) return undefined;
+    const value = Number(match[1]);
+    return Number.isFinite(value) && value >= 0 ? value : undefined;
+  };
+
+  const wired = readPages("Pages wired down");
+  const compressed = readPages("Pages occupied by compressor") ?? 0;
+  const anonymous = readPages("Anonymous pages");
+  const purgeable = readPages("Pages purgeable") ?? 0;
+
+  let usedPages: number | undefined;
+  if (anonymous !== undefined && wired !== undefined) {
+    usedPages = Math.max(0, anonymous - purgeable) + wired + compressed;
+  } else {
+    const active = readPages("Pages active");
+    if (active !== undefined && wired !== undefined) {
+      usedPages = active + wired + compressed;
+    }
+  }
+  if (usedPages === undefined) return undefined;
+  return Math.max(0, Math.min(memTotalBytes, Math.round(usedPages * pageSize)));
+}
+
+const MACOS_VM_STAT_OPTS = { encoding: "utf8" as const, timeout: 1000, env: { ...process.env, LC_ALL: "C" } };
+
+function macosUsedMemBytesSync(memTotalBytes: number): number | undefined {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const raw = execFileSync("/usr/bin/vm_stat", [], { ...MACOS_VM_STAT_OPTS, stdio: ["ignore", "pipe", "ignore"] });
+    return parseMacosVmStatUsedBytes(raw, memTotalBytes);
+  } catch { /* fallback to os.freemem */ }
+  return undefined;
+}
+
+function macosUsedMemBytesAsync(memTotalBytes: number): Promise<number | undefined> {
+  if (process.platform !== "darwin") return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    execFile("/usr/bin/vm_stat", [], MACOS_VM_STAT_OPTS, (err, stdout) => {
+      if (err || typeof stdout !== "string") { resolve(undefined); return; }
+      resolve(parseMacosVmStatUsedBytes(stdout, memTotalBytes));
+    });
+  });
+}
+
+export function collectHostTelemetry(
+  prevCpu?: CpuSnapshot,
+  rootDir?: string,
+  overrides?: { memUsedBytes?: number; skipMacosVmStat?: boolean },
+): { metrics: DeviceTelemetry; cpu: CpuSnapshot } {
+  const cpus = os.cpus();
+  const cpu = snapshotCpu();
+  let cpuPercent = 0;
+  if (prevCpu && cpu.total > prevCpu.total) {
+    const idleDelta = Math.max(0, cpu.idle - prevCpu.idle);
+    const totalDelta = cpu.total - prevCpu.total;
+    cpuPercent = Math.round(Math.min(100, Math.max(0, (1 - idleDelta / totalDelta) * 100)));
+  }
+
+  const memTotalBytes = os.totalmem();
+  let memUsedBytes: number;
+  if (typeof overrides?.memUsedBytes === "number" && Number.isFinite(overrides.memUsedBytes)) {
+    memUsedBytes = Math.max(0, Math.min(memTotalBytes, Math.round(overrides.memUsedBytes)));
+  } else {
+    const darwinUsed = overrides?.skipMacosVmStat ? undefined : macosUsedMemBytesSync(memTotalBytes);
+    if (darwinUsed !== undefined) {
+      memUsedBytes = darwinUsed;
+    } else {
+      const availBytes = linuxAvailableMemBytes() ?? os.freemem();
+      memUsedBytes = Math.max(0, Math.min(memTotalBytes, memTotalBytes - availBytes));
+    }
+  }
+
+  let diskTotalBytes: number | undefined;
+  let diskUsedBytes: number | undefined;
+  let diskMount: string | undefined;
+  try {
+    const target = rootDir && rootDir.trim() ? rootDir : os.homedir();
+    const stat = statfsSync(target);
+    const total = stat.bsize * stat.blocks;
+    const avail = stat.bsize * stat.bavail;
+    if (Number.isFinite(total) && total > 0 && Number.isFinite(avail) && avail >= 0) {
+      diskTotalBytes = Math.round(total);
+      diskUsedBytes = Math.round(Math.max(0, total - avail));
+      diskMount = process.platform === "win32"
+        ? (path.parse(path.resolve(target)).root.replace(/\\+$/, "") || "C:")
+        : "/";
+    }
+  } catch { /* ignore unavailable fs stats */ }
+
+  let loadAvg: [number, number, number] | undefined;
+  if (process.platform !== "win32") {
+    const [a = 0, b = 0, c = 0] = os.loadavg();
+    loadAvg = [Math.round(a * 100) / 100, Math.round(b * 100) / 100, Math.round(c * 100) / 100];
+  }
+
+  const cpuModel = cleanCpuModel(cpus[0]?.model);
+  return {
+    cpu,
+    metrics: {
+      sampledAt: now(),
+      cpuPercent,
+      cpuCores: Math.max(1, cpus.length),
+      ...(cpuModel ? { cpuModel } : {}),
+      ...(loadAvg ? { loadAvg } : {}),
+      memUsedBytes,
+      memTotalBytes,
+      ...(diskTotalBytes !== undefined && diskUsedBytes !== undefined
+        ? { diskUsedBytes, diskTotalBytes, ...(diskMount ? { diskMount } : {}) }
+        : {}),
+      uptimeSec: Math.max(0, Math.floor(os.uptime())),
+    },
+  };
+}
 
 /** A call whose absolute lease is staler than this means the device clock is badly wrong, not merely drifting. */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
@@ -204,6 +366,7 @@ function stopOwnedCommand(child: ChildProcess) {
 }
 export class DeviceNode {
   readonly journal: DatabaseSync;
+  private readonly retentionTimer: NodeJS.Timeout;
   socket?: WebSocket;
   config?: NodeConfig;
   timer?: NodeJS.Timeout;
@@ -218,7 +381,45 @@ export class DeviceNode {
   readonly collector = new CollectorSidecarManager({ onChange: () => { this.syncCollectorIdentity(); this.changed(); } });
   private collectorBootstrappedFor?: string;
   private lastReportedCollectorIdentity = "";
+  private telemetryInitTimer?: NodeJS.Timeout;
+  private telemetryTimer?: NodeJS.Timeout;
+  private telemetryInFlight = false;
+  private telemetryRunId = 0;
+  private prevCpuSample?: CpuSnapshot;
   bridge?: CliAgentBridge;
+  private stopTelemetry() {
+    clearTimeout(this.telemetryInitTimer); this.telemetryInitTimer = undefined;
+    clearInterval(this.telemetryTimer); this.telemetryTimer = undefined;
+    this.telemetryRunId++;
+    this.telemetryInFlight = false;
+    this.prevCpuSample = undefined;
+  }
+  private async sendTelemetry(ws: WebSocket) {
+    if (this.telemetryInFlight || !ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+    const runId = this.telemetryRunId;
+    this.telemetryInFlight = true;
+    try {
+      const memUsedBytes = await macosUsedMemBytesAsync(os.totalmem());
+      if (this.telemetryRunId !== runId || !ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+      const { metrics, cpu } = collectHostTelemetry(this.prevCpuSample, this.config?.root, { memUsedBytes, skipMacosVmStat: true });
+      this.prevCpuSample = cpu;
+      ws.send(JSON.stringify({ type: "telemetry", metrics }));
+    } catch { /* ignore telemetry errors */ }
+    finally {
+      if (this.telemetryRunId === runId) this.telemetryInFlight = false;
+    }
+  }
+  private startTelemetry(ws: WebSocket) {
+    this.stopTelemetry();
+    this.prevCpuSample = snapshotCpu();
+    this.telemetryInitTimer = setTimeout(() => {
+      this.telemetryInitTimer = undefined;
+      void this.sendTelemetry(ws);
+    }, 450);
+    this.telemetryInitTimer.unref();
+    this.telemetryTimer = setInterval(() => { void this.sendTelemetry(ws); }, 10_000);
+    this.telemetryTimer.unref();
+  }
   private sendHello(ws = this.socket) {
     if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping || !this.config) return;
     const cli = this.bridge;
@@ -265,7 +466,21 @@ export class DeviceNode {
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));
     this.journal.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+    this.journal.exec(nodeRetentionSchema);
+    const prune = () => {
+      try { pruneNodeCalls(this.journal); } catch { console.warn("Device call retention will retry"); }
+    };
+    prune();
+    this.retentionTimer = setInterval(prune,60_000);
+    this.retentionTimer.unref();
     this.journal.prepare("UPDATE node_calls SET status='unknown' WHERE status IN ('running','received')").run();
+    // On restart these reads have no surviving executor or usable observation.
+    // Persist a failed receipt so reconnect can acknowledge it without manual review.
+    for (const row of this.journal.prepare("SELECT binding_id,call_id,capability,arguments_json FROM node_calls WHERE status='unknown'").all()) {
+      if (!isDeviceRead(String(row.capability), JSON.parse(String(row.arguments_json)))) continue;
+      const json = JSON.stringify({ error: "设备读取中断，未保存读取结果。", reconciled: true, outcome: "confirmed_stopped" });
+      this.journal.prepare("UPDATE node_calls SET status='failed',result_json=?,result_hash=?,finished_at=?,version=version+1 WHERE binding_id=? AND call_id=? AND status='unknown'").run(json, hash(json), now(), row.binding_id, row.call_id);
+    }
     const saved = store.get("SELECT ciphertext FROM secrets WHERE id='node-config'");
     if (saved && enabled) { this.config = JSON.parse(store.decrypt(String(saved.ciphertext))); this.connect(); }
   }
@@ -282,6 +497,7 @@ export class DeviceNode {
     const token = typeof data.token === "string" && data.token.trim() ? text(data.token, 200) : this.config?.token;
     if (!token) throw new Error("请输入 Core 生成的设备配对令牌");
     const cliAgents = this.agent ? (data.cliAgents === undefined ? this.config?.cliAgents !== false : data.cliAgents === true) : false;
+    this.stopTelemetry();
     this.socket?.close(); clearTimeout(this.timer);
     const changedPolicy = !this.config || this.config.root !== root || this.config.token !== token || this.config.exec !== exec || (this.config.computer ?? false) !== computer || (this.agent ? this.config.cliAgents !== false : false) !== cliAgents;
     this.config = { origin: origin.origin, root, token, exec, computer, cliAgents, policyVersion: (this.config?.policyVersion ?? 0) + (changedPolicy ? 1 : 0) };
@@ -307,6 +523,7 @@ export class DeviceNode {
     ws.on("error", () => { if (this.socket !== ws || this.stopping) return; this.status = "连接失败，检查 Core 地址和配对令牌"; this.changed(); });
     ws.on("close", () => {
       if (this.socket !== ws || this.stopping) return;
+      this.stopTelemetry();
       this.bridge?.unlink();
       this.status = "离线，正在重连"; this.changed(); this.timer = setTimeout(() => this.connect(), 5000);
     });
@@ -323,6 +540,7 @@ export class DeviceNode {
         this.journal.exec("COMMIT");
       } catch (e) { this.journal.exec("ROLLBACK"); throw e; }
       this.binding = { coreId, deviceId, ownerId }; this.status = "已连接"; this.changed();
+      this.startTelemetry(ws);
       if (this.bridge && this.config) { this.bridge.setScope(this.config.origin, ownerId); this.bridge.link(this.bridgeLink(ws)); }
       if (this.collectorBootstrappedFor !== bindingId) {
         this.collectorBootstrappedFor = bindingId;
@@ -348,12 +566,13 @@ export class DeviceNode {
       }
       return;
     }
-    if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=? WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
+    if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=coalesce(result_acknowledged_at,?) WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
     if (event.type === "reconcile" && this.binding && ws === this.socket && Array.isArray(event.calls)) {
       const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
       for (const call of event.calls.slice(0, 100) as Array<{ id: string; argument_hash: string }>) {
         const row = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, call.id);
         if (row) this.deliver(ws, row);
+        else if (this.wasRetired(bindingId,String(call.id))) ws.send(JSON.stringify({ type: "unknown", callId: call.id }));
         else {
           const result = { error: "设备持久日志确认未收到该调用，未执行", reconciled: true, outcome: "confirmed_not_executed" };
           ws.send(JSON.stringify({ type: "result", callId: call.id, argumentHash: call.argument_hash, resultHash: hash(JSON.stringify(result)), result, failed: true }));
@@ -380,6 +599,7 @@ export class DeviceNode {
     const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
     const old = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId);
     if (old) { if (old.argument_hash !== digest || old.canonical_envelope !== envelope) throw new Error("Immutable call conflict"); this.deliver(ws, old); return; }
+    if (this.wasRetired(bindingId,callId)) { ws.send(JSON.stringify({ type: "unknown",callId })); return; }
     // Past this point the call is not in the journal, so each refusal is answered
     // with a confirmed "not executed". Dropping the socket instead would hide the
     // reason and leave Core waiting out its timeout and a reconnect.
@@ -579,7 +799,12 @@ export class DeviceNode {
     if (this.socket) this.deliver(this.socket, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(row.binding_id, callId)!);
     this.changed();
   }
+  private wasRetired(bindingId: string, callId: string) {
+    return this.journal.prepare("SELECT 1 FROM retired_call_keys WHERE digest=?").get(retentionKey("node",bindingId,callId));
+  }
   async close() {
+    clearInterval(this.retentionTimer);
+    this.stopTelemetry();
     this.stopping = true; clearTimeout(this.timer); this.socket?.terminate();
     this.activeCall?.controller.abort();
     for (const child of this.commands) stopOwnedCommand(child);

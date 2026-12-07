@@ -21,6 +21,44 @@ ALTER TABLE assistant_memories_v35 RENAME TO assistant_memories;
 CREATE INDEX assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 `;
 
+/**
+ * Migration 81 (memory v2, docs/plans/memory-v2.md): who said a fact (user | assistant | tool), what it is about
+ * (user | world | assistant), and whether it is restricted (health, financial accounts, documents and credentials,
+ * family). Rows written before keep NULL classes and are read as their kind always was; their sensitivity is 'normal'.
+ */
+export const memoryClassSchema = `
+ALTER TABLE assistant_memories ADD COLUMN asserted_by TEXT;
+ALTER TABLE assistant_memories ADD COLUMN about TEXT;
+ALTER TABLE assistant_memories ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE assistant_topics ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
+`;
+
+/**
+ * Migration 82 (memory v2, step 2): the one-time cleanup of what existed before. Per assistant, `classes-v1` re-reads the
+ * facts and experiences written before migration 81 under the new classes, then `dedupe-v1` merges the topics that were the
+ * same subject (split by the old classes, or made twice). Only rows that exist now are their work (`snapshot_rowid`); a new
+ * installation starts with nothing to clean. `topic_pairs_judged` keeps the pairs the model found to be different subjects.
+ */
+export const memoryCleanupSchema = `
+CREATE TABLE IF NOT EXISTS topic_pairs_judged(a TEXT NOT NULL,b TEXT NOT NULL,verdict TEXT NOT NULL,judged_at INTEGER NOT NULL,PRIMARY KEY(a,b)) STRICT;
+INSERT OR IGNORE INTO assistant_memory_migrations(bot_id,name,state,snapshot_rowid,started_at)
+  SELECT m.bot_id,'classes-v1','running',MAX(m.rowid),CAST(unixepoch('subsec')*1000 AS INTEGER) FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+  WHERE m.kind IN ('fact','experience') AND m.status='active' AND m.asserted_by IS NULL AND b.status='active' GROUP BY m.bot_id;
+INSERT OR IGNORE INTO assistant_memory_migrations(bot_id,name,state,snapshot_rowid,started_at)
+  SELECT m.bot_id,'dedupe-v1','running',MAX(m.rowid),CAST(unixepoch('subsec')*1000 AS INTEGER) FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+  WHERE m.kind='topic' AND m.status='active' AND b.status='active' GROUP BY m.bot_id;
+`;
+
+/** Migration 83 (memory v2, step 3): the memory health alerts raised as todos, and when each cleared (memory-health.ts). */
+export const memoryAlertSchema = `
+CREATE TABLE IF NOT EXISTS memory_alerts(key TEXT PRIMARY KEY,todo_id TEXT,raised_at INTEGER NOT NULL,cleared_at INTEGER) STRICT;
+`;
+
+/** Migration 84 (memory v2, decision 3): how far the NexAgent turns have been read for the user's decisions (nexagent-memory.ts). */
+export const nexagentMemorySchema = `
+CREATE TABLE IF NOT EXISTS cli_memory_state(id INTEGER PRIMARY KEY CHECK(id=1),covered_until INTEGER NOT NULL DEFAULT 0,covered_turn TEXT NOT NULL DEFAULT '',failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0) STRICT;
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;

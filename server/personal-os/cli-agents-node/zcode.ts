@@ -103,6 +103,8 @@ export interface ZcodeSessionRow {
   context?: CliContextUsage;
 }
 
+import type { LedgerToolInputs } from "./items.ts";
+
 export interface ZcodePage {
   items: CliItem[];
   more: boolean;
@@ -544,7 +546,7 @@ export class ZcodeDb {
   /** One transcript page, oldest first. `before` is the item id the page ends
    * right before. Hidden/model-only messages are skipped; reasoning, tools,
    * compaction notices and images are mapped to wire-safe CliItems. */
-  async page(sessionId: string, options: { before?: string; limit?: number } = {}): Promise<ZcodePage> {
+  async page(sessionId: string, options: { before?: string; limit?: number; rawTools?: LedgerToolInputs } = {}): Promise<ZcodePage> {
     const limit = Math.min(Math.max(1, options.limit ?? PAGE_SIZE), PAGE_SIZE);
     const db = this.open();
     if (!db) return { items: [], more: false };
@@ -577,7 +579,7 @@ export class ZcodeDb {
           if (!role || isHiddenMessage(data)) continue;
           const messageParts = parts.get(msgId) ?? [];
           const ts = Number((isRec(data.time) ? data.time : {}).created) || Number(row.time_created) || 0;
-          let items = zcodeMessageItems(role, msgId, ts, data, messageParts, this.home, imageLocator);
+          let items = zcodeMessageItems(role, msgId, ts, data, messageParts, this.home, imageLocator, options.rawTools);
           if (boundaryMsgId && msgId === boundaryMsgId && options.before) {
             const cut = items.findIndex((item) => item.id === options.before);
             items = cut >= 0 ? items.slice(0, cut) : [];
@@ -754,6 +756,7 @@ export function zcodeMessageItems(
   parts: Rec[],
   home: string,
   imageRef: NonNullable<ItemContext["imageRef"]>,
+  rawTools?: LedgerToolInputs,
 ): CliItem[] {
   const ctx: ItemContext = { segment: id, offset: 0, imageRef };
   if (role === "user") {
@@ -807,6 +810,7 @@ export function zcodeMessageItems(
       const state = isRec(part.state) ? part.state : {};
       const status = state.status === "completed" ? "ok" : state.status === "error" ? "error" : "running";
       const toolOutput = status === "error" ? state.error ?? state.output : state.output;
+      rawTools?.set(`${id}:p${i}`, { input: state.input, output: toolOutput });
       out.push(
         buildToolItem({
           id: `${id}:p${i}`,

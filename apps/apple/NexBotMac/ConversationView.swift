@@ -15,6 +15,7 @@ import NexClientKit
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
+    var showsInspectorToggle = true
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.controlActiveState) private var activeState
@@ -27,6 +28,7 @@ struct ConversationView: View {
     @State private var imagePreview: ChatImagePreview?
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
+    @State private var messageSelection: Set<String>?
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -64,6 +66,8 @@ struct ConversationView: View {
                     workspace: workspace,
                     conversation: conv,
                     bot: bot,
+                    isActive: isMainChatActive,
+                    messageSelection: $messageSelection,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { openTopicID = $0 }
@@ -74,7 +78,11 @@ struct ConversationView: View {
                         ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
-                    Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                    if messageSelection != nil {
+                        ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
+                    } else {
+                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 })
+                    }
                 }
                 .frame(maxWidth: Theme.readingWidth)
                 .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
@@ -82,6 +90,8 @@ struct ConversationView: View {
             }
         }
         .overlay { if dropTargeted { dropHighlight } }
+        .onChange(of: botID) { messageSelection = nil }
+        .onChange(of: openTopicID) { messageSelection = nil }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
         .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
@@ -139,8 +149,10 @@ struct ConversationView: View {
                     .foregroundStyle(Theme.identityAccent).padding(.horizontal, 12).frame(height: 28)
                     .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 240)
                 }
-                let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
+                if showsInspectorToggle {
+                    let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                    RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
+                }
             }
         }
         .padding(.horizontal, 2).frame(height: 64)
@@ -216,6 +228,8 @@ private struct MessageList: View {
     let workspace: WorkspaceStore
     let conversation: ConversationStore
     let bot: Bot?
+    let isActive: Bool
+    @Binding var messageSelection: Set<String>?
     let onOpenImage: (ChatImagePreview) -> Void
     let onOpenVideo: (ChatVideoPreview) -> Void
     let onOpenTopic: (String) -> Void
@@ -224,6 +238,11 @@ private struct MessageList: View {
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastObservedSeq = 0
+    @State private var findOpen = false
+    @State private var findQuery = ""
+    @State private var findFocusTick = 0
+    @State private var findSelectedID: String?
+    @State private var findNavTick = 0
     /// False until a freshly loaded transcript has been placed at its end. Until then the
     /// top row must not page in older history: on a cold start the lazy stack first lays
     /// out from the top, and loading older messages there left the view on unmeasured rows.
@@ -294,6 +313,18 @@ private struct MessageList: View {
     }
 
     var body: some View {
+        let items = conversation.timelineItems
+        let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: items), query: findQuery) : []
+        let findIndex: Int = {
+            guard !findMatches.isEmpty else { return 0 }
+            if let findSelectedID, let existing = findMatches.firstIndex(where: { $0.id == findSelectedID }) {
+                return existing
+            }
+            return findMatches.count - 1
+        }()
+        let activeFindMatch: TranscriptSearchMatch? = findMatches.indices.contains(findIndex) ? findMatches[findIndex] : nil
+        let findMatchedIDs = Set(findMatches.map(\.scrollID))
+
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -314,11 +345,12 @@ private struct MessageList: View {
                         .onAppear { if settled { loadOlder(proxy) } }
                         .id("older")
                     }
-                    let items = conversation.timelineItems
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         let previous = index > 0 ? items[index - 1] : nil
                         let next = index + 1 < items.count ? items[index + 1] : nil
                         let day = Self.dayLabel(item.createdAt)
+                        let isFindActive = findOpen && activeFindMatch?.scrollID == item.id
+                        let isFindHit = findOpen && !isFindActive && findMatchedIDs.contains(item.id)
                         if let day, day != Self.dayLabel(previous?.createdAt) {
                             DayDivider(label: day)
                         }
@@ -347,8 +379,18 @@ private struct MessageList: View {
                                         if message.id == focusedID {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
                                                 .padding(-6).allowsHitTesting(false)
+                                        } else if isFindActive {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                .padding(-5).allowsHitTesting(false)
+                                        } else if isFindHit {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                                .padding(-4).allowsHitTesting(false)
                                         }
                                     }
+                                    .chatSelectable(message.id, selection: $messageSelection)
                                     .padding(.top, joined ? 4 : 14)
                             }
                             .id(item.id)
@@ -363,6 +405,17 @@ private struct MessageList: View {
                                     highlighted: focusedID == nil && topic.id == conversation.unreadTopicAnchorID
                                 ) {
                                     onOpenTopic(topic.id)
+                                }
+                                .overlay {
+                                    if isFindActive {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                                            .padding(-4).allowsHitTesting(false)
+                                    } else if isFindHit {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                                            .padding(-3).allowsHitTesting(false)
+                                    }
                                 }
                                 .padding(.top, 14)
                             }
@@ -455,6 +508,51 @@ private struct MessageList: View {
                     .padding(.trailing, 14).padding(.bottom, 10)
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if findOpen {
+                    SessionFindBar(
+                        query: $findQuery,
+                        index: findIndex,
+                        total: findMatches.count,
+                        focusTrigger: findFocusTick,
+                        activeSnippet: activeFindMatch?.snippet,
+                        surface: .chat,
+                        hasOlder: focusedID == nil && conversation.hasOlder,
+                        loadingOlder: conversation.isLoadingOlder,
+                        onLoadOlder: { loadOlder(proxy) },
+                        onStep: { dir in
+                            guard !findMatches.isEmpty else { return }
+                            let next = (findIndex + dir + findMatches.count) % findMatches.count
+                            findSelectedID = findMatches[next].id
+                            findNavTick += 1
+                        },
+                        onClose: {
+                            findOpen = false
+                            findQuery = ""
+                            findSelectedID = nil
+                        }
+                    )
+                    .padding(.top, 10)
+                    .padding(.trailing, 16)
+                }
+            }
+            .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
+                guard findOpen, let hit = activeFindMatch else { return }
+                atBottom = false
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(hit.scrollID, anchor: .center)
+                }
+            }
+            .onChange(of: botID) { _, _ in
+                findOpen = false
+                findQuery = ""
+                findSelectedID = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
+                guard isActive else { return }
+                findOpen = true
+                findFocusTick += 1
+            }
             .onChange(of: conversation.messages.last?.seq) { _, nextSeq in
                 guard let nextSeq else { return }
                 if lastObservedSeq > 0 && nextSeq > lastObservedSeq && !atBottom && focusedID == nil {
@@ -479,8 +577,8 @@ private struct MessageList: View {
         }
         .environment(\.openURL, OpenURLAction { url in
             if let path = ChatLinks.path(from: url) {
-                let id = botID, ws = workspace, ui = ui
-                Task { @MainActor in AgentUI.shared.previewFile(path, botID: id, workspace: ws, ui: ui) }
+                let id = botID
+                Task { @MainActor in AgentUI.shared.previewFile(path, botID: id) }
                 return .handled
             }
             if let link = ChatLinks.attachment(from: url) {
@@ -497,6 +595,27 @@ private struct MessageList: View {
             NSWorkspace.shared.open(url)
             return .handled
         })
+    }
+
+    // MARK: Search
+
+    private func searchEntries(from items: [ChatTimelineItem]) -> [TranscriptSearchEntry] {
+        var out: [TranscriptSearchEntry] = []
+        for item in items {
+            switch item {
+            case .message(let message):
+                let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    out.append(TranscriptSearchEntry(id: item.id, scrollID: item.id, text: message.content))
+                }
+            case .topic(let topic):
+                let text = [topic.title, topic.lastAssistantPreview].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
+                if !text.isEmpty {
+                    out.append(TranscriptSearchEntry(id: item.id, scrollID: item.id, text: text))
+                }
+            }
+        }
+        return out
     }
 
     // MARK: Welcome
@@ -621,6 +740,17 @@ private struct MessageRow: View {
     private var actionsVisible: Bool { hover || copied || AgentUI.shared.alwaysShowActions }
 
     var body: some View {
+        if message.todos.isEmpty {
+            messageBody
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                messageBody
+                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+            }
+        }
+    }
+
+    @ViewBuilder private var messageBody: some View {
         if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isJobReport {
@@ -734,7 +864,7 @@ private struct MessageRow: View {
                     if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
                     if !message.toolSteps.isEmpty {
                         InlineToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
-                            AgentUI.shared.previewFile(path, botID: botID, workspace: workspace, ui: ui)
+                            AgentUI.shared.previewFile(path, botID: botID)
                         }
                     }
                 }

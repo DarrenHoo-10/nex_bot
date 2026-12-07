@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -175,6 +175,7 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
   const marker = path.join(destDir, ".staged-ok");
   try {
     if (existsSync(marker) && existsSync(destExe) && statSync(destExe).size === sourceSize) {
+      pruneStagedRuntimes(normalizedRoot, destDir);
       return destExe;
     }
     mkdirSync(normalizedRoot, { recursive: true });
@@ -193,6 +194,7 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
         rmSync(destDir, { recursive: true, force: true });
         renameSync(tmpDir, destDir);
       }
+      pruneStagedRuntimes(normalizedRoot, destDir);
       return destExe;
     } catch {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -201,6 +203,65 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
   } catch {
     return resolved;
   }
+}
+
+/** Removes staged herdr-core copies other than `keep`. A copy whose programs are still running
+ * (an older server that kept its terminals across an update) is skipped: Windows refuses to open
+ * a running image for writing, while renaming or partly deleting its folder would succeed and
+ * break the next terminal it starts. Unfinished `.stage-*` folders go after an hour. */
+export function pruneStagedRuntimes(root: string, keep: string, now = Date.now()): string[] {
+  const removed: string[] = [];
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return removed;
+  }
+  const kept = path.resolve(keep).toLowerCase();
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(root, entry.name);
+    if (path.resolve(dir).toLowerCase() === kept) continue;
+    if (entry.name.startsWith(".stage-")) {
+      try {
+        if (now - statSync(dir).mtimeMs < 3_600_000) continue;
+      } catch {
+        continue;
+      }
+    }
+    if (programsInUse(dir)) continue;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      removed.push(dir);
+    } catch {
+      // a file became busy meanwhile; the next start tries again
+    }
+  }
+  return removed;
+}
+
+/** Whether any program or library under `dir` cannot be opened for writing (running, or unreadable). */
+function programsInUse(dir: string, depth = 0): boolean {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (depth >= 4 || programsInUse(full, depth + 1)) return true;
+      continue;
+    }
+    if (!/\.(exe|dll)$/i.test(entry.name)) continue;
+    try {
+      closeSync(openSync(full, "r+"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+    }
+  }
+  return false;
 }
 
 /** A Unix socket path (`sun_path`) holds 104 bytes on macOS; keep clear of it. */

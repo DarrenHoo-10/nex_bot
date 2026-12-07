@@ -128,6 +128,7 @@ struct InspectorWorkTab: View {
     // Open background jobs and scheduled routines live in the work tab; the running chat task stops from the composer.
     var body: some View {
         if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
+        AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
         if !openJobs.isEmpty { jobs }
         routines
             .onAppear { workspace.setResourceVisible("work", true) }

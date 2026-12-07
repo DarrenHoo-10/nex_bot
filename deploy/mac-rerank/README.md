@@ -31,6 +31,13 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.darrenhoo.nex-rerank
 
 ## 客户端配置
 
+2026-11-14 起 Core、2026-11-21 起 Hindsight 都在这台 Mac 上，直接调用本机服务，东京代理不再使用：
+
+- Core（`~/nexbot/config/runtime-env.json`）：`NEX_RERANK_FORMAT=cohere`、`NEX_RERANK_BASE_URL=http://127.0.0.1:8081`、`NEX_RERANK_MODEL=BAAI/bge-reranker-v2-m3`，不设 Key。向量见 [`../mac-embed/`](../mac-embed/README.md)。
+- Hindsight（`~/.hindsight-server/.env` 与 `production.yaml`）：`RERANKER_PROVIDER=tei`、`RERANKER_TEI_URL=http://host.lima.internal:8081`（colima 虚拟机访问宿主机）、`RERANKER_1_PROVIDER=rrf`（兜底）。
+
+以下为东京时期的配置，留作记录：
+
 - Core（`/etc/nexbot/core.env`）：`NEX_RERANK_FORMAT=cohere`、`NEX_RERANK_BASE_URL=http://127.0.0.1:18081`、`NEX_RERANK_MODEL=BAAI/bge-reranker-v2-m3`，不设 Key。
 - Hindsight（`/data/hindsight/.env`）：`RERANKER_PROVIDER=tei`、`RERANKER_TEI_URL=http://172.18.0.1:18081`、`RERANKER_1_PROVIDER=rrf`（兜底），每次检索的候选上限 `MAX_CANDIDATES_LOW/MID/HIGH=40/80/120`。
 

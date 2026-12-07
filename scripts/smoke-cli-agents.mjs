@@ -218,6 +218,43 @@ const IDS = {
   betaCodex: "019a0000-0000-7000-8000-0000000000b3",
 };
 
+// --serve only: a session whose reply names files of every kind the file viewer shows,
+// with those files (an HTML prototype with a sibling stylesheet, Markdown, code, an
+// image, a secret) in the project folder.
+function seedFilePreview({ claudeDir, work }) {
+  const cwd = path.join(work, "alpha");
+  const file = (relative, content) => { mkdirSync(path.dirname(path.join(cwd, relative)), { recursive: true }); writeFileSync(path.join(cwd, relative), content); };
+  file("docs/design/card.css", ".card{background:#fff;border:1px solid #e1e6e2;border-radius:14px;padding:8px;max-width:420px}.done span{color:#9aa59e;text-decoration:line-through}");
+  file("docs/design/today-card-prototype.html", `<!doctype html><meta charset="utf-8"><title>今日待办卡片原型</title>
+<meta name="description" content="勾选完成、点击展开，评审通过后接入正式页面"><link rel="stylesheet" href="card.css">
+<style>body{margin:0;padding:22px;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f5}.row{display:flex;gap:10px;padding:9px;cursor:pointer}</style>
+<h2>今日待办</h2><div class="card" id="list"></div>
+<script>const items=["整理发布说明","回复设计评审","检查 Android 签名"].map(t=>({t,done:false}));
+function render(){const list=document.getElementById("list");list.innerHTML="";items.forEach(it=>{const r=document.createElement("div");r.className="row"+(it.done?" done":"");r.innerHTML="<input type=checkbox "+(it.done?"checked":"")+"><span>"+it.t+"</span>";r.onclick=()=>{it.done=!it.done;render()};list.append(r)})}
+render();document.title="ready:"+(typeof parent.document==="undefined");</script>`);
+  file("docs/design/today-card.md", "# 今日待办卡片\n\n交互以 [原型](today-card-prototype.html) 为准，样式见 [app.ts](../../src/app.ts#L3)。\n\n| 操作 | 结果 |\n| --- | --- |\n| 点击 | 完成 / 取消 |\n");
+  file("src/app.ts", "// today card\nimport { render } from \"./render\";\n\nexport function mount(root: HTMLElement): void {\n  const items = [\"整理发布说明\", \"回复设计评审\"];\n  render(root, items);\n}\n");
+  file(".env", "TOKEN=synthetic-secret\n");
+  copyFileSync(path.join(repo, "docs", "screenshots", "nexagent-workbench-v1", "terminal-tabs.png"), (mkdirSync(path.join(cwd, "assets"), { recursive: true }), path.join(cwd, "assets", "shot.png")));
+  const id = "f1111111-1111-4111-8111-111111111111";
+  const t = (offset) => new Date(Date.now() - HOUR + offset).toISOString();
+  const reply = [
+    "原型放在 [today-card-prototype.html](docs/design/today-card-prototype.html)，可以直接点开操作。",
+    "",
+    "1. 挂载逻辑在 `src/app.ts:4`。",
+    "2. 交互约定写在 docs/design/today-card.md。",
+    "3. 截图见 assets/shot.png。",
+    `4. 计划 \`${path.join(work, "plans", "missing.md")}\` 不在项目里。`,
+    "5. 密钥在 `.env`，不要读取。",
+  ].join("\n");
+  writeJsonl(path.join(claudeDir, "projects", "alpha", `${id}.jsonl`), [
+    { type: "user", uuid: "f1-u1", sessionId: id, timestamp: t(0), cwd, gitBranch: "main", entrypoint: "cli", version: "2.1.0", isSidechain: false, message: { role: "user", content: "先把今日待办卡片做成原型，放到 docs/design 下" } },
+    { type: "assistant", uuid: "f1-a1", sessionId: id, timestamp: t(1000), isSidechain: false, message: { role: "assistant", model: "stand-in", content: [{ type: "tool_use", id: "toolu_f1", name: "Write", input: { file_path: path.join(cwd, "docs", "design", "today-card-prototype.html"), content: "<!doctype html>…" } }] } },
+    { type: "user", uuid: "f1-u2", sessionId: id, timestamp: t(1500), cwd, isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_f1", content: "File created" }] } },
+    { type: "assistant", uuid: "f1-a2", sessionId: id, timestamp: t(2000), isSidechain: false, message: { role: "assistant", model: "stand-in", content: [{ type: "text", text: reply }] } },
+  ], HOUR);
+}
+
 function seedSessions({ claudeDir, codexHome, work }) {
   const claudeRecord = (id, cwd, ageMs, user, assistant) => {
     const t = (offset) => new Date(Date.now() - ageMs + offset).toISOString();
@@ -232,6 +269,7 @@ function seedSessions({ claudeDir, codexHome, work }) {
     const leaf="d1111111-1111-4111-8111-111111111111";
     writeJsonl(path.join(claudeDir,"projects","alpha",leaf+".jsonl"),claudeRecord(leaf,path.join(work,"alpha"),5*HOUR,"验证孙会话边界","孙会话仍可独立对话。"),5*HOUR);
   }
+  if (servePort) seedFilePreview({ claudeDir, work });
   const when = new Date(Date.now() - 4 * HOUR);
   const day = (n) => String(n).padStart(2, "0");
   const rollout = path.join(codexHome, "sessions", String(when.getFullYear()), day(when.getMonth() + 1), day(when.getDate()), `rollout-${when.getFullYear()}-${day(when.getMonth() + 1)}-${day(when.getDate())}T${day(when.getHours())}-00-00-${IDS.betaCodex}.jsonl`);

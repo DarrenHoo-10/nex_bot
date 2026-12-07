@@ -23,6 +23,7 @@ public struct Bot: RowBacked {
     public var unreadCount: Int { row.int("unread_count") ?? 0 }
     /// Number of non-deleted topic conversations belonging to this agent.
     public var topicCount: Int { row.int("topic_count") ?? 0 }
+    public var startsNewTopic: Bool { row.string("chat_mode") == "topics" }
     /// Unread non-user messages inside this agent's non-deleted topics.
     public var topicUnreadCount: Int { row.int("topic_unread_count") ?? 0 }
     public var lastMessage: String? { row.string("last_message") }
@@ -131,9 +132,12 @@ public struct WorkspaceState: Codable, Sendable {
     public var connectorMonitors: [ConnectorMonitor] = []
     public var gmailAvailable: Bool { connectorCatalog.first { $0.id == "gmail" }?.available == true }
     public var githubAvailable: Bool { connectorCatalog.first { $0.id == "github" }?.available == true }
+    /// Owner-only summary. Older Cores and non-owner sessions omit it.
+    public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
+    public var wecom: WecomState?
     public var feishu: FeishuState?
     public var memories: [Memory]
     public var journal: [JournalEntry]
@@ -158,12 +162,13 @@ public struct WorkspaceState: Codable, Sendable {
     /// `imageModelSelection`: the models offered for image generation (always a list; OpenAI-compatible connections only).
     public var imageModelSelection: ModelVisibility = ModelVisibility(models: [])
 
-    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, jobs: [Job] = []) {
+    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = []) {
         self.sync = sync; self.bots = bots; self.approvals = approvals; self.tasks = tasks; self.conversations = conversations
         self.routines = routines; self.occurrences = occurrences; self.devices = devices; self.delegations = delegations; self.onlineDevices = onlineDevices
         self.connectors = connectors; self.memories = memories; self.journal = journal; self.usage = usage; self.config = config; self.node = node
         self.memoryEngine = memoryEngine; self.memoryPlugin = memoryPlugin; self.directory = directory; self.hostDeviceID = hostDeviceID
         self.address = address; self.dataDir = dataDir; self.runtime = runtime; self.lanEnabled = lanEnabled; self.modelVisibility = modelVisibility; self.feishu = feishu
+        self.wecom = wecom
         self.jobs = jobs
     }
     public init(from decoder: Decoder) throws {
@@ -183,7 +188,9 @@ public struct WorkspaceState: Codable, Sendable {
         connectors = rows("connectors").map(ConnectorView.init); memories = rows("memories").map(Memory.init)
         connectorCatalog = rows("connectorCatalog").map(ConnectorCatalogEntry.init)
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
+        todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
         config = object("config").map(ModelConfig.init); node = object("node").map(NodeState.init)
@@ -272,6 +279,13 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    public var todo: MessageTodo? { MessageTodo(row: row["todo"]?.objectValue) }
+    public var todos: [MessageTodo] {
+        if let entries = row["todos"]?.arrayValue {
+            return entries.compactMap { MessageTodo(row: $0.objectValue) }
+        }
+        return todo.map { [$0] } ?? []
+    }
     /// Structured secret fill/reveal card projected by Core on `secret:*` messages.
     public var secretCard: SecretCardView? { row["secret"].flatMap(SecretCardView.decode(from:)) }
     /// The report text without its first line, which repeats the title.
@@ -325,14 +339,265 @@ public struct ClientSession: RowBacked {
     public var expiresAt: Date? { dateFromMilliseconds(row.double("expires_at")) }
 }
 
+/// Live host load metrics reported periodically by connected Linux/Windows/macOS devices.
+public struct DeviceTelemetry: Codable, Sendable, Equatable {
+    public var sampledAt: Double
+    public var cpuPercent: Int
+    public var cpuHistory: [Int]
+    public var cpuCores: Int
+    public var cpuModel: String?
+    public var loadAvg: [Double]?
+    public var memUsedBytes: Double
+    public var memTotalBytes: Double
+    public var diskUsedBytes: Double?
+    public var diskTotalBytes: Double?
+    public var diskMount: String?
+    public var uptimeSec: Int
+
+    public init(
+        sampledAt: Double,
+        cpuPercent: Int,
+        cpuHistory: [Int] = [],
+        cpuCores: Int,
+        cpuModel: String? = nil,
+        loadAvg: [Double]? = nil,
+        memUsedBytes: Double,
+        memTotalBytes: Double,
+        diskUsedBytes: Double? = nil,
+        diskTotalBytes: Double? = nil,
+        diskMount: String? = nil,
+        uptimeSec: Int
+    ) {
+        self.sampledAt = sampledAt
+        self.cpuPercent = cpuPercent
+        self.cpuHistory = cpuHistory
+        self.cpuCores = cpuCores
+        self.cpuModel = cpuModel
+        self.loadAvg = loadAvg
+        self.memUsedBytes = memUsedBytes
+        self.memTotalBytes = memTotalBytes
+        self.diskUsedBytes = diskUsedBytes
+        self.diskTotalBytes = diskTotalBytes
+        self.diskMount = diskMount
+        self.uptimeSec = uptimeSec
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sampledAt, cpuPercent, cpuHistory, cpuCores, cpuModel, loadAvg
+        case memUsedBytes, memTotalBytes, diskUsedBytes, diskTotalBytes, diskMount, uptimeSec
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sampledAt = (try? c.decode(Double.self, forKey: .sampledAt)) ?? 0
+        if let v = try? c.decode(Int.self, forKey: .cpuPercent) {
+            cpuPercent = min(100, max(0, v))
+        } else {
+            let v = try c.decode(Double.self, forKey: .cpuPercent)
+            cpuPercent = min(100, max(0, Int(v.rounded())))
+        }
+        if let hist = try? c.decodeIfPresent([Int].self, forKey: .cpuHistory) {
+            cpuHistory = hist.map { min(100, max(0, $0)) }
+        } else if let histD = try? c.decodeIfPresent([Double].self, forKey: .cpuHistory) {
+            cpuHistory = histD.map { min(100, max(0, Int($0.rounded()))) }
+        } else {
+            cpuHistory = []
+        }
+        if let cores = try? c.decode(Int.self, forKey: .cpuCores) {
+            cpuCores = max(1, cores)
+        } else {
+            let cores = (try? c.decode(Double.self, forKey: .cpuCores)) ?? 1
+            cpuCores = max(1, Int(cores.rounded()))
+        }
+        cpuModel = try? c.decodeIfPresent(String.self, forKey: .cpuModel)
+        if let avg = try? c.decodeIfPresent([Double].self, forKey: .loadAvg), avg.count == 3 {
+            loadAvg = avg
+        } else {
+            loadAvg = nil
+        }
+        memUsedBytes = try c.decode(Double.self, forKey: .memUsedBytes)
+        memTotalBytes = try c.decode(Double.self, forKey: .memTotalBytes)
+        diskUsedBytes = try? c.decodeIfPresent(Double.self, forKey: .diskUsedBytes)
+        diskTotalBytes = try? c.decodeIfPresent(Double.self, forKey: .diskTotalBytes)
+        diskMount = try? c.decodeIfPresent(String.self, forKey: .diskMount)
+        if let up = try? c.decode(Int.self, forKey: .uptimeSec) {
+            uptimeSec = max(0, up)
+        } else {
+            let up = (try? c.decode(Double.self, forKey: .uptimeSec)) ?? 0
+            uptimeSec = max(0, Int(up.rounded()))
+        }
+    }
+
+    public var memPercent: Int {
+        guard memTotalBytes > 0 else { return 0 }
+        return min(100, max(0, Int((memUsedBytes / memTotalBytes * 100).rounded())))
+    }
+
+    public var diskPercent: Int? {
+        guard let used = diskUsedBytes, let total = diskTotalBytes, total > 0 else { return nil }
+        return min(100, max(0, Int((used / total * 100).rounded())))
+    }
+
+    public var diskFreeBytes: Double? {
+        guard let used = diskUsedBytes, let total = diskTotalBytes, total > 0 else { return nil }
+        return max(0, total - used)
+    }
+}
+
+/// Unified computer or companion client entry returned by `GET /api/clients`.
+public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var kind: String
+    public var deviceId: String?
+    public var sessionId: String?
+    public var name: String
+    public var platform: String
+    public var osLabel: String?
+    public var hostname: String?
+    public var online: Bool
+    public var isCurrent: Bool
+    public var isHost: Bool
+    public var lastSeenAt: Double?
+    public var activeSessions: Int
+    public var engines: [String]
+    public var telemetry: DeviceTelemetry?
+
+    public init(
+        id: String,
+        kind: String,
+        deviceId: String? = nil,
+        sessionId: String? = nil,
+        name: String,
+        platform: String,
+        osLabel: String? = nil,
+        hostname: String? = nil,
+        online: Bool,
+        isCurrent: Bool,
+        isHost: Bool = false,
+        lastSeenAt: Double? = nil,
+        activeSessions: Int = 0,
+        engines: [String] = [],
+        telemetry: DeviceTelemetry? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.deviceId = deviceId
+        self.sessionId = sessionId
+        self.name = name
+        self.platform = platform
+        self.osLabel = osLabel
+        self.hostname = hostname
+        self.online = online
+        self.isCurrent = isCurrent
+        self.isHost = isHost
+        self.lastSeenAt = lastSeenAt
+        self.activeSessions = activeSessions
+        self.engines = engines
+        self.telemetry = telemetry
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, deviceId, sessionId, name, platform, osLabel, hostname
+        case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "client"
+        deviceId = try? c.decodeIfPresent(String.self, forKey: .deviceId)
+        sessionId = try? c.decodeIfPresent(String.self, forKey: .sessionId)
+        name = (try? c.decode(String.self, forKey: .name)) ?? "未命名设备"
+        platform = (try? c.decode(String.self, forKey: .platform)) ?? "unknown"
+        osLabel = try? c.decodeIfPresent(String.self, forKey: .osLabel)
+        hostname = try? c.decodeIfPresent(String.self, forKey: .hostname)
+        online = (try? c.decode(Bool.self, forKey: .online)) ?? false
+        isCurrent = (try? c.decode(Bool.self, forKey: .isCurrent)) ?? false
+        isHost = (try? c.decodeIfPresent(Bool.self, forKey: .isHost)) ?? false
+        lastSeenAt = try? c.decodeIfPresent(Double.self, forKey: .lastSeenAt)
+        activeSessions = (try? c.decodeIfPresent(Int.self, forKey: .activeSessions)) ?? 0
+        engines = (try? c.decodeIfPresent([String].self, forKey: .engines)) ?? []
+        telemetry = try? c.decodeIfPresent(DeviceTelemetry.self, forKey: .telemetry)
+    }
+
+    public var isComputer: Bool { kind == "computer" }
+    public var lastSeenDate: Date? { dateFromMilliseconds(lastSeenAt) }
+
+    public static func inferPlatform(from name: String) -> String {
+        let lower = name.lowercased()
+        if lower.range(of: #"\b(android|iphone|ipad|ios|mobile|phone|pixel|huawei|xiaomi|redmi|honor|oppo|vivo|oneplus|samsung)\b|手机"#, options: .regularExpression) != nil {
+            return "mobile"
+        }
+        if lower.range(of: #"\b(browser|chrome|safari|firefox|edge|web)\b|浏览器"#, options: .regularExpression) != nil {
+            return "web"
+        }
+        if lower.range(of: #"\b(mac|macos|darwin|macbook|imac)\b"#, options: .regularExpression) != nil {
+            return "macos"
+        }
+        // "Win11 Dev", "Windows 11": a version number may follow without a word boundary (same rule as shared/device-telemetry.ts)
+        if lower.range(of: #"\bwin(?:dows)?(?:\s?\d{1,2})?\b"#, options: .regularExpression) != nil {
+            return "windows"
+        }
+        if lower.range(of: #"\b(linux|ubuntu|debian|centos|fedora|arch|alpine)\b"#, options: .regularExpression) != nil {
+            return "linux"
+        }
+        return "unknown"
+    }
+
+    /// Fallback when talking to an older Core that returns only `sessions` from `/api/clients`.
+    public static func synthesize(from sessions: [ClientSession], currentSessionID: String, now: Date = Date()) -> [ManagedDevice] {
+        let active = sessions.filter { $0.row.double("revoked_at") == nil && ($0.expiresAt.map { $0 > now } ?? true) }
+        let entries: [(device: ManagedDevice, createdAt: Double)] = active.map { session in
+            let displayName = session.name.isEmpty ? "未命名设备" : session.name
+            let platform = inferPlatform(from: displayName)
+            let isComputer = platform == "macos" || platform == "windows" || platform == "linux"
+            let online = session.lastSeenAt.map { now.timeIntervalSince($0) < 90 } ?? false
+            let osLabel: String? = switch platform {
+            case "macos": "macOS"
+            case "windows": "Windows"
+            case "linux": "Linux"
+            default: nil
+            }
+            let device = ManagedDevice(
+                id: "session:\(session.sessionID)",
+                kind: isComputer ? "computer" : "client",
+                sessionId: session.sessionID,
+                name: displayName,
+                platform: platform,
+                osLabel: osLabel,
+                online: online,
+                isCurrent: session.sessionID == currentSessionID,
+                lastSeenAt: session.row.double("last_seen_at")
+            )
+            let createdAt = session.row.double("created_at") ?? Double.greatestFiniteMagnitude
+            return (device, createdAt)
+        }
+        return entries
+            .sorted { a, b in
+                if a.device.isComputer != b.device.isComputer { return a.device.isComputer }
+                if a.device.online != b.device.online { return a.device.online }
+                if a.device.isCurrent != b.device.isCurrent { return a.device.isCurrent }
+                if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+                return a.device.id < b.device.id
+            }
+            .map(\.device)
+    }
+}
+
 /// `GET /api/clients`
 public struct ClientSessionList: Codable, Sendable {
     public var sessions: [ClientSession]
     public var currentSessionId: String
-    public init(sessions: [ClientSession] = [], currentSessionId: String = "") { self.sessions = sessions; self.currentSessionId = currentSessionId }
+    public var devices: [ManagedDevice]?
+    public init(sessions: [ClientSession] = [], currentSessionId: String = "", devices: [ManagedDevice]? = nil) {
+        self.sessions = sessions
+        self.currentSessionId = currentSessionId
+        self.devices = devices
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         sessions = c.lenient(.init("sessions"))?.arrayValue?.compactMap(\.objectValue).map(ClientSession.init) ?? []
         currentSessionId = c.lenient(.init("currentSessionId"))?.stringValue ?? ""
+        devices = try? c.decodeIfPresent([ManagedDevice].self, forKey: .init("devices"))
     }
 }

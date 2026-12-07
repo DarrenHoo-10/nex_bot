@@ -24,10 +24,13 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { isVideoFileName, videoExtension } from "../../../shared/cli-images.ts";
-import { inboxWords } from "./inbox.ts";
+import { isVideoFileName, stripLocalCliMediaHints, videoExtension } from "../../../shared/cli-images.ts";
+import { unwrapInboxWords } from "./inbox.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
+import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
 
+/** Full device-local tool input/output requested only by the turn ledger. */
+export type LedgerToolInputs = Map<string, { input: unknown; output: unknown }>;
 export type ToolItem = Extract<CliItem, { kind: "tool" }>;
 
 /** How a message reaches a session that runs outside nex_bot's terminals. Device only: the socket
@@ -376,16 +379,20 @@ function jsonText(value: unknown): string {
 }
 
 /** Text of a message.content-like value: a string, or text-ish blocks. */
-function blocksText(content: unknown, imagePlaceholder = false): string {
+function blocksText(content: unknown, imagePlaceholder = false, skipReminders = false): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const block of content) {
-    if (typeof block === "string") parts.push(block);
-    else if (isRec(block)) {
+    if (typeof block === "string") {
+      if (!skipReminders || !SYSTEM_REMINDER_BLOCK.test(block)) parts.push(block);
+    } else if (isRec(block)) {
       const text = asStr(block.text);
-      if (text !== undefined && (block.type === undefined || /text/i.test(String(block.type)))) parts.push(text);
-      else if (imagePlaceholder && typeof block.type === "string" && /image/i.test(block.type)) parts.push("[image]");
+      if (text !== undefined && (block.type === undefined || /text/i.test(String(block.type)))) {
+        if (!skipReminders || !SYSTEM_REMINDER_BLOCK.test(text)) parts.push(text);
+      } else if (imagePlaceholder && typeof block.type === "string" && /image/i.test(block.type)) {
+        parts.push("[image]");
+      }
     }
   }
   return parts.join("\n");
@@ -406,15 +413,17 @@ function extractImagePaths(text: string): { text: string; images: string[] } {
 // ---------------------------------------------------------------------------
 // Claude
 
+function remoteInboxItem(remote: { text: string } | { stop: true }, baseId: string, ts: number): CliItem {
+  return "stop" in remote
+    ? notice(baseId, ts, "info", REMOTE_STOP_TEXT)
+    : { kind: "user", id: baseId, ts, text: itemText(stripLocalCliMediaHints(remote.text)) };
+}
+
 function claudePeerItem(origin: Rec, fallbackText: string, baseId: string, ts: number): CliItem | null {
   if (origin.kind !== "peer") return null;
   const body = typeof origin.body === "string" ? origin.body : undefined;
-  const remote = body ? inboxWords(body) : null;
-  if (remote) {
-    return "stop" in remote
-      ? notice(baseId, ts, "info", REMOTE_STOP_TEXT)
-      : { kind: "user", id: baseId, ts, text: itemText(remote.text) };
-  }
+  const remote = (body ? unwrapInboxWords(body) : null) ?? unwrapInboxWords(fallbackText);
+  if (remote) return remoteInboxItem(remote, baseId, ts);
   const parsed = parseCliAgentMessage(fallbackText);
   const cleanBody = (body ?? parsed?.body ?? "").trim();
   if (!cleanBody) return null;
@@ -475,10 +484,12 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
       return task ? { items: [cliTaskNotice(baseId, ts, task)] } : none;
     }
     if (origin?.kind === "peer") {
-      const peer = claudePeerItem(origin, blocksText(message?.content), baseId, ts);
+      const peer = claudePeerItem(origin, blocksText(message?.content, false, true), baseId, ts);
       return peer ? { items: [peer] } : none;
     }
     if (record.isMeta === true) {
+      const remote = unwrapInboxWords(blocksText(message?.content, false, true));
+      if (remote) return { items: [remoteInboxItem(remote, baseId, ts)] };
       const task = parseCliTaskNotification(blocksText(message?.content));
       return task ? { items: [cliTaskNotice(baseId, ts, task)] } : none;
     }
@@ -495,7 +506,7 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     }
     if (!attachment || attachment.type !== "queued_command") return none;
     const raw = attachment.prompt ?? attachment.content ?? attachment.text;
-    const text = unwrapPastedContent(blocksText(raw));
+    const text = unwrapPastedContent(blocksText(raw, false, true));
     const origin = isRec(attachment.origin) ? attachment.origin : undefined;
     if (attachment.commandMode === "task-notification" || origin?.kind === "task-notification") {
       const task = parseCliTaskNotification(text);
@@ -505,11 +516,14 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
       const peer = claudePeerItem(origin, text, baseId, ts);
       return peer ? { items: [peer] } : none;
     }
+    const remote = unwrapInboxWords(text);
+    if (remote) return { items: [remoteInboxItem(remote, baseId, ts)] };
     const peer = parseCliAgentMessage(text);
     if (peer) return { items: [cliAgentMessageItem(baseId, ts, peer)] };
     if (attachment.isMeta === true) return none;
-    if (!text.trim()) return none;
-    return { items: [{ kind: "user", id: baseId, ts, text: itemText(text), queued: true, ...(attachment.commandMode === "prompt" ? { queuedByUser: true } : {}) }] };
+    const cleaned = stripLocalCliMediaHints(text);
+    if (!cleaned.trim()) return none;
+    return { items: [{ kind: "user", id: baseId, ts, text: itemText(cleaned), queued: true, ...(attachment.commandMode === "prompt" ? { queuedByUser: true } : {}) }] };
   }
 
   // system
@@ -593,6 +607,13 @@ function claudeUser(record: Rec, message: Rec | undefined, ctx: ItemContext, bas
   // `/model` and other commands: their bookkeeping records are not the user's words
   if (texts.length > 0 && texts.every(isCliCommandRecord)) texts.length = 0;
   let text = unwrapPastedContent(texts.join("\n\n"));
+  const remote = unwrapInboxWords(text);
+  if (remote && "stop" in remote) {
+    out.unshift(notice(baseId, ts, "info", REMOTE_STOP_TEXT));
+    return out;
+  }
+  if (remote) text = remote.text;
+  text = stripLocalCliMediaHints(text);
   const extracted = extractImagePaths(text);
   text = extracted.text;
   // Claude may include both the pasted bytes and a textual source marker for the same image.
@@ -672,6 +693,14 @@ function norm(value: unknown): string {
 }
 
 const CODEX_INJECTED_USER = /^\s*(<environment_context>|<user_instructions>|<turn_aborted>|<permissions instructions>|# AGENTS\.md instructions|<INSTRUCTIONS>)/;
+
+/** A Codex app answer to `request_user_input_async` (the reply envelope) as the person's message: the answers alone. */
+function codexReplyItem(id: string, ts: number, text: string): MappedRecord | null {
+  const rows = parseCodexQuestionReply(text);
+  if (!rows) return null;
+  const answers = rows.map((row) => row.answer.trim()).filter(Boolean).join("\n");
+  return { items: answers ? [{ kind: "user", id, ts, text: itemText(answers) }] : [] };
+}
 
 function codexSubagentNotification(text: string): CliTaskEnd | undefined {
   const match = /^\s*<subagent_notification>([\s\S]*?)<\/subagent_notification>\s*$/.exec(text);
@@ -819,11 +848,14 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
     case "imagegenerationcall":
       return generatedImage(item, ctx, id, ts);
     case "usermessage": {
-      const { text, images } = codexUserText(item, ctx);
+      const { text: rawText, images } = codexUserText(item, ctx);
+      const text = stripLocalCliMediaHints(rawText);
       if (text.trimStart().startsWith("<subagent_notification>")) {
         const task = codexSubagentNotification(text);
         return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
       }
+      const answered = codexReplyItem(id, ts, text);
+      if (answered) return answered;
       if (text.trim() === "" && images.length === 0) return none;
       const user: CliItem = { kind: "user", id, ts, text: itemText(text) };
       if (images.length > 0) user.images = images.slice(0, 20);
@@ -911,13 +943,16 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
       }
       const text = texts.join("\n\n");
       if (role === "user") {
-        if (text.trimStart().startsWith("<subagent_notification>")) {
-          const task = codexSubagentNotification(text);
+        const userBody = stripLocalCliMediaHints(text);
+        if (userBody.trimStart().startsWith("<subagent_notification>")) {
+          const task = codexSubagentNotification(userBody);
           return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
         }
-        if (CODEX_INJECTED_USER.test(text)) return none;
-        if (text.trim() === "" && images.length === 0) return none;
-        const user: CliItem = { kind: "user", id, ts, text: itemText(text) };
+        if (CODEX_INJECTED_USER.test(userBody)) return none;
+        const answered = codexReplyItem(id, ts, userBody);
+        if (answered) return answered;
+        if (userBody.trim() === "" && images.length === 0) return none;
+        const user: CliItem = { kind: "user", id, ts, text: itemText(userBody) };
         if (images.length > 0) user.images = images.slice(0, 20);
         return { items: [user] };
       }
@@ -941,12 +976,13 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
         }
       }
       const name = kind === "local_shell_call" ? "shell" : (asStr(payload.name) ?? "tool");
+      const asked = name === CODEX_ASYNC_QUESTION_TOOL ? parseCodexAsyncQuestions(input) : null;
       const tool: ToolItem = {
         kind: "tool",
         id: clipId(callId ?? fallbackId(ctx)),
         ts,
         name: truncateUtf8(name, 200),
-        input: summarizeInput(input),
+        input: asked ? summary(asked.map((entry) => entry.title).join("\n")) : summarizeInput(input),
         status: "running",
       };
       registerTool(ctx, callId, tool);

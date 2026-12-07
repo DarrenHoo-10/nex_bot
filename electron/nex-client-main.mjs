@@ -1,13 +1,16 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray } from "electron";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
+import { localFileTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
@@ -211,12 +214,6 @@ else {
         nativeImage,
         iconPath: path.join(root, "electron", "client", "nexbot-icon.png"),
         getWindow: () => window,
-        getDeviceState: () => (saved && origin && device ? device.state() : { available: false }),
-        onTogglePause: async (paused) => {
-          if (!saved || !origin || !device) return;
-          await device.setPaused(paused).catch(() => {});
-          tray?.refresh();
-        },
         onQuit: quitApp,
       });
     } catch {
@@ -232,6 +229,7 @@ else {
     const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.basename(process.execPath)}`);
     if (process.platform === "win32" && app.isPackaged && existsSync(uninstaller)) {
       updater = new ClientUpdater({ version: app.getVersion(), directory: path.join(app.getPath("userData"), "updates"), changed: (state) => { if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state); } });
+      updater.pruneDownloads();
       const checkBackground = (staleOnly = false) => {
         if (installing || shuttingDown) return;
         const target = origin ?? saved?.origin;
@@ -248,7 +246,13 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
-    window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    const microphoneAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
+      && trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
+      && trustedMicrophoneAllowed(permission, requesting, origin, details);
+    window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) =>
+      callback(microphoneAllowed(contents, permission, details.requestingUrl, details)));
+    window.webContents.session.setPermissionCheckHandler((contents, permission, requesting, details) =>
+      microphoneAllowed(contents, permission, requesting, details));
     ipcMain.handle("client:connection", (event) => { validate(event, true); return { origin: saved?.origin ?? targetOrigin ?? defaultOrigin, name: saved?.name || os.hostname() || "我的电脑", saved: !!saved, resuming, error: connectionError }; });
     ipcMain.handle("client:list-models", async (event, settings) => {
       validate(event);
@@ -257,10 +261,16 @@ else {
     });
     const requireDevice = (event) => { validate(event); if (!saved || !origin || !device) throw new Error("请先登录并安装完整客户端"); return device; };
     ipcMain.handle("client:device-state", (event) => { validate(event); return saved && origin && device ? device.state() : { available: false }; });
-    ipcMain.handle("client:device-paused", async (event, paused) => {
-      const target = requireDevice(event);
-      if (typeof paused !== "boolean") throw new Error("无效的设备状态");
-      return target.setPaused(paused);
+    ipcMain.handle("client:save-transcript-pdf", async (event) => {
+      validate(event);
+      const bytes = await event.sender.printToPDF({ pageSize: "A4", displayHeaderFooter: false });
+      validate(event);
+      const result = await dialog.showSaveDialog(window, {
+        defaultPath: "聊天记录.pdf", filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (result.canceled || !result.filePath) return false;
+      await writeFile(result.filePath, bytes);
+      return true;
     });
     ipcMain.handle("client:cli-agents-enabled", async (event, enabled) => {
       const target = requireDevice(event);
@@ -311,6 +321,20 @@ else {
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = new URL(value); if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid URL"); await shell.openExternal(url.href); });
+    ipcMain.handle("client:open-path", async (event, value) => {
+      validate(event);
+      const file = await localFileTarget(value);
+      if (file.error) return { ok: false, error: file.error };
+      const failure = await shell.openPath(file.path);
+      return failure ? { ok: false, error: "无法打开这个文件" } : { ok: true };
+    });
+    ipcMain.handle("client:reveal-path", async (event, value) => {
+      validate(event);
+      const file = await localFileTarget(value, { reveal: true });
+      if (file.error) return { ok: false, error: file.error };
+      shell.showItemInFolder(file.path);
+      return { ok: true };
+    });
     ipcMain.handle("client:copy-sensitive", (event, value) => {
       validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");

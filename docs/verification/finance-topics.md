@@ -10,7 +10,7 @@ On 2026-11-11 the release candidate passed 87 Core, Feishu and Web cases and bot
 
 Local verification covered 159 Core and Feishu cases, 24 desktop navigation and composer cases, and two cross-process Stock/Core cases. The Stock user-system integration regression ran 605 cases successfully and skipped one case intended for the pre-P2 configuration. The pre-P2 checkout covered that configuration separately. External identity, market, model and Feishu providers used fixtures. Production cutover is a separate deployment step.
 
-`GET /api/agents/finance` resolves `{botId}` through a stable `finance_assistant` role binding scoped to workspace and owner. New assistants start in full permission mode. Name edits do not alter the role binding.
+Chat clients use the contacts in `GET /api/state`. A contact receives `chat_mode: "topics"` when the workspace owner has bound and enabled the matching Stock connector. A verified Stock exchange provisions the financial assistant. The compatibility endpoint `GET /api/agents/finance` reads this association and returns `{botId: null}` when it is absent. Ordinary assistants can continue existing topics while new messages from their main chat use the continuous conversation.
 
 `POST /api/agents/input` accepts `botId`, `text`, `clientId` and either `newConversation: true` or `conversationId`. Optional `sourceContext` and `audience` (`private` by default) are immutable topic metadata. The response is `{taskId, conversationId, messageId, queued}`; queued input has a null task ID until it starts. The complete request participates in idempotency: changing text, destination, source or audience under the same client ID fails. Legacy clients without topic options retain their continuous conversation and steering semantics.
 

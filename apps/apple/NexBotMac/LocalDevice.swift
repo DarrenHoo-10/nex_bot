@@ -22,7 +22,6 @@ struct LocalDeviceState: Equatable, Sendable {
     var status = ""
     var connected = false
     var authorized = false
-    var paused = false
     var computer = false
     var computerSupported = false
     var deviceID = ""
@@ -60,7 +59,6 @@ struct LocalDeviceState: Equatable, Sendable {
         status = row.string("status") ?? ""
         connected = row.bool("connected") ?? false
         authorized = row.bool("authorized") ?? false
-        paused = row.bool("paused") ?? false
         computer = row.bool("computer") ?? false
         computerSupported = row.bool("computerSupported") ?? false
         deviceID = row.string("deviceId") ?? ""
@@ -70,8 +68,8 @@ struct LocalDeviceState: Equatable, Sendable {
 }
 
 /// Owns the bundled Node executor for the signed-in session. Login starts it, logout stops it and revokes
-/// the device, quitting only stops it. Credentials never leave this object; views read `state` and call
-/// `setPaused` / `reconcile`.
+/// the device, quitting only stops it; control follows the login, with no pause. Credentials never leave
+/// this object; views read `state` and call `reconcile`.
 ///
 /// The executor is `Contents/Resources/Executor/node executor-host.mjs <dataDir>` (see `Executor/executor-host.mjs`
 /// for the newline-delimited JSON protocol). It is the same `ClientDevice` lifecycle and `DeviceNode` as the
@@ -140,13 +138,7 @@ final class LocalDeviceController {
         state = LocalDeviceState()
     }
 
-    /// Pause stops immediately, including a running command; resume reconnects. Returns Core/executor errors.
-    func setPaused(_ paused: Bool) async throws {
-        guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
-        apply(try await call(["op": "pause", "paused": paused], timeout: 60))
-    }
-
-    /// The "Agent 会话" switch: starts or stops Agent sessions on this Mac. Works while control is paused.
+    /// The "Agent 会话" switch: starts or stops Agent sessions on this Mac.
     func setAgentSessions(enabled: Bool) async throws {
         guard session != nil else { throw CoreError(kind: .unsupported, message: "请等待此电脑完成登录") }
         apply(try await call(["op": "cliAgents", "enabled": enabled], timeout: 60))
@@ -337,19 +329,13 @@ final class LocalDeviceController {
 
     private func masterKey() throws -> Data {
         let account = "executor-key:" + profile
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: KeychainCredentialStore.service, kSecAttrAccount as String: account]
-        var read = query; read[kSecReturnData as String] = true; read[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(read as CFDictionary, &result)
-        if status == errSecSuccess, let data = result as? Data, data.count == 32 { return data }
-        guard status == errSecItemNotFound || status == errSecSuccess else { throw keychainError(status) }
+        if let data = try KeychainCredentialStore.readGenericPassword(service: KeychainCredentialStore.service, account: account), data.count == 32 {
+            return data
+        }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, 32, &bytes) == errSecSuccess else { throw keychainError(errSecAllocate) }
         let key = Data(bytes)
-        SecItemDelete(query as CFDictionary)
-        var add = query; add[kSecValueData as String] = key; add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let added = SecItemAdd(add as CFDictionary, nil)
-        guard added == errSecSuccess else { throw keychainError(added) }
+        try KeychainCredentialStore.writeGenericPassword(key, service: KeychainCredentialStore.service, account: account)
         return key
     }
 
@@ -360,7 +346,10 @@ final class LocalDeviceController {
         let source = ProcessInfo.processInfo.environment
         // Minimal on purpose: no secrets from the app's own environment. The host asks the user's login shell (SHELL)
         // for the environment Agent sessions run in.
-        let environment = ["PATH", "HOME", "TMPDIR", "SHELL", "USER", "LOGNAME", "LANG"].reduce(into: [String: String]()) { if let v = source[$1] { $0[$1] = v } }
+        var environment = ["PATH", "HOME", "TMPDIR", "SHELL", "USER", "LOGNAME", "LANG"].reduce(into: [String: String]()) { if let v = source[$1] { $0[$1] = v } }
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            environment["CUA_DRIVER_HOST_BUNDLE_ID"] = bundleID
+        }
         let next = try ExecutorHost(node: bundle.node, script: bundle.script, directory: bundle.directory, data: directory, environment: environment,
                                     onLine: { [weak self] line in self?.receive(line) },
                                     onExit: { [weak self] host, code in self?.hostExited(host, code: code) })

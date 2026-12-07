@@ -39,6 +39,7 @@ import { hostedWorkspaceConfigured } from "./enterprise.ts";
 import { resolveLoopbackTrust } from "./request-auth.ts";
 import { restartPolicy } from "./restart.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { pruneGuidedLogs } from "./log-retention.ts";
 import { ensureCaddy, normalizeDomainOption, startCaddy, type RunningCaddy } from "./caddy.ts";
 import { runServiceCommand } from "./service-cli.ts";
 import { runFleetCommand, type FleetInput } from "./fleet-cli.ts";
@@ -961,6 +962,8 @@ export async function runServe(options: CliOptions, log: (line: string) => void 
     if (options.guided) {
       const logsDir = join(options.dataDir, "logs");
       mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+      // one log per start; keep room for this one among the newest 20
+      pruneGuidedLogs(logsDir, 19);
       logPath = join(logsDir, `server-${Date.now()}-${process.pid}.log`);
       logFd = openSync(logPath, "wx", 0o600);
       log("\nStarting your workspace…");

@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
+import type { TodoItem } from "../../shared/personal-todos";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api }));
@@ -13,6 +14,8 @@ vi.mock("../../shared/html-preview", async (original) => {
 });
 import { htmlPreviewParts } from "../../shared/html-preview";
 import { AgentDesktop } from "./AgentDesktop";
+import { device as cliDevice, session as cliSession } from "./cli-agents/fixtures";
+import { TodoWorkspace } from "./todo/TodoWorkspace";
 
 let root: Root, container: HTMLDivElement;
 const sync = { cursor: 1, privacyEpoch: 1, coreId: "fixture", bootId: "boot" };
@@ -349,6 +352,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
   });
 
   it("shows the outgoing message immediately and replaces it once when the server row arrives", async () => {
+    const filename = "聊天记录备份_十二月报告.pdf";
     const history = [{ id: "m1", role: "user", kind: "message", content: "更早的问题", created_at: 1, seq: 1, source_key: "older" }];
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return state;
@@ -361,16 +365,23 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     let releaseInput: () => void = () => {};
     fixture.api.mockImplementation((route: string, body?: { clientId?: string }) => {
       if (route.startsWith("state?view=workspace")) return Promise.resolve(state);
+      if (route === "attachments") return Promise.resolve({ id: "file-1", name: filename, size: 4 });
       if (route === "agents/input") {
         clientId = String(body?.clientId ?? "");
         return new Promise((resolve) => { releaseInput = () => resolve({}); });
       }
       if (route.startsWith("agents/messages")) {
         const after = Number(new URLSearchParams(route.slice(route.indexOf("?"))).get("after") ?? 0);
-        const sent = clientId ? [{ id: "sent", role: "user", kind: "message", content: "刚发出去", created_at: 3, seq: 3, source_key: `agent-input:agent:${clientId}` }] : [];
+        const sent = clientId ? [{ id: "sent", role: "user", kind: "message", content: `刚发出去\n\n[${filename}](/api/attachments/file-1)`, created_at: 3, seq: 3, source_key: `agent-input:agent:${clientId}` }] : [];
         return Promise.resolve({ sync, messages: [...history, ...sent].filter((row) => Number(row.seq) > after), streaming: [], hasMore: false });
       }
       return Promise.resolve({});
+    });
+    const picker = container.querySelector<HTMLInputElement>('input[aria-label="上传附件"]')!;
+    Object.defineProperty(picker, "files", { value: [new File(["data"], filename)] });
+    await act(async () => {
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      await vi.waitFor(() => expect(fixture.api.mock.calls.some(([route]) => route === "attachments")).toBe(true));
     });
     await type("刚发出去");
     await enter();
@@ -380,6 +391,8 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(composer().value).toBe("");
     expect(container.querySelector(".boot")).toBeNull();
     const optimisticElement = container.querySelector('[data-message-id^="optimistic:"]');
+    expect(optimisticElement?.querySelector(".message-file-card")?.textContent).toBe(filename);
+    expect(optimisticElement?.querySelector(".message-file-card[href]")).toBeNull();
     expect(container.querySelector(".processing-caption")?.textContent).toBe("正在发送…");
     expect(container.querySelector(".task-status")).toBeNull();
     await act(async () => { releaseInput(); });
@@ -387,6 +400,10 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(transcript()).toContain("更早的问题");
     expect(transcript().split("刚发出去").length - 1).toBe(1);
     expect(container.querySelector('[data-message-id="sent"]')).toBe(optimisticElement);
+    const links = optimisticElement!.querySelectorAll<HTMLAnchorElement>("a.message-file-card[download]");
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute("href")).toBe("/api/attachments/file-1");
+    expect(links[0].textContent).toBe(filename);
   });
 
   it("keeps the in-progress row when a newer sync supersedes the send reload", async () => {
@@ -685,8 +702,7 @@ it("opens an inline finance topic in the shared chat and replies to its original
   const topic = {conversationId:"finance-test-thread", title:"示例讨论", audience:"private", sourceContext:{}, last_activity_at:1, message_count:1, unread_count:0, activeTask:null};
   const message = {id:"original", seq:1, role:"user", kind:"message", content:"主题内容", conversation_id:topic.conversationId, created_at:1};
   fixture.api.mockImplementation(async (route:string) => {
-    if (route.startsWith("state?view=workspace")) return state;
-    if (route === "agents/finance") return {botId:"agent"};
+    if (route.startsWith("state?view=workspace")) return { ...state, bots: [{ ...state.bots[0], chat_mode: "topics" }] };
     if (route.startsWith("agents/topics?")) return {topics:[topic]};
     if (route.startsWith("agents/tasks?")) return {tasks:[]};
     if (route.startsWith("agents/messages?")) return {messages: /[?&]after=[1-9]/.test(route) ? [] : [message], sync, streaming:[], hasMore:false};
@@ -701,6 +717,10 @@ it("opens an inline finance topic in the shared chat and replies to its original
   expect(container.querySelector(".transcript")?.textContent).toContain("主题内容");
   await type("继续会话"); await enter();
   expect(fixture.api).toHaveBeenCalledWith("agents/input",expect.objectContaining({conversationId:topic.conversationId,text:"继续会话"}));
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await type("新的研究"); await enter();
+  expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({ botId: "agent", text: "新的研究", newConversation: true }));
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
 });
 
 describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
@@ -786,7 +806,6 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   const withTopics: State = { ...state, bots: [{ id: "agent", name: "开发专家", instructions: "", topic_count: 1, topic_unread_count: 1, unread_count: 1 }] };
   fixture.api.mockImplementation(async (route: string) => {
     if (route.startsWith("state?view=workspace")) return withTopics;
-    if (route === "agents/finance") return { botId: "other-finance" };
     if (route.startsWith("agents/topics?")) return { topics: [topic] };
     if (route.startsWith("agents/messages?")) {
       if (route.includes("conversationId=forked-thread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : [topicMessage], sync, streaming: [], hasMore: false };
@@ -797,6 +816,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   fixture.api.mockClear();
   await act(async () => { root.render(createElement(AgentDesktop, { key: "non-finance-topics" })); });
   const bubble = container.querySelector<HTMLButtonElement>(".transcript-inner .topic-bubble");
+  expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
   expect(bubble?.textContent).toContain("分支排查");
   expect(bubble?.textContent).toContain("1 未读");
   await type("主对话追问"); await enter();
@@ -858,7 +878,6 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     };
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return topicBotState;
-      if (route === "agents/finance") return { botId: "other-finance" };
       if (route.startsWith("agents/topics?")) return { topics: [unreadTopic] };
       if (route.startsWith("agents/messages?")) {
         if (route.includes("conversationId=topic-unread")) return { messages: /[?&]after=[1-9]/.test(route) ? [] : topicMessages, sync, streaming: [], hasMore: false };
@@ -937,6 +956,8 @@ it("scrolls to the latest message by default when there are no unread messages, 
     const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
     await act(async () => { settingsBtn.click(); });
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBeNull();
 
     transcriptScrolls.length = 0;
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
@@ -948,7 +969,7 @@ it("scrolls to the latest message by default when there are no unread messages, 
   }
 });
 
-it("returns to NexAgent when closing settings opened from NexAgent", async () => {
+it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
   class FakeWebSocket {
     static OPEN = 1;
     readyState = 1;
@@ -958,12 +979,32 @@ it("returns to NexAgent when closing settings opened from NexAgent", async () =>
     close() {}
   }
   vi.stubGlobal("WebSocket", FakeWebSocket);
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(JSON.stringify({ devices: [], sessions: [], requests: [], runs: [] }), {
+  const sampleSession = cliSession({ nativeId: "s1", title: "修复登录", lastActivityAt: Date.now() });
+  const payload = {
+    devices: [cliDevice()],
+    sessions: [sampleSession],
+    requests: [],
+    runs: [],
+    workbench: [],
+    queues: [],
+    items: [],
+    more: false,
+    source: "none",
+    queue: { key: sampleSession.key, paused: false, pauseReason: null, items: [] },
+    notes: [],
+    available: false,
+  };
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    new Response(JSON.stringify(payload), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
   );
+  const openSettingsFromMenu = async () => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+    await act(async () => { openSettingsBtn.click(); });
+  };
   try {
     await import("./cli-agents/CliAgentsWorkspace");
     fixture.api.mockImplementation(async (route: string) => {
@@ -974,23 +1015,260 @@ it("returns to NexAgent when closing settings opened from NexAgent", async () =>
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "nexagent-settings-return" })); });
 
-    // Switch into NexAgent mode.
+    // Switch into NexAgent mode and let the session snapshot populate the left sidebar.
     await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
 
-    // Open Settings from NexAgent's account menu.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
-    await act(async () => { openSettingsBtn.click(); });
+    // Open Settings from NexAgent's account menu: left sidebar must remain NexAgent's session list.
+    await openSettingsFromMenu();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector(".preferences-page")).toBeTruthy();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
+    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeNull();
+    expect(container.querySelector(".mode-switcher-button")?.getAttribute("aria-label")).toBe("切换到 NexBot");
+    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")).toBeNull();
     const exitBtn = container.querySelector<HTMLButtonElement>(".settings-exit-button")!;
     expect(exitBtn.getAttribute("aria-label")).toBe("返回 NexAgent");
 
-    // Returning from Settings restores NexAgent instead of falling back to NexBot.
-    await act(async () => { exitBtn.click(); });
+    // Picking a session from the left NexAgent list leaves Settings and opens that session.
+    const sessionBtn = [...container.querySelectorAll<HTMLButtonElement>(".agent-session-groups .cli-row-main")].find((el) => el.textContent?.includes("修复登录"))!;
+    await act(async () => { sessionBtn.click(); });
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".preferences-page")).toBeNull();
+    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")?.textContent).toContain("修复登录");
+
+    // Clicking 新建会话 from the left NexAgent list while Settings is open leaves Settings and opens the composer.
+    await openSettingsFromMenu();
+    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".agent-session-groups .na-new-session")!.click(); });
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".na-new")).toBeTruthy();
+
+    // Returning from Settings via 返回 NexAgent restores NexAgent instead of falling back to NexBot.
+    await openSettingsFromMenu();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector('[data-page="agent"]')).toBeNull();
   } finally {
     fetchSpy.mockRestore();
   }
+});
+
+describe("Web todo surfaces", () => {
+  const today = "2026-12-05";
+  function todo(id: string, patch: Partial<TodoItem> = {}): TodoItem {
+    return { id, title: id, owner: "agent", date: today, status: "todo", description: "", steps: [], log: [], priority: "普通",
+      taskId: null, taskStatus: null, result: "", version: 7, createdAt: 1, updatedAt: 2, ...patch };
+  }
+  async function showTodos(items: TodoItem[], messages: object[] = [], dailyPanel = false) {
+    state = { ...state, todoSummary: { date: today, overdue: 1, dueToday: 1, review: 1, total: 3, attention: true, dailyPanel, dailyPanelEnabled: true } };
+    fixture.api.mockImplementation(async (route: string, data?: Record<string, unknown>) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) {
+        const after = new URLSearchParams(route.split("?")[1]).get("after");
+        return { sync, messages: after && Number(after) > 0 ? [] : messages, streaming: [], hasMore: false };
+      }
+      if (route === "todos") return { items: [...items] };
+      if (route === "todos/daily-panel") {
+        const summary = state.todoSummary!;
+        state = { ...state, todoSummary: { ...summary, dailyPanel: false,
+          dailyPanelEnabled: data?.action === "shown" ? summary.dailyPanelEnabled : data?.action === "enable" } };
+        return { ok: true };
+      }
+      if (route === "clients") return { sessions: [] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "todo-fixture" })); });
+  }
+  async function renderCalendar(next: State, initialItem?: TodoItem) {
+    await act(async () => {
+      root.render(createElement(TodoWorkspace, { state: next, initialItem, sidebar: null, dark: false,
+        collapsed: false, onNavigation: () => {}, onOpenAgent: () => {} }));
+    });
+  }
+  const click = (button: HTMLButtonElement) => act(async () => { button.click(); });
+  const button = (parent: ParentNode, text: string) =>
+    [...parent.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === text)!;
+  const message = (seq: number, fields: object) => ({ id: `m${seq}`, role: "assistant", kind: "message", content: "已记录", seq, created_at: seq, ...fields });
+
+  it("accepts and revises only the inspected assistant's open todos using the version displayed", async () => {
+    await showTodos([todo("评审交付", { status: "review" }), todo("已结束", { status: "done" }), todo("他人的", { owner: "other" })]);
+    const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle")!;
+    if (toggle.getAttribute("aria-expanded") !== "true") await click(toggle);
+    const group = container.querySelector<HTMLElement>('[aria-label="助手待办"]')!;
+    expect(group.textContent).toContain("评审交付");
+    expect(group.textContent).not.toMatch(/已结束|他人的/);
+    await click(button(group, "验收"));
+    expect(fixture.api).toHaveBeenCalledWith("todos/action", { id: "评审交付", version: 7, action: "complete", clientId: expect.any(String) });
+    await click(button(group, "修改"));
+    const form = container.querySelector<HTMLFormElement>('.modal form')!;
+    form.querySelector("textarea")!.value = "请附上截图";
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/action", { id: "评审交付", version: 7, action: "start", feedback: "请附上截图", clientId: expect.any(String) });
+  });
+
+  it("uses the multiple-card projection once per link, handles the single fallback, and opens the current item", async () => {
+    const past = todo("one", { title: "当前标题", date: "2026-12-01" });
+    const saved = { id: past.id, action: "save" }, deleted = { id: "gone", action: "delete" };
+    await showTodos([past], [message(1, { todos: [saved, deleted], todo: deleted }), message(2, { todo: saved })]);
+    const cards = container.querySelectorAll(".todo-chat-card");
+    expect(cards).toHaveLength(3);
+    expect(cards[0].textContent).toContain("当前标题");
+    expect(cards[1].textContent).toContain("这条待办已删除");
+    expect(cards[2].textContent).toContain("当前标题");
+    expect(fixture.api.mock.calls.filter(([route]) => route === "todos")).toHaveLength(1);
+    await click(cards[0].querySelector<HTMLButtonElement>(".todo-line-title")!);
+    expect(container.querySelector(".todo-edit-title")?.textContent).toBe(past.title);
+    expect(container.querySelector(".calendar-range h2")?.textContent).toContain("12月1日");
+  });
+
+  it("sends today's server date by default and explicit null from the quick-add date chip", async () => {
+    HTMLElement.prototype.showPopover ??= function () {};
+    HTMLElement.prototype.hidePopover ??= function () {};
+    await showTodos([]);
+    const entry = container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!;
+    expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
+    await click(entry);
+    const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
+    const submit = async (title: string) => {
+      const input = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, title);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    };
+    await submit("有日期");
+    expect(fixture.api).toHaveBeenCalledWith("todos/save", expect.objectContaining({ title: "有日期", date: today, version: 0 }));
+    await click(form.querySelector<HTMLButtonElement>('[aria-label="新待办日期"]')!);
+    await click(button(form.querySelector(".picker-calendar")!, "无日期"));
+    await submit("无日期");
+    expect(fixture.api).toHaveBeenCalledWith("todos/save", expect.objectContaining({ title: "无日期", date: null, version: 0 }));
+  });
+
+  it("refreshes todo details for a numeric todo revision or date change, falling back to the cursor", async () => {
+    await showTodos([]);
+    const summary = state.todoSummary!;
+    const render = (cursor: number, rev?: number, date = today) => renderCalendar({
+      ...state, sync: { ...sync, cursor }, todoSummary: { ...summary, date, rev },
+    });
+    const reads = () => fixture.api.mock.calls.filter(([route]) => route === "todos").length;
+    await render(10, 0);
+    const before = reads();
+    await render(11, 0);
+    expect(reads()).toBe(before);
+    await render(11, 1);
+    expect(reads()).toBe(before + 1);
+    await render(11, 1, "2026-12-06");
+    expect(reads()).toBe(before + 2);
+    await render(11);
+    await render(12);
+    expect(reads()).toBe(before + 4);
+  });
+
+  it("hides the inbox and every date-clearing option in a workspace from an older Core", async () => {
+    const legacy = todo("任务");
+    await showTodos([legacy]);
+    await renderCalendar({ ...state, todoSummary: undefined }, legacy);
+    expect(container.querySelector(".unscheduled-tray")).toBeNull();
+    expect(container.querySelectorAll(".picker-clear")).toHaveLength(0);
+    await click(container.querySelector<HTMLButtonElement>(".todo-edit-title")!);
+    expect(container.querySelector("dialog[open]")).toBeTruthy();
+    expect(container.querySelectorAll(".picker-clear")).toHaveLength(0);
+    expect(container.querySelector<HTMLInputElement>('dialog input[name="date"]')?.value).toBe(legacy.date);
+  });
+
+  it.each(["workspace", "daily panel"])("reports a partially successful bulk move once in the %s", async surface => {
+    const daily = surface === "daily panel";
+    await showTodos([todo("第一项", { date: "2026-12-02" }), todo("第二项", { date: "2026-12-03" })], [], daily);
+    if (!daily) await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
+    const view = container.querySelector(daily ? ".daily-todo-panel" : ".todo-app")!;
+    fixture.api.mockResolvedValueOnce({}).mockRejectedValueOnce(Object.assign(new Error("保存失败"), { status: 503 }));
+    await click(button(view, "全部改到今天"));
+    const reports = [...view.querySelectorAll('[role="status"]')].filter(row => row.textContent === "已改到今天 1 项，1 项未能修改");
+    expect(reports).toHaveLength(1);
+  });
+
+  it.each([
+    { status: "todo" as const, owner: "agent", action: "交给Fixture", toast: "已交给 AI" },
+    { status: "running" as const, owner: "agent", action: "停止执行", toast: "正在停止" },
+    { status: "todo" as const, owner: "me", action: "标记完成", toast: "已更新待办" },
+  ])("restores the workspace toast for $action", async ({ status, owner, action, toast }) => {
+    const row = todo("处理任务", { status, owner, taskId: status === "running" ? "task" : null });
+    await showTodos([row]);
+    await renderCalendar(state, row);
+    await click(button(container.querySelector(".todo-detail-footer")!, action));
+    expect(container.querySelector(".todo-toast")?.textContent).toBe(toast);
+  });
+
+  it.each([true, false])("refreshes three seconds after Shanghai midnight and bounds retries (Core rolls over: %s)", async rollover => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-05T15:59:59.998Z"));
+      await showTodos([]);
+      const reads = () => fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace")).length;
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const before = reads();
+      await tick(3_001);
+      expect(reads()).toBe(before);
+      await tick(1);
+      expect(reads()).toBe(before + 1);
+      await tick(29_999);
+      expect(reads()).toBe(before + 1);
+      if (rollover) state = { ...state, todoSummary: { ...state.todoSummary!, date: "2026-12-06" } };
+      await tick(1);
+      expect(reads()).toBe(before + 2);
+      await tick(90_000);
+      expect(reads()).toBe(before + (rollover ? 2 : 4));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("aborts an in-flight midnight reload on unmount and leaves no retry behind", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-05T16:00:01.000Z"));
+      await showTodos([]);
+      let finish!: (result: State) => void;
+      fixture.api.mockImplementationOnce(() => new Promise<State>(resolve => { finish = resolve; }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      const [route, , signal] = fixture.api.mock.calls.at(-1)!;
+      expect(route).toMatch(/^state\?view=workspace/);
+      await act(async () => { root.render(null); });
+      expect(signal.aborted).toBe(true);
+      const calls = fixture.api.mock.calls.length;
+      await act(async () => { finish(state); await vi.advanceTimersByTimeAsync(120_000); });
+      expect(fixture.api.mock.calls).toHaveLength(calls);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("acknowledges the daily panel once, shares its preference with settings and keeps locked overdue rows visible", async () => {
+    await showTodos([todo("锁定", { date: "2026-12-04", status: "running", taskId: "job" }), todo("今天处理"),
+      todo("交付", { date: "2026-12-03", status: "review" }), todo("收件箱条目", { date: "" })], [], true);
+    const panel = container.querySelector<HTMLDialogElement>(".daily-todo-panel")!;
+    expect(fixture.api.mock.calls.filter(([route, data]) => route === "todos/daily-panel" && data.action === "shown")).toHaveLength(1);
+    expect(panel.querySelector('[aria-label="已过期"]')?.textContent).toContain("锁定");
+    expect(panel.querySelector('[aria-label="已过期"]')?.textContent).not.toContain("交付");
+    expect(button(panel, "改到今天").disabled).toBe(true);
+    expect(panel.textContent).not.toContain("收件箱条目");
+    expect(panel.querySelector(".todo-preference label")?.textContent).toBe("每天首次打开时显示");
+    await act(async () => { panel.querySelector("input")!.click(); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "disable" });
+    expect(panel.querySelector("input")!.checked).toBe(false);
+    await click(button(panel, "打开待办"));
+    expect(container.querySelector(".daily-todo-panel")).toBeNull();
+    expect(container.querySelector(".todo-overdue-group")?.textContent).toContain("交付");
+    for (const view of ["日", "周", "月"]) {
+      await click(container.querySelector<HTMLButtonElement>(`.period-switch [aria-label="${view}"]`)!);
+      expect(container.querySelector(".unscheduled-tray")?.textContent).toContain("收件箱条目");
+    }
+    await click(container.querySelector<HTMLButtonElement>(".workspace-account-name")!);
+    await click(button(container.querySelector(".account-menu")!, "设置"));
+    const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
+    expect(preference.closest("label")?.textContent).toBe("每天首次打开时显示");
+    expect(preference.checked).toBe(false);
+    await act(async () => { preference.click(); });
+    expect(fixture.api).toHaveBeenCalledWith("todos/daily-panel", { action: "enable" });
+  });
 });

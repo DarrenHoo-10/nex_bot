@@ -95,11 +95,30 @@ export function inboxMessageText(text: string): string {
 
 /** What a peer message this module sent says: the user's words, or Stop; null for any other text. */
 export function inboxWords(body: string): { text: string } | { stop: true } | null {
-  if (body.startsWith(INBOX_STOP.slice(0, INBOX_STOP.indexOf("\n")))) return { stop: true };
-  if (body.startsWith(INBOX_PREAMBLE)) return { text: body.slice(INBOX_PREAMBLE.length) };
-  if (!body.startsWith(LEGACY_PREAMBLE_HEAD)) return null;
-  const rule = body.indexOf("\n---\n");
-  return rule < 0 ? null : { text: body.slice(rule + 5) };
+  const normalized = body.includes("\r\n") ? body.replace(/\r\n/g, "\n") : body;
+  if (normalized.startsWith(INBOX_STOP.slice(0, INBOX_STOP.indexOf("\n")))) return { stop: true };
+  if (normalized.startsWith(INBOX_PREAMBLE)) return { text: normalized.slice(INBOX_PREAMBLE.length) };
+  if (!normalized.startsWith(LEGACY_PREAMBLE_HEAD)) return null;
+  const rule = normalized.indexOf("\n---\n");
+  return rule < 0 ? null : { text: normalized.slice(rule + 5) };
+}
+
+const LEADING_SYSTEM_REMINDERS = /^(?:\s*<system-reminder>(?:(?!<\/system-reminder>)[\s\S])*<\/system-reminder>)+\s*/;
+const TRAILING_SYSTEM_REMINDERS = /\s*(?:<system-reminder>(?:(?!<\/system-reminder>)[\s\S])*<\/system-reminder>\s*)+$/;
+const CROSS_SESSION_ENVELOPE =
+  /^\s*(?:Another Claude session sent a message(?:\s+while you were working)?:\s*\n)?<cross-session-message\b[^>\n]*>([\s\S]*?)<\/cross-session-message>\s*$/;
+
+/** Like `inboxWords`, also unwrapping one or more `<cross-session-message>` envelopes around it. */
+export function unwrapInboxWords(raw: string): { text: string } | { stop: true } | null {
+  let current = raw.replace(/\r\n/g, "\n").replace(LEADING_SYSTEM_REMINDERS, "").trimStart();
+  for (let depth = 0; depth < 3; depth++) {
+    const direct = inboxWords(current);
+    if (direct) return direct;
+    const match = CROSS_SESSION_ENVELOPE.exec(current.replace(TRAILING_SYSTEM_REMINDERS, ""));
+    if (!match) return null;
+    current = (match[1] ?? "").trim();
+  }
+  return null;
 }
 
 /** Claude Code's permission class: `bypass` for a session that runs tools without asking. */

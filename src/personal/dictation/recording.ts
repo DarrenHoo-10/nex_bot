@@ -1,0 +1,229 @@
+import workletUrl from "./capture-worklet.js?url&no-inline";
+import type { DictationAudioCache } from "./audio-context";
+import { DICTATION_PATH, DICTATION_SAMPLE_RATE, DICTATION_VERSION, dictationErrors, parseDictationEvent, type DictationCommand } from "../../../shared/dictation";
+import type { SocketLike } from "../cli-agents/stream";
+
+interface Callbacks {
+  level(value: number): void;
+  ready?(): void;
+  preview?(text: string): void;
+  done(text: string, error?: string): void;
+}
+
+function openSocket(): SocketLike {
+  const bridge = (window as unknown as { nex?: { platform?: string; openDictationSocket?: () => SocketLike } }).nex;
+  if (bridge?.platform === "android") {
+    if (!bridge.openDictationSocket) throw new Error("请更新 Android 客户端以使用听写");
+    return bridge.openDictationSocket();
+  }
+  const url = new URL(DICTATION_PATH, location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  return new WebSocket(url) as unknown as SocketLike;
+}
+
+function command(socket: SocketLike, message: DictationCommand) {
+  socket.send(JSON.stringify(message));
+}
+
+function microphoneLevel(packet: ArrayBuffer) {
+  const samples = new Int16Array(packet);
+  let energy = 0;
+  for (const sample of samples) energy += (sample / 32768) ** 2;
+  const rms = Math.sqrt(energy / samples.length);
+  return Math.min(1, Math.max(0, (20 * Math.log10(Math.max(rms, 0.0001)) + 54) / 48));
+}
+
+const connectTimeout = 15_000;
+const maxQueuedBytes = DICTATION_SAMPLE_RATE * 2 * (connectTimeout / 1000);
+
+export class DictationRecording {
+  private readonly pressedAt = performance.now();
+  private audio?: AudioContext;
+  private mic?: MediaStream;
+  private source?: MediaStreamAudioSourceNode;
+  private node?: AudioWorkletNode;
+  private socket?: SocketLike;
+  private timer?: ReturnType<typeof setTimeout>;
+  private retryWrite?: ReturnType<typeof setTimeout>;
+  private readonly packets: Uint8Array[] = [];
+  private queuedBytes = 0;
+  private ready = false;
+  private startSent = false;
+  private flushed = false;
+  private stopRequested = false;
+  private stopSent = false;
+  private closed = false;
+
+  constructor(private readonly events: Callbacks, private readonly audioCache: DictationAudioCache) {}
+
+  async start() {
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) throw new Error("当前环境无法使用麦克风，请使用 HTTPS 或更新客户端");
+      const cached = this.audioCache.take();
+      const audio = cached ?? new AudioContext();
+      this.audio = audio;
+      // Request access in the original gesture. A late permission grant must release its tracks.
+      const resume = audio.resume();
+      const microphone = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }).then(stream => {
+        if (this.closed) stream.getTracks().forEach(track => track.stop());
+        else {
+          this.mic = stream;
+          stream.getAudioTracks().forEach(track => { track.onended = () => this.finish("", "麦克风已断开"); });
+          // The permission prompt has finished. Connect while Web Audio prepares its processor.
+          this.connect();
+        }
+        return stream;
+      });
+      const [, stream] = await Promise.all([resume, microphone, cached ? undefined : audio.audioWorklet.addModule(workletUrl)]);
+      if (this.closed) return;
+
+      const node = new AudioWorkletNode(audio, "nexbot-dictation", { channelCount: 1, channelCountMode: "explicit", processorOptions: { targetRate: DICTATION_SAMPLE_RATE } });
+      this.node = node;
+      let firstPacket = true;
+      node.port.onmessage = ({ data }) => {
+        if (this.closed) return;
+        if (data === "flushed") {
+          this.flushed = true;
+          this.releaseAudio(true);
+        } else if (data instanceof ArrayBuffer && data.byteLength) {
+          if (firstPacket) {
+            firstPacket = false;
+            console.debug("[dictation] press-to-first-audio", Math.round(performance.now() - this.pressedAt), "ms");
+          }
+          this.events.level(microphoneLevel(data));
+          this.queuedBytes += data.byteLength;
+          if (this.queuedBytes > maxQueuedBytes) return this.finish("", "网络过慢，听写已停止");
+          this.packets.push(new Uint8Array(data));
+        }
+        this.writePending();
+      };
+      node.onprocessorerror = () => this.finish("", "麦克风录音中断");
+      // Meter and capture the first word while the recognizer connects.
+      this.source = audio.createMediaStreamSource(stream);
+      this.source.connect(node);
+      node.connect(audio.destination); // The worklet emits silence.
+      this.startRecognition();
+    } catch (error) {
+      const reason = error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)
+        ? "请允许使用麦克风" : error instanceof Error ? error.message : "无法启动听写";
+      this.finish("", reason);
+    }
+  }
+
+  private connect() {
+    this.timer = setTimeout(() => this.finish("", "语音识别连接超时"), connectTimeout);
+    const socket = openSocket();
+    this.socket = socket;
+    socket.onopen = () => this.startRecognition();
+    socket.onmessage = ({ data }) => {
+      if (this.closed) return;
+      const event = typeof data === "string" ? parseDictationEvent(data) : undefined;
+      if (!event) return this.finish("", dictationErrors.invalid);
+      if (event.type === "error") return this.finish("", dictationErrors[event.code]);
+      if (event.type === "ready") {
+        if (!this.startSent || this.ready) return this.finish("", dictationErrors.invalid);
+        clearTimeout(this.timer);
+        this.ready = true;
+        console.debug("[dictation] press-to-service-ready", Math.round(performance.now() - this.pressedAt), "ms");
+        this.events.ready?.();
+        if (this.stopRequested) this.waitForFinal();
+        this.writePending();
+      } else if (!this.ready) {
+        this.finish("", dictationErrors.invalid);
+      } else if (event.final) {
+        this.finish(event.text);
+      } else {
+        this.events.preview?.(event.text);
+      }
+    };
+    socket.onerror = () => this.finish("", dictationErrors.failed);
+    socket.onclose = ({ code }) => this.finish("", code === 4401 ? dictationErrors.unauthorized : dictationErrors.failed);
+  }
+
+  private startRecognition() {
+    const socket = this.socket;
+    // A short hold may have flushed all its audio before the upgrade completes.
+    if ((!this.node && !this.flushed) || this.startSent || socket?.readyState !== 1) return;
+    this.startSent = true;
+    try { command(socket, { type: "start", version: DICTATION_VERSION }); }
+    catch { this.finish("", dictationErrors.failed); }
+  }
+
+  private writePending() {
+    const socket = this.socket;
+    if (!this.ready || !socket || this.closed || this.stopSent) return;
+    try {
+      while (this.packets.length && (socket.bufferedAmount ?? 0) < 128_000) {
+        const packet = this.packets.shift()!;
+        socket.send(packet);
+        this.queuedBytes -= packet.byteLength;
+      }
+      if (this.packets.length) {
+        this.retryWrite ??= setTimeout(() => { this.retryWrite = undefined; this.writePending(); }, 40);
+      } else if (this.flushed) {
+        this.stopSent = true;
+        command(socket, { type: "stop" });
+        this.waitForFinal();
+      }
+    } catch { this.finish("", dictationErrors.failed); }
+  }
+
+  stop() {
+    if (this.closed || this.stopRequested) return;
+    this.stopRequested = true;
+    if (!this.node) { this.finish(""); return; }
+    this.node.port.postMessage("stop");
+    // A stuck audio render thread or a stalled transport must also release the microphone.
+    if (this.ready) this.waitForFinal();
+  }
+
+  private waitForFinal() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.finish("", dictationErrors.timeout), 9_000);
+  }
+
+  cancel() {
+    if (this.socket?.readyState === 1) {
+      try { command(this.socket, { type: "cancel" }); } catch { /* Closing the socket also cancels. */ }
+    }
+    this.release();
+  }
+
+  private releaseAudio(reuseContext = false) {
+    this.mic?.getTracks().forEach(track => { track.onended = null; track.stop(); });
+    this.mic = undefined;
+    this.source?.disconnect();
+    this.source = undefined;
+    if (this.node) {
+      this.node.onprocessorerror = null;
+      this.node.port.onmessage = null;
+      this.node.port.close();
+      this.node.disconnect();
+      this.node = undefined;
+    }
+    if (this.audio) {
+      if (reuseContext) this.audioCache.store(this.audio);
+      else void this.audio.close().catch(() => {});
+      this.audio = undefined;
+    }
+  }
+
+  private finish(text: string, error?: string) {
+    if (this.closed) return;
+    this.release();
+    this.events.done(text, error);
+  }
+
+  private release() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.retryWrite);
+    this.packets.length = 0;
+    this.releaseAudio();
+    if (this.socket) {
+      this.socket.onopen = this.socket.onmessage = this.socket.onclose = this.socket.onerror = null;
+      this.socket.close();
+      this.socket = undefined;
+    }
+  }
+}

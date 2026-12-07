@@ -318,6 +318,15 @@ struct JobIDBody: Encodable { let jobId: String }
 /// `todos/action` sent from a job's report card with the todo id and version the card shows.
 struct JobTodoAction: Encodable { let id: String; let version: Int; let action: String; let clientId: String; let feedback: String? }
 struct ConnectorToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
+private struct WecomConfigBody: Encodable {
+    let id: String?
+    let version: Int?
+    let wecomBotId: String
+    let secret: String
+    let name: String
+    let botId: String
+}
+
 struct FeishuBotBody: Encodable { let botId: String }
 struct TopicBody: Encodable { let botId: String }
 struct FeishuIDBody: Encodable { let id: String }
@@ -478,6 +487,21 @@ extension CoreClient {
         try await post("/api/connectors/toggle", body: ConnectorToggleBody(id: id, version: version, enabled: enabled))
     }
     public func deleteConnector(id: String, version: Int) async throws { try await post("/api/connectors/delete", body: IDVersion(id: id, version: version)) }
+
+    public func wecomState() async throws -> WecomState { try await get("/api/wecom") }
+    public func wecomSave(_ app: WecomAppView?, wecomBotID: String, secret: String, name: String, botID: String) async throws {
+        let body = WecomConfigBody(id: app?.id, version: app?.version, wecomBotId: wecomBotID, secret: secret, name: name, botId: botID)
+        try await post("/api/wecom/save", body: body)
+    }
+    public func wecomRefreshCode(_ app: WecomAppView) async throws {
+        try await post("/api/wecom/bind/start", body: IDVersion(id: app.id, version: app.version))
+    }
+    public func wecomToggle(_ app: WecomAppView) async throws {
+        try await post("/api/wecom/toggle", body: ConnectorToggleBody(id: app.id, version: app.version, enabled: !app.enabled))
+    }
+    public func wecomDelete(_ app: WecomAppView) async throws {
+        try await post("/api/wecom/delete", body: IDVersion(id: app.id, version: app.version))
+    }
 
     // Feishu
     /// `POST /api/feishu/register/start`: begins the scan-to-create job (QR arrives via state).
@@ -666,4 +690,25 @@ extension CoreClient {
     public func preview(path: String) async throws -> PreviewItem { try await get("/api/preview", query: [("path", path)]) }
     /// `GET /api/preview?callId=`.
     public func preview(callID: String) async throws -> PreviewItem { try await get("/api/preview", query: [("callId", callID)]) }
+}
+
+extension CoreClient {
+    public func todos() async throws -> [TodoItem] {
+        let list: TodoList = try await get("/api/todos")
+        return list.items
+    }
+
+    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
+        try await post("/api/todos/save", body: TodoSaveRequest(item: item))
+    }
+
+    public func performTodoAction(_ action: TodoAction) async throws {
+        try await post("/api/todos/action", body: action)
+    }
+
+    public func setDailyPanel(_ action: DailyPanelAction) async throws {
+        struct Receipt: Decodable { let ok: Bool }
+        let receipt: Receipt = try await post("/api/todos/daily-panel", body: ["action": action])
+        guard receipt.ok else { throw CoreError(kind: .decoding, message: "每日面板设置未保存") }
+    }
 }

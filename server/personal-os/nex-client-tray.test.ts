@@ -2,8 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createClientTray } from "../../electron/nex-client-tray.mjs";
 import { activateExistingWindow } from "../../electron/single-instance.mjs";
 
-function makeHarness(initialState = { available: false, paused: false }, platform = "win32") {
-  let state = { ...initialState };
+function makeHarness(platform = "win32") {
   const listeners = new Map<string, Array<() => void>>();
   let tooltip = "";
   let menuTemplate: Array<{ label?: string; type?: string; click?: () => void }> = [];
@@ -63,7 +62,6 @@ function makeHarness(initialState = { available: false, paused: false }, platfor
     }),
   };
 
-  const onTogglePause = vi.fn();
   const onQuit = vi.fn();
   const tray = createClientTray({
     Tray: FakeTray,
@@ -71,8 +69,6 @@ function makeHarness(initialState = { available: false, paused: false }, platfor
     nativeImage: { createFromPath: (p: string) => ({ resize: (opts: { width: number; height: number }) => ({ path: p, ...opts }) }) },
     iconPath: "/icon.png",
     getWindow: () => win,
-    getDeviceState: () => state,
-    onTogglePause,
     onQuit,
     platform,
   });
@@ -80,10 +76,8 @@ function makeHarness(initialState = { available: false, paused: false }, platfor
   return {
     tray,
     win,
-    onTogglePause,
     onQuit,
-    setState(next: typeof state) {
-      state = next;
+    refresh() {
       tray.refresh();
     },
     tooltip: () => tooltip,
@@ -121,21 +115,14 @@ describe("NexBot client system tray", () => {
     expect(h.win.visible).toBe(true);
   });
 
-  it("shows pause/resume control only when logged in and updates tooltip", () => {
-    const h = makeHarness({ available: false, paused: false });
+  it("offers only open and quit: control of this computer follows the login", () => {
+    const h = makeHarness();
     expect(h.menu().map((item) => item.label ?? item.type)).toEqual(["打开 NexBot", "separator", "退出 NexBot"]);
     expect(h.tooltip()).toBe("NexBot");
 
-    h.setState({ available: true, paused: false });
-    expect(h.menu().map((item) => item.label ?? item.type)).toEqual(["打开 NexBot", "暂停本机控制", "separator", "退出 NexBot"]);
-    h.menu()[1].click?.();
-    expect(h.onTogglePause).toHaveBeenCalledWith(true);
-
-    h.setState({ available: true, paused: true });
-    expect(h.menu().map((item) => item.label ?? item.type)).toEqual(["打开 NexBot", "恢复本机控制", "separator", "退出 NexBot"]);
-    expect(h.tooltip()).toBe("NexBot · 已暂停本机控制");
-    h.menu()[1].click?.();
-    expect(h.onTogglePause).toHaveBeenCalledWith(false);
+    h.refresh();
+    expect(h.menu().map((item) => item.label ?? item.type)).toEqual(["打开 NexBot", "separator", "退出 NexBot"]);
+    expect(h.tooltip()).toBe("NexBot");
 
     h.menu().at(-1)?.click?.();
     expect(h.onQuit).toHaveBeenCalledTimes(1);

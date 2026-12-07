@@ -168,7 +168,13 @@ final class ActionsTests: XCTestCase {
         let file = PreviewItem(row: ["kind": "file", "path": "a/b.md", "title": "b.md", "exists": true, "size": 12, "content": "hi"])
         XCTAssertEqual(file.subtitle, "a/b.md · 12 B")
         XCTAssertEqual(PreviewItem.fallback(step: ToolStep(row: ["id": "s", "tool_name": "x", "status": "failed", "preview": ""])).content, "暂无输出内容")
-        XCTAssertTrue(FilePathMatcher.isFilePath("src/App.TSX")); XCTAssertTrue(FilePathMatcher.isFilePath("a\\b.json")); XCTAssertFalse(FilePathMatcher.isFilePath("run it.md")); XCTAssertFalse(FilePathMatcher.isFilePath("x.exe"))
+        for path in ["src/App.TSX", "a\\b.json", "代码/Main.JAVA", "C:\\项目 示例\\main.go",
+                     "/etc/nginx/nginx.conf", "Dockerfile.prod", "go.mod", ".env.local", "CMakeLists.txt"] {
+            XCTAssertTrue(FilePathMatcher.isFilePath(path), path)
+        }
+        for text in ["run it.md", "x.exe", "https://example.com/demo.go", "foo.ts\n"] {
+            XCTAssertFalse(FilePathMatcher.isFilePath(text), text)
+        }
         XCTAssertEqual(Set(PolicyCatalog.uiOrder.map(\.id)), Set(PolicyCatalog.serverOrder).subtracting(["skill.list", "skill.read"]))
         XCTAssertEqual(PolicyCatalog.orderedTools(["future.action", "attachment.read", "device.exec"]), ["device.exec", "attachment.read", "future.action"])
         XCTAssertEqual(ToolLabels.label(for: "skill.create"), "创建自定义技能")

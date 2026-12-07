@@ -117,7 +117,7 @@ describe("search, launch options and attachments", () => {
     const fetchMock = capture({ key });
     await startSession("dev", "claude", "/w", { model: "opus", effort: "high" });
     await startSession("dev", "claude", "/w", { branch: "dev" });
-    await startSession("dev", "claude", "/w", { worktreeBranch: "nexagent/a1", worktreeBaseBranch: "release", requestId: "req-12345678" });
+    await startSession("dev", "claude", "/w", { worktreeBranch: "nexagent/a1", worktreeBaseBranch: "release", worktreeName: "发布重构", requestId: "req-12345678" });
     await startSession("dev", "claude", "/w");
     await continueSession(key, { effort: "low" });
     await continueSession(key);
@@ -125,7 +125,7 @@ describe("search, launch options and attachments", () => {
     expect(bodies).toEqual([
       { deviceId: "dev", engine: "claude", cwd: "/w", model: "opus", effort: "high" },
       { deviceId: "dev", engine: "claude", cwd: "/w", branch: "dev" },
-      { deviceId: "dev", engine: "claude", cwd: "/w", worktreeBranch: "nexagent/a1", worktreeBaseBranch: "release", requestId: "req-12345678" },
+      { deviceId: "dev", engine: "claude", cwd: "/w", worktreeBranch: "nexagent/a1", worktreeBaseBranch: "release", worktreeName: "发布重构", requestId: "req-12345678" },
       { deviceId: "dev", engine: "claude", cwd: "/w" },
       { key, effort: "low" },
       { key },

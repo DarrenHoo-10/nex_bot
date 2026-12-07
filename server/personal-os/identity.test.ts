@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { request as httpRequest, createServer } from "node:http";
 import { HindsightClient } from "./hindsight.ts";
 import path from "node:path";
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { createPersonalApp } from "./index.ts";
+import { createPersonalApp, type AppOptions } from "./index.ts";
+import { DICTATION_PATH } from "../../shared/dictation.ts";
 import { startFakeIdentity } from "./testing/fake-identity.ts";
 import { SESSION_MAX_MS } from "./identity.ts";
 import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
@@ -17,7 +19,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) { await f.app.close(); await f.provider.close(); if (path.dirname(f.root) === os.tmpdir() && path.basename(f.root).startsWith("nex-login-fixture-")) rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
-async function fixture(extra: { trustProxy?: boolean } = {}) {
+async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-")), provider = await startFakeIdentity(), key = randomBytes(32);
   provider.state.nexbotSessions = true;
   provider.state.maxAge = 120 * 86400;
@@ -134,6 +136,40 @@ describe("mandatory built-in account login", () => {
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(401);
     expect(app.store.get("SELECT revoked_at FROM user_sessions WHERE id=?", owner.body.sessionId)!.revoked_at).not.toBeNull();
   });
+  it("dictates with an existing chat session during an account service outage and stops on revocation", async () => {
+    const close = vi.fn();
+    const { app, provider } = await fixture({ dictationProvider: { open(events) {
+      queueMicrotask(() => events.ready());
+      return { write: () => events.transcript("测试", false), finish: () => events.transcript("测试", true), close };
+    } } });
+    const owner = await login(app, await bootstrap(app));
+    const headers = { Authorization: `Bearer ${owner.body.token}` };
+    provider.state.status = 503;
+    staleCache();
+    const authenticate = vi.spyOn(app.identity!, "authenticate");
+    const url = app.origin.replace("http:", "ws:") + DICTATION_PATH;
+    const socket = new WebSocket(url, { headers });
+    try {
+      await once(socket, "open");
+      const ready = once(socket, "message");
+      socket.send(JSON.stringify({ type: "start", version: 1 }));
+      expect(JSON.parse(String((await ready)[0]))).toEqual({ type: "ready" });
+      expect(authenticate).not.toHaveBeenCalled();
+
+      expect((await request(app, "state", undefined, headers)).status).toBe(503);
+      const interim = once(socket, "message");
+      socket.send(Buffer.alloc(2));
+      expect(JSON.parse(String((await interim)[0]))).toEqual({ type: "transcript", text: "测试", final: false });
+
+      provider.state.status = 401;
+      const revoked = once(socket, "message");
+      expect((await request(app, "state", undefined, headers)).status).toBe(401);
+      expect(JSON.parse(String((await revoked)[0]))).toEqual({ type: "error", code: "unauthorized" });
+      expect(close).toHaveBeenCalledOnce();
+      await expect(once(new WebSocket(url, { headers }), "open")).rejects.toThrow(/401/);
+    } finally { socket.terminate(); }
+  });
+
   it("disconnects live clients for an identity outage without revoking the login", async () => {
     const { app, provider } = await fixture();
     const owner = await login(app, await bootstrap(app));

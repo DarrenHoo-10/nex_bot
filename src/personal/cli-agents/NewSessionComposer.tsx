@@ -2,8 +2,20 @@
 // three tabs sit in a row above it (the project, the CLI, and the session's options: worktree, branch and
 // permissions), and sending starts the session with that message.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, GitBranch, PanelLeftOpen, Search, ShieldAlert, ShieldCheck, X } from "lucide-react";
-import { cliPermissionLabel, cliPermissionModes, type CliDeviceView, type CliEngine, type CliGitBranches, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { Check, ChevronDown, GitBranch, Layers, PanelLeftOpen, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import {
+  CLI_WORKTREE_NAME_MAX,
+  cliPermissionLabel,
+  cliPermissionModes,
+  normalizeWorktreePathKey,
+  type CliDeviceView,
+  type CliEngine,
+  type CliGitBranches,
+  type CliNamedWorktree,
+  type CliPermissionMode,
+  type CliSessionKey,
+  type CliSessionView,
+} from "../../../shared/cli-agents";
 import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
@@ -17,6 +29,7 @@ import { deviceBlocker } from "./session-model";
 import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches";
 import { BrandMark } from "../components/BrandMark";
 import { TokenActivityCalendar } from "./TokenActivityCalendar";
+import { BranchPickerField, NamedWorktreePanel, occupiedBranchLabel, sortNamedWorktreesByRecency } from "./WorktreePicker";
 
 export type NewSessionRequest = LaunchRequest;
 
@@ -55,10 +68,22 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [branchInfo, setBranchInfo] = useState<CliGitBranches | null>(null);
   const [selectedBranch, setSelectedBranch] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
-  const [branch, setBranch] = useState<string | null>(null);
+  // Plan B worktree state: Worktree toggle ON switches between "named" (saved aliases) and "new" (fresh worktree).
+  const [worktreeOn, setWorktreeOn] = useState(false);
+  const [worktreeTab, setWorktreeTab] = useState<"named" | "new">("new");
+  const [newWorktreeName, setNewWorktreeName] = useState("");
+  const [newBranch, setNewBranch] = useState("");
+  const [namedWorktrees, setNamedWorktrees] = useState<CliNamedWorktree[]>([]);
+  const [selectedNamedId, setSelectedNamedId] = useState("");
+  const [worktreeBranchInfo, setWorktreeBranchInfo] = useState<CliGitBranches | null>(null);
+  const [worktreeBranch, setWorktreeBranch] = useState("");
+  const [worktreeCreateBranch, setWorktreeCreateBranch] = useState(false);
+  const [worktreeDirtyAction, setWorktreeDirtyAction] = useState<"discard" | "keep">();
   const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
   // each CLI keeps its own choice: full access by default, Antigravity asking (its full access is answered by the executor)
   const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>({});
+  // a dirty tree refuses the switch until the user says what happens to the changes
+  const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
 
   const features = device?.cliAgents?.features ?? [];
   const canPickBranch = features.includes("gitBranch");
@@ -70,25 +95,39 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   }, [selectedDeviceId, deviceId, defaultPath]);
   useEffect(() => { if (engines.length && !engines.includes(engine)) setEngine(engines[0]); }, [engines, engine]);
   useEffect(() => { setChoice({ model: "", effort: "" }); }, [engine, deviceId]);
+
   // a worktree or branch switch needs a Git folder that exists
   useEffect(() => {
     let live = true;
     const abort = new AbortController();
     setBranchInfo(null);
+    setNamedWorktrees([]);
+    setSelectedNamedId("");
+    setWorktreeBranchInfo(null);
+    setWorktreeBranch("");
+    setWorktreeCreateBranch(false);
+    setWorktreeDirtyAction(undefined);
+    setWorktreeOn(false);
+    setWorktreeTab("new");
+    setNewWorktreeName("");
+    setNewBranch("");
+    setGit(false);
+    setDirtyAction(undefined);
     setSelectedBranch("");
     setBaseBranch("");
-    if (!dir || dir.create) { setGit(false); setBranch(null); setDirtyAction(undefined); return () => { live = false; abort.abort(); }; }
+    if (!dir || dir.create) return;
     let listingGit: boolean | null = null;
     source(deviceId).list(dir.path).then((listing) => {
       if (!live) return;
       listingGit = !!listing.git;
       if (listing.git) setGit(true);
-      else if (!canPickBranch) { setGit(false); setBranch(null); }
+      else if (!canPickBranch) { setGit(false); setWorktreeOn(false); }
     }).catch(() => undefined);
     if (canPickBranch) {
       fetchBranches(deviceId, dir.path, abort.signal).then((info) => {
         if (!live) return;
         setBranchInfo(info);
+        setNamedWorktrees(info.namedWorktrees ?? []);
         if (info.git) {
           setGit(true);
           // a new session starts on the repository's main branch by default
@@ -100,48 +139,144 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           setSelectedBranch(preferred);
           setBaseBranch("");
           // a dirty checkout cannot switch in place, so the default main start
-          // degrades into a worktree from main instead of blocking the send
-          if (info.dirty && preferred !== info.current) setBranch(randomBranch());
+          // degrades into a fresh worktree from main instead of blocking the send
+          if (info.dirty && preferred !== info.current) {
+            setWorktreeOn(true);
+            setWorktreeTab("new");
+            setNewBranch(randomBranch());
+          }
         } else {
           setGit(false);
-          setBranch(null);
+          setWorktreeOn(false);
         }
       }).catch(() => {
         if (!live) return;
-        if (listingGit === false) { setGit(false); setBranch(null); }
+        if (listingGit === false) { setGit(false); setWorktreeOn(false); }
       });
     }
     return () => { live = false; abort.abort(); };
   }, [dir, deviceId, source, canPickBranch]);
 
+  const activeNamed = useMemo(
+    () => sortNamedWorktreesByRecency(namedWorktrees.filter((entry) => !entry.stale)),
+    [namedWorktrees],
+  );
+  const selectedNamed = useMemo(
+    () => (worktreeOn && worktreeTab === "named" ? activeNamed.find((entry) => entry.id === selectedNamedId) ?? null : null),
+    [worktreeOn, worktreeTab, activeNamed, selectedNamedId],
+  );
+
+  // Lazily fetch live dirty & branch state for the chosen named worktree.
+  useEffect(() => {
+    if (!selectedNamed || !canPickBranch || !deviceId) {
+      setWorktreeBranchInfo(null);
+      return;
+    }
+    let live = true;
+    const abort = new AbortController();
+    setWorktreeBranchInfo(null);
+    fetchBranches(deviceId, selectedNamed.path, abort.signal).then((info) => {
+      if (!live) return;
+      setWorktreeBranchInfo(info);
+      if (info.current) {
+        setWorktreeBranch((current) => current || info.current || "");
+        setNamedWorktrees((list) => list.map((entry) => entry.id === selectedNamed.id ? { ...entry, branch: info.current } : entry));
+      }
+    }).catch(() => undefined);
+    return () => { live = false; abort.abort(); };
+  }, [selectedNamed?.id, selectedNamed?.path, canPickBranch, deviceId]);
+
+  const selectNamed = (item: CliNamedWorktree | null) => {
+    setSelectedNamedId(item?.id ?? "");
+    setWorktreeBranch(item?.branch ?? "");
+    setWorktreeCreateBranch(false);
+    setWorktreeDirtyAction(undefined);
+  };
+
+  const repoRoot = branchInfo?.repoRoot ?? branchInfo?.worktrees?.[0]?.path ?? dir?.path ?? "";
+  const rawWorktrees = worktreeBranchInfo?.worktrees ?? branchInfo?.worktrees ?? [];
+  const canUseNamedWorktrees = canPickBranch;
+
   const permissionModes = cliPermissionModes(engine, features);
   const preferred = modeOf[engine] ?? (engine === "agy" ? "ask" : "full");
   const selectedPermissions = permissionModes.includes(preferred) ? preferred : permissionModes.includes("full") ? "full" : permissionModes[0];
   const canChoosePermissions = permissionModes.length > 0;
-  const switchingInPlace = branch === null && !!selectedBranch && selectedBranch !== branchInfo?.current;
+
+  const switchingInPlace = !worktreeOn && !!selectedBranch && selectedBranch !== branchInfo?.current;
   const dirtySwitch = switchingInPlace && !!branchInfo?.dirty;
-  // a dirty tree refuses the switch until the user says what happens to the changes
-  const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
   const dirtySwitchError = dirtySwitch && !dirtyAction ? "当前目录有未提交改动" : null;
-  const branchError = branch !== null ? branchProblem(branch) : dirtySwitchError;
+
+  const worktreeCurrentBranch = worktreeBranchInfo?.current ?? selectedNamed?.branch;
+  const worktreeBranches = worktreeBranchInfo?.branches ?? branchInfo?.branches ?? [];
+  const worktreeDirty = !!worktreeBranchInfo?.dirty;
+  const effectiveWorktreeBranch = worktreeBranch || worktreeCurrentBranch || "";
+  const worktreeSwitching = !!selectedNamed && !!effectiveWorktreeBranch && (worktreeCreateBranch || effectiveWorktreeBranch !== worktreeCurrentBranch);
+  const worktreeDirtySwitch = worktreeSwitching && worktreeDirty;
+  const worktreeDirtyError = worktreeDirtySwitch && !worktreeDirtyAction ? "该工作树有未提交改动" : null;
+
+  const creatingNewWorktree = worktreeOn && worktreeTab === "new";
+  const branchError = creatingNewWorktree
+    ? branchProblem(newBranch)
+    : worktreeOn && worktreeTab === "named"
+      ? (!selectedNamed ? "请选择一个常用工作树" : worktreeCreateBranch ? branchProblem(worktreeBranch) ?? worktreeDirtyError : worktreeDirtyError)
+      : dirtySwitchError;
+
+  const launchCwd = creatingNewWorktree ? (repoRoot || dir?.path || "") : (selectedNamed?.path || dir?.path || "");
   const ready = !blocker && !!device && engines.includes(engine) && !!dir && !branchError;
   // the box below is the session's own message box: it only needs the computer, CLI and folder
   const draft: CliSessionView = useMemo(() => ({
-    key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: dir?.path ?? "",
+    key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: launchCwd,
     title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!device?.online,
-  }), [draftKey, deviceId, engine, dir?.path, device?.online]);
+  }), [draftKey, deviceId, engine, launchCwd, device?.online]);
 
   const start = (message: string, files: File[]) => {
     if (!dir || !ready) return;
+    const trimmedWorktreeName = newWorktreeName.trim();
     onLaunch({
-      deviceId, engine, cwd: dir.path, message, files, attach: features.includes("attach"),
-      ...(dir.create ? { createDir: true } : {}),
-      ...(branch !== null
-        ? { branch: branch.trim(), ...(baseBranch ? { baseBranch } : {}) }
-        : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
+      deviceId, engine, cwd: launchCwd, message, files, attach: features.includes("attach"),
+      ...(dir.create && !selectedNamed && !creatingNewWorktree ? { createDir: true } : {}),
+      ...(creatingNewWorktree
+        ? {
+            branch: newBranch.trim(),
+            ...(baseBranch ? { baseBranch } : {}),
+            ...(trimmedWorktreeName ? { worktreeName: trimmedWorktreeName } : {}),
+          }
+        : selectedNamed
+          ? (worktreeSwitching
+            ? {
+                switchBranch: effectiveWorktreeBranch,
+                ...(worktreeCreateBranch ? { switchCreate: true } : {}),
+                ...(worktreeDirtySwitch && worktreeDirtyAction ? { switchDirty: worktreeDirtyAction } : {}),
+              }
+            : {})
+          : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
       choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
+  };
+
+  const toggleWorktree = (nextOn: boolean) => {
+    setWorktreeOn(nextOn);
+    if (!nextOn) return;
+    if (!newBranch) setNewBranch(randomBranch());
+    // carrying the branch the user picked themselves is honoured; the
+    // auto-filled current branch is not, so the default stays the
+    // repository's main (the device resolves it)
+    if (selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
+    if (activeNamed.length > 0) {
+      setWorktreeTab("named");
+      const current = activeNamed.find((entry) => entry.id === selectedNamedId) ?? activeNamed[0];
+      selectNamed(current);
+    } else {
+      setWorktreeTab("new");
+    }
+  };
+
+  const switchToNewWorktree = () => {
+    setWorktreeOn(true);
+    setWorktreeTab("new");
+    setNewBranch(randomBranch());
+    if (selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
   };
 
   const status = deviceId ? blocker ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
@@ -181,21 +316,63 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               deviceId={deviceId} onDevice={(id) => { setDeviceId(id); setDir(null); }} value={dir} onChange={setDir}
               source={source} recents={recent}/>
             <HarnessPicker engines={engines} value={engine} onChange={setEngine} disabled={!device?.online || !device.cliAgents} agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}/>
-            <SessionOptions git={git} branch={branch}
-              onBranch={(next) => {
-                setBranch(next);
-                // carrying the branch the user picked themselves is honoured; the
-                // auto-filled current branch is not, so the default stays the
-                // repository's main (the device resolves it)
-                if (next !== null && selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
+            <SessionOptions
+              git={git}
+              dirPath={dir?.path ?? ""}
+              repoRoot={repoRoot}
+              worktreeOn={worktreeOn}
+              onToggleWorktree={toggleWorktree}
+              onSwitchToNewWorktree={switchToNewWorktree}
+              worktreeTab={worktreeTab}
+              onWorktreeTab={(nextTab) => {
+                setWorktreeTab(nextTab);
+                if (nextTab === "new" && !newBranch) setNewBranch(randomBranch());
+                if (nextTab === "named" && !selectedNamed && activeNamed.length > 0) selectNamed(activeNamed[0]);
               }}
-              branches={branchInfo?.branches ?? []} currentBranch={branchInfo?.current} dirty={branchInfo?.dirty}
-              selectedBranch={selectedBranch} onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
-              baseBranch={baseBranch} onBaseBranch={setBaseBranch}
+              canUseNamedWorktrees={canUseNamedWorktrees}
+              rawWorktrees={rawWorktrees}
+              namedWorktrees={namedWorktrees}
+              onNamedWorktreesChange={(next) => {
+                setNamedWorktrees(next);
+                // keep selectedNamed synced if it was renamed
+                if (selectedNamedId) {
+                  const found = next.find((entry) => entry.id === selectedNamedId && !entry.stale);
+                  if (!found) selectNamed(sortNamedWorktreesByRecency(next.filter((entry) => !entry.stale))[0] ?? null);
+                }
+              }}
+              selectedNamed={selectedNamed}
+              onSelectNamed={selectNamed}
+              newWorktreeName={newWorktreeName}
+              onNewWorktreeName={setNewWorktreeName}
+              newBranch={newBranch}
+              onNewBranch={setNewBranch}
+              branches={branchInfo?.branches ?? []}
+              currentBranch={branchInfo?.current}
+              dirty={branchInfo?.dirty}
+              selectedBranch={selectedBranch}
+              onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
+              baseBranch={baseBranch}
+              onBaseBranch={setBaseBranch}
+              worktreeBranches={worktreeBranches}
+              worktreeCurrentBranch={worktreeCurrentBranch}
+              worktreeDirty={worktreeDirty}
+              worktreeBranch={worktreeBranch}
+              worktreeCreateBranch={worktreeCreateBranch}
+              onWorktreeBranch={(next, opts) => {
+                setWorktreeBranch(next);
+                setWorktreeCreateBranch(!!opts?.create);
+                setWorktreeDirtyAction(undefined);
+              }}
+              worktreeDirtyAction={worktreeDirtyAction}
+              onWorktreeDirtyAction={setWorktreeDirtyAction}
               problem={branchError}
-              dirtyAction={dirtyAction} onDirtyAction={setDirtyAction}
-              engine={engine} modes={permissionModes} permissions={canChoosePermissions ? selectedPermissions : undefined}
-              onPermissions={(mode) => setModeOf((current) => ({ ...current, [engine]: mode }))}/>
+              dirtyAction={dirtyAction}
+              onDirtyAction={setDirtyAction}
+              engine={engine}
+              modes={permissionModes}
+              permissions={canChoosePermissions ? selectedPermissions : undefined}
+              onPermissions={(mode) => setModeOf((current) => ({ ...current, [engine]: mode }))}
+            />
           </div>
           {/* only what needs attention; the folder's full path is on its chip */}
           {status ? <span className="na-new-path" role="alert">{status}</span> : null}
@@ -207,150 +384,144 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   );
 }
 
-interface BranchOption {
-  value: string;
-  label: string;
-  isCurrent: boolean;
-}
-
-function orderedBranches(branches: readonly string[], currentBranch: string | undefined, emptyLabel: string): BranchOption[] {
-  const options: BranchOption[] = [];
-  const hasCurrent = !!currentBranch && branches.includes(currentBranch);
-  if (!hasCurrent) options.push({ value: "", label: emptyLabel, isCurrent: false });
-  const seen = new Set<string>();
-  const add = (name: string) => {
-    if (!name || seen.has(name) || !branches.includes(name)) return;
-    seen.add(name);
-    options.push({ value: name, label: name, isCurrent: name === currentBranch });
-  };
-  if (currentBranch) add(currentBranch);
-  add("main");
-  add("master");
-  for (const name of branches) add(name);
-  return options;
-}
-
-function BranchPickerField({ label, value, branches, currentBranch, onChange, expanded, onExpanded, compact, emptyLabel = "默认（main）" }: {
-  label: string; value: string; branches: readonly string[]; currentBranch?: string;
-  onChange(next: string): void; expanded: boolean; onExpanded(next: boolean): void; compact: boolean;
-  /** what an empty value means: the base branch follows main, the in-place branch picker keeps the checkout */
-  emptyLabel?: string;
-}) {
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-
-  const options = useMemo(() => orderedBranches(branches, currentBranch, emptyLabel), [branches, currentBranch, emptyLabel]);
-  const filtered = useMemo(() => {
-    const text = query.trim().toLocaleLowerCase();
-    if (!text) return options;
-    return options.filter((entry) => entry.label.toLocaleLowerCase().includes(text));
-  }, [options, query]);
-
-  useEffect(() => {
-    if (!expanded) { setQuery(""); setActiveIndex(-1); return; }
-    if (!compact) requestAnimationFrame(() => searchRef.current?.focus());
-  }, [expanded, compact]);
-
-  useEffect(() => { setActiveIndex(-1); }, [query]);
-
-  const select = (next: string) => {
-    onChange(next);
-    onExpanded(false);
-    if (!compact) triggerRef.current?.focus();
-  };
-
-  const displayLabel = value || emptyLabel;
-  const displayIsCurrent = !!value && value === currentBranch;
-
-  return <div className="na-branch-picker" data-open={expanded || undefined}>
-    <button ref={triggerRef} type="button" className="na-branch-trigger" aria-label={label}
-      aria-haspopup="listbox" aria-expanded={expanded} data-value={value}
-      onClick={() => onExpanded(!expanded)}>
-      <GitBranch size={14} aria-hidden="true"/>
-      <span className="na-branch-value" title={displayLabel}>{displayLabel}</span>
-      {displayIsCurrent ? <em className="na-branch-tag">当前</em> : null}
-      <ChevronDown size={13} className="na-branch-chevron" aria-hidden="true"/>
-    </button>
-    {expanded ? <div className="na-branch-panel">
-      <div className="model-menu-search na-branch-search">
-        <Search size={14} aria-hidden="true"/>
-        <input ref={searchRef} type="text" value={query} placeholder="搜索分支…" aria-label={`搜索${label}`}
-          spellCheck={false} autoComplete="off"
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.preventDefault(); event.stopPropagation();
-              onExpanded(false);
-              triggerRef.current?.focus();
-            } else if (event.key === "ArrowDown") {
-              event.preventDefault();
-              if (filtered.length) setActiveIndex((current) => (current + 1) % filtered.length);
-            } else if (event.key === "ArrowUp") {
-              event.preventDefault();
-              if (filtered.length) setActiveIndex((current) => (current <= 0 ? filtered.length - 1 : current - 1));
-            } else if (event.key === "Enter") {
-              event.preventDefault();
-              const target = filtered[activeIndex >= 0 ? activeIndex : 0];
-              if (target) select(target.value);
-            }
-          }}/>
-        {query ? <button type="button" className="na-branch-clear" aria-label="清空分支搜索" onClick={() => { setQuery(""); searchRef.current?.focus(); }}><X size={13}/></button> : null}
-      </div>
-      <div className="na-branch-list" role="listbox" aria-label={label}>
-        {filtered.length ? filtered.map((entry, index) => {
-          const selected = entry.value === value;
-          return <button key={entry.value || "__head__"} type="button" role="option" aria-selected={selected}
-            className="na-branch-option" data-active={index === activeIndex || undefined} data-value={entry.value}
-            onMouseEnter={() => setActiveIndex(index)}
-            onClick={() => select(entry.value)}>
-            <span className="na-branch-option-name" title={entry.label}>{entry.label}</span>
-            {entry.isCurrent ? <em className="na-branch-tag">当前</em> : null}
-            {selected ? <Check size={14} className="na-branch-check" aria-hidden="true"/> : null}
-          </button>;
-        }) : <div className="na-branch-empty">没有匹配的分支</div>}
-      </div>
-    </div> : null}
-  </div>;
-}
-
-/** The third tab: how the session runs. It opens a panel with branch selection (in-place switch when clean, or
- * a new worktree off a chosen base branch) and, where the CLI supports it, permissions. */
-function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty, selectedBranch, onSelectedBranch, baseBranch, onBaseBranch, problem, dirtyAction, onDirtyAction, engine, modes, permissions, onPermissions }: {
-  git: boolean; branch: string | null; onBranch(next: string | null): void;
-  branches: readonly string[]; currentBranch?: string; dirty?: boolean;
-  selectedBranch: string; onSelectedBranch(next: string): void;
-  baseBranch: string; onBaseBranch(next: string): void;
+/** The third tab: how the session runs. Plan B keeps the Worktree toggle switch, and when enabled switches
+ * cleanly between user-named favorite worktrees (with in-worktree branch picking) and creating a fresh worktree. */
+function SessionOptions({
+  git,
+  dirPath,
+  repoRoot,
+  worktreeOn,
+  onToggleWorktree,
+  onSwitchToNewWorktree,
+  worktreeTab,
+  onWorktreeTab,
+  canUseNamedWorktrees,
+  rawWorktrees,
+  namedWorktrees,
+  onNamedWorktreesChange,
+  selectedNamed,
+  onSelectNamed,
+  newWorktreeName,
+  onNewWorktreeName,
+  newBranch,
+  onNewBranch,
+  branches,
+  currentBranch,
+  dirty,
+  selectedBranch,
+  onSelectedBranch,
+  baseBranch,
+  onBaseBranch,
+  worktreeBranches,
+  worktreeCurrentBranch,
+  worktreeDirty,
+  worktreeBranch,
+  worktreeCreateBranch,
+  onWorktreeBranch,
+  worktreeDirtyAction,
+  onWorktreeDirtyAction,
+  problem,
+  dirtyAction,
+  onDirtyAction,
+  engine,
+  modes,
+  permissions,
+  onPermissions,
+}: {
+  git: boolean;
+  dirPath: string;
+  repoRoot: string;
+  worktreeOn: boolean;
+  onToggleWorktree(next: boolean): void;
+  onSwitchToNewWorktree(): void;
+  worktreeTab: "named" | "new";
+  onWorktreeTab(next: "named" | "new"): void;
+  canUseNamedWorktrees: boolean;
+  rawWorktrees: readonly NonNullable<CliGitBranches["worktrees"]>[number][];
+  namedWorktrees: readonly CliNamedWorktree[];
+  onNamedWorktreesChange(next: CliNamedWorktree[]): void;
+  selectedNamed: CliNamedWorktree | null;
+  onSelectNamed(item: CliNamedWorktree | null): void;
+  newWorktreeName: string;
+  onNewWorktreeName(next: string): void;
+  newBranch: string;
+  onNewBranch(next: string): void;
+  branches: readonly string[];
+  currentBranch?: string;
+  dirty?: boolean;
+  selectedBranch: string;
+  onSelectedBranch(next: string): void;
+  baseBranch: string;
+  onBaseBranch(next: string): void;
+  worktreeBranches: readonly string[];
+  worktreeCurrentBranch?: string;
+  worktreeDirty?: boolean;
+  worktreeBranch: string;
+  worktreeCreateBranch: boolean;
+  onWorktreeBranch(next: string, options?: { create?: boolean }): void;
+  worktreeDirtyAction?: "discard" | "keep";
+  onWorktreeDirtyAction(next: "discard" | "keep" | undefined): void;
   problem: string | null;
-  /** the user's choice for uncommitted changes on a blocked dirty switch */
-  dirtyAction?: "discard" | "keep"; onDirtyAction(next: "discard" | "keep" | undefined): void;
-  engine: CliEngine; modes: readonly CliPermissionMode[]; permissions?: CliPermissionMode; onPermissions(next: CliPermissionMode): void;
+  dirtyAction?: "discard" | "keep";
+  onDirtyAction(next: "discard" | "keep" | undefined): void;
+  engine: CliEngine;
+  modes: readonly CliPermissionMode[];
+  permissions?: CliPermissionMode;
+  onPermissions(next: CliPermissionMode): void;
 }) {
   const compact = useCompactComposer();
   const [open, setOpen] = useState(false);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
-  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 336, "start", false, compact);
-  const on = branch !== null;
-  const switching = !on && !!selectedBranch && selectedBranch !== currentBranch;
-  // Compact mobile keeps tab 3 a lightweight settings trigger (Plan A) so project & harness tabs never collide.
-  const chipLabel = on ? "Worktree" : compact ? "" : selectedBranch;
-  const chipTitle = on ? (baseBranch ? `Worktree（基于 ${baseBranch}）· ${branch || ""}` : branch || "Worktree") : (selectedBranch ? `分支 · ${selectedBranch}` : "分支、Worktree 与权限");
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 336, "start", false, compact ? "sheet" : "anchored");
+
+  const activeNamedCount = useMemo(() => namedWorktrees.filter((entry) => !entry.stale).length, [namedWorktrees]);
+  const switching = !worktreeOn && !!selectedBranch && selectedBranch !== currentBranch;
+  const effectiveWorktreeBranch = worktreeBranch || worktreeCurrentBranch || "";
+  const worktreeSwitching = !!selectedNamed && !!effectiveWorktreeBranch && (worktreeCreateBranch || effectiveWorktreeBranch !== worktreeCurrentBranch);
+  const customNewName = newWorktreeName.trim();
+
+  // Outer chip never leaks raw paths: shows custom alias (plus target branch when switching), "Worktree", or current branch.
+  const chipLabel = worktreeOn
+    ? (worktreeTab === "named"
+      ? (compact ? "" : selectedNamed ? (worktreeSwitching ? `${selectedNamed.name} · ${effectiveWorktreeBranch}` : selectedNamed.name) : "常用工作树")
+      : (!compact && customNewName ? customNewName : "Worktree"))
+    : compact ? "" : selectedBranch;
+
+  const chipTitle = worktreeOn
+    ? (worktreeTab === "named" && selectedNamed
+      ? `${selectedNamed.name} · ${effectiveWorktreeBranch || "分离 HEAD"}`
+      : worktreeTab === "named"
+        ? "常用工作树"
+        : ([customNewName || "Worktree", baseBranch ? `基于 ${baseBranch}` : "", newBranch || ""].filter(Boolean).join(" · ")))
+    : (selectedBranch ? `分支 · ${selectedBranch}` : "分支、Worktree 与权限");
+
   const close = () => { setOpen(false); setBranchPickerOpen(false); if (!compact) trigger.current?.focus(); };
   useEffect(() => { if (!open) setBranchPickerOpen(false); }, [open]);
-  useEffect(() => { setBranchPickerOpen(false); }, [on]);
+  useEffect(() => { setBranchPickerOpen(false); }, [worktreeOn, worktreeTab]);
+
+  // Show whether current directory is itself a linked worktree when computing occupied branches
+  const currentActivePath = dirPath || repoRoot;
+  const namedActivePathKey = selectedNamed ? normalizeWorktreePathKey(selectedNamed.path) : "";
+  const showCurrentAlert = !!problem && !(worktreeOn && worktreeTab === "named" && selectedNamed && worktreeDirty && worktreeSwitching && !worktreeDirtyAction);
+
   return <div className="model-menu-root" ref={root}>
-    <button ref={trigger} type="button" className="na-pick-chip na-options-chip" data-on={on || switching || undefined} data-invalid={problem ? true : undefined}
+    <button ref={trigger} type="button" className="na-pick-chip na-options-chip" data-on={worktreeOn || switching || undefined} data-invalid={problem ? true : undefined}
       aria-label="会话选项" aria-haspopup="dialog" aria-expanded={open} title={chipTitle} onClick={() => setOpen(!open)}>
       <GitBranch size={15}/>
       {chipLabel ? <span>{chipLabel}</span> : null}
-      {compact && switching ? <i className="na-options-dot" aria-hidden="true"/> : null}
+      {compact && (switching || worktreeSwitching) ? <i className="na-options-dot" aria-hidden="true"/> : null}
       {permissions && permissions !== "full" ? <ShieldAlert size={13} className="na-options-ask" aria-label={cliPermissionLabel(engine, permissions)}/> : null}
       <ChevronDown size={13}/>
     </button>
     {open && <div ref={panel} popover="manual" className="model-menu na-model-menu na-options-menu" data-sheet={compact || undefined} role="dialog" aria-label="会话选项"
-      onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }
+      }}>
       {compact ? <>
         <div className="na-dir-handle" aria-hidden="true"/>
         <div className="na-options-sheet-head">
@@ -361,32 +532,72 @@ function SessionOptions({ git, branch, onBranch, branches, currentBranch, dirty,
       <div className="na-options-body">
         <label className="na-option-row" data-disabled={!git || undefined}>
           <span className="na-option-text"><b>Worktree</b>{git ? null : <small>不是 Git 仓库</small>}</span>
-          <input type="checkbox" role="switch" className="na-switch" checked={on} disabled={!git} onChange={(event) => onBranch(event.target.checked ? randomBranch() : null)}/>
+          <input type="checkbox" role="switch" className="na-switch" checked={worktreeOn} disabled={!git} onChange={(event) => onToggleWorktree(event.target.checked)}/>
         </label>
-        {git && !on && branches.length > 0 ? <div className="na-option-field">
+        {git && !worktreeOn && branches.length > 0 ? <div className="na-option-field">
           <span className="na-option-label">
             <span>分支</span>
             {dirty ? <em className="na-option-badge is-warn">有未提交改动</em> : null}
           </span>
           <BranchPickerField label="选择分支" value={selectedBranch} branches={branches} currentBranch={currentBranch}
-            onChange={onSelectedBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}
-            emptyLabel="不切换（保持当前分支）"/>
+            onChange={(next) => onSelectedBranch(next)} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}
+            emptyLabel="不切换（保持当前分支）"
+            occupiedBy={(b) => occupiedBranchLabel(b, currentActivePath, rawWorktrees, repoRoot, namedWorktrees)}/>
         </div> : null}
-        {on && branches.length > 0 ? <div className="na-option-field">
-          <span className="na-option-label"><span>基准分支</span></span>
-          <BranchPickerField label="基准分支" value={baseBranch} branches={branches} currentBranch={currentBranch}
-            onChange={onBaseBranch} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}/>
+        {worktreeOn && canUseNamedWorktrees ? <div className="na-mode-tabs" role="tablist" aria-label="Worktree 模式">
+          <button type="button" role="tab" className="na-mode-tab" aria-selected={worktreeTab === "named"}
+            onClick={() => onWorktreeTab("named")}>
+            <span>常用工作树</span>
+            {activeNamedCount > 0 ? <span className="na-tab-count">{activeNamedCount}</span> : null}
+          </button>
+          <button type="button" role="tab" className="na-mode-tab" aria-selected={worktreeTab === "new"}
+            onClick={() => onWorktreeTab("new")}>
+            <span>新建工作树</span>
+          </button>
         </div> : null}
-        {on ? <label className="na-option-field"><span>新分支</span>
-          <span className="model-menu-search"><GitBranch size={14}/><input aria-label="新分支名称" value={branch} spellCheck={false} autoComplete="off"
-            onChange={(event) => onBranch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); close(); } }}/></span>
-        </label> : null}
-        {problem ? <div className="na-option-alert" role="alert">
+        {worktreeOn && worktreeTab === "named" ? <NamedWorktreePanel
+          key={namedActivePathKey || "named"}
+          repoRoot={repoRoot}
+          rawWorktrees={rawWorktrees}
+          namedWorktrees={namedWorktrees}
+          onNamedWorktreesChange={onNamedWorktreesChange}
+          selectedId={selectedNamed?.id ?? ""}
+          onSelect={onSelectNamed}
+          onSwitchToNew={() => onWorktreeTab("new")}
+          worktreeBranches={worktreeBranches}
+          worktreeCurrentBranch={worktreeCurrentBranch}
+          worktreeDirty={worktreeDirty}
+          worktreeBranch={worktreeBranch}
+          worktreeCreateBranch={worktreeCreateBranch}
+          onWorktreeBranch={onWorktreeBranch}
+          worktreeDirtyAction={worktreeDirtyAction}
+          onWorktreeDirtyAction={onWorktreeDirtyAction}
+          branchPickerOpen={branchPickerOpen}
+          onBranchPickerOpen={setBranchPickerOpen}
+          compact={compact}
+        /> : null}
+        {worktreeOn && worktreeTab === "new" ? <>
+          <label className="na-option-field"><span>工作树名称</span>
+            <span className="model-menu-search"><Layers size={14} aria-hidden="true"/><input aria-label="工作树名称" value={newWorktreeName}
+              maxLength={CLI_WORKTREE_NAME_MAX} placeholder="留空将随机命名" spellCheck={false} autoComplete="off"
+              onChange={(event) => onNewWorktreeName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); close(); } }}/></span>
+          </label>
+          {branches.length > 0 ? <div className="na-option-field">
+            <span className="na-option-label"><span>基准分支</span></span>
+            <BranchPickerField label="基准分支" value={baseBranch} branches={branches} currentBranch={currentBranch}
+              onChange={(next) => onBaseBranch(next)} expanded={branchPickerOpen} onExpanded={setBranchPickerOpen} compact={compact}/>
+          </div> : null}
+          <label className="na-option-field"><span>新分支</span>
+            <span className="model-menu-search"><GitBranch size={14}/><input aria-label="新分支名称" value={newBranch} spellCheck={false} autoComplete="off"
+              onChange={(event) => onNewBranch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); close(); } }}/></span>
+          </label>
+        </> : null}
+        {showCurrentAlert ? <div className="na-option-alert" role="alert">
           <span>{problem}</span>
-          {dirty && !on && switching && !dirtyAction ? <>
+          {dirty && !worktreeOn && switching && !dirtyAction ? <>
             <button type="button" className="na-option-alert-action na-option-alert-danger" onClick={() => onDirtyAction("discard")}>丢弃变更切换</button>
             <button type="button" className="na-option-alert-action" onClick={() => onDirtyAction("keep")}>带着变更切换</button>
-            <button type="button" className="na-option-alert-action" onClick={() => onBranch(randomBranch())}>改用 Worktree</button>
+            <button type="button" className="na-option-alert-action" onClick={onSwitchToNewWorktree}>改用 Worktree</button>
           </> : null}
         </div> : null}
         {permissions ? <div className="na-option-field"><span>权限</span>

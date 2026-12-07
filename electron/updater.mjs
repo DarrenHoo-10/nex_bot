@@ -11,6 +11,7 @@
 // the packaged app ships no node_modules.
 import { app, clipboard, ipcMain } from "electron";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { rotateLogIfLarge } from "./log-rotate.mjs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
@@ -36,6 +37,7 @@ let pageAllowed = () => false;
 function updaterLogger() {
   const directory = app.getPath("logs");
   const file = join(directory, "updater.log");
+  rotateLogIfLarge(file);
   const write = (level, values) => {
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });

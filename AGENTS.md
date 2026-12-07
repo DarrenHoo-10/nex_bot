@@ -121,4 +121,5 @@ limits.
 Keep product screens concise. Do not add explanatory paragraphs, implementation
 notes, permission tutorials or redundant subtitles unless the user requests them.
 Use labels, actual status, necessary errors and direct controls. Device login
-starts local control automatically; retain Pause/Resume and stop on logout.
+starts local control automatically and keeps it for the whole login; there is no
+pause (user decision, 2026-12-06). Logging out stops it.

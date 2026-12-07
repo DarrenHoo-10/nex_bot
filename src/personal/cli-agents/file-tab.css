@@ -1,0 +1,90 @@
+/* File references in NexAgent replies and tool rows: link colour, no extra chrome. */
+.cli-app .file-ref{display:inline;font:inherit;color:var(--na-accent,#176643);background:transparent;border:0;margin:0;padding:0;text-align:inherit;cursor:pointer;
+  text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px;text-decoration-color:color-mix(in srgb,currentColor 38%,transparent);overflow-wrap:anywhere;border-radius:3px}
+.cli-app .file-ref:hover{text-decoration-color:currentColor;background:var(--na-soft,#cde8d8)}
+.cli-app .file-ref:focus-visible{outline:2px solid var(--na-accent,#176643);outline-offset:1px}
+.cli-app .markdown .file-ref code,.cli-app .file-ref.is-code code{color:inherit}
+.cli-app .na-step-line .file-ref{font:inherit}
+.cli-app[data-dark="1"] .file-ref{color:#8fd6ae}
+
+/* Wider right column while a file is open: pages and code need the room. */
+.na-stage .cli-app .cli-body[data-side="file"]{grid-template-columns:minmax(0,1fr) minmax(360px,55%)}
+@media(max-width:1150px){
+  .na-stage .cli-app .cli-body[data-side="file"]{grid-template-columns:1fr}
+  .na-stage .cli-app .cli-body[data-side="file"] .na-side{width:min(680px,100%)}
+}
+@media(max-width:720px){.na-stage .cli-app .cli-body[data-side="file"] .na-side{width:100%;box-shadow:none}}
+
+.na-file{--na-file-lh:20px;flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;background:var(--na-paper,#fff);position:relative}
+/* Without element fullscreen the open file takes over the whole conversation area, in place (the page keeps running). */
+.na-stage .cli-app .cli-body:has(.na-file[data-full]){position:relative}
+.na-stage .cli-app .cli-body:has(.na-file[data-full])>.na-side{position:absolute;inset:0;z-index:30;width:auto;box-shadow:none;border-left:0}
+.na-file-head{display:flex;align-items:center;gap:6px;min-height:50px;padding:7px 8px 7px 14px;border-bottom:1px solid var(--na-line,#d2e1d6)}
+.na-file-title{flex:1;min-width:0;display:grid}
+.na-file-title strong{font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--na-ink,#20362b)}
+.na-file-title small{font-size:11.5px;color:var(--na-muted,#52685a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.na-file-mode{display:inline-flex;gap:1px;padding:2px;border:1px solid var(--na-line,#d2e1d6);border-radius:8px;background:var(--na-inset,#eff6ef)}
+.na-stage .cli-app .na-file-mode button{border:0;background:transparent;border-radius:6px;padding:3px 9px;font-size:12px;color:var(--na-muted,#52685a);cursor:pointer}
+.na-stage .cli-app .na-file-mode button[aria-pressed="true"]{background:var(--na-paper,#fff);color:var(--na-ink,#20362b);font-weight:600;box-shadow:0 1px 2px #121b1420}
+.na-stage .cli-app .na-file-icon{display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--na-muted,#52685a);cursor:pointer}
+.na-stage .cli-app .na-file-icon:hover{background:var(--na-hover,#daeadd);color:var(--na-ink,#20362b)}
+@media(pointer:coarse){.na-stage .cli-app .na-file-icon{width:40px;height:40px}}
+
+.na-file-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--na-paper,#fff)}
+.na-file-page{flex:1;width:100%;min-height:0;border:0;background:#fff;display:block}
+
+.na-file-code{flex:1;min-height:0;overflow:auto;outline:none}
+.na-file-lines{position:relative;display:flex;min-width:max-content;padding:10px 0}
+.na-stage .cli-app .na-file-code pre,.na-file-code pre{margin:0;border:0;border-radius:0;box-shadow:none;padding-top:0;padding-bottom:0;max-width:none;overflow:visible;font:12.5px/var(--na-file-lh) ui-monospace,"Cascadia Code",Consolas,monospace;white-space:pre;tab-size:4;background:transparent}
+.na-stage .cli-app .na-file-gutter,.na-file-gutter{flex:none;min-width:44px;padding:0 12px 0 10px;text-align:right;color:#9aaba0;user-select:none;position:relative;z-index:1}
+.na-stage .cli-app .na-file-source,.na-file-source{padding:0 18px 0 0;color:var(--na-ink,#20362b);position:relative;z-index:1}
+.na-file-source code{font:inherit;background:none;padding:0}
+.na-file-hit{position:absolute;left:0;right:0;margin-top:10px;background:#fff4c7;box-shadow:inset 3px 0 #d9a514;pointer-events:none}
+.cli-app[data-dark="1"] .na-file-hit{background:#4a3f1680}
+.na-file-source{--code-keyword:#7134a6;--code-string:#14663c;--code-number:#875019;--code-type:#185c91}
+.cli-app[data-dark="1"] .na-file-source{--code-keyword:#d7aaff;--code-string:#88ddae;--code-number:#efbb83;--code-type:#91cafe}
+.na-file-source [data-syntax="comment"]{color:var(--na-muted,#52685a)}
+.na-file-source [data-syntax="keyword"]{color:var(--code-keyword)}
+.na-file-source [data-syntax="string"],.na-file-source [data-syntax="added"]{color:var(--code-string)}
+.na-file-source [data-syntax="number"]{color:var(--code-number)}
+.na-file-source [data-syntax="type"],.na-file-source [data-syntax="property"]{color:var(--code-type)}
+.na-file-source [data-syntax="heading"]{color:var(--na-accent,#176643);font-weight:600}
+.na-file-source [data-syntax="removed"]{color:#b4232a}
+
+.na-file-markdown{flex:1;min-height:0;overflow:auto;padding:16px 22px 28px;font-size:14px;line-height:1.75;color:var(--na-ink,#20362b)}
+.na-file-markdown .markdown{max-width:760px}
+.na-file-media{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;padding:16px;background:var(--na-inset,#eff6ef)}
+.na-file-media img,.na-file-media video{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;background:#fff}
+.na-file-state{flex:1;display:grid;place-content:center;justify-items:center;gap:8px;padding:24px;text-align:center;color:var(--na-muted,#52685a);font-size:13px}
+.na-file-state b{color:var(--na-ink,#20362b);font-size:14px;font-weight:600}
+.na-file-state-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin-top:4px}
+.na-stage .cli-app .na-file-state-actions :is(button,a){border:1px solid var(--na-line,#d2e1d6);background:var(--na-paper,#fff);color:var(--na-ink,#20362b);border-radius:8px;padding:6px 11px;font-size:12.5px;cursor:pointer;text-decoration:none}
+.na-stage .cli-app .na-file-state-actions :is(button,a):hover{background:var(--na-inset,#eff6ef)}
+.na-file-foot{display:flex;align-items:center;gap:6px;min-height:26px;padding:4px 14px;border-top:1px solid var(--na-line,#d2e1d6);color:var(--na-muted,#52685a);font-size:11px}
+.na-file-foot span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.na-file-foot i{flex:none;width:6px;height:6px;border-radius:50%;background:#3a9a64}
+.na-file-notice{position:absolute;left:50%;bottom:38px;transform:translateX(-50%);padding:6px 12px;border-radius:8px;background:#20362b;color:#fff;font-size:12px;pointer-events:none;z-index:3}
+.na-file-menu a{display:block;padding:6px 9px;border-radius:4px;color:inherit;text-decoration:none;font-size:13px}
+.na-file-menu a:hover{background:#edf5eb}
+
+/* Dragging the right panel's left edge sets its width (wide layouts; narrower ones use the overlay). */
+.na-side-resize{display:none}
+@media(min-width:1151px){
+  .na-stage .cli-app .cli-body[data-side][data-side-sized]{grid-template-columns:minmax(0,1fr) min(var(--na-side-w),calc(100% - 360px))}
+  .na-stage .cli-app .na-side{position:relative}
+  .na-stage .cli-app .na-side-resize{display:block;position:absolute;z-index:6;left:-4px;top:0;bottom:0;width:8px;cursor:col-resize;touch-action:none;outline:none}
+  .na-stage .cli-app .na-side-resize:is(:hover,:focus-visible),.na-stage .cli-app .cli-body[data-resizing] .na-side-resize{background:linear-gradient(to right,transparent 3px,var(--na-accent,#176643) 3px,var(--na-accent,#176643) 5px,transparent 5px)}
+}
+.na-stage .cli-app .cli-body[data-resizing]{cursor:col-resize;user-select:none}
+.na-stage .cli-app .cli-body[data-resizing] iframe{pointer-events:none}
+
+/* A page the turn wrote: one card, its name and one line, under the final reply. */
+.na-page-cards{display:grid;gap:8px;margin:12px 0 4px;max-width:520px}
+.na-stage .cli-app .na-page-card{display:flex;align-items:center;justify-content:flex-start;gap:12px;width:100%;min-height:56px;padding:9px 14px 9px 10px;border:1px solid var(--na-line,#d2e1d6);border-radius:12px;background:var(--na-paper,#fff);color:var(--na-ink,#20362b);text-align:left;font:inherit;cursor:pointer}
+.na-stage .cli-app .na-page-card:hover{background:var(--na-inset,#eff6ef)}
+.na-stage .cli-app .na-page-card:focus-visible{outline:2px solid var(--na-accent,#176643);outline-offset:1px}
+.na-page-icon{flex:none;display:grid;place-items:center;width:34px;height:34px;border-radius:9px;background:var(--na-inset,#eff6ef);color:var(--na-accent,#176643)}
+.na-page-text{min-width:0;display:grid;gap:1px}
+.na-page-text strong{font-size:14px;font-weight:600;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.na-page-text small{font-size:12px;line-height:1.45;color:var(--na-muted,#52685a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cli-app[data-dark="1"] .na-page-icon{color:#8fd6ae}

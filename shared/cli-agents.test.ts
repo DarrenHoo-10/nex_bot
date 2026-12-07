@@ -708,6 +708,7 @@ describe("parseCoreCliMessage", () => {
       branches: { cwd: "D:\\work" },
       archive: { ref, archived: true },
       delete: { ref },
+      file: { ref, path: "docs/design/page.html", root: "D:\\work", maxBytes: 1000 },
     };
     expect(Object.keys(ops).sort()).toEqual([...CLI_OPS].sort());
     for (const [op, args] of Object.entries(ops)) {

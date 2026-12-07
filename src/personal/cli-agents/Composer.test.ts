@@ -77,6 +77,23 @@ it.each(["codex", "claude"] as const)("finds a %s skill by partial name and desc
   expect(onSend).toHaveBeenCalledWith(invocation + "\n\n分析这个项目");
 });
 
+it("clears pending annotations from the open list and keeps the message draft", async () => {
+  const pending = [{ id: "note", message: "turn", start: 0, end: 4, quote: "原文片段", body: "批注", num: 1 }];
+  const onNotes = vi.fn();
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "annotation-chip" }), notes: pending, onNotes, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("保留这条草稿");
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
+  expect(container.querySelector(".na-compose-pop[data-panel=notes]")).not.toBeNull();
+  await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label=清除待发送注释]")!.click());
+  expect(onNotes).toHaveBeenCalledWith([]);
+  expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
+  expect(area().value).toBe("保留这条草稿");
+  expect(onSend).not.toHaveBeenCalled();
+});
+
 describe("what a send says about a session on the computer", () => {
   it("builds the line from the result", () => {
     expect(deliveryNote({ turn: 0, delivery: "unconfirmed" })).toBe(UNCONFIRMED_NOTE);

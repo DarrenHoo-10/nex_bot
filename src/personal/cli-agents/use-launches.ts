@@ -3,11 +3,14 @@
 // the computer builds the worktree and starts the CLI, and the message is sent as
 // soon as the session exists. A failure stays on the row with a retry.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CliEngine, CliPermissionMode, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliEngine, CliErrorCode, CliPermissionMode, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { CliApiError, cliErrorText, sendMessage, startSession, uploadAttachment } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
 import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, type PickedFile } from "./composer-additions";
 import { useReview } from "./WorkbenchReview";
+import { isLaunchKey, LAUNCH_PREFIX } from "./launch-key";
+
+export { isLaunchKey };
 
 export interface LaunchRequest {
   deviceId: string;
@@ -17,10 +20,14 @@ export interface LaunchRequest {
   branch?: string;
   /** base branch to create the new worktree from (only with `branch`) */
   baseBranch?: string;
-  /** switch `cwd` to this existing local branch before launching (only without `branch`) */
+  /** optional user-defined display name for the new worktree (blank triggers a random name on Core) */
+  worktreeName?: string;
+  /** switch `cwd` to this local branch before launching (only without `branch`) */
   switchBranch?: string;
   /** what happens to uncommitted changes when that switch hits a dirty tree: discard them, or let git carry them over */
   switchDirty?: "discard" | "keep";
+  /** create `switchBranch` via `git switch -c` inside `cwd` when it does not exist yet */
+  switchCreate?: boolean;
   /** make `cwd` first: it did not exist when it was picked */
   createDir?: boolean;
   /** the first message; may be empty */
@@ -43,6 +50,7 @@ export interface Launch extends LaunchRequest {
   createdAt: number;
   phase: LaunchPhase;
   error?: string;
+  errorCode?: CliErrorCode;
   /** the started session */
   target?: CliSessionKey;
 }
@@ -53,12 +61,7 @@ export interface LaunchEcho { text: string; at: number; images?: readonly File[]
 /** Ids that make a retry the same request: the device reuses the worktree, Core the message. */
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
 
-const LAUNCH_PREFIX = "launch-";
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export function isLaunchKey(key: string | null | undefined): boolean {
-  return !!key && key.split(":")[2]?.startsWith(LAUNCH_PREFIX) === true;
-}
 
 /** The list row a launch shows as until its session is listed. */
 export function launchRow(launch: Launch): CliSessionView {
@@ -81,6 +84,12 @@ export function launchRow(launch: Launch): CliSessionView {
   };
 }
 
+/** How far a launch got, where the session's own state would show. */
+export function launchStatus(launch: Launch): string {
+  if (launch.phase === "failed") return launch.target ? "发送失败" : "未启动";
+  return launch.phase === "starting" ? "正在启动" : launch.phase === "sending" ? "正在发送" : "等待会话同步";
+}
+
 /** What `git worktree add -b` and the device accept as a new branch name. */
 export const BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export function branchProblem(branch: string): string | null {
@@ -96,7 +105,7 @@ export function randomBranch(): string {
   return "nexagent/" + Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => alphabet[byte % alphabet.length]).join("");
 }
 
-export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () => void) {
+export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () => void, hasPendingRequest?: (key: CliSessionKey) => boolean) {
   const review = useReview();
   const [launches, setLaunches] = useState<Launch[]>([]);
   const attempts = useRef(new Map<string, Attempt>());
@@ -104,6 +113,10 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
   const echoes = useRef(new Map<CliSessionKey, LaunchEcho>());
   const settled = useRef(onSettled);
   settled.current = onSettled;
+  const pendingRequest = useRef(hasPendingRequest);
+  pendingRequest.current = hasPendingRequest;
+  const listedRef = useRef(new Set<CliSessionKey>());
+  listedRef.current = new Set(sessions.map((session) => session.key));
 
   const patch = useCallback((id: string, delta: Partial<Launch>) => {
     setLaunches((current) => current.map((launch) => (launch.id === id ? { ...launch, ...delta } : launch)));
@@ -117,7 +130,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     let target = launch.target;
     try {
       if (!target) {
-        patch(launch.id, { phase: "starting", error: undefined });
+        patch(launch.id, { phase: "starting", error: undefined, errorCode: undefined });
         const options = {
           ...(launch.choice.model ? { model: launch.choice.model } : {}),
           ...(launch.choice.effort ? { effort: launch.choice.effort } : {}),
@@ -135,12 +148,19 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
               ? {
                   worktreeBranch: launch.branch,
                   ...(launch.baseBranch ? { worktreeBaseBranch: launch.baseBranch } : {}),
+                  ...(launch.worktreeName ? { worktreeName: launch.worktreeName } : {}),
                   requestId: attempt.requestId,
                   ...options,
                 }
               : {
                   ...(launch.createDir ? { createDir: true } : {}),
-                  ...(launch.switchBranch ? { branch: launch.switchBranch, ...(launch.switchDirty ? { branchDirty: launch.switchDirty } : {}) } : {}),
+                  ...(launch.switchBranch
+                    ? {
+                        branch: launch.switchBranch,
+                        ...(launch.switchDirty ? { branchDirty: launch.switchDirty } : {}),
+                        ...(launch.switchCreate ? { branchCreate: true } : {}),
+                      }
+                    : {}),
                   ...options,
                 },
           )).key;
@@ -154,12 +174,12 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
       }
       const files = launch.files ?? [];
       if (launch.message.trim() || files.length) {
-        patch(launch.id, { phase: "sending", error: undefined });
+        patch(launch.id, { phase: "sending", error: undefined, errorCode: undefined });
         echoes.current.set(target, { ...attachmentPreview(launch.message, files), at: launch.createdAt });
         const key = target;
         const upload = launch.attach ? (file: File) => uploadAttachment(key, file) : false;
         if (!attempt.files) attempt.files = files.map((file) => ({ id: crypto.randomUUID(), file }));
-        for (let tries = 0; ; tries++) {
+        for (let tries = 0, promptWaits = 0; ; ) {
           try {
             // the session must be listed on the computer before files can go next to it
             const references = await attachmentReferences(attempt.files, key, upload);
@@ -171,8 +191,17 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             else if (outcome.nativeQueued) echoes.current.set(key, { text, at: launch.createdAt, nativeQueued: true });
             break;
           } catch (cause) {
-            // the computer lists a just-started session once the CLI is up
-            if (tries < 30 && cause instanceof CliApiError && cause.code === "not_found") { await wait(500); continue; }
+            // the computer lists a just-started session once the CLI is up; while a startup approval
+            // card (e.g. workspace trust) is open, keep waiting instead of burning through retries
+            if (cause instanceof CliApiError && cause.code === "not_found") {
+              if (pendingRequest.current?.(key)) {
+                if (promptWaits < 1200) { promptWaits++; await wait(500); continue; }
+              } else if (tries < 60) {
+                tries++;
+                await wait(500);
+                continue;
+              }
+            }
             throw cause;
           }
         }
@@ -180,8 +209,9 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
       patch(launch.id, { phase: "sent" });
       settled.current?.();
     } catch (cause) {
+      const errorCode = cause instanceof CliApiError ? cause.code : undefined;
       if (target) echoes.current.delete(target);
-      patch(launch.id, { phase: "failed", error: target ? cliErrorText(cause, "消息没有发出") : cliErrorText(cause, "没能启动") });
+      patch(launch.id, { phase: "failed", errorCode, error: target ? cliErrorText(cause, "消息没有发出") : cliErrorText(cause, "没能启动") });
     } finally {
       running.current.delete(launch.id);
     }
@@ -191,20 +221,40 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     const id = crypto.randomUUID();
     const entry: Launch = { ...request, id, key: `${request.deviceId}:${request.engine}:${LAUNCH_PREFIX}${id.slice(0, 8)}` as CliSessionKey, createdAt: Date.now(), phase: "starting" };
     setLaunches((current) => [entry, ...current]);
+    // the session's pane opens at once with the first message and the model it starts with
+    const first = attachmentPreview(request.message, request.files ?? []);
+    if (first.text || first.images.length) echoes.current.set(entry.key, { ...first, at: entry.createdAt });
+    saveLaunch(entry.key, request.choice);
     void run(entry);
     return entry;
   }, [run]);
 
   const retry = useCallback((id: string) => {
     const entry = launches.find((launch) => launch.id === id);
-    if (entry) void run(entry);
-  }, [launches, run]);
+    if (!entry) return;
+    // If the previous attempt never showed up on the device, start a fresh session instead of resending to a missing target.
+    if (entry.target && entry.errorCode === "not_found" && !listedRef.current.has(entry.target) && !pendingRequest.current?.(entry.target)) {
+      const attempt = attempts.current.get(id);
+      if (attempt) {
+        if (!entry.branch) attempt.requestId = crypto.randomUUID();
+        attempt.clientMessageId = crypto.randomUUID();
+        attempt.sendRequestId = crypto.randomUUID();
+      }
+      const fresh: Launch = { ...entry, target: undefined, error: undefined, errorCode: undefined };
+      patch(id, { target: undefined, error: undefined, errorCode: undefined });
+      void run(fresh);
+      return;
+    }
+    void run(entry);
+  }, [launches, patch, run]);
 
   const dismiss = useCallback((id: string) => {
     if (running.current.has(id)) return;
     attempts.current.delete(id);
+    const entry = launches.find((launch) => launch.id === id);
+    if (entry) echoes.current.delete(entry.key);
     setLaunches((current) => current.filter((launch) => launch.id !== id));
-  }, []);
+  }, [launches]);
 
   // a launch whose session is listed and whose message went out is done: the real row takes over
   const listed = new Set(sessions.map((session) => session.key));
@@ -213,6 +263,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     if (!done.length) return;
     const ids = new Set(done.map((entry) => entry.id));
     for (const id of ids) attempts.current.delete(id);
+    for (const entry of done) echoes.current.delete(entry.key);
     setLaunches((current) => current.filter((entry) => !ids.has(entry.id)));
   }, [done.map((entry) => entry.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
 

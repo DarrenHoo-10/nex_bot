@@ -3,8 +3,10 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, Share2 } from "lucide-react";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
+import { ConversationActionButton } from "../components/ConversationActionButton";
+import { HarnessMark } from "./tokendance/HarnessMark";
+import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, unwrapPastedContent, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 import { ModelFailureDialog } from "./ModelFailureDialog";
 import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued } from "./api";
@@ -16,7 +18,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
-import { askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import type { GuideMessage } from "./transcript";
@@ -28,6 +30,7 @@ import type { BackStep } from "../android-back";
 
 export interface SessionPaneProps {
   session: CliSessionView;
+  device?: CliDeviceView;
   stream: CliStream;
   /** a continued session gets a new key */
   onKeyChange(key: CliSessionKey): void;
@@ -52,6 +55,10 @@ export interface SessionPaneProps {
   features?: readonly string[];
   /** the first message of a session just started from NexAgent, until its records hold it */
   echo?: LaunchEcho;
+  /** a session still being started: how far it got, in place of the session's own state */
+  status?: string;
+  /** a start or first message that failed, with a retry */
+  startFailure?: { error: string; onRetry(): void; onDismiss(): void };
   /** collaboration runs led by this session (active first, then historical) */
   teamRuns?: readonly CliTeamRunView[];
   /** present when this session is a worker spawned by a lead session */
@@ -94,7 +101,7 @@ export function settlePending(list: readonly PendingSend[], items: readonly CliI
   return next.length === list.length ? list as PendingSend[] : next;
 }
 
-export function SessionPane({ session, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -139,8 +146,8 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     }
   }, [session.state, workspaceTelemetry]);
   const telemetry = useMemo(
-    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry)),
-    [compact, workspaceTelemetry, turnMetrics, session.engine, session.deviceId, now, session.telemetry],
+    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, session, now)),
+    [compact, workspaceTelemetry, turnMetrics, session, now],
   );
   const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
   // handled cards show their outcome for a moment, then leave the space above the box
@@ -242,13 +249,13 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
   };
   // From a send until the session answers: a resumed CLI can take a while to
   // print anything, and without this the page looks like nothing happened.
-  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean; unconfirmed?: boolean; fresh?: boolean } | null>(() => echo ? { known: new Set(), resuming: false, fresh: true } : null);
+  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean; unconfirmed?: boolean; fresh?: boolean } | null>(() => echo && !startFailure ? { known: new Set(), resuming: false, fresh: true } : null);
   useEffect(() => {
     if (!awaiting) return;
-    if (session.state === "waiting" || !session.online) { setAwaiting(null); return; }
+    if (startFailure || session.state === "waiting" || !session.online) { setAwaiting(null); return; }
     // the device clock may differ from this one: a reply is an item that was not there at send time
     if (items.some((item) => isNewAgentItem(item, awaiting.known))) setAwaiting(null);
-  }, [awaiting, items, session.state, session.online]);
+  }, [awaiting, items, session.state, session.online, startFailure]);
   // Messages sent from this page show at once, before the session's records hold them.
   const [echoes, setEchoes] = useState<PendingSend[]>([]);
   useEffect(() => { setEchoes((list) => settlePending(list, items)); }, [items]);
@@ -270,7 +277,7 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
     return () => clearTimeout(timer);
   }, [receiptId]);
   const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? (lateReceipt === receiptId ? "已排队但尚未开始，请查看终端，不要重发" : NATIVE_QUEUED_NOTE) : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
-  const progress = deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
+  const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaiting ? (awaiting.resuming ? "正在恢复会话" : "等待回复") : "";
   const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
@@ -374,7 +381,8 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
           <strong title={heading}>{heading}</strong>
 
         </div>
-        {(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
+        {status?<span className="cli-chip" data-tone={sessionTone(shown)}>{status}</span>
+          :(!shown.online||shown.state==="running")?<span className="cli-chip" data-tone={sessionTone(shown)}>{sessionStatusLabel(shown)}</span>:null}
         {showTeamControl ? (
           <button
             type="button"
@@ -459,9 +467,21 @@ export function SessionPane({ session, stream, onKeyChange, onBack, back, reques
         ) : null}
         {!compact && <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-          <SessionInfoCard session={session} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
+          <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
         </div>}
       </div>
+      {startFailure ? (
+        <div className="cli-requests" role="region" aria-label="会话没有启动">
+          <div className="cli-msg is-assistant na-launch-reply">
+            <div className="na-byline"><HarnessMark agentId={session.engine}/><b>{AGENT_LABEL[session.engine]}</b></div>
+            <div className="cli-notice na-launch-error" data-level="error" role="alert">
+              <span>{startFailure.error}</span>
+              <ConversationActionButton onClick={startFailure.onRetry}><RotateCcw size={13} aria-hidden="true"/>重试</ConversationActionButton>
+              <ConversationActionButton tone="dark" onClick={startFailure.onDismiss}><X size={13} aria-hidden="true"/>关闭</ConversationActionButton>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {cards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
           {cards.map((record) => <RequestCard key={record.view.id} record={record} now={now} onAnswer={onAnswer} />)}

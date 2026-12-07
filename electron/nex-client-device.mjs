@@ -34,7 +34,7 @@ export class ClientDevice {
     const local = this.runtime?.node.publicState();
     return { available: true, name: this.session?.name ?? "此电脑", status: this.error || local?.status || this.status,
       connected: !!local?.connected, deviceId: local?.deviceId || this.record?.deviceId || "",
-      authorized: !!this.consent?.allowed, paused: !!this.consent?.paused,
+      authorized: !!this.consent?.allowed,
       root: this.record?.root || "", exec: !!this.record?.exec, computer: !!this.record?.computer,
       computerSupported: this.runtime?.node.computer.available() ?? ["win32", "darwin", "linux"].includes(process.platform),
       cliAgents: { available: local ? !!local.cliAgents : true, enabled: this.record?.cliAgents !== false,
@@ -99,13 +99,12 @@ export class ClientDevice {
       this.record = { deviceId: pair.deviceId, token: pair.token, sessionId: session.sessionId, root: "", exec: false, computer: false };
       this.write(this.recordFile, this.record);
     }
-    // Login enables this device. Migrate old declined grants, retaining an
-    // explicit pause for this workspace across updates and fresh logins.
-    if (!this.consent?.allowed) {
-      this.consent = { allowed: true, paused: this.consent?.paused === true };
+    // Login enables this device for as long as it stays signed in; there is no pause. Old declined
+    // grants and a pause stored by an earlier client are dropped, so that computer reconnects.
+    if (!this.consent?.allowed || this.consent.paused !== undefined) {
+      this.consent = { allowed: true };
       this.write(this.consentFile, this.consent);
     }
-    if (this.consent.paused) { this.status = "已暂停控制"; this.error = ""; return; }
     const keyFile = path.join(this.folder, "key.bin");
     const key = existsSync(keyFile) ? Buffer.from(this.read(keyFile), "base64") : randomBytes(32);
     if (!existsSync(keyFile)) this.write(keyFile, key.toString("base64"));
@@ -156,7 +155,7 @@ export class ClientDevice {
     const epoch = this.generation;
     return this.enqueue(() => this.applyConfigure(epoch, update));
   }
-  /** The Agent session switch. It is kept for this device even while control is paused. */
+  /** The Agent session switch, kept for this device across logins. */
   setCliAgentsEnabled(enabled) {
     const epoch = this.generation;
     return this.enqueue(async () => {
@@ -189,25 +188,6 @@ export class ClientDevice {
     const next = { ...this.record, ...update };
     this.runtime.node.configure({ ...next, origin: this.session.origin });
     this.record = next; this.write(this.recordFile, next); this.changed(); return this.state();
-  }
-  setPaused(paused) {
-    const epoch = this.generation;
-    // Stop immediately, including a command that is currently running.
-    const closing = paused ? this.closeRuntime() : Promise.resolve();
-    return this.enqueue(async () => {
-      await closing;
-      if (paused) await this.closeRuntime();
-      if (!this.valid(epoch) || !this.consent) throw new Error("请等待此电脑完成登录");
-      if (!paused) {
-        await this.verify(this.session);
-        if (!this.valid(epoch)) throw new Error("登录已变化");
-
-      }
-      this.consent.paused = paused; this.write(this.consentFile, this.consent);
-      this.status = paused ? "已暂停控制" : "正在连接此电脑"; this.error = "";
-      if (!paused) { await this.closeRuntime(); await this.connect(epoch); }
-      this.changed(); return this.state();
-    });
   }
   reconcile(callId, version) {
     return this.enqueue(async () => {

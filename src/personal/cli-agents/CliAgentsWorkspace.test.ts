@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CliApiError } from "./api";
-import { assistantItem, device, session, toolItem } from "./fixtures";
+import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
@@ -12,6 +12,8 @@ const fixture = vi.hoisted(() => ({
   fetchItems: vi.fn(),
   fetchQueue: vi.fn(),
   fetchGit: vi.fn(),
+  fetchSummarySettings: vi.fn(),
+  fetchSessionSummary: vi.fn(),
   startSession: vi.fn(),
   continueSession: vi.fn(),
   sendMessage: vi.fn(),
@@ -33,6 +35,9 @@ const fixture = vi.hoisted(() => ({
   fetchModels: vi.fn(),
   listDirs: vi.fn(),
   fetchBranches: vi.fn(),
+  saveNamedWorktree: vi.fn(),
+  renameNamedWorktree: vi.fn(),
+  deleteNamedWorktree: vi.fn(),
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
@@ -41,7 +46,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
 
-import { CliAgentsWorkspace } from "./CliAgentsWorkspace";
+import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -87,7 +92,7 @@ async function pickEffort(label: string) {
   await click(button ?? null);
 }
 
-async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: { sidebarList: boolean; onSwitchMode: () => void }) {
+async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter">) {
   fixture.fetchSnapshot.mockResolvedValue(rows);
   fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: rows.workbench ?? [], queues: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
@@ -112,6 +117,8 @@ beforeEach(() => {
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "", paused: false, entries: [] });
+  fixture.fetchSummarySettings.mockReset().mockResolvedValue({available:false});
+  fixture.fetchSessionSummary.mockReset().mockResolvedValue({});
   fixture.fetchGit.mockRejectedValue(new Error("no git in this test"));
   fixture.fetchBranches.mockResolvedValue({ git: false, branches: [] });
   fixture.sendMessage.mockResolvedValue({});
@@ -130,20 +137,39 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("pauses summary reads when disabled or unsupported and resumes on a settings change",async () => {
+  await mount({ devices:[device()], sessions:[session()] },"dev1:claude:s1");
+  await act(async () => socket.open());
+  vi.useFakeTimers();
+  try {
+    await click(container.querySelector('button[aria-label="Git 工作区"]'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    expect(fixture.fetchSummarySettings).toHaveBeenCalledTimes(1);
+    expect(fixture.fetchSessionSummary).not.toHaveBeenCalled();
+    fixture.fetchSummarySettings.mockResolvedValue({available:true});
+    fixture.fetchSessionSummary.mockRejectedValue(new CliApiError("missing",undefined,404));
+    await act(async () => socket.push({type:"list.delta",upserts:[],removes:[],summarySettingsChanged:true}));
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    expect(fixture.fetchSessionSummary).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
 describe("session list", () => {
   it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
     const onSwitchMode = vi.fn();
-    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode });
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
     const brand = () => container.querySelector(".na-workspace-status button");
     expect(brand()?.textContent).toBe("NexAgent");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     await click(brand());
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
 
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector(".na-workspace-status")).toBeNull();
+    expect(app.querySelector(".na-directory-footer")).toBeNull();
     const header = container.querySelector("[data-testid=cli-new-session] .cli-pane-head")!;
     const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-new-session] textarea")!;
     await act(async () => {
@@ -152,6 +178,7 @@ describe("session list", () => {
     });
     await click(header.querySelector('button[aria-label="打开会话目录"]'));
     expect(app.getAttribute("data-mobile")).toBe("list");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     expect(brand()?.textContent).toBe("NexAgent");
     expect(onSwitchMode).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cli-side .na-new-session")?.textContent).toBe("新建会话");
@@ -829,6 +856,51 @@ describe("session pane", () => {
     expect(text()).toContain("你好");
     expect(text()).toContain("已经修好");
   });
+
+  it("opens PC fuzzy find with Ctrl+F, matches across messages, steps with Enter, and closes with Escape", async () => {
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        { kind: "user", id: "u1", ts: 1, text: "检查 StreamObserver 与 quota_cache.json" },
+        { kind: "assistant", id: "a1", ts: 2, text: "已完成配额数据手动刷新" },
+        { kind: "user", id: "u2", ts: 3, text: "再确认一次 quota cache" },
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    await flush();
+    await flush();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    const input = container.querySelector<HTMLInputElement>('[data-testid="session-find-bar"] input')!;
+    expect(input).not.toBeNull();
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "quotacache");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("2/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u2");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/2");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("u1");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "配额刷新");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".session-find-count")?.textContent).toBe("1/1");
+    expect(container.querySelector('[data-find-active="1"]')?.getAttribute("data-find-id")).toBe("a1");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="session-find-bar"]')).toBeNull();
+  });
 });
 
 it("opens attachable sessions directly in chat without subscribing to terminal output", async () => {
@@ -930,7 +1002,7 @@ describe("new session", () => {
     expect(trigger("运行工具")?.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("opens in the pane, not a dialog, and shows the session with its first message while it starts", async () => {
+  it("opens in the pane, not a dialog, and shows the session itself with its first message while it starts", async () => {
     let started!: (value: { key: string }) => void;
     fixture.startSession.mockReturnValue(new Promise((resolve) => { started = resolve; }));
     await mount({ devices: [capable()], sessions: [session({ cwd: ALPHA })] });
@@ -943,10 +1015,11 @@ describe("new session", () => {
     await act(async () => { page.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     expect(container.querySelector("[data-testid=cli-new-session]")).toBeNull();
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
-    const pane = container.querySelector("[data-testid=cli-launch]")!;
-    expect(pane.querySelector(".cli-bubble")?.textContent).toBe("修一下登录页");
-    expect(pane.textContent).toContain("正在启动");
-    expect(pane.querySelector("[data-testid=cli-working]")).toBeNull();
+    // the session's own pane, its message box ready for a draft, with how far the start got
+    const pane = container.querySelector("section.cli-pane")!;
+    expect(pane.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
+    expect(pane.querySelector(".cli-pane-head .cli-chip")?.textContent).toBe("正在启动");
+    expect(pane.querySelector("textarea")).toBeTruthy();
 
     await act(async () => { started({ key: "dev1:claude:new1" }); });
     await flush();
@@ -954,7 +1027,7 @@ describe("new session", () => {
     socket.open();
     await act(async () => { socket.push({ type: "list.delta", upserts: [session({ nativeId: "new1", cwd: ALPHA, state: "running" })], removes: [] }); });
     await flush();
-    expect(container.querySelector("[data-testid=cli-launch]")).toBeNull();
+    expect(container.querySelector(".cli-pane-head .cli-chip")?.textContent).not.toBe("正在启动");
     expect(container.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
     expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:new1");
   });
@@ -972,7 +1045,7 @@ describe("new session", () => {
     await click(page.querySelector('button[type="submit"]'));
     await flush();
     expect(fixture.sendMessage).toHaveBeenCalledWith(launched.key, "请检查一下", expect.objectContaining({ delivery: "send" }));
-    await click(container.querySelector('[data-testid="cli-launch"] .cli-back'));
+    await click(container.querySelector("section.cli-pane .cli-back"));
     const app = container.querySelector(".cli-app")!;
     expect(app.getAttribute("data-mobile")).toBe("list");
 
@@ -980,7 +1053,6 @@ describe("new session", () => {
     fixture.fetchItems.mockResolvedValue({ more: false, items: [assistantItem("first-reply", Date.now(), "检查好了")] });
     await act(async () => sent({ status: "sent" }));
     await flush();
-    expect(container.querySelector('[data-testid="cli-launch"]')).toBeNull();
     expect(localStorage.getItem("nexbot.cliSelected")).toBe(launched.key);
     expect(app.getAttribute("data-mobile")).toBe("list");
 
@@ -1001,7 +1073,7 @@ describe("new session", () => {
     Object.defineProperty(paste, "clipboardData", { value: { files: [png], items: [] } });
     await act(async () => { page.querySelector("textarea")!.dispatchEvent(paste); });
     await click(page.querySelector('button[type="submit"]'));
-    const pane = container.querySelector("[data-testid=cli-launch]")!;
+    const pane = container.querySelector("section.cli-pane")!;
     for (let i = 0; i < 10 && !pane.querySelector(".message-media img"); i++) await flush();
     expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
     expect(pane.textContent).not.toContain(png.name);
@@ -1114,6 +1186,92 @@ describe("new session", () => {
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
   });
 
+  it("lets the user name a new worktree (or leave blank for a random name) and lists only named worktrees in MRU order without directory picking", async () => {
+    const olderWt = "/work/.nexbot-worktrees/alpha/feat-older";
+    const newerWt = "/work/.nexbot-worktrees/alpha/feat-long-term";
+    const toolWt = "/Users/dev/.codex/worktrees/4e67/alpha";
+    fixture.fetchBranches.mockImplementation(async (_dev: string, cwd: string) => {
+      if (cwd === newerWt) {
+        return {
+          git: true,
+          current: "feat/long-term",
+          dirty: true,
+          branches: ["feat/long-term", "main", "dev"],
+          worktrees: [{ path: ALPHA, branch: "main" }, { path: newerWt, branch: "feat/long-term" }, { path: olderWt, branch: "feat/older" }, { path: toolWt, branch: "codex/temp" }],
+          repoRoot: ALPHA,
+          namedWorktrees: [
+            { id: "wt-old", deviceId: "dev1", repoRoot: ALPHA, path: olderWt, name: "旧工作树", branch: "feat/older", lastUsedAt: 1000, createdAt: 1000, updatedAt: 1000 },
+            { id: "wt-new", deviceId: "dev1", repoRoot: ALPHA, path: newerWt, name: "长期优化工作树", branch: "feat/long-term", lastUsedAt: 3000, createdAt: 1000, updatedAt: 2000 },
+          ],
+        };
+      }
+      return {
+        git: true,
+        current: "main",
+        dirty: false,
+        branches: ["main", "feat/long-term", "dev"],
+        worktrees: [{ path: ALPHA, branch: "main" }, { path: newerWt, branch: "feat/long-term" }, { path: olderWt, branch: "feat/older" }, { path: toolWt, branch: "codex/temp" }],
+        repoRoot: ALPHA,
+        // Intentionally pass out-of-order namedWorktrees to confirm client-side MRU sorting too
+        namedWorktrees: [
+          { id: "wt-old", deviceId: "dev1", repoRoot: ALPHA, path: olderWt, name: "旧工作树", branch: "feat/older", lastUsedAt: 1000, createdAt: 1000, updatedAt: 1000 },
+          { id: "wt-new", deviceId: "dev1", repoRoot: ALPHA, path: newerWt, name: "长期优化工作树", branch: "feat/long-term", lastUsedAt: 3000, createdAt: 1000, updatedAt: 2000 },
+        ],
+      };
+    });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:reuse" });
+    await mount({ devices: [device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } })], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await flush();
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    const worktreeToggle = [...document.querySelectorAll("label")].find((label) => label.textContent === "Worktree")!.querySelector("input")!;
+    await click(worktreeToggle);
+    await flush();
+
+    // Daily list shows ONLY named worktrees ordered by most recently used first, with no directory-bind button
+    const rows = [...document.querySelectorAll<HTMLButtonElement>(".na-wt-list .na-wt-main")];
+    expect(rows.map((el) => el.querySelector(".na-wt-name")?.textContent)).toEqual(["长期优化工作树", "旧工作树"]);
+    expect(document.querySelector(".na-wt-list")?.textContent).not.toContain("/work/.nexbot-worktrees");
+    expect(document.querySelector(".na-wt-list")?.textContent).not.toContain("codex/temp");
+    expect(document.querySelector(".na-wt-add-btn")).toBeNull();
+    expect(page.querySelector("input[aria-label=新分支名称]")).toBeNull();
+    expect(page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("长期优化工作树");
+
+    // Open in-worktree branch picker: `main` is marked as occupied by 主工作树, `dev` is selectable
+    await click(document.querySelector("button[aria-label=工作树内分支]"));
+    const mainOption = [...document.querySelectorAll<HTMLButtonElement>(".na-branch-option")].find((el) => el.getAttribute("data-value") === "main")!;
+    expect(mainOption.disabled).toBe(true);
+    expect(mainOption.textContent).toContain("主工作树占用");
+    // Pick `dev` inside dirty worktree -> requires dirty resolution before launch
+    const devOption = [...document.querySelectorAll<HTMLButtonElement>(".na-branch-option")].find((el) => el.getAttribute("data-value") === "dev")!;
+    await click(devOption);
+    expect(document.querySelector(".na-option-alert")?.textContent).toContain("该工作树有未提交改动");
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-option-alert-action")].find((el) => el.textContent === "带着变更切换")!);
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", newerWt, { branch: "dev", branchDirty: "keep" });
+
+    // Switch to 新建工作树 tab and provide a custom worktree name
+    const page2 = await openNew();
+    await flush();
+    await click(page2.querySelector("button[aria-label=会话选项]"));
+    const toggle2 = [...document.querySelectorAll("label")].find((label) => label.textContent === "Worktree")!.querySelector("input")!;
+    await click(toggle2);
+    await click([...document.querySelectorAll<HTMLButtonElement>(".na-mode-tab")].find((el) => el.textContent?.includes("新建工作树"))!);
+    const customNameInput = document.querySelector<HTMLInputElement>("input[aria-label=工作树名称]")!;
+    expect(customNameInput.value).toBe("");
+    expect(customNameInput.placeholder).toContain("随机");
+    await typeInto(customNameInput, "支付重构工作树");
+    expect(page2.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!.textContent).toBe("支付重构工作树");
+    await act(async () => { page2.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, expect.objectContaining({
+      worktreeBranch: expect.stringMatching(/^nexagent\//),
+      worktreeName: "支付重构工作树",
+      requestId: expect.any(String),
+    }));
+  });
+
   it("prefills the branch picker with main (master next, then the current branch) and switches in place", async () => {
     const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-main" });
@@ -1207,12 +1365,80 @@ describe("new session", () => {
     await click([...page.querySelectorAll("label")].find((label) => label.textContent === "Worktree")!.querySelector("input"));
     await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     await flush();
-    expect(container.querySelector("[data-testid=cli-launch] [role=alert]")?.textContent).toContain("工作树已存在");
+    expect(container.querySelector("section.cli-pane [role=alert]")?.textContent).toContain("工作树已存在");
     await click(button("重试"));
     await flush();
     const [first, second] = fixture.startSession.mock.calls.map((call) => call[3]);
     expect(second.requestId).toBe(first.requestId);
     expect(second.worktreeBranch).toBe(first.worktreeBranch);
+  });
+
+  it("shows startup approval cards on the launching pane and clears working dots on send failure", async () => {
+    let sendResolve!: (value: { status: string }) => void;
+    let sendReject!: (cause: unknown) => void;
+    fixture.startSession.mockResolvedValueOnce({ key: "dev1:claude:new-trust" });
+    fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve, reject) => { sendResolve = resolve; sendReject = reject; }));
+    await mount({ devices: [capable()], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await typeInto(page.querySelector("textarea")!, "克隆这个仓库");
+    await click(page.querySelector('button[type="submit"]'));
+    await flush();
+
+    // approval card keyed to launch.target surfaces directly on the launching pane
+    await act(async () => {
+      socket.open();
+      socket.push({
+        type: "requests",
+        key: "dev1:claude:new-trust",
+        requests: [permissionRequest({ id: "r-trust", key: "dev1:claude:new-trust", tool: "Claude Code", summary: "Is this a project you created or one you trust?" })],
+      });
+    });
+    await flush();
+    expect(container.querySelector("section.cli-pane .cli-request")?.textContent).toContain("Is this a project you created or one you trust?");
+    expect(container.querySelector(".cli-side .cli-waiting-tag")?.textContent).toBe("等你处理");
+
+    // when the send fails, the working dots clear alongside the launch error banner
+    void sendResolve;
+    await act(async () => { sendReject(new CliApiError("会话已停止", "stopped", 409, "会话已停止")); });
+    await flush();
+    expect(container.querySelector("section.cli-pane [role=alert]")?.textContent).toContain("会话已停止");
+    expect(container.querySelector("section.cli-pane [data-testid=cli-working]")).toBeNull();
+  });
+
+  it("keeps an unsettled user message above the new assistant reply instead of dropping it to the bottom", async () => {
+    fixture.fetchItems.mockResolvedValue({
+      more: false,
+      items: [
+        userItem("u1", 1000, "hi"),
+        assistantItem("a1", 2000, "Hi! What can I help you with?"),
+      ],
+    });
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    await act(async () => socket.open());
+    const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(box, "看下为什么");
+    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    await flush();
+
+    // simulate a new assistant reply arriving before (or without) a recorded user item
+    await act(async () => {
+      socket.push({
+        type: "items",
+        key: "dev1:claude:s1",
+        items: [assistantItem("a2", 3000, "我这边无法直接看到这张截图")],
+      });
+    });
+    await flush();
+
+    const messages = [...container.querySelectorAll(".cli-transcript-list .cli-msg")];
+    const order = messages.map((node) => node.textContent ?? "");
+    const secondUserIdx = order.findIndex((entry) => entry.includes("看下为什么"));
+    const secondReplyIdx = order.findIndex((entry) => entry.includes("我这边无法直接看到这张截图"));
+    expect(secondUserIdx).toBeGreaterThan(0);
+    expect(secondReplyIdx).toBeGreaterThan(secondUserIdx);
+    // both replies keep their own byline instead of merging into one turn
+    expect(container.querySelectorAll(".cli-transcript-list .na-byline")).toHaveLength(2);
   });
 
   it("accepts images, videos and files from one + menu picker and sends them to the new session", async () => {
@@ -1267,6 +1493,29 @@ describe("Git workspace card", () => {
     .find((el) => el.querySelector("span")?.textContent === "工作树")
     ?.querySelector("b")?.textContent;
 
+  it("shows the session device name and online status as the first row of the Git workspace card", async () => {
+    fixture.fetchGit.mockResolvedValue({ source: "none", files: [], added: 0, removed: 0 });
+    await mount({ devices: [device({ name: "DarrenHoo的MacBook Air", online: true })], sessions: [session()] }, "dev1:claude:s1");
+    await click(container.querySelector('button[aria-label="Git 工作区"]'));
+    await flush();
+    const firstRow = container.querySelector('.na-info-card[aria-label="会话概览"] .na-info-row');
+    expect(firstRow?.querySelector("span")?.textContent).toBe("设备");
+    expect(firstRow?.querySelector("b")?.textContent).toBe("DarrenHoo的MacBook Air");
+    expect(firstRow?.querySelector(".na-info-dot")?.getAttribute("data-online")).toBe("true");
+    expect(firstRow?.querySelector("small")).toBeNull();
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await mount({ devices: [device({ name: "darren-win-1", online: false })], sessions: [session({ online: false })] }, "dev1:claude:s1");
+    await click(container.querySelector('button[aria-label="Git 工作区"]'));
+    await flush();
+    const offlineRow = container.querySelector('.na-info-card[aria-label="会话概览"] .na-info-row');
+    expect(offlineRow?.querySelector("span")?.textContent).toBe("设备");
+    expect(offlineRow?.querySelector("b")?.textContent).toBe("darren-win-1");
+    expect(offlineRow?.querySelector(".na-info-dot")?.getAttribute("data-online")).toBe("false");
+    expect(offlineRow?.querySelector("small")?.textContent).toBe("离线");
+  });
+
   it("distinguishes linked worktrees from the main worktree, including fallback for older executors", async () => {
     const linkedCwd = "C:\\Users\\Administrator\\.gemini\\antigravity\\worktrees\\nex_bot\\debug_issue_analysis";
     const mainCwd = "D:\\ProgrammingProjects\\nex_bot";
@@ -1317,6 +1566,22 @@ describe("Git workspace card", () => {
     await click(container.querySelector('button[aria-label="Git 工作区"]'));
     await flush();
     expect(worktreeText()).toBe("主工作树");
+
+    // bound worktree alias replaces raw folder name in the Git card
+    fixture.fetchGit.mockResolvedValue({
+      source: "worktree",
+      project: mainCwd,
+      worktree: linkedCwd,
+      worktreeName: "长期优化工作树",
+      branch: "feat/long-term-opt",
+      head: "5f30f134",
+      files: [],
+      added: 0,
+      removed: 0,
+    });
+    await click(container.querySelector('button[aria-label="刷新 Git 状态"]'));
+    await flush();
+    expect(worktreeText()).toBe("长期优化工作树");
   });
 });
 
@@ -1392,5 +1657,37 @@ describe("side chats from Core", () => {
   it("does not offer a side chat for a session whose computer is offline or cannot run its tool", async () => {
     await mount({ devices: [device({ online: false })], sessions: [session({ online: false })] }, "dev1:claude:s1");
     expect(container.querySelector('button[aria-label="新建侧边聊天"]')).toBeNull();
+  });
+
+  it("renders settingsView inside the main pane while keeping the slotted NexAgent sidebar interactive", async () => {
+    const rows = { devices: [device()], sessions: [session({ title: "修复登录", lastActivityAt: Date.now() })] };
+    fixture.fetchSnapshot.mockResolvedValue(rows);
+    fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: [], queues: [] });
+    const onExitSettings = vi.fn();
+    await act(async () => {
+      root.render(createElement(CliAgentsWorkspace, {
+        sidebar: (slot) => createElement("aside", { className: "test-sidebar" }, slot.list),
+        sidebarList: true,
+        dark: false,
+        collapsed: false,
+        onSwitchMode: () => {},
+        settingsView: createElement("div", { "data-testid": "embedded-settings" }, "设置内容"),
+        onExitSettings,
+        stream,
+      }));
+    });
+    await flush();
+
+    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="embedded-settings"]')?.textContent).toBe("设置内容");
+    expect(container.querySelector(".cli-body")).toBeNull();
+    expect(container.querySelector(".test-sidebar")?.textContent).toContain("修复登录");
+    expect(container.querySelector(".test-sidebar .cli-row.is-selected")).toBeNull();
+
+    await click(container.querySelector(".test-sidebar .cli-row-main"));
+    expect(onExitSettings).toHaveBeenCalledTimes(1);
+
+    await click(container.querySelector(".test-sidebar .na-new-session"));
+    expect(onExitSettings).toHaveBeenCalledTimes(2);
   });
 });

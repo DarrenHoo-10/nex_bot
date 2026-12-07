@@ -6,18 +6,17 @@ import {
   CLI_LIMITS, CLI_MODEL_LIMITS, CLI_EFFORTS, SUMMARY_MAX,
   cliRef, isCliEffort, parseDeviceCliMessage, truncateUtf8,
   type CliErrorCode, type CliItem, type CliLaunchOptions, type CliModelCatalog,
-  type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliSessionRef, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
+  type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { CLI_IMAGE_PREFIX, CLI_VIDEO_MAX_BYTES, isVideoMime, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
 import {
   isInsideDir,
-  isLeadAllowedTempFilePath,
-  isLeadBlockedShellCommand,
   isSafeAutoApproveNexCommand,
   sessionInstruction,
 } from "./team-cli.ts";
 import { execCli } from "../../procs.ts";
 import { AgyAcp, AgyAcpError } from "./agy-acp.ts";
+import { ElicitationAnswerError, elicitationContent, elicitationFields, elicitationQuestions } from "./agy-elicitation.ts";
 import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
   type AgyNativeSession, type AgyRecord, type AgyWriters,
@@ -56,7 +55,6 @@ interface AgyOptions {
   emit: (message: DeviceCliMessage) => void;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   teamConfig?: () => CliTeamDeviceConfig;
-  isActiveTeamLead?: (ref: CliSessionRef) => boolean;
   teamEnv?: (sessionId: string) => Promise<Record<string, string>>;
   onTeamBound?: (pendingId: string, realId: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
@@ -106,13 +104,6 @@ interface Request {
   reply: (result: unknown) => Promise<void>;
 }
 
-interface RequestField {
-  key: string;
-  label: string;
-  options: string[];
-  type: "string" | "boolean" | "number" | "integer";
-}
-
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   if ((error instanceof AgyAcpError && error.rpcCode === -32000 && /auth/i.test(message)) || /sign.?in|authenticat|logged in|invalid_grant|oauth/i.test(message)) {
@@ -160,23 +151,6 @@ function chosenConfig(response: AgyRecord, id: string, category: string): AgyRec
 function nativeModel(response: AgyRecord): string | undefined {
   const config = chosenConfig(response, "model", "model");
   return agyModelId(config.currentValue ?? agyRecord(response.models).currentModelId);
-}
-
-function fieldsOf(schema: AgyRecord): RequestField[] | null {
-  const entries = Object.entries(agyRecord(schema.properties));
-  if (schema.type !== "object" || !entries.length || entries.length > CLI_LIMITS.requestQuestions) return null;
-  const fields: RequestField[] = [];
-  for (const [key, value] of entries) {
-    const field = agyRecord(value);
-    const type = field.type;
-    if (!key || key === "__proto__" || (type !== "string" && type !== "boolean" && type !== "number" && type !== "integer")) return null;
-    const enumOptions = agyArray(field.enum).filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= CLI_LIMITS.requestOption);
-    if (field.enum && (!enumOptions.length || enumOptions.length !== agyArray(field.enum).length || enumOptions.length > CLI_LIMITS.requestOptions)) return null;
-    const caption = agyString(field.title ?? field.description) || key;
-    const label = clipUnits(entries.length > 1 ? `${key} · ${caption}` : caption, CLI_LIMITS.requestQuestion);
-    fields.push({ key, label, options: type === "boolean" ? ["是", "否"] : enumOptions, type });
-  }
-  return new Set(fields.map((field) => field.label)).size === fields.length ? fields : null;
 }
 
 /** Resolve only signed NexAgent media from the bound Core. Never put their ticket in AGY's transcript. */
@@ -380,7 +354,6 @@ export class AgyRuntime {
     if (known) {
       if (!Object.keys(settings).length) return;
       if (known.active) throw new AgyError("busy", "等当前轮结束后再更改 Antigravity 设置");
-      if (!known.acp) await this.requireAvailableWriter(row.nativeId);
       const acp = await this.connect(known, true);
       try {
         await this.configure(known, acp, settings);
@@ -392,7 +365,6 @@ export class AgyRuntime {
       }
       return;
     }
-    await this.requireAvailableWriter(row.nativeId, row.configDir);
     const session = this.session(row.nativeId, row.cwd, settings, row.configDir);
     await this.connect(session, true);
     this.sessions.set(session.id, session);
@@ -582,7 +554,8 @@ export class AgyRuntime {
     clearTimeout(session.idle);
     if (!session.acp || this.disposed) return;
     session.idle = setTimeout(() => {
-      if (session.active) return;
+      // a turn still running when the timer fires: look again after another idle period
+      if (session.active) return this.armIdle(session);
       void this.retire(session).then(() => {
         if (!session.isWorker && !session.active && !session.acp && session.count === 0 && !this.native.get(session.id)?.row.transcript) {
           this.sessions.delete(session.id);
@@ -599,7 +572,6 @@ export class AgyRuntime {
     let turn = session.active;
     if (steer && (!turn || turn.stopping)) throw new AgyError("turn_changed", "目标轮次已经结束");
     if (!steer && turn) throw new AgyError("busy", "当前轮次还在运行");
-    if (!steer && !session.acp) await this.requireAvailableWriter(id);
     const acp = await this.connect(session, true);
     const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
     if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
@@ -692,7 +664,8 @@ export class AgyRuntime {
     if (rpcId === undefined) return;
     const reply = (result: unknown) => acp.respond(rpcId, result);
     if (method === "session/request_permission") this.permission(session, params, reply);
-    else if (method === "elicitation/create" && params.mode === "form") this.question(session, params, reply);
+    // a form is the default mode (MCP), so a request that names none is one
+    else if (method === "elicitation/create" && (params.mode === undefined || params.mode === "form")) this.question(session, params, reply);
     else void acp.refuse(rpcId).catch(() => {});
   }
 
@@ -760,34 +733,12 @@ export class AgyRuntime {
     const key = input.length > 0 && input.length <= CLI_LIMITS.requestDetail ? `${agyString(toolCall.title)}\n${input}` : "";
     const rawInput = agyRecord(toolCall.rawInput);
     const toolKind = agyString(toolCall.kind);
-    const toolTitle = agyString(toolCall.title).toLowerCase();
     const cmdLine = agyString(rawInput.CommandLine);
     const cmdShort = agyString(rawInput.command);
     const consistentCmd = !cmdLine || !cmdShort || cmdLine === cmdShort;
     const rawCmd = consistentCmd ? (cmdLine || cmdShort) : "";
     const cmdCwd = agyString(rawInput.Cwd ?? rawInput.cwd);
     const cwdAllowed = !cmdCwd || isInsideDir(session.cwd, cmdCwd, this.options.platform);
-    // In active collaboration mode, the lead session only plans and decides — never edits project files directly.
-    if (deny && !session.isWorker && session.id && this.options.isActiveTeamLead?.(cliRef("agy", session.id))) {
-      const editTarget =
-        agyString(rawInput.TargetFile) ||
-        agyString(rawInput.file_path) ||
-        agyString(rawInput.AbsolutePath) ||
-        agyString(rawInput.path) ||
-        agyString(rawInput.target_file);
-      const isEditTool =
-        toolKind === "edit" ||
-        toolKind === "write" ||
-        /\b(?:write_to_file|replace_file_content|multi_replace_file_content|edit_file|write_file|create_file|apply_patch|notebook_edit)\b/.test(toolTitle);
-      if (isEditTool && (!editTarget || !isLeadAllowedTempFilePath(editTarget, session.cwd, this.options.platform))) {
-        void reply(selected(deny)).catch(() => {});
-        return;
-      }
-      if ((!toolKind || toolKind === "execute") && rawCmd && isLeadBlockedShellCommand(rawCmd, cmdCwd || session.cwd, this.options.platform)) {
-        void reply(selected(deny)).catch(() => {});
-        return;
-      }
-    }
     const allowNex =
       (this.options.teamConfig?.().allowNexInAsk ?? true) &&
       (!toolKind || toolKind === "execute") &&
@@ -810,25 +761,20 @@ export class AgyRuntime {
 
   private question(session: Session, params: AgyRecord, reply: Request["reply"]): void {
     const cancel = { action: "cancel" };
-    const fields = fieldsOf(agyRecord(params.requestedSchema));
+    const fields = elicitationFields(params.requestedSchema, agyString(params.message));
     if (session.active?.stopping || !fields) { void reply(cancel).catch(() => {}); return; }
     this.openRequest(session, {
       kind: "question", tool: "Antigravity",
-      summary: truncateUtf8(agyString(params.message), SUMMARY_MAX),
-      questions: fields.map((field) => ({ question: field.label, options: field.options.map((label) => ({ label })) })),
+      summary: truncateUtf8(agyString(params.message) || fields[0]!.label, SUMMARY_MAX),
+      questions: elicitationQuestions(fields),
     }, reply, cancel, (args) => {
       if (args.decision !== "allow") return { action: "decline" };
-      const content: Record<string, string | boolean | number> = Object.create(null);
-      for (const field of fields) {
-        const value = args.answers?.[field.label] ?? (fields.length === 1 ? args.message : undefined);
-        if (!value || (field.options.length && !field.options.includes(value))) throw new AgyError("invalid", "请选择或填写 Antigravity 提问的有效答案");
-        if (field.type === "number" || field.type === "integer") {
-          const n = Number(value);
-          if (!Number.isFinite(n) || (field.type === "integer" && !Number.isSafeInteger(n))) throw new AgyError("invalid", "Antigravity 需要数字答案");
-          content[field.key] = n;
-        } else content[field.key] = field.type === "boolean" ? value === "是" : value;
+      try {
+        return { action: "accept", content: elicitationContent(fields, args.answers, args.message) };
+      } catch (error) {
+        if (error instanceof ElicitationAnswerError) throw new AgyError("invalid", error.message);
+        throw error;
       }
-      return { action: "accept", content };
     });
   }
 

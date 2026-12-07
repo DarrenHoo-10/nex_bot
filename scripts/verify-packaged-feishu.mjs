@@ -53,7 +53,7 @@ try {
     assert.equal(response.status, 200, route);
     return response.json();
   };
-  const { botId } = await api("agents/finance");
+  const { id: botId } = await api("bots", { name: "金融助手" });
   await api("feishu/register/start", { botId });
   let job;
   const deadline = Date.now() + 5000;

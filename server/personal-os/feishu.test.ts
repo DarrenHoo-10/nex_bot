@@ -102,8 +102,9 @@ describe("feishu connector in disposable Core", () => {
     const missing = await f.api("feishu/register/start", { botId: "" });
     expect(missing.status).toBe(400);
     await f.connectFake();
-    expect(f.fake.registrationPresets[0]).toMatchObject({
-      name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/graphic-secretary-01.png",
+    expect(f.fake.registrationRequests[0]).toMatchObject({
+      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/graphic-secretary-01.png" },
+      addons: { scopes: { tenant: expect.arrayContaining(["application:application:patch"]) } },
     });
     const [app] = (await f.state()).apps;
     expect((await f.api("state")).body.connectors).toContainEqual(expect.objectContaining({ id: app.id, kind: "feishu" }));

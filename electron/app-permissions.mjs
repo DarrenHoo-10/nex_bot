@@ -80,7 +80,7 @@ export function appPermissionAllowed(permission, requestingUrlOrOrigin, renderer
  * @param {{ isMainFrame?: boolean, mediaTypes?: string[], mediaType?: string }} [details] Request details
  * @returns {boolean} True only for the Cloud's own microphone request
  */
-function cloudHomeMicrophoneAllowed(permission, requestingUrlOrOrigin, homeOrigin, details) {
+export function trustedMicrophoneAllowed(permission, requestingUrlOrOrigin, homeOrigin, details) {
   // This computer's media rule with the Cloud as the trusted origin, narrowed
   // to the main frame and never getDisplayMedia (empty mediaTypes).
   if (permission !== "media" || details?.isMainFrame !== true || details.mediaTypes?.length === 0) return false;
@@ -134,7 +134,7 @@ export function remoteClipboardWriteAllowed(permission, requestingUrlOrOrigin, a
 export function appPermissionHandlers({ rendererOrigin, mainContents, cloudHomeOrigin, cloudHomeRestoring = () => null, activeRemoteOrigin = () => null }) {
   // The main window's page asking for the microphone: its Cloud's own ask, if it is the Cloud.
   const asksAsCloud = (contents, permission, requesting, details) =>
-    Boolean(contents) && contents === mainContents() && cloudHomeMicrophoneAllowed(permission, requesting, requesting, details);
+    Boolean(contents) && contents === mainContents() && trustedMicrophoneAllowed(permission, requesting, requesting, details);
   // The active remote server's page, or the person's own Cloud, in the main
   // window's own main frame, writing the clipboard: one rule for both.
   const clipboardWrite = (contents, permission, requesting, details) =>
@@ -143,7 +143,7 @@ export function appPermissionHandlers({ rendererOrigin, mainContents, cloudHomeO
       remoteClipboardWriteAllowed(permission, requesting, cloudHomeOrigin(), details));
   const allowed = (contents, permission, requesting, details) =>
     appPermissionAllowed(permission, requesting, rendererOrigin(), details) ||
-    (asksAsCloud(contents, permission, requesting, details) && cloudHomeMicrophoneAllowed(permission, requesting, cloudHomeOrigin(), details)) ||
+    (asksAsCloud(contents, permission, requesting, details) && trustedMicrophoneAllowed(permission, requesting, cloudHomeOrigin(), details)) ||
     clipboardWrite(contents, permission, requesting, details);
   return {
     // Only a request may wait (Electron answers it through the callback). A

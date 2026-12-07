@@ -8,7 +8,7 @@ export interface ConnectorTool {
 export interface ConnectorView {
   id: string;
   provider: "mcp" | "gmail" | "github";
-  kind?: "mcp" | "feishu";
+  kind?: "mcp" | "feishu" | "wecom";
   name: string;
   account: string | null;
   url: string;
@@ -57,3 +57,19 @@ export interface ConnectorMonitorView {
   /** Only present in the save response: the webhook secret, shown exactly once. */
   webhookSecret?: string;
 }
+
+export interface WecomAppView {
+  id: string;
+  wecomBotId: string;
+  name: string | null;
+  botId: string;
+  botName: string;
+  enabled: boolean;
+  version: number;
+  connection: "idle" | "connected" | "disabled" | "error";
+  error: string | null;
+  ownerBound: boolean;
+  bindCode: string | null;
+  bindExpiresAt: number | null;
+}
+export interface WecomState { apps: WecomAppView[] }

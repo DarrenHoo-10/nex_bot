@@ -26,14 +26,44 @@ export class CliImages {
     const maxBytes = isVideo ? videoAttachmentLimit : attachmentLimit;
     if (bytes.length > maxBytes) throw new CliOpError("too_large", isVideo ? "视频不能超过 25 MB" : "图片不能超过 5 MB");
     const fileId = id(), ciphertext = this.store.encrypt(bytes.toString("base64"));
+    let expired: string[] = [];
     this.store.transaction(() => {
-      this.store.run("DELETE FROM cli_agent_images WHERE published=0 AND created_at<?", now() - UNPUBLISHED_TTL);
+      expired = this.expireUnpublished();
       this.files.checkQuota(bytes.length);
       this.store.insert("cli_agent_images", { id: fileId, device_id: deviceId, origin, mime, size: bytes.length, ciphertext, created_at: now() });
     });
+    void this.deleteObjects(expired);
     const job = this.persist(fileId, ciphertext);
     this.store.attachmentJobs.set(fileId, job);
     return job.finally(() => this.store.attachmentJobs.delete(fileId)).then(() => ({ path: CLI_IMAGE_PREFIX + fileId }));
+  }
+
+  /** Deletes image rows that were uploaded but never sent within a day and returns their stored object keys. */
+  private expireUnpublished(): string[] {
+    const rows = this.store.all("SELECT id,object_key FROM cli_agent_images WHERE published=0 AND created_at<?", now() - UNPUBLISHED_TTL)
+      .filter((row) => !this.store.attachmentJobs.has(String(row.id)));
+    for (const row of rows) this.store.run("DELETE FROM cli_agent_images WHERE id=? AND published=0", String(row.id));
+    return rows.map((row) => row.object_key).filter((key): key is string => typeof key === "string" && key.length > 0);
+  }
+
+  private async deleteObjects(keys: string[]): Promise<void> {
+    const objects = this.store.attachmentObjects;
+    if (!objects?.delete || !keys.length) return;
+    await Promise.all(keys.map((key) => objects.delete!(key).catch(() => undefined)));
+  }
+
+  /** Periodic cleanup: unsent uploads older than a day lose their row and stored object.
+   * Published images are referenced by chat history and are never removed here. */
+  async sweepUnpublished(): Promise<number> {
+    let expired: string[] = [];
+    let count = 0;
+    this.store.transaction(() => {
+      const before = Number(this.store.get("SELECT COUNT(*) AS n FROM cli_agent_images")?.n ?? 0);
+      expired = this.expireUnpublished();
+      count = before - Number(this.store.get("SELECT COUNT(*) AS n FROM cli_agent_images")?.n ?? 0);
+    });
+    await this.deleteObjects(expired);
+    return count;
   }
 
   private async persist(fileId: string, ciphertext: string) {

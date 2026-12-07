@@ -371,7 +371,7 @@ describe('Episode archives', () => {
   });
 
   describe('long-term memory sources', () => {
-    it('retains closed episode archives as experiences whose sources are verified by id and hash', async () => {
+    it('retains closed episode archives as the assistant\'s reading, whose sources are verified by id and hash', async () => {
       const f = await fixture(), { app, fake, bot } = f, memory = app.runtime.memory.personal;
       memory.saveGlobal({ version: 0, enabled: true, model: 'fixture-memory' });
       fake.scripts.push('第一段回答', '第二段回答');
@@ -383,8 +383,9 @@ describe('Episode archives', () => {
       await pump(app);
       const rows = app.store.all('SELECT * FROM assistant_memories WHERE refs_json LIKE ?', `%${ref}%`);
       expect(rows.length).toBeGreaterThan(0);
-      // Tool outcomes are experiences, and the source carries the id and the hash of the archive's text.
-      const row = rows.find(item => item.kind === 'experience')!;
+      // An archive is a summary, not the user's own words: what comes of it is the assistant's reading, filed by what it is
+      // about (memory v2), and the source carries the id and the hash of the archive's text.
+      const row = rows.find(item => item.asserted_by === 'assistant')!;
       expect(row).toBeDefined();
       expect(JSON.parse(String(row.refs_json))).toEqual([{ id: ref, hash: hash(episodeText(episode)) }]);
       expect(memory.rows(bot).some(item => item.id === row.id)).toBe(true);

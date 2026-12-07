@@ -23,8 +23,7 @@
 // for this prompt (permission_suggestions) for the rest of the session only.
 import net from "node:net";
 
-const MODES = new Set(["question", "nex_pre", "lead_guard", "permission", "post", "stop"]);
-const LEAD_GUARD_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+const MODES = new Set(["question", "nex_pre", "permission", "post", "stop"]);
 const STDIN_LIMIT = 8 * 1024 * 1024;
 const REPLY_LIMIT = 256 * 1024;
 const DELIVER_WAIT_MS = 3000;
@@ -119,15 +118,22 @@ function exchange(pipe, line, waitMs, parentWatch) {
       // When Claude Code ends this hook because the prompt was answered in the
       // terminal, it may kill only the shell around us. Leave when it is gone,
       // which closes the connection and tells the bridge the prompt is closed.
+      // Only a parent seen alive and then gone counts: on Windows the Electron runtime
+      // (NexBot Client.exe as node) under PowerShell gets ESRCH for a parent that is
+      // still running, and leaving on that closed every question card within a second.
       if (parentWatch) {
         const parent = process.ppid;
-        watch = setInterval(() => {
+        let seen = false;
+        const look = () => {
           try {
             process.kill(parent, 0);
+            seen = true;
           } catch {
-            finish(null);
+            if (seen) finish(null);
           }
-        }, 1000);
+        };
+        look();
+        watch = seen ? setInterval(look, 1000) : null;
       }
       socket.write(line + "\n");
     });
@@ -159,9 +165,6 @@ async function main() {
   }
   if (input === null || typeof input !== "object" || Array.isArray(input)) return null;
   if (mode === "question" && (input.hook_event_name !== "PreToolUse" || input.tool_name !== "AskUserQuestion")) return null;
-  if (mode === "lead_guard") {
-    if (input.hook_event_name !== "PreToolUse" || !LEAD_GUARD_TOOLS.has(input.tool_name)) return null;
-  }
   if (mode === "nex_pre") {
     if (input.hook_event_name !== "PreToolUse" || (input.tool_name !== "Bash" && input.tool_name !== "PowerShell")) return null;
     // Validate raw command length BEFORE slim() so a >MAX_STRING payload can never be truncated into a false allow.
@@ -175,8 +178,7 @@ async function main() {
     if (hasCmd && hasCmdLine && rawToolInput.command !== rawToolInput.CommandLine) return null;
     const rawCmd = hasCmd ? rawToolInput.command : rawToolInput.CommandLine;
     if (!rawCmd) return null;
-    // For oversized commands (>MAX_STRING), mark truncated so the bridge never auto-allows them,
-    // while still letting active collaboration lead guards inspect the command header/redirections.
+    // Mark oversized commands so the bridge never auto-allows a truncated command.
     if (rawCmd.length > MAX_STRING) input.tool_input = { ...rawToolInput, __oversized: true };
   }
   const sent = {
@@ -194,31 +196,12 @@ async function main() {
   const reply = await exchange(pipe, line, waitMs, interactive);
   if (!reply || reply.v !== 1) return null;
   if (mode === "nex_pre") {
-    if (reply.decision === "deny") {
-      return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: reply.message || "Blocked in collaboration lead mode.",
-        },
-      };
-    }
     if (reply.decision !== "allow") return null;
     return {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
         permissionDecision: "allow",
         permissionDecisionReason: "Allowed standalone nex collaboration command",
-      },
-    };
-  }
-  if (mode === "lead_guard") {
-    if (reply.decision !== "deny") return null;
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: reply.message || "Blocked in collaboration lead mode.",
       },
     };
   }

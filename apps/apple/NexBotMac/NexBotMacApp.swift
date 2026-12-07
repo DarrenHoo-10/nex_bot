@@ -35,6 +35,7 @@ final class UIState {
     /// 待办 and Agent 会话 take the place of the conversation; only one of them at a time.
     var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
     var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
+    var agentTimeline = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
     /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
@@ -140,6 +141,9 @@ struct NexBotMacApp: App {
                     .disabled(model.workspace == nil)
             }
             CommandGroup(after: .toolbar) {
+                Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(model.workspace == nil)
                 Button("停止当前任务") { Task { await currentConversation?.stop() } }
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(currentConversation?.canStop != true)
@@ -164,7 +168,7 @@ struct NexBotMacApp: App {
                 .environment(ui)
                 .environment(device)
         } label: {
-            MenuBarLabel(count: model.workspace?.pendingApprovalCount ?? 0, paused: device.state.paused == true)
+            MenuBarLabel(count: model.workspace?.pendingApprovalCount ?? 0)
         }
     }
 

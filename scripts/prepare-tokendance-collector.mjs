@@ -3,16 +3,14 @@
 //
 // Resolution order:
 //   1. NEX_SKIP_TOKENDANCE_COLLECTOR=1 -> skip
-//   2. NEX_TOKENDANCE_COLLECTOR_BIN -> copy explicit prebuilt executable
-//   3. NEX_TOKENDANCE_COLLECTOR_CACHE_DIR/<platform>-<arch>/<exe> -> copy prebuilt
-//   4. Already staged dist-native/tokendance-collector/<platform>-<arch>/<exe> matching pinned commit
-//   5. Persistent per-commit user cache ~/.cache/nexbot/tokendance-collector/<commit>/<platform>-<arch>/<exe>
-//   6. Build via Cargo from a local TokenDance checkout (NEX_TOKENDANCE_REPO, ../TokenDance, ~/TokenDance, etc.)
-//   7. Shallow-clone TokenDance at the pinned commit into a temporary cache dir and build via Cargo
+//   2. Prebuilt executable (NEX_TOKENDANCE_COLLECTOR_BIN, cache dir or staged) with matching sibling .version
+//   3. Persistent cache for the pinned commit and NexBot patch
+//   4. Check out the pinned commit from local git objects or the upstream remote, apply the patch and build
 //
 // Usage: node scripts/prepare-tokendance-collector.mjs [--root DIR]
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -29,6 +27,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const TOKENDANCE_COLLECTOR_COMMIT = "e0c52325917e3d855e42223babaec8c6d1178ed7";
 export const TOKENDANCE_DEFAULT_GIT_URL = "https://github.com/DarrenHoo-10/token_dance.git";
+const quotaPatch = fileURLToPath(new URL("../third_party/tokendance-collector/quota-windows.patch", import.meta.url));
+const collectorRevision = `${TOKENDANCE_COLLECTOR_COMMIT}-${createHash("sha256").update(readFileSync(quotaPatch)).digest("hex").slice(0, 16)}`;
 
 const SUPPORTED_TARGETS = new Set(["win32-x64", "darwin-arm64", "darwin-x64"]);
 
@@ -58,13 +58,15 @@ function findLocalTokenDanceRepo(root, env = process.env) {
 
   for (const dir of candidates) {
     const manifest = path.join(dir, "collector", "Cargo.toml");
-    if (existsSync(manifest)) return dir;
+    if (existsSync(manifest) && spawnSync("git", ["-C", dir, "cat-file", "-e", `${TOKENDANCE_COLLECTOR_COMMIT}^{commit}`], { stdio: "ignore" }).status === 0) {
+      return path.resolve(dir);
+    }
   }
   return null;
 }
 
-function userCacheBinaryPath(platform, arch, commit = TOKENDANCE_COLLECTOR_COMMIT) {
-  const cacheRoot = path.join(os.homedir(), ".cache", "nexbot", "tokendance-collector", commit, `${platform}-${arch}`);
+function userCacheBinaryPath(platform, arch) {
+  const cacheRoot = path.join(os.homedir(), ".cache", "nexbot", "tokendance-collector", collectorRevision, `${platform}-${arch}`);
   return path.join(cacheRoot, collectorExecutableName(platform));
 }
 
@@ -92,8 +94,7 @@ function buildFromCollectorDir(collectorDir, platform, cargoBin) {
   return built;
 }
 
-function cloneAndBuildPinned(platform, arch, cargoBin, env = process.env) {
-  const gitUrl = (env.NEX_TOKENDANCE_GIT_URL || TOKENDANCE_DEFAULT_GIT_URL).trim();
+function cloneAndBuildPinned(platform, arch, cargoBin, gitUrl) {
   const baseCache = path.join(os.homedir(), ".cache", "nexbot");
   mkdirSync(baseCache, { recursive: true });
   const tempRepo = mkdtempSync(path.join(baseCache, `tokendance-src-${TOKENDANCE_COLLECTOR_COMMIT.slice(0, 8)}-`));
@@ -106,14 +107,16 @@ function cloneAndBuildPinned(platform, arch, cargoBin, env = process.env) {
     const fetchArgs = ["fetch", "--depth", "1", "origin", TOKENDANCE_COLLECTOR_COMMIT];
     const fetchRes = spawnSync("git", fetchArgs, { cwd: tempRepo, stdio: "inherit" });
     if (fetchRes.status !== 0) {
-      throw new Error(`git fetch ${gitUrl} ${TOKENDANCE_COLLECTOR_COMMIT} failed`);
+      throw new Error(`git fetch of TokenDance commit ${TOKENDANCE_COLLECTOR_COMMIT} failed`);
     }
-    const checkout = spawnSync("git", ["checkout", "-q", "FETCH_HEAD"], { cwd: tempRepo, stdio: "inherit" });
+    const checkout = spawnSync("git", ["-c", "core.autocrlf=false", "checkout", "-q", "FETCH_HEAD"], { cwd: tempRepo, stdio: "inherit" });
     if (checkout.status !== 0) throw new Error("git checkout FETCH_HEAD failed");
-
+    const patch = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=error", quotaPatch], { cwd: tempRepo, stdio: "inherit" });
+    if (patch.status !== 0) throw new Error("Failed to apply the NexBot collector quota patch");
     const built = buildFromCollectorDir(path.join(tempRepo, "collector"), platform, cargoBin);
     const cached = userCacheBinaryPath(platform, arch);
     copyExecutable(built, cached, platform);
+    writeFileSync(path.join(path.dirname(cached), ".version"), `${collectorRevision}\n`);
     return cached;
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
@@ -147,14 +150,18 @@ export async function prepareTokenDanceCollector({
     } else if (platform !== "win32") {
       chmodSync(stageBin, 0o755);
     }
-    writeFileSync(versionFile, `${TOKENDANCE_COLLECTOR_COMMIT}\n`);
+    writeFileSync(versionFile, `${collectorRevision}\n`);
     console.log(`[tokendance-collector] Staged ${stageBin} (${sourceTag})`);
-    return { staged: true, binaryPath: stageBin, stageDir, source: sourceTag };
+    return { staged: true, binaryPath: stageBin, stageDir, versionFile, source: sourceTag };
   };
 
-  // 1. Explicit single binary override
+  // Older release scripts may point to the previous installer. Fall through to source for unstamped binaries.
+  const matchesRevision = (binary) => {
+    const stamp = path.join(path.dirname(binary), ".version");
+    return existsSync(binary) && existsSync(stamp) && readFileSync(stamp, "utf8").trim() === collectorRevision;
+  };
   const explicit = env.NEX_TOKENDANCE_COLLECTOR_BIN?.trim();
-  if (explicit && existsSync(explicit)) {
+  if (explicit && matchesRevision(explicit)) {
     return finalize(explicit, "env:NEX_TOKENDANCE_COLLECTOR_BIN");
   }
 
@@ -162,46 +169,36 @@ export async function prepareTokenDanceCollector({
   const cacheDir = env.NEX_TOKENDANCE_COLLECTOR_CACHE_DIR?.trim();
   if (cacheDir) {
     const cachedCandidate = path.join(cacheDir, target, exeName);
-    if (existsSync(cachedCandidate)) {
+    if (matchesRevision(cachedCandidate)) {
       return finalize(cachedCandidate, "env:NEX_TOKENDANCE_COLLECTOR_CACHE_DIR");
     }
   }
 
-  // 3. Already staged in dist-native matching pinned commit
-  if (existsSync(stageBin) && existsSync(versionFile)) {
-    const stagedCommit = readFileSync(versionFile, "utf8").trim();
-    if (stagedCommit === TOKENDANCE_COLLECTOR_COMMIT) {
-      return finalize(stageBin, "staged-reuse");
-    }
+  // 3. Already staged in dist-native for this patched source revision
+  if (matchesRevision(stageBin)) {
+    return finalize(stageBin, "staged-reuse");
   }
 
-  // 4. Persistent user cache for this exact pinned commit
+  // 4. Persistent user cache for this patched source revision
   const userCached = userCacheBinaryPath(platform, arch);
-  if (existsSync(userCached)) {
+  if (matchesRevision(userCached)) {
     return finalize(userCached, "user-cache");
   }
 
   const mustStage = required ?? (env.NEX_REQUIRE_TOKENDANCE_COLLECTOR === "1" || env.CI !== "true");
   const cargoBin = resolveCargoBin(platform);
   if (!cargoBin) {
-    const msg = "Rust cargo toolchain not found; cannot build tokendance-collector. Install Rust or set NEX_TOKENDANCE_COLLECTOR_BIN.";
+    const msg = "Rust cargo toolchain not found. Install Rust or point NEX_TOKENDANCE_COLLECTOR_BIN to a binary with a matching sibling .version.";
     if (mustStage) throw new Error(msg);
     console.warn(`[tokendance-collector] ${msg} (continuing in CI)`);
     return { staged: false, reason: "no-cargo" };
   }
 
   try {
-    // 5. Local TokenDance checkout
     const localRepo = findLocalTokenDanceRepo(root, env);
-    if (localRepo) {
-      const built = buildFromCollectorDir(path.join(localRepo, "collector"), platform, cargoBin);
-      copyExecutable(built, userCached, platform);
-      return finalize(built, `local-build:${localRepo}`);
-    }
-
-    // 6. Clone pinned commit from GitHub and cache
-    const cachedBuilt = cloneAndBuildPinned(platform, arch, cargoBin, env);
-    return finalize(cachedBuilt, `git-build:${TOKENDANCE_COLLECTOR_COMMIT.slice(0, 8)}`);
+    const source = localRepo ?? (env.NEX_TOKENDANCE_GIT_URL || TOKENDANCE_DEFAULT_GIT_URL).trim();
+    const cachedBuilt = cloneAndBuildPinned(platform, arch, cargoBin, source);
+    return finalize(cachedBuilt, `git-build:${collectorRevision}`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     if (mustStage) throw new Error(`[tokendance-collector] Failed to prepare sidecar for ${target}: ${detail}`);

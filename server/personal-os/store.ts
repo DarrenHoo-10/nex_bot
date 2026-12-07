@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { mkdirSync, readFileSync, realpathSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { callRetentionSchema } from "./call-retention.ts";
 import { basicActions, isSkillMutation } from "./policy.ts";
 import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
@@ -14,15 +15,15 @@ import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
-import { rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoSchema } from "./todo-schema.ts";
-import { cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild } from "./cli-agents/schema.ts";
+import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -735,6 +736,98 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 69, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=70")) this.transaction(() => {
+      const schema = `CREATE TABLE file_annotations (
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, revision TEXT NOT NULL,
+        id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, ciphertext TEXT NOT NULL,
+        PRIMARY KEY(bot_id,revision,id)
+      ) STRICT;
+      CREATE TRIGGER delete_bot_file_annotations AFTER UPDATE OF status ON bots WHEN NEW.status='deleted'
+        BEGIN DELETE FROM file_annotations WHERE bot_id=NEW.id; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 70, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=71")) this.transaction(() => {
+      const schema = `CREATE TABLE personal_wecom_apps (
+        connector_id TEXT PRIMARY KEY REFERENCES personal_connectors(id) ON DELETE CASCADE,
+        wecom_bot_id TEXT NOT NULL UNIQUE, bot_secret TEXT NOT NULL, name TEXT, owner_userid TEXT,
+        bind_code TEXT, bind_expires_at INTEGER, bind_attempts INTEGER NOT NULL DEFAULT 0,
+        bot_id TEXT NOT NULL REFERENCES bots(id), receiver_generation INTEGER NOT NULL DEFAULT 1, verified_at INTEGER,
+        connection TEXT NOT NULL CHECK(connection IN ('idle','connected','disabled','error')),
+        error TEXT, created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE personal_wecom_messages (
+        message_id TEXT NOT NULL, wecom_bot_id TEXT NOT NULL REFERENCES personal_wecom_apps(wecom_bot_id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL, chat_type TEXT NOT NULL CHECK(chat_type IN ('single','group')), req_id TEXT, sender_userid TEXT NOT NULL,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, input_seq INTEGER, created_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('processing','completed','failed')), lease_until INTEGER, lease_token TEXT,
+        CHECK((state='processing')=(lease_until IS NOT NULL) AND (state='processing')=(lease_token IS NOT NULL)),
+        PRIMARY KEY(wecom_bot_id,message_id)
+      ) STRICT;
+      CREATE INDEX wecom_message_task ON personal_wecom_messages(task_id,input_seq);
+      CREATE INDEX wecom_message_age ON personal_wecom_messages(created_at);
+      CREATE TABLE personal_wecom_task_origins (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        connector_id TEXT REFERENCES personal_connectors(id) ON DELETE SET NULL,
+        bot_id TEXT NOT NULL REFERENCES bots(id), receiver_generation INTEGER NOT NULL,
+        chat_id TEXT, chat_type TEXT, sender_userid TEXT
+      ) STRICT;
+      CREATE INDEX wecom_private_origin ON personal_wecom_task_origins(connector_id,receiver_generation,chat_type,sender_userid);
+      CREATE TRIGGER wecom_config_changed AFTER UPDATE OF bot_id,bot_secret,name ON personal_wecom_apps BEGIN
+        UPDATE personal_connectors SET name=COALESCE(NEW.name,'企业微信'),version=version+1 WHERE id=NEW.connector_id;
+      END;
+      CREATE TRIGGER wecom_receiver_changed AFTER UPDATE OF bot_id ON personal_wecom_apps WHEN OLD.bot_id!=NEW.bot_id BEGIN
+        UPDATE personal_wecom_apps SET receiver_generation=OLD.receiver_generation+1 WHERE connector_id=NEW.connector_id;
+      END;
+      CREATE TRIGGER wecom_immutable_origin BEFORE UPDATE ON personal_wecom_task_origins
+        WHEN NEW.connector_id IS NOT NULL OR NEW.task_id!=OLD.task_id OR NEW.bot_id!=OLD.bot_id OR NEW.receiver_generation!=OLD.receiver_generation
+        BEGIN SELECT RAISE(ABORT,'immutable WeCom task origin'); END;
+      CREATE TRIGGER wecom_forget_destination AFTER UPDATE OF connector_id ON personal_wecom_task_origins
+        WHEN NEW.connector_id IS NULL BEGIN
+          UPDATE personal_wecom_task_origins SET chat_id=NULL, chat_type=NULL, sender_userid=NULL WHERE task_id=NEW.task_id;
+        END;
+      CREATE TABLE personal_wecom_outbound (
+        source_key TEXT PRIMARY KEY, wecom_bot_id TEXT NOT NULL REFERENCES personal_wecom_apps(wecom_bot_id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL, message_id TEXT, answer_id TEXT, actionable INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'sending' CHECK(state IN ('sending','sent','retry','unknown')), retry_at INTEGER
+      ) STRICT;
+      CREATE INDEX wecom_outbound_answer ON personal_wecom_outbound(answer_id,state);`;
+      this.db.exec(schema);
+      for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+        this.db.exec(`CREATE TRIGGER sync_wecom_apps_${operation} AFTER ${operation} ON personal_wecom_apps
+          BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
+      }
+      this.insert("schema_migrations", { version: 71, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=72")) this.transaction(() => {
+      const schema = `ALTER TABLE agent_messages ADD COLUMN deleted_at INTEGER;
+        CREATE VIEW visible_agent_messages AS SELECT m.*,m.rowid AS rowid FROM agent_messages m
+          WHERE m.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.conversation_id AND c.status='deleted');
+        ALTER TABLE group_messages ADD COLUMN deleted_at INTEGER;
+        CREATE TABLE message_deletion_jobs(id TEXT PRIMARY KEY,bot_id TEXT REFERENCES bots(id),group_id TEXT,
+          message_ids TEXT NOT NULL CHECK(json_valid(message_ids)),cursor INTEGER NOT NULL DEFAULT 0,
+          document_cursor INTEGER NOT NULL DEFAULT 0,ledger_cursor INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,next_attempt INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,completed_at INTEGER,
+          CHECK((bot_id IS NULL) != (group_id IS NULL))) STRICT;
+        CREATE INDEX message_deletion_pending ON message_deletion_jobs(bot_id,created_at) WHERE completed_at IS NULL;
+        CREATE TABLE message_forward_receipts(id TEXT PRIMARY KEY,request_hash TEXT NOT NULL) STRICT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 72, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=73")) this.transaction(() => {
+      this.db.exec(callRetentionSchema);
+      this.insert("schema_migrations", { version: 73, checksum: hash(callRetentionSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=74")) this.transaction(() => {
+      this.db.exec(todoInboxSchema);
+      this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
+    });
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema]] as const) {
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
+        this.db.exec(schema);
+        this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });
+      });
+    }
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

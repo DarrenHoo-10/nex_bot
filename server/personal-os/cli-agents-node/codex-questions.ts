@@ -1,0 +1,377 @@
+// Codex's non-blocking question tool, `request_user_input_async`, as NexBot
+// question cards. The model calls it with `{questions: [{title, options?}]}`;
+// the call returns `{"accepted":true}` at once and the turn may go on or end.
+// The person's choice reaches the model later as an ordinary user message that
+// the Codex app writes in a fixed envelope:
+//
+//   <send_user_message_question_reply>
+//   [{"questionItemId":"[\"request_user_input_async\",\"call_…\",0]","question":"…","answer":"…"}]
+//   </send_user_message_question_reply>
+//
+// Nothing tells a client that such a question is waiting except the session
+// file, so this reads the end of a Codex rollout when the session changes and
+// keeps one card open for every question that no later user message answered.
+// Answering a card sends the same envelope the Codex app sends.
+import { open } from "node:fs/promises";
+import { CLI_LIMITS, SUMMARY_MAX, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+
+export const CODEX_ASYNC_QUESTION_TOOL = "request_user_input_async";
+const REPLY_OPEN = "<send_user_message_question_reply>";
+const REPLY_CLOSE = "</send_user_message_question_reply>";
+/** Messages the CLI or nex_bot writes as `user` that are not the person speaking. */
+const NOT_THE_PERSON = /^\s*(<environment_context>|<user_instructions>|<turn_aborted>|<permissions instructions>|# AGENTS\.md instructions|<INSTRUCTIONS>|<subagent_notification>|<!-- nexagent-team:)/;
+/** How much of a rollout's end is read: questions further back are stale. */
+const TAIL_BYTES = 512 * 1024;
+/** A question older than this gets no card. */
+export const CODEX_QUESTION_MAX_AGE_MS = 24 * 3_600_000;
+/** A card stays open this long (Core caps device requests at two hours). */
+const CARD_TTL_MS = 2 * 3_600_000;
+const HANDLED_KEEP = 500;
+
+type Rec = Record<string, unknown>;
+const isRec = (value: unknown): value is Rec => typeof value === "object" && value !== null && !Array.isArray(value);
+const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+
+/** `text` cut to `max` UTF-16 units without splitting a surrogate pair (items.ts imports this module, so not from there). */
+function clipUnits(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** One question as the card shows it, with the title the reply must repeat. */
+export interface CodexQuestionEntry {
+  /** the card's question text: the title, made unique and clipped to what Core accepts */
+  card: CliRequestQuestion;
+  /** the title exactly as the model wrote it */
+  title: string;
+  /** the protocol's own id for the question (the blocking tool's `id`), when it has one */
+  id?: string;
+}
+
+export interface CodexAsyncQuestion {
+  callId: string;
+  /** epoch ms of the call */
+  ts: number;
+  entries: CodexQuestionEntry[];
+}
+
+function optionOf(value: unknown): CliRequestQuestion["options"][number] | null {
+  if (typeof value === "string") {
+    const label = clipUnits(value.trim(), CLI_LIMITS.requestOption);
+    return label ? { label } : null;
+  }
+  if (!isRec(value)) return null;
+  const label = clipUnits(str(value.label) || str(value.title) || str(value.text), CLI_LIMITS.requestOption);
+  if (!label) return null;
+  const description = clipUnits(str(value.description), CLI_LIMITS.requestDescription);
+  return description ? { label, description } : { label };
+}
+
+/** The questions of a `request_user_input_async` call, or null when none can be asked. Accepts the
+ * documented `{title, options: string[]}` and the `{question, header, options: [{label, description}]}`
+ * shape of the blocking tool, so either reads the same. */
+export function parseCodexAsyncQuestions(input: unknown): CodexQuestionEntry[] | null {
+  let value = input;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRec(value) || !Array.isArray(value.questions)) return null;
+  const entries: CodexQuestionEntry[] = [];
+  const used = new Set<string>();
+  for (const raw of value.questions) {
+    if (!isRec(raw)) continue;
+    const title = str(raw.title) || str(raw.question);
+    if (!title) continue;
+    const base = clipUnits(title, CLI_LIMITS.requestQuestion);
+    // the card answers by question text, so two equal titles need telling apart
+    let text = base;
+    for (let n = 2; used.has(text) || text === "__proto__"; n++) text = `${clipUnits(base, CLI_LIMITS.requestQuestion - 6)} (${n})`;
+    used.add(text);
+    const options: CliRequestQuestion["options"] = [];
+    const labels = new Set<string>();
+    for (const rawOption of Array.isArray(raw.options) ? raw.options : []) {
+      const option = optionOf(rawOption);
+      if (!option || labels.has(option.label)) continue;
+      labels.add(option.label);
+      options.push(option);
+      if (options.length === CLI_LIMITS.requestOptions) break;
+    }
+    const header = clipUnits(str(raw.header), CLI_LIMITS.requestOption);
+    entries.push({
+      title,
+      ...(typeof raw.id === "string" && raw.id ? { id: raw.id } : {}),
+      card: { question: text, ...(header ? { header } : {}), options, ...(raw.multiSelect === true ? { multiSelect: true } : {}) },
+    });
+    if (entries.length === CLI_LIMITS.requestQuestions) break;
+  }
+  return entries.length ? entries : null;
+}
+
+export interface CodexQuestionReplyEntry {
+  callId: string;
+  index: number;
+  question: string;
+  answer: string;
+}
+
+/** The text the Codex app sends for answers to one call. */
+export function codexQuestionReply(callId: string, entries: readonly CodexQuestionEntry[], answers: Readonly<Record<string, string>>): string {
+  const rows: Array<{ questionItemId: string; question: string; answer: string }> = [];
+  entries.forEach((entry, index) => {
+    const answer = answers[entry.card.question]?.trim();
+    if (!answer) return;
+    rows.push({ questionItemId: JSON.stringify([CODEX_ASYNC_QUESTION_TOOL, callId, index]), question: entry.title, answer });
+  });
+  return `${REPLY_OPEN}\n${JSON.stringify(rows)}\n${REPLY_CLOSE}\n`;
+}
+
+/** The answers in a reply envelope, or null when the text is not one. */
+export function parseCodexQuestionReply(text: string): CodexQuestionReplyEntry[] | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(REPLY_OPEN)) return null;
+  const end = trimmed.indexOf(REPLY_CLOSE);
+  const body = trimmed.slice(REPLY_OPEN.length, end < 0 ? undefined : end).trim();
+  let rows: unknown;
+  try {
+    rows = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rows)) return [];
+  const out: CodexQuestionReplyEntry[] = [];
+  for (const row of rows) {
+    if (!isRec(row)) continue;
+    let id: unknown;
+    try {
+      id = typeof row.questionItemId === "string" ? JSON.parse(row.questionItemId) : undefined;
+    } catch {
+      id = undefined;
+    }
+    const callId = Array.isArray(id) && typeof id[1] === "string" ? id[1] : "";
+    const index = Array.isArray(id) && typeof id[2] === "number" ? id[2] : 0;
+    out.push({ callId, index, question: typeof row.question === "string" ? row.question : "", answer: typeof row.answer === "string" ? row.answer : "" });
+  }
+  return out;
+}
+
+function userText(payload: Rec): string {
+  const parts = Array.isArray(payload.content) ? payload.content : [];
+  const texts: string[] = [];
+  for (const part of parts) if (isRec(part) && typeof part.text === "string") texts.push(part.text);
+  return texts.join("\n\n");
+}
+
+function timeOf(record: Rec): number {
+  const ts = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/** The questions in rollout lines (oldest first) that nothing after them answered. A reply closes the
+ * calls it names; any other message from the person closes them all, as they moved on. */
+export function pendingCodexQuestions(lines: readonly string[]): CodexAsyncQuestion[] {
+  const pending = new Map<string, CodexAsyncQuestion>();
+  for (const line of lines) {
+    if (!line.includes('"response_item"')) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRec(record) || record.type !== "response_item" || !isRec(record.payload)) continue;
+    const payload = record.payload;
+    if (payload.type === "function_call" && payload.name === CODEX_ASYNC_QUESTION_TOOL) {
+      const callId = str(payload.call_id);
+      const entries = callId ? parseCodexAsyncQuestions(payload.arguments) : null;
+      if (callId && entries) pending.set(callId, { callId, ts: timeOf(record), entries });
+    } else if (payload.type === "message" && payload.role === "user") {
+      const text = userText(payload);
+      const reply = parseCodexQuestionReply(text);
+      if (reply) {
+        for (const row of reply) pending.delete(row.callId);
+      } else if (text.trim() && !NOT_THE_PERSON.test(text)) {
+        pending.clear();
+      }
+    }
+  }
+  return [...pending.values()];
+}
+
+/** The complete lines of the last `bytes` of a file. */
+export async function readTailLines(file: string, bytes = TAIL_BYTES): Promise<string[]> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const start = Math.max(0, size - bytes);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+    // the first line is cut unless the read began at the start of the file
+    if (start > 0) lines.shift();
+    return lines.filter((line) => line.trim() !== "");
+  } finally {
+    await handle.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cards
+
+export class CodexQuestionError extends Error {
+  constructor(readonly code: "not_found" | "invalid", message?: string) {
+    super(message ?? code);
+  }
+}
+
+export interface CodexQuestionsOptions {
+  emit(message: DeviceCliMessage): boolean;
+  linked(): boolean;
+  now?(): number;
+  /** test seam: the rollout's last lines */
+  readTail?(file: string): Promise<string[]>;
+  log?(message: string): void;
+}
+
+interface OpenCard {
+  id: string;
+  ref: CliSessionRef;
+  question: CodexAsyncQuestion;
+  message: Extract<DeviceCliMessage, { type: "cli.request" }>;
+}
+
+/** The card id of one call: stable, so a re-read or a restart announces the same card and Core keeps one. */
+export function codexQuestionId(ref: CliSessionRef, callId: string): string {
+  return clipUnits(`codex-ask:${ref.slice(ref.indexOf(":") + 1)}:${callId}`, CLI_LIMITS.requestId);
+}
+
+export class CodexQuestions {
+  private readonly open = new Map<string, OpenCard>();
+  /** cards answered or dismissed here; a later read must not raise them again */
+  private readonly handled = new Set<string>();
+  /** reads in flight per session, and whether another read was asked for meanwhile */
+  private readonly reading = new Map<CliSessionRef, { again: boolean; file: string }>();
+  /** closes Core did not hear because the link was down; sent by relink() */
+  private readonly unsent: Array<{ id: string; by: "terminal" | "gone" }> = [];
+
+  constructor(private readonly options: CodexQuestionsOptions) {}
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  owns(id: string): boolean {
+    return this.open.has(id);
+  }
+
+  get openCount(): number {
+    return this.open.size;
+  }
+
+  /** Reads the session file again (the session changed). Overlapping calls for one session collapse into one more read. */
+  async check(ref: CliSessionRef, file: string): Promise<void> {
+    const running = this.reading.get(ref);
+    if (running) {
+      running.again = true;
+      running.file = file;
+      return;
+    }
+    const state = { again: false, file };
+    this.reading.set(ref, state);
+    try {
+      do {
+        state.again = false;
+        await this.look(ref, state.file);
+      } while (state.again);
+    } finally {
+      this.reading.delete(ref);
+    }
+  }
+
+  private async look(ref: CliSessionRef, file: string): Promise<void> {
+    let lines: string[];
+    try {
+      lines = await (this.options.readTail ?? readTailLines)(file);
+    } catch (error) {
+      this.options.log?.(`codex questions of ${ref}: ${String(error)}`);
+      return;
+    }
+    const now = this.now();
+    const pending = pendingCodexQuestions(lines).filter((question) => !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS);
+    const wanted = new Map(pending.map((question) => [codexQuestionId(ref, question.callId), question]));
+    for (const card of Array.from(this.open.values())) {
+      if (card.ref === ref && !wanted.has(card.id)) this.close(card, "terminal");
+    }
+    for (const [id, question] of wanted) {
+      if (this.open.has(id) || this.handled.has(id)) continue;
+      const summary = clipUnits(question.entries.map((entry) => entry.title).join("\n"), SUMMARY_MAX);
+      const message: Extract<DeviceCliMessage, { type: "cli.request" }> = {
+        type: "cli.request",
+        ref,
+        id,
+        kind: "question",
+        tool: CODEX_ASYNC_QUESTION_TOOL,
+        summary,
+        questions: question.entries.map((entry) => entry.card),
+        expiresAt: now + CARD_TTL_MS,
+      };
+      this.open.set(id, { id, ref, question, message });
+      if (this.options.linked()) this.options.emit(message);
+    }
+  }
+
+  /** The session left the list. */
+  drop(ref: CliSessionRef): void {
+    for (const card of Array.from(this.open.values())) if (card.ref === ref) this.close(card, "gone");
+  }
+
+  private close(card: OpenCard, by: "terminal" | "gone"): void {
+    if (this.open.get(card.id) !== card) return;
+    this.open.delete(card.id);
+    if (!this.options.emit({ type: "cli.request.resolved", id: card.id, by }) && this.unsent.length < 200) this.unsent.push({ id: card.id, by });
+  }
+
+  private remember(id: string): void {
+    this.handled.add(id);
+    if (this.handled.size > HANDLED_KEEP) this.handled.delete(this.handled.values().next().value!);
+  }
+
+  /** What answering a card sends: the session and the reply text, or null when the card is dismissed (nothing is sent).
+   * The card stays open until `settle`, so a failed send can be tried again. Throws when the card is closed or the
+   * answers do not cover every question. */
+  reply(id: string, decision: "allow" | "deny", answers?: Readonly<Record<string, string>>): { ref: CliSessionRef; text: string } | null {
+    const card = this.open.get(id);
+    if (!card) throw new CodexQuestionError("not_found", "request is closed");
+    if (decision === "deny") {
+      this.settle(id);
+      return null;
+    }
+    const entries = card.question.entries;
+    if (!answers || entries.some((entry) => !answers[entry.card.question]?.trim())) throw new CodexQuestionError("invalid");
+    return { ref: card.ref, text: codexQuestionReply(card.question.callId, entries, answers) };
+  }
+
+  /** The answer went out (or the card was dismissed): Core closes its copy itself. */
+  settle(id: string): void {
+    this.open.delete(id);
+    this.remember(id);
+  }
+
+  /** Core came back: announce the open cards again (Core keeps one card per id). */
+  relink(): void {
+    if (!this.options.linked()) return;
+    for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
+    for (const card of this.open.values()) this.options.emit(card.message);
+  }
+
+  clear(): void {
+    this.open.clear();
+    this.reading.clear();
+  }
+}

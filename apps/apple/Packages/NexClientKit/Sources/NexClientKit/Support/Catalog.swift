@@ -153,11 +153,44 @@ public enum AvatarCatalog {
 
 /// Detects `code` spans that name a previewable file.
 public enum FilePathMatcher {
-    private static let regex = try! NSRegularExpression(
-        pattern: #"^(?:[\w.-]+[\\/])*[\w.-]+\.(md|txt|json|csv|yaml|yml|ts|tsx|js|jsx|mjs|py|sql|log|html|css|sh|ps1|toml|xml)$"#,
-        options: [.caseInsensitive])
+    private struct Format: Decodable {
+        let extensions: [String]?
+        let names: [String]?
+        let prefixes: [String]?
+    }
+    private struct Catalog: Decodable {
+        let pathPattern: String
+        let formats: [Format]
+    }
+    private struct Matcher: Sendable {
+        let path: NSRegularExpression
+        let extensions: Set<String>
+        let names: Set<String>
+        let prefixes: [String]
+    }
+
+    private static let matcher: Matcher? = {
+        guard let url = Bundle.module.url(forResource: "file-formats", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
+              let path = try? NSRegularExpression(pattern: catalog.pathPattern) else { return nil }
+        return Matcher(path: path, extensions: Set(catalog.formats.flatMap { $0.extensions ?? [] }),
+                       names: Set(catalog.formats.flatMap { $0.names ?? [] }),
+                       prefixes: catalog.formats.flatMap { $0.prefixes ?? [] })
+    }()
+
     public static func isFilePath(_ text: String) -> Bool {
-        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        guard let matcher, text.utf16.count <= 1024,
+              matcher.path.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return false }
+        return isKnownFormat(text)
+    }
+
+    /// The last path segment names a catalogued text format (`chatFileFormat` in shared/chat-file-formats.ts), whatever the path's shape.
+    public static func isKnownFormat(_ path: String) -> Bool {
+        guard let matcher, let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() else { return false }
+        if matcher.names.contains(name) || matcher.prefixes.contains(where: { name.hasPrefix($0) }) { return true }
+        guard let dot = name.lastIndex(of: ".") else { return false }
+        return matcher.extensions.contains(String(name[name.index(after: dot)...]))
     }
 }
 

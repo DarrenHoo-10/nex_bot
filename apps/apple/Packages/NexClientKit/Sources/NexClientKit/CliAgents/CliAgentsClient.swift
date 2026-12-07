@@ -12,7 +12,9 @@ private struct CliStartBody: Encodable {
     var branch: String? = nil
     /// what happens to uncommitted changes when that switch hits a dirty tree: discard, or carry them over
     var branchDirty: String? = nil
-    var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil
+    /// create `branch` via `git switch -c` inside `cwd` when it does not exist yet
+    var branchCreate: Bool? = nil
+    var worktreeBranch: String? = nil; var worktreeBaseBranch: String? = nil; var worktreeName: String? = nil
     var requestId: String? = nil; var model: String? = nil; var effort: String? = nil; var createDir: Bool? = nil
     var permissions: String? = nil
     var parentId: String? = nil
@@ -50,11 +52,11 @@ public struct CliTranslationSettings: Decodable, Sendable {
 }
 
 extension CoreClient {
-    public func cliTranslationSettings() async throws -> CliTranslationSettings {
-        try await get(Self.cliBase + "/translation-settings")
+    public func cliTranslationSettings(summary: Bool = false) async throws -> CliTranslationSettings {
+        try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
     }
 
-    public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
+    public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int, summary: Bool = false) async throws -> CliTranslationSettings {
         struct Body: Encodable {
             let selection: CliTranslationSelection?
             let version: Int
@@ -66,7 +68,17 @@ extension CoreClient {
                 try values.encode(version, forKey: .version)
             }
         }
-        return try await post(Self.cliBase + "/translation-settings", body: Body(selection: selection, version: version))
+        let body = Body(selection: selection, version: version)
+        if summary {
+            return try await send(request(Self.cliBase + "/summary-settings", query: [], body: JSONEncoder().encode(body), method: "PUT"), as: CliTranslationSettings.self)
+        }
+        return try await post(Self.cliBase + "/translation-settings", body: body)
+    }
+
+    public func sessionSummary(key: CliSessionKey) async throws -> CliSessionSummary? {
+        struct Response: Decodable, Sendable { let summary: CliSessionSummary? }
+        let response: Response = try await get(Self.cliBase + "/session-summary", query: [("key", key)])
+        return response.summary
     }
 
     static let cliBase = "/api/cli-agents"
@@ -107,16 +119,19 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, worktreeBaseBranch: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBase = wtBranch != nil && trimmedBase?.isEmpty == false ? trimmedBase : nil
+        let trimmedWorktreeName = worktreeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wtName = wtBranch != nil && trimmedWorktreeName?.isEmpty == false ? String(trimmedWorktreeName!.prefix(CliWorktrees.nameMaxLength)) : nil
         let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inPlaceBranch = wtBranch == nil && !createDir && trimmedBranch?.isEmpty == false ? trimmedBranch : nil
         let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, branch: inPlaceBranch,
                                 branchDirty: inPlaceBranch != nil ? branchDirty : nil,
-                                worktreeBranch: wtBranch, worktreeBaseBranch: wtBase,
+                                branchCreate: inPlaceBranch != nil && branchCreate == true ? true : nil,
+                                worktreeBranch: wtBranch, worktreeBaseBranch: wtBase, worktreeName: wtName,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
                                 permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom)
@@ -132,6 +147,29 @@ extension CoreClient {
     /// `GET /api/cli-agents/branches`: local Git branches and dirty state of an absolute folder on the computer.
     public func cliBranches(deviceId: String, cwd: String) async throws -> CliGitBranches {
         try await get(Self.cliBase + "/branches", query: [("deviceId", deviceId), ("cwd", cwd)])
+    }
+
+    /// `POST /api/cli-agents/worktrees`: bind or update a user-named favorite worktree alias.
+    public func cliSaveWorktree(deviceId: String, repoRoot: String, path: String, name: String) async throws -> CliNamedWorktree {
+        struct Body: Encodable { let deviceId: String; let repoRoot: String; let path: String; let name: String }
+        struct Response: Decodable, Sendable { let worktree: CliNamedWorktree }
+        let res: Response = try await post(Self.cliBase + "/worktrees", body: Body(deviceId: deviceId, repoRoot: repoRoot, path: path, name: name))
+        return res.worktree
+    }
+
+    /// `POST /api/cli-agents/worktrees/rename`: rename an existing worktree alias.
+    public func cliRenameWorktree(id: String, name: String) async throws -> CliNamedWorktree {
+        struct Body: Encodable { let id: String; let name: String }
+        struct Response: Decodable, Sendable { let worktree: CliNamedWorktree }
+        let res: Response = try await post(Self.cliBase + "/worktrees/rename", body: Body(id: id, name: name))
+        return res.worktree
+    }
+
+    /// `POST /api/cli-agents/worktrees/delete`: remove a worktree alias mapping (does not touch disk).
+    public func cliDeleteWorktree(id: String) async throws {
+        struct Body: Encodable { let id: String }
+        struct Response: Decodable, Sendable { let ok: Bool }
+        let _: Response = try await post(Self.cliBase + "/worktrees/delete", body: Body(id: id))
     }
 
     /// `GET /api/cli-agents/models`: the rows of that CLI's own `/model` picker on the computer.
@@ -441,6 +479,38 @@ extension CoreClient {
         try await get(Self.cliBase + "/sessions/git", query: [("key", key)], timeout: 30)
     }
 
+    /// `GET /api/cli-agents/file?key=&path=`: a file on the session's computer for the file viewer.
+    public func cliFile(key: CliSessionKey, path: String) async throws -> CliFileView {
+        try await get(Self.cliBase + "/file", query: [("key", key), ("path", path)], timeout: 45)
+    }
+
+    /// `POST /api/cli-agents/file/site`: an address under Core's origin that runs an HTML file with its folder's
+    /// assets. The token in the path is the only credential; the page runs as an opaque origin.
+    public func cliFilePage(key: CliSessionKey, path: String) async throws -> URL {
+        struct Body: Encodable { let key: String; let path: String }
+        struct Response: Decodable, Sendable { let url: String }
+        let response: Response = try await post(Self.cliBase + "/file/site", body: Body(key: key, path: path), timeout: 45)
+        guard response.url.hasPrefix(Self.cliBase + "/site/"), let url = URL(string: origin.string + response.url) else {
+            throw CoreError(kind: .http, message: "无法预览这个页面")
+        }
+        return url
+    }
+
+    /// `GET /api/cli-agents/file/raw?key=&path=`: the bytes of an image or video (Core refuses files over 8 MB).
+    public func cliFileRaw(key: CliSessionKey, path: String) async throws -> Data {
+        let r = try request(Self.cliBase + "/file/raw", query: [("key", key), ("path", path)], body: nil, timeout: 120)
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            // a refused read answers in plain text ("文件不存在"), other failures in JSON
+            let text = data.count <= 4096 ? (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("<") { throw CoreError(kind: .http, message: text, status: status) }
+            throw Self.httpError(status: status, data: data)
+        }
+        return data
+    }
+
     public func cliNotes(key: CliSessionKey) async throws -> [CliNote] {
         struct Body: Decodable, Sendable { let notes: LossyList<CliNote>? }
         let body: Body = try await get(Self.cliBase + "/notes", query: [("key", key)], timeout: 30)
@@ -565,11 +635,6 @@ extension CoreClient {
 
     /// `ws(s)://host/api/cli-agents/stream` with the bearer in the `Authorization` header.
     public func cliStreamRequest() -> URLRequest? {
-        guard let token, var components = URLComponents(string: origin.string + Self.cliBase + "/stream") else { return nil }
-        components.scheme = origin.isHTTPS ? "wss" : "ws"
-        guard let url = components.url else { return nil }
-        var r = URLRequest(url: url)
-        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        return r
+        authorizedWebSocketRequest(Self.cliBase + "/stream")
     }
 }

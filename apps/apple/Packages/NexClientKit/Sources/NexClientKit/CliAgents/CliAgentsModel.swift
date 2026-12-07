@@ -26,6 +26,8 @@ public final class CliAgentsModel {
     public static let notifyDefault = "nexbot.cliNotify"
 
     public private(set) var devices: [CliDevice] = []
+    public private(set) var summarySettingsRevision = 0
+    public private(set) var timelineRevision = 0
     public private(set) var sessions: [CliSession] = []
     public private(set) var workbench: [CliWorkbenchSession] = []
     public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:]
@@ -42,6 +44,8 @@ public final class CliAgentsModel {
     public private(set) var launches: [CliLaunch] = []
     /// The first message of a session started here, until its transcript holds it.
     public private(set) var echoes: [CliSessionKey: CliLaunchEcho] = [:]
+    /// The launch key each started session was shown under, so what was typed there can follow it.
+    public private(set) var launchedFrom: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var link: CliAgentStream.Status = .idle
     /// Incremented whenever a new `CliAgentStream` is created so mounted terminal controllers rebind cleanly.
     public private(set) var streamRevision = 0
@@ -119,7 +123,15 @@ public final class CliAgentsModel {
     /// The launch the selection points at, while it is being started.
     public var selectedLaunch: CliLaunch? { launches.first { $0.key == selectedKey } }
 
-    public var pendingCounts: [CliSessionKey: Int] { requests.counts(now: now) }
+    public var pendingCounts: [CliSessionKey: Int] {
+        var counts = requests.counts(now: now)
+        for launch in launches {
+            if let target = launch.target, let count = counts[target], count > 0 {
+                counts[launch.key] = count
+            }
+        }
+        return counts
+    }
 
     private func setWorkbench(_ rows: [CliWorkbenchSession]) {
         workbench = rows
@@ -185,7 +197,13 @@ public final class CliAgentsModel {
     /// What sits above the box: open cards, and handled ones for a moment.
     public func shownCards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.shown(key, now: now) }
     public func cardState(_ record: CliRequestRecord) -> CliCardState { CliRequestStore.state(of: record, now: now) }
-    public func transcript(_ key: CliSessionKey) -> Transcript { transcripts[key] ?? Transcript() }
+    public func transcript(_ key: CliSessionKey) -> Transcript {
+        if let transcript = transcripts[key] { return transcript }
+        // A session being started has nothing to load yet: its first message is its echo.
+        var empty = Transcript()
+        empty.loaded = CliLaunches.isLaunchKey(key)
+        return empty
+    }
     public var connected: Bool { link == .open }
 
     // MARK: Lifecycle
@@ -341,6 +359,7 @@ public final class CliAgentsModel {
     }
 
     public func openSession(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key) else { return } // the computer does not know it yet
         if let closed = closedTranscripts.removeValue(forKey: key), Date().timeIntervalSince(closed) >= 300 { transcripts[key] = nil }
         subscribed[key, default: 0] += 1
         if subscribed[key] == 1 {
@@ -364,6 +383,7 @@ public final class CliAgentsModel {
     }
 
     public func closeSession(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key) else { return }
         guard let count = subscribed[key] else { return }
         if count <= 1 {
             subscribed[key] = nil
@@ -620,18 +640,37 @@ public final class CliAgentsModel {
     public func launch(_ request: CliLaunchRequest) -> CliSessionKey {
         let entry = CliLaunches.make(request, now: Self.currentMs())
         launches.insert(entry, at: 0)
+        let preview = CliLaunches.messagePreview(request.message, images: request.images)
+        let localImages = request.images.filter { !$0.isVideo }
+        if !preview.isEmpty || !localImages.isEmpty { echoes[entry.key] = CliLaunchEcho(text: preview, localImages: localImages) }
         select(entry.key)
         runLaunch(entry.id)
         return entry.key
     }
 
-    /// Tries a failed launch again; the worktree request and a started session are reused.
-    public func retryLaunch(_ id: String) { runLaunch(id) }
+    /// Tries a failed launch again; the worktree request and a started session are reused unless the previous target never appeared.
+    public func retryLaunch(_ id: String) {
+        if let entry = launches.first(where: { $0.id == id }),
+           let target = entry.target,
+           entry.errorCode == "not_found",
+           !sessions.contains(where: { $0.key == target }),
+           (requests.counts(now: now)[target] ?? 0) == 0 {
+            updateLaunch(id) {
+                $0.target = nil
+                $0.errorCode = nil
+                $0.preparedMessage = nil
+                if $0.request.branch == nil { $0.requestId = UUID().uuidString.lowercased() }
+                $0.sendId = UUID().uuidString.lowercased()
+            }
+        }
+        runLaunch(id)
+    }
 
     /// Drops a failed launch. A session it did start stays in the list.
     public func dismissLaunch(_ id: String) {
         guard launchTasks[id] == nil, let entry = launches.first(where: { $0.id == id }) else { return }
         launches.removeAll { $0.id == id }
+        echoes[entry.key] = nil
         if selectedKey == entry.key { select(entry.target) }
     }
 
@@ -652,12 +691,14 @@ public final class CliAgentsModel {
         guard let entry = launches.first(where: { $0.id == id }) else { return }
         let request = entry.request
         var target = entry.target
-        updateLaunch(id) { $0.phase = .starting }
+        let sendId = entry.sendId ?? id
+        updateLaunch(id) { $0.phase = .starting; $0.errorCode = nil }
         do {
             if target == nil {
                 let key = try await clientProvider().cliStart(deviceId: request.deviceId, engine: request.engine, cwd: request.cwd, worktreeBranch: request.branch,
                                                               requestId: entry.requestId, model: request.model, effort: request.effort, createDir: request.createDir,
-                                                              permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty, worktreeBaseBranch: request.baseBranch)
+                                                              permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty,
+                                                              branchCreate: request.switchCreate ? true : nil, worktreeBaseBranch: request.baseBranch, worktreeName: request.worktreeName)
                 target = key
                 updateLaunch(id) { $0.target = key }
                 await refresh()
@@ -669,6 +710,7 @@ public final class CliAgentsModel {
                                                localImages: request.images.filter { !$0.isVideo })
                 var outgoing = entry.preparedMessage
                 var tries = 0
+                var promptWaits = 0
                 while true {
                     do {
                         if outgoing == nil {
@@ -676,24 +718,32 @@ public final class CliAgentsModel {
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         echoes[target] = CliLaunchEcho(text: outgoing ?? text)
-                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: id)
+                        let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: sendId)
                         if receipt.dispatched { echoes[target]?.nativeQueued = receipt.nativeQueued == true }
                         else { echoes[target] = nil }
                         break
                     } catch {
-                        // the computer lists a just-started session once the CLI is up
-                        if tries < 30, CoreError.wrap(error).code == "not_found" { tries += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue }
+                        // the computer lists a just-started session once the CLI is up; while a startup approval
+                        // card (e.g. workspace trust) is open, keep waiting instead of burning through retries
+                        if CoreError.wrap(error).code == "not_found" {
+                            if (requests.counts(now: now)[target] ?? 0) > 0 {
+                                if promptWaits < 1200 { promptWaits += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue }
+                            } else if tries < 60 {
+                                tries += 1; try? await Task.sleep(nanoseconds: launchRetryNanos); continue
+                            }
+                        }
                         throw error
                     }
                 }
             }
-            updateLaunch(id) { $0.phase = .sent }
+            updateLaunch(id) { $0.phase = .sent; $0.errorCode = nil }
             await refresh()
             settleLaunches()
         } catch {
             if let target { echoes[target] = nil }
+            let code = CoreError.wrap(error).code
             let text = CliErrorText.text(for: error, fallback: target == nil ? "没能启动" : "消息没有发出")
-            updateLaunch(id) { $0.phase = .failed(text) }
+            updateLaunch(id) { $0.phase = .failed(text); $0.errorCode = code }
         }
     }
 
@@ -704,6 +754,10 @@ public final class CliAgentsModel {
         guard !done.isEmpty else { return }
         let ids = Set(done.map(\.id))
         launches.removeAll { ids.contains($0.id) }
+        for entry in done {
+            echoes[entry.key] = nil
+            if let target = entry.target { launchedFrom[target] = entry.key }
+        }
         if let moved = done.first(where: { $0.key == selectedKey }) { select(moved.target) }
     }
 
@@ -720,6 +774,18 @@ public final class CliAgentsModel {
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
         guard device(deviceId)?.cliAgents?.features.contains("gitBranch") == true else { return nil }
         return try? await clientProvider().cliBranches(deviceId: deviceId, cwd: cwd)
+    }
+
+    public func saveWorktree(deviceId: String, repoRoot: String, path: String, name: String) async throws -> CliNamedWorktree {
+        try await clientProvider().cliSaveWorktree(deviceId: deviceId, repoRoot: repoRoot, path: path, name: name)
+    }
+
+    public func renameWorktree(id: String, name: String) async throws -> CliNamedWorktree {
+        try await clientProvider().cliRenameWorktree(id: id, name: name)
+    }
+
+    public func deleteWorktree(id: String) async throws {
+        try await clientProvider().cliDeleteWorktree(id: id)
     }
 
     /// Running or waiting sessions on every computer, pinned above the projects.
@@ -830,6 +896,21 @@ public final class CliAgentsModel {
 
     public func gitInfo(for key: CliSessionKey) async throws -> CliGitInfo {
         try await clientProvider().cliGit(key: key)
+    }
+
+    /// A file on the session's computer, for the file viewer.
+    public func file(_ key: CliSessionKey, path: String) async throws -> CliFileView {
+        try await clientProvider().cliFile(key: key, path: path)
+    }
+
+    /// The page address that runs an HTML file of the session's computer.
+    public func filePage(_ key: CliSessionKey, path: String) async throws -> URL {
+        try await clientProvider().cliFilePage(key: key, path: path)
+    }
+
+    /// The bytes of an image or video on the session's computer.
+    public func fileBytes(_ key: CliSessionKey, path: String) async throws -> Data {
+        try await clientProvider().cliFileRaw(key: key, path: path)
     }
 
     public func notes(for key: CliSessionKey) async throws -> [CliNote] {
@@ -1069,6 +1150,8 @@ public final class CliAgentsModel {
             if let runs { setTeams(runs) }
             else if let run { mergeTeamRun(run) }
         case .list(let newDevices, let newSessions):
+            summarySettingsRevision &+= 1
+            timelineRevision &+= 1
             generation += 1
             devices = newDevices; sessions = newSessions
             // the requests of every session that has some follow this list
@@ -1077,7 +1160,9 @@ public final class CliAgentsModel {
             settleLaunches()
             evaluateNotifications()
             Task { [weak self] in await self?.refreshTeams() }
-        case .listDelta(let upserts, let removes, let newDevices):
+        case .listDelta(let upserts, let removes, let newDevices, let settingsChanged):
+            if settingsChanged { summarySettingsRevision &+= 1 }
+            timelineRevision &+= 1
             generation += 1
             var next = sessions
             for session in upserts {

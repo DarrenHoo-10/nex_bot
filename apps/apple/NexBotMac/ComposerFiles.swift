@@ -327,8 +327,9 @@ struct AttachmentThumbnail: View {
     var body: some View {
         Group {
             if let image {
-                ChatAnimatedImage(still: Image(nsImage: image), data: data, contentMode: .fill, maxPixels: 480)
-                    .frame(width: 240, height: 160)
+                let size = chatImageSize(image.size)
+                ChatAnimatedImage(still: Image(nsImage: image), data: data, contentMode: .fit, maxPixels: 480)
+                    .frame(width: size.width, height: size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture(perform: open)

@@ -103,13 +103,15 @@ it("lets an account whose remembered assistant was deleted log in and reconnect,
 
 it("reconnects to an empty roster after every assistant, including the finance assistant, is deleted", async () => {
   const f = await fixture();
-  const finance = (await f.api("agents/finance", f.owner.token)).data as unknown as { botId: string };
+  const finance = f.app.agents.finance();
+  expect(await f.api("agents/finance", f.owner.token)).toMatchObject({ status: 200, data: { botId: null } });
   for (const bot of [f.secretary, f.other, finance.botId]) await f.remove(f.owner.token, bot);
   expect(f.app.store.get("SELECT count(*) n FROM bots WHERE status!='deleted'")).toMatchObject({ n: 0 });
 
   await f.restart();
   const token = await f.login("owner@example.test");
   for (const bot of [f.secretary, finance.botId]) {
+    expect(await f.api("agents/finance", token)).toMatchObject({ status: 200, data: { botId: null } });
     const state = await f.api(`state?view=workspace&page=chat&bot=${bot}&conversationId=stale-topic`, token);
     expect(state.status).toBe(200);
     expect(state.data.bots).toEqual([]);

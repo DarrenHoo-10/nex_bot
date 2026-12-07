@@ -81,10 +81,68 @@ public struct ChatDocument: Equatable, Sendable {
 
     private static func kind(_ node: Node) -> String { string(cmark_node_get_type_string(node)) }
 
+    private static let htmlTriggerTags: Set<String> = Set(StaticHTML.tags + ["input"]).subtracting(["br"])
+
     private static func containsHTML(_ node: Node) -> Bool {
-        ["html_block", "html_inline"].contains(kind(node)) ||
-        (kind(node) == "code_block" && string(cmark_node_get_fence_info(node)).split(whereSeparator: { $0.isWhitespace }).first == "chart") ||
-        children(node).contains { containsHTML($0) }
+        let nodeKind = kind(node)
+        if nodeKind == "html_block" || nodeKind == "html_inline" {
+            if containsAllowedHTMLTag(string(cmark_node_get_literal(node))) { return true }
+        } else if nodeKind == "code_block",
+                  string(cmark_node_get_fence_info(node)).split(whereSeparator: { $0.isWhitespace }).first == "chart" {
+            return true
+        }
+        return children(node).contains { containsHTML($0) }
+    }
+
+    private static func isASCIIAlpha(_ b: UInt8) -> Bool {
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+
+    /// Only real allowed static HTML tags (excluding plain `<br>`, which native blocks handle directly)
+    /// should promote a Markdown message to the isolated WKWebView renderer. Angle-bracket placeholders
+    /// like `<TeamID>`, `<uid>`, or `Array<String>` stay native and remain visible.
+    private static func containsAllowedHTMLTag(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 60 { // '<'
+                // Skip HTML comments <!-- ... -->
+                if i + 3 < bytes.count, bytes[i + 1] == 33, bytes[i + 2] == 45, bytes[i + 3] == 45 {
+                    i += 4
+                    var closed = false
+                    while i + 2 < bytes.count {
+                        if bytes[i] == 45, bytes[i + 1] == 45, bytes[i + 2] == 62 {
+                            i += 3
+                            closed = true
+                            break
+                        }
+                        i += 1
+                    }
+                    if !closed { break }
+                    continue
+                }
+                var j = i + 1
+                while j < bytes.count && (bytes[j] == 32 || bytes[j] == 9 || bytes[j] == 10 || bytes[j] == 13) { j += 1 }
+                let start = j
+                if j < bytes.count && isASCIIAlpha(bytes[j]) {
+                    j += 1
+                    while j < bytes.count && (isASCIIAlpha(bytes[j]) || (bytes[j] >= 48 && bytes[j] <= 57)) { j += 1 }
+                    if j == bytes.count || bytes[j] == 32 || bytes[j] == 9 || bytes[j] == 10 || bytes[j] == 13 || bytes[j] == 47 || bytes[j] == 62 {
+                        let tag = String(decoding: bytes[start..<j], as: UTF8.self).lowercased()
+                        if htmlTriggerTags.contains(tag) { return true }
+                    }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func isBreakTag(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.hasPrefix("<br"), trimmed.hasSuffix(">") else { return false }
+        let middle = trimmed.dropFirst(3).dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+        return middle.isEmpty || middle == "/"
     }
 
     private static func blocks(_ parent: Node, sourceLines: [[UInt8]]) -> [ChatBlock] {
@@ -116,7 +174,11 @@ public struct ChatDocument: Equatable, Sendable {
                 ))]
             case "thematic_break": return [.rule]
             // Literal fallback tree; mixed markup uses the sanitized staticHTML document.
-            case "html_block": return [.literal(string(cmark_node_get_literal(node)))]
+            case "html_block":
+                let literal = string(cmark_node_get_literal(node))
+                let nonEmptyLines = literal.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                if !nonEmptyLines.isEmpty && nonEmptyLines.allSatisfy({ Self.isBreakTag($0) }) { return [] }
+                return [.literal(literal)]
             default: return blocks(node, sourceLines: sourceLines)
             }
         }
@@ -173,7 +235,9 @@ public struct ChatDocument: Equatable, Sendable {
             case "image": return [.image(source: string(cmark_node_get_url(node)), alt: plainText(node))]
             case "softbreak": return [.text(" ")]
             case "linebreak": return [.text("\n")]
-            case "html_inline": return [.text(string(cmark_node_get_literal(node)))]
+            case "html_inline":
+                let literal = string(cmark_node_get_literal(node))
+                return [.text(Self.isBreakTag(literal) ? "\n" : literal)]
             default: return inlines(node)
             }
         }

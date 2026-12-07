@@ -1,4 +1,16 @@
 export type TodoStatus = "todo" | "running" | "review" | "done";
+export interface TodoSummary {
+  date: string;
+  /** Absent on Cores that use the workspace cursor for todo refreshes. */
+  rev?: number;
+  overdue: number;
+  dueToday: number;
+  review: number;
+  total: number;
+  attention: boolean;
+  dailyPanel: boolean;
+  dailyPanelEnabled: boolean;
+}
 export interface TodoStep {
   text: string;
   done: boolean;

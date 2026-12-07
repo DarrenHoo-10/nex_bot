@@ -1,0 +1,620 @@
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Globe, Laptop, Monitor, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
+import { userErrorText } from "../lib/http-errors";
+import { useAccount } from "./auth";
+import { api, desktop, str, type LocalDeviceState, type State } from "./api";
+
+interface DeviceSession {
+  session_id: string;
+  name: string;
+  created_at?: number;
+  last_seen_at?: number;
+  expires_at: number;
+  revoked_at: number | null;
+}
+
+interface ClientsResponse {
+  sessions: DeviceSession[];
+  currentSessionId?: string;
+  devices?: ManagedDeviceView[];
+}
+
+const ENGINE_LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  zcode: "ZCode",
+};
+
+function platformIcon(platform: ManagedDevicePlatform) {
+  switch (platform) {
+    case "linux":
+      return Terminal;
+    case "windows":
+      return Monitor;
+    case "macos":
+      return Laptop;
+    case "mobile":
+      return Smartphone;
+    case "web":
+      return Globe;
+    default:
+      return Laptop;
+  }
+}
+
+function platformTag(platform: ManagedDevicePlatform): string {
+  switch (platform) {
+    case "linux":
+      return "Linux";
+    case "windows":
+      return "Windows";
+    case "macos":
+      return "macOS";
+    case "mobile":
+      return "移动端";
+    case "web":
+      return "网页";
+    default:
+      return "设备";
+  }
+}
+
+function trimDecimal(value: number): string {
+  const rounded = value >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0G";
+  const gib = 1024 ** 3;
+  const tib = 1024 ** 4;
+  if (bytes >= tib) return `${trimDecimal(bytes / tib)}T`;
+  if (bytes >= gib) return `${trimDecimal(bytes / gib)}G`;
+  return `${Math.max(1, Math.round(bytes / (1024 ** 2)))}M`;
+}
+
+export function formatMemPair(usedBytes: number, totalBytes: number): string {
+  const gib = 1024 ** 3;
+  const tib = 1024 ** 4;
+  if (totalBytes >= tib) {
+    return `${trimDecimal(usedBytes / tib)}/${trimDecimal(totalBytes / tib)}T`;
+  }
+  if (totalBytes >= gib) {
+    return `${trimDecimal(usedBytes / gib)}/${trimDecimal(totalBytes / gib)}G`;
+  }
+  return `${Math.round(usedBytes / (1024 ** 2))}/${Math.max(1, Math.round(totalBytes / (1024 ** 2)))}M`;
+}
+
+export function formatUptime(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const days = Math.floor(safe / 86_400);
+  const hours = Math.floor((safe % 86_400) / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  if (days > 0) return hours > 0 ? `已运行 ${days}天 ${hours}小时` : `已运行 ${days}天`;
+  if (hours > 0) return `已运行 ${hours}小时 ${mins}分`;
+  return `已运行 ${Math.max(1, mins)}分钟`;
+}
+
+function loadTone(pct: number): "ok" | "warn" | "danger" {
+  if (pct >= 88) return "danger";
+  if (pct >= 72) return "warn";
+  return "ok";
+}
+
+function hardwareSubtitle(device: ManagedDeviceView): string {
+  const parts: string[] = [];
+  const os = device.osLabel || platformTag(device.platform);
+  if (os) parts.push(os);
+  if (device.telemetry?.cpuModel) parts.push(device.telemetry.cpuModel);
+  if (device.telemetry?.cpuCores) parts.push(`${device.telemetry.cpuCores} 核`);
+  return parts.join(" · ");
+}
+
+function synthesizeDevicesFromSessions(
+  sessions: readonly DeviceSession[],
+  currentSessionId: string | undefined,
+  clock: number,
+): ManagedDeviceView[] {
+  return sessions
+    .filter((s) => !s.revoked_at && s.expires_at > clock)
+    .map((s) => {
+      const platform = inferClientPlatform(s.name || "");
+      const isComputer = platform === "linux" || platform === "windows" || platform === "macos";
+      const online = typeof s.last_seen_at === "number" && clock - s.last_seen_at < 90_000;
+      const item: ManagedDeviceView = {
+        id: `session:${s.session_id}`,
+        kind: isComputer ? "computer" : "client",
+        sessionId: s.session_id,
+        name: s.name || "未命名设备",
+        platform,
+        osLabel: isComputer ? platformTag(platform) : undefined,
+        online,
+        isCurrent: s.session_id === currentSessionId,
+        lastSeenAt: s.last_seen_at,
+        activeSessions: 0,
+        engines: [],
+      };
+      return {
+        item,
+        createdAt: typeof s.created_at === "number" ? s.created_at : Number.MAX_SAFE_INTEGER,
+      };
+    })
+    .sort((a, b) =>
+      Number(b.item.kind === "computer") - Number(a.item.kind === "computer")
+      || Number(b.item.online) - Number(a.item.online)
+      || Number(b.item.isCurrent) - Number(a.item.isCurrent)
+      || a.createdAt - b.createdAt
+      || a.item.id.localeCompare(b.item.id),
+    )
+    .map((entry) => entry.item);
+}
+
+/**
+ * Keeps only online devices and preserves the order of already-visible devices across polls,
+ * so cards never jump positions while online (and disappear immediately when offline).
+ */
+export function stabilizeOnlineDevices(
+  incoming: readonly ManagedDeviceView[],
+  previousIds: readonly string[],
+  localDeviceId?: string,
+): ManagedDeviceView[] {
+  const online = incoming.filter((device) => device.online);
+  const byId = new Map<string, ManagedDeviceView>();
+  for (const device of online) {
+    if (!byId.has(device.id)) byId.set(device.id, device);
+  }
+
+  const ordered: ManagedDeviceView[] = [];
+  const seen = new Set<string>();
+  for (const deviceId of previousIds) {
+    const existing = byId.get(deviceId);
+    if (existing) {
+      ordered.push(existing);
+      seen.add(deviceId);
+    }
+  }
+
+  const isEffectiveCurrent = (device: ManagedDeviceView) =>
+    device.isCurrent || (Boolean(localDeviceId) && device.deviceId === localDeviceId);
+
+  const newcomers = online
+    .filter((device) => !seen.has(device.id))
+    .map((device, index) => ({ device, index }))
+    .sort((a, b) =>
+      Number(b.device.kind === "computer") - Number(a.device.kind === "computer")
+      || Number(isEffectiveCurrent(b.device)) - Number(isEffectiveCurrent(a.device))
+      || a.index - b.index,
+    )
+    .map((entry) => entry.device);
+
+  ordered.push(...newcomers);
+  return ordered;
+}
+
+function CpuSparkline({ values, tone }: { values: readonly number[]; tone: "ok" | "warn" | "danger" }) {
+  if (values.length < 2) return null;
+  const width = 84;
+  const height = 18;
+  const pad = 2;
+  const step = (width - pad * 2) / (values.length - 1);
+  const pts = values.map((v, i) => {
+    const x = pad + i * step;
+    const clamped = Math.max(0, Math.min(100, v));
+    const y = height - pad - (clamped / 100) * (height - pad * 2);
+    return [x, y] as const;
+  });
+  const line = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const last = pts[pts.length - 1];
+  const first = pts[0];
+  const area = `${line} L${last[0].toFixed(1)},${height} L${first[0].toFixed(1)},${height} Z`;
+  return (
+    <svg
+      className="nb-dev-sparkline"
+      data-tone={tone}
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      aria-hidden="true"
+    >
+      <path className="nb-dev-spark-area" d={area} />
+      <path className="nb-dev-spark-line" d={line} />
+      <circle className="nb-dev-spark-dot" cx={last[0].toFixed(1)} cy={last[1].toFixed(1)} r="2.2" />
+    </svg>
+  );
+}
+
+function ConfirmBody({
+  title,
+  detail,
+  confirmLabel = "确认删除",
+  onClose,
+  onConfirm,
+}: {
+  title: string;
+  detail: string;
+  confirmLabel?: string;
+  onClose: () => void;
+  onConfirm: () => Promise<unknown>;
+}) {
+  return (
+    <>
+      <h2>{title}</h2>
+      <p>{detail}</p>
+      <div className="actions">
+        <button className="danger" onClick={() => void onConfirm()}>{confirmLabel}</button>
+        <button autoFocus onClick={onClose}>取消</button>
+      </div>
+    </>
+  );
+}
+
+export function Devices({
+  state,
+  run,
+  setDialog,
+  closeDialog,
+  active = true,
+}: {
+  state: State;
+  run: (fn: () => Promise<unknown>) => Promise<void>;
+  setDialog: (node: ReactNode) => void;
+  closeDialog: () => void;
+  active?: boolean;
+}) {
+  const { status } = useAccount();
+  const [local, setLocal] = useState<LocalDeviceState>();
+  const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState("");
+  const [pendingId, setPendingId] = useState<string>();
+  const [reconciling, setReconciling] = useState(false);
+
+  const fetchDevices = useCallback(async () => {
+    const results = await Promise.allSettled([
+      api<ClientsResponse>("clients"),
+      desktop?.deviceState?.() ?? Promise.resolve(undefined),
+    ]);
+    const [clients, device] = results;
+    const nowMs = Date.now();
+    const localState = device.status === "fulfilled" ? device.value : undefined;
+    setLoaded(true);
+    if (device.status === "fulfilled") {
+      setLocal(localState);
+    }
+    if (clients.status === "fulfilled") {
+      const payload = clients.value;
+      const currentSessionId = payload.currentSessionId ?? status?.sessionId;
+      const list = Array.isArray(payload.devices)
+        ? payload.devices
+        : synthesizeDevicesFromSessions(payload.sessions ?? [], currentSessionId, nowMs);
+      setDevices((prev) => stabilizeOnlineDevices(list, prev.map((d) => d.id), localState?.deviceId));
+      setError("");
+    } else {
+      setError("设备列表加载失败");
+    }
+  }, [status?.sessionId]);
+
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    const load = () => {
+      void fetchDevices().catch(() => {
+        if (alive) setError("设备列表加载失败");
+      });
+    };
+    load();
+    const timer = setInterval(load, 2000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [active, fetchDevices]);
+
+  const effectiveDevices = devices
+    .filter((device) => device.online)
+    .map((device) => {
+      const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
+      const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
+      return { ...device, isCurrent, isHost };
+    });
+
+  const computers = effectiveDevices.filter((d) => d.kind === "computer");
+  const clients = effectiveDevices.filter((d) => d.kind === "client");
+  const onlineCount = effectiveDevices.length;
+  const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
+
+  const deleteDevice = async (device: ManagedDeviceView) => {
+    setPendingId(device.id);
+    setError("");
+    try {
+      await api("devices/delete", {
+        ...(device.deviceId ? { deviceId: device.deviceId } : {}),
+        ...(device.sessionId ? { sessionId: device.sessionId } : {}),
+      }).catch(async (err: unknown) => {
+        const statusCode = (err as { status?: number })?.status;
+        if (statusCode === 404 && device.sessionId) {
+          await api("clients/revoke", { sessionId: device.sessionId });
+          return;
+        }
+        throw err;
+      });
+      await fetchDevices();
+    } catch (e) {
+      setError(userErrorText(e, "删除设备失败"));
+    } finally {
+      setPendingId(undefined);
+    }
+  };
+
+  const promptDelete = (device: ManagedDeviceView) => {
+    const title = device.kind === "computer" ? "断开并删除设备？" : "删除设备？";
+    const detail = device.kind === "computer"
+      ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+      : `删除后「${device.name}」需要重新登录。`;
+    setDialog(
+      <ConfirmBody
+        title={title}
+        detail={detail}
+        onClose={closeDialog}
+        onConfirm={async () => {
+          closeDialog();
+          await deleteDevice(device);
+        }}
+      />,
+    );
+  };
+
+  const reconcileLocal = async (callId: string, version: number) => {
+    if (!desktop?.reconcileDevice) return;
+    setReconciling(true);
+    setError("");
+    try {
+      setLocal(await desktop.reconcileDevice(callId, version));
+    } catch (e) {
+      setError(userErrorText(e, "核实失败").replace(/^Error invoking remote method '[^']+': Error: /, ""));
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  return (
+    <div className="content-page ds-settings-page nb-devices-page">
+      <div className="preferences-panel-heading nb-devices-header">
+        <div className="nb-devices-heading-text">
+          <h2>设备</h2>
+          {loaded && !error && onlineCount > 0 && (
+            <div className="nb-devices-summary">
+              <span className="nb-devices-summary-online">
+                <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                {onlineCount} 台在线
+              </span>
+              {activeAgentCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>运行中 Agent {activeAgentCount}</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
+      {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}
+      {error && <p role="alert" className="model-error nb-devices-error">{error}</p>}
+
+      {computers.length > 0 && (
+        <div className="nb-dev-grid">
+          {computers.map((device) => {
+            const Icon = platformIcon(device.platform);
+            const canDelete = !device.isCurrent && !device.isHost;
+            const busy = pendingId === device.id;
+            const subtitle = hardwareSubtitle(device);
+
+            const t = device.telemetry;
+            const cpuPct = t ? t.cpuPercent : 0;
+            const memPct = t ? Math.round((t.memUsedBytes / t.memTotalBytes) * 100) : 0;
+            const hasDisk = Boolean(t?.diskTotalBytes && t.diskTotalBytes > 0 && t.diskUsedBytes !== undefined);
+            const diskPct = hasDisk && t?.diskTotalBytes && t.diskUsedBytes !== undefined
+              ? Math.round((t.diskUsedBytes / t.diskTotalBytes) * 100)
+              : 0;
+            const diskFreeBytes = hasDisk && t?.diskTotalBytes && t.diskUsedBytes !== undefined
+              ? Math.max(0, t.diskTotalBytes - t.diskUsedBytes)
+              : 0;
+            const cpuTone = loadTone(cpuPct);
+            const memTone = loadTone(memPct);
+            const diskTone = loadTone(diskPct);
+            const highLoad = Boolean(t && (cpuPct >= 85 || memPct >= 88));
+            const engineNames = device.engines.map((e) => ENGINE_LABELS[e] ?? e);
+
+            return (
+              <article
+                className={`nb-dev-card ${highLoad ? "is-high-load" : ""}`}
+                key={device.id}
+              >
+                <div className="nb-dev-card-head">
+                  <div className="nb-dev-identity">
+                    <span className="nb-dev-icon" aria-hidden="true">
+                      <Icon size={18} />
+                    </span>
+                    <div className="nb-dev-title-col">
+                      <div className="nb-dev-name-row">
+                        <strong>{device.name}</strong>
+                        {device.isCurrent && <span className="nb-dev-tag is-brand">本机</span>}
+                        {highLoad && <span className="nb-dev-tag is-danger">高负载</span>}
+                      </div>
+                      {subtitle && <span className="nb-dev-sub">{subtitle}</span>}
+                    </div>
+                  </div>
+                  <div className="nb-dev-head-actions">
+                    <span className="nb-dev-status" data-state="online">
+                      <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                      <span>在线</span>
+                    </span>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        className="nb-dev-delete-icon"
+                        disabled={busy}
+                        onClick={() => promptDelete(device)}
+                        aria-label={`删除 ${device.name}`}
+                        title="断开并删除设备"
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {t ? (
+                  <div className="nb-dev-telemetry">
+                    <div className="nb-dev-metric">
+                      <div className="nb-dev-metric-row">
+                        <div className="nb-dev-cpu-meta">
+                          <span className="nb-dev-metric-label is-strong">CPU</span>
+                          <span className="nb-dev-mono is-strong" data-tone={cpuTone}>{cpuPct}%</span>
+                          {t.loadAvg && (
+                            <span className="nb-dev-mono is-muted nb-dev-load-avg">
+                              Load {t.loadAvg.map((n) => n.toFixed(2)).join(" ")}
+                            </span>
+                          )}
+                        </div>
+                        {t.cpuHistory && t.cpuHistory.length >= 2 && (
+                          <CpuSparkline values={t.cpuHistory} tone={cpuTone} />
+                        )}
+                      </div>
+                      <div className="nb-dev-bar-track">
+                        <div className="nb-dev-bar-fill" data-tone={cpuTone} style={{ width: `${cpuPct}%` }} />
+                      </div>
+                    </div>
+
+                    <div className={`nb-dev-submetrics ${hasDisk ? "has-disk" : ""}`}>
+                      <div className="nb-dev-metric">
+                        <div className="nb-dev-metric-row">
+                          <span className="nb-dev-metric-label">内存</span>
+                          <span className="nb-dev-mono">{formatMemPair(t.memUsedBytes, t.memTotalBytes)}</span>
+                        </div>
+                        <div className="nb-dev-bar-track">
+                          <div className="nb-dev-bar-fill" data-tone={memTone} style={{ width: `${memPct}%` }} />
+                        </div>
+                      </div>
+
+                      {hasDisk && (
+                        <div className="nb-dev-metric">
+                          <div className="nb-dev-metric-row">
+                            <span className="nb-dev-metric-label">
+                              磁盘{t.diskMount ? ` ${t.diskMount}` : ""}
+                            </span>
+                            <span className="nb-dev-mono">余 {formatBytesCompact(diskFreeBytes)}</span>
+                          </div>
+                          <div className="nb-dev-bar-track">
+                            <div className="nb-dev-bar-fill" data-tone={diskTone} style={{ width: `${diskPct}%` }} />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="nb-dev-telemetry is-pending">
+                    <span>等待负载上报…</span>
+                  </div>
+                )}
+
+                <div className="nb-dev-card-foot">
+                  <div className="nb-dev-agent-meta">
+                    {device.activeSessions > 0 ? (
+                      <span className="nb-dev-tag is-brand">{device.activeSessions} 个 Agent 运行中</span>
+                    ) : (
+                      <span>Agent 空闲</span>
+                    )}
+                    {engineNames.length > 0 && (
+                      <span className="nb-dev-engines">· {engineNames.slice(0, 3).join(" / ")}</span>
+                    )}
+                  </div>
+                  {t && <span className="nb-dev-uptime">{formatUptime(t.uptimeSec)}</span>}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {clients.length > 0 && (
+        <div className="nb-client-list">
+          {clients.map((client) => {
+            const Icon = platformIcon(client.platform);
+            const busy = pendingId === client.id;
+            return (
+              <div className="nb-client-row" key={client.id}>
+                <span className="nb-dev-icon is-compact" aria-hidden="true">
+                  <Icon size={16} />
+                </span>
+                <div className="nb-client-meta">
+                  <div className="nb-dev-name-row">
+                    <strong>{client.name}</strong>
+                    {client.isCurrent && <span className="nb-dev-tag is-brand">当前设备</span>}
+                  </div>
+                  <div className="nb-client-presence">
+                    <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                    <span>在线</span>
+                  </div>
+                </div>
+                {!client.isCurrent && (
+                  <button
+                    type="button"
+                    className="nb-dev-delete-pill is-subtle"
+                    disabled={busy}
+                    onClick={() => promptDelete(client)}
+                    title="移除该设备"
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    <span>{pendingId === client.id ? "删除中…" : "删除"}</span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {local?.unknownCalls?.map((call) => (
+        <section className="local-device-unresolved" key={str(call.call_id)}>
+          <strong>需要核实执行结果</strong>
+          <button
+            disabled={reconciling}
+            onClick={() => void reconcileLocal(str(call.call_id), Number(call.version))}
+          >
+            核实并解除暂停
+          </button>
+        </section>
+      ))}
+      {state.node.unknownCalls.map((call) => (
+        <section className="approval" key={str(call.call_id)}>
+          <h2>需要核对设备执行结果</h2>
+          <pre>{str(call.arguments_json)}</pre>
+          <button
+            onClick={() =>
+              setDialog(
+                <ConfirmBody
+                  title="确认该调用已停止？"
+                  detail="请先检查设备实际执行结果。确认后不会重试原操作。"
+                  confirmLabel="确认"
+                  onClose={closeDialog}
+                  onConfirm={() =>
+                    run(async () => {
+                      await api("node/reconcile", { callId: call.call_id, version: call.version });
+                      closeDialog();
+                    })
+                  }
+                />,
+              )
+            }
+          >
+            已核实停止
+          </button>
+        </section>
+      ))}
+    </div>
+  );
+}

@@ -26,20 +26,29 @@ struct AboutSettingsView: View {
                     Spacer()
                 }
                 Divider().overlay(Theme.border)
-                if updater.checking {
-                    HStack(spacing: 8) { ProgressView(); Text("正在检查更新…").foregroundStyle(Theme.muted) }
-                } else if let error = updater.error {
-                    Text("检查更新失败：\(error)").foregroundStyle(Theme.danger)
-                } else if let offer = updater.offer {
-                    Label("新版本 \(offer.version) 可用", systemImage: "arrow.down.circle.fill").foregroundStyle(Theme.brand)
-                } else if updater.checked {
-                    Text("已是最新版").foregroundStyle(Theme.muted)
-                }
-                HStack(spacing: 10) {
-                    Button("检查更新") { Task { await updater.check(workspace.client) } }
-                        .buttonStyle(PillButtonStyle()).disabled(updater.checking)
-                    if let offer = updater.offer, !updater.checking {
-                        Button("下载更新") { openURL(offer.url) }.buttonStyle(PillButtonStyle(primary: true, brand: true))
+                if updater.isStoreDistribution {
+                    if let storeURL = updater.appStoreURL {
+                        Button("在 App Store 检查更新") { openURL(storeURL) }
+                            .buttonStyle(PillButtonStyle())
+                    } else {
+                        Text("通过 TestFlight 或 App Store 获取更新").foregroundStyle(Theme.muted)
+                    }
+                } else {
+                    if updater.checking {
+                        HStack(spacing: 8) { ProgressView(); Text("正在检查更新…").foregroundStyle(Theme.muted) }
+                    } else if let error = updater.error {
+                        Text("检查更新失败：\(error)").foregroundStyle(Theme.danger)
+                    } else if let offer = updater.offer {
+                        Label("新版本 \(offer.version) 可用", systemImage: "arrow.down.circle.fill").foregroundStyle(Theme.brand)
+                    } else if updater.checked {
+                        Text("已是最新版").foregroundStyle(Theme.muted)
+                    }
+                    HStack(spacing: 10) {
+                        Button("检查更新") { Task { await updater.check(workspace.client) } }
+                            .buttonStyle(PillButtonStyle()).disabled(updater.checking)
+                        if let offer = updater.offer, !updater.checking {
+                            Button("下载更新") { openURL(offer.url) }.buttonStyle(PillButtonStyle(primary: true, brand: true))
+                        }
                     }
                 }
             }
@@ -51,7 +60,20 @@ struct AboutSettingsView: View {
 
 @MainActor @Observable
 final class IOSAppUpdater {
+    /// True when packaged for TestFlight or App Store (must not prompt or link to external .ipa files or external signup).
+    static var isStoreChannel: Bool {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "NexBotDistributionChannel") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw == "appstore" || raw == "testflight"
+    }
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    let isStoreDistribution = IOSAppUpdater.isStoreChannel
+    let appStoreURL: URL? = {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "NexBotAppStoreURL") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, let url = URL(string: raw), url.scheme == "https" else { return nil }
+        return url
+    }()
     private(set) var checking = false
     private(set) var checked = false
     private(set) var offer: ClientUpdateOffer?
@@ -59,13 +81,13 @@ final class IOSAppUpdater {
     private var nextCheck = Date.distantPast
 
     func checkIfDue(_ client: CoreClient) async -> ClientUpdateOffer? {
-        guard Date() >= nextCheck else { return nil }
+        guard !isStoreDistribution, Date() >= nextCheck else { return nil }
         return await check(client)
     }
 
     @discardableResult
     func check(_ client: CoreClient) async -> ClientUpdateOffer? {
-        guard !checking else { return nil }
+        guard !isStoreDistribution, !checking else { return nil }
         checking = true
         error = nil
         defer { checking = false }

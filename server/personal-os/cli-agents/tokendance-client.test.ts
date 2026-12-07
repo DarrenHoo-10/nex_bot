@@ -1,5 +1,7 @@
 import http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { quotaHarnessAccounts } from "../../../shared/cli-stats.ts";
+import { quotaDeviceGroups, type ReportedQuotaDevice } from "./quota-snapshots.ts";
 import { TokenDanceClient, tokendanceConfigFromEnv } from "./tokendance-client.ts";
 
 const closers: Array<() => Promise<void> | void> = [];
@@ -93,10 +95,117 @@ describe("TokenDanceClient", () => {
     const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
     const result = await client.getQuotas({ nexUserId: "nex-1" }, {}, []);
     expect(result.devices[0]?.agents).toMatchObject([
-      { status: "ready", windows: [{ usedPercent: 57, pace: "ok", burnRatePerHour: 2 }] },
+      { status: "ready", windows: [{ usedPercent: 57, pace: "ok", cyclePace: "behind", burnRatePerHour: null }] },
       { status: "stale", windows: [{ usedPercent: 57, pace: "idle", burnRatePerHour: null }] },
       { status: "expired", windows: [] },
       { status: "expired", windows: [] },
     ]);
+    expect(result.devices[0]?.agents[1]?.windows[0]?.cyclePace).toBeUndefined();
+  });
+
+  it("uses the whole latest verified personal Codex reading across sources, including in a device filter", async () => {
+    const now = Date.parse("2026-12-01T02:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const account = "a".repeat(64);
+    const reading = (installationId: string, plan: string, observedAt: number, keys: string[], used: number) => ({
+      installationId, quotas: [{ harnessId: "codex", plan, status: "ready", observedAt, windows: keys.map((key) => ({
+        windowKey: key, windowMinutes: key.endsWith("weekly") ? 10080 : 300, usedPercent: used,
+        resetsAt: now + 6.99 * 86400_000, pace: "exhaust", burnRatePerHour: 4.2, projectedExhaustAt: now + 23 * 3600_000,
+      })) }],
+    });
+    const week = `codex-personal-v1:${account}:weekly`;
+    const reports = [
+      reading("mac", "pro", now - 3600_000, [week, `codex-personal-v1:${account}:five_hour`], 1),
+      reading("win", "pro", now, [week], 6),
+      reading("legacy", "pro", now, ["weekly"], 90),
+      reading("team", "team", now, [week], 50),
+      reading("other", "pro", now, [week.replace(account, "b".repeat(64))], 42),
+    ];
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ devices: reports })));
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const owner = { nexUserId: "owner" };
+    const all = await client.getQuotas(owner, {}, []);
+    expect(all.devices.map(g => g.installationId)).toEqual(["win", "legacy", "team", "other"]);
+    const merged = all.devices[0]!.agents[0]!;
+    expect(merged.sources?.map(s => s.installationId)).toEqual(["win", "mac"]);
+    expect(merged.windows).toHaveLength(1);
+    expect(merged.windows[0]).toMatchObject({ label: "weekly", usedPercent: 6, pace: "ok", projectedExhaustAt: null, resetsAt: reports[1]!.quotas[0]!.windows[0]!.resetsAt });
+    expect(merged.windows[0]?.cyclePace).toBeUndefined();
+    expect(JSON.stringify(all)).not.toContain(account);
+    const filtered = await client.getQuotas(owner, { installationId: "mac" }, []);
+    expect(filtered.devices.map(d => d.installationId)).toEqual(["mac"]);
+    expect(filtered.devices[0]?.agents).toEqual([merged]);
+    expect((await client.getQuotas(owner, { deviceId: "all" }, [])).devices).toEqual(all.devices);
+    expect((await client.getQuotas(owner, { deviceId: "unlinked" }, [])).devices).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resurrect an already reset latest window or turn a missing measurement into zero", async () => {
+    const now = Date.parse("2026-12-01T02:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const win = { windowKey: `codex-personal-v1:${"a".repeat(64)}:weekly`, windowMinutes: 10080, usedPercent: 20 };
+    const devices = [
+      { installationId: "old", quotas: [{ harnessId: "codex", status: "ready", plan: "plus", observedAt: now - 600_000, windows: [{ ...win, resetsAt: now + 300_000 }] }] },
+      { installationId: "new", quotas: [{ harnessId: "codex", status: "ready", plan: "plus", observedAt: now, windows: [{ ...win, resetsAt: now }] },
+        { harnessId: "antigravity", status: "ready", observedAt: now, windows: [{ ...win, usedPercent: null }] }] },
+    ];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ devices })));
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const result = await client.getQuotas({ nexUserId: "owner" }, {}, []);
+    expect(result.devices).toHaveLength(1);
+    expect(result.devices[0]?.agents).toMatchObject([
+      { harnessId: "antigravity", status: "unavailable", windows: [] },
+      { harnessId: "codex", status: "expired", windows: [] },
+    ]);
+    const unread = quotaHarnessAccounts(result.devices).find(g => g.harnessId === "antigravity");
+    expect(unread?.accounts).toHaveLength(0);
+    expect(unread?.latestUnread?.status).toBe("unavailable");
+  });
+
+  it("groups accounts by harness across devices and keeps model groups, providers and members distinct", () => {
+    const now = Date.parse("2026-12-02T00:00:00Z");
+    const w = (marker: string, id: string, provider: string, usedPercent: number) => ({
+      windowKey: `${marker}:${id.repeat(64)}:${provider.toLowerCase().replace(/\W/g, "_")}:weekly`,
+      windowMinutes: 10080, provider, usedPercent, resetsAt: now + 86400_000,
+    });
+    const sample = (harnessId: string, plan: string, windows: ReturnType<typeof w>[], observedAt = now) =>
+      ({ harnessId, plan, status: "ready", windows, observedAt });
+    const gemini = w("antigravity-user-v1", "a", "Gemini", 4);
+    const glm = w("zcode-key-v1", "b", "GLM", 12);
+    const claude = w("claude-member-v1", "c", "Claude", 4);
+    const team = w("codex-member-v1", "d", "OpenAI", 4);
+    const reports: ReportedQuotaDevice[] = [
+      { installationId: "win", quotas: [
+        sample("antigravity", "", [gemini, w("antigravity-user-v1", "a", "Claude and GPT", 0)]),
+        sample("zcode", "GLM Pro / Z.ai Max", [glm, w("zcode-key-v1", "e", "Z.ai", 84)]),
+        sample("claude-code", "pro", [claude]), sample("codex", "team", [team]),
+      ] },
+      { installationId: "mac", quotas: [
+        sample("agy", "", [gemini], now - 120_000), sample("zcode", "GLM Pro", [{ ...glm, usedPercent: 17 }], now + 1000),
+        sample("claude-code", "pro", [claude], now - 120_000), sample("codex", "team", [w("codex-member-v1", "f", "OpenAI", 4)]),
+      ] },
+      { installationId: "other", quotas: [
+        sample("antigravity", "", [w("antigravity-user-v1", "b", "Gemini", 4)]),
+        sample("claude-code", "pro", [{ ...claude, windowKey: "weekly" }]), sample("codex", "", []),
+      ] },
+      { installationId: "retired", quotas: [sample("antigravity", "", [gemini], now - 4 * 86400_000)] },
+    ];
+    const project = (inputs: ReportedQuotaDevice[], owner = "owner") => quotaHarnessAccounts(quotaDeviceGroups(inputs, [], undefined, now, owner));
+    const groups = project(reports);
+    expect(groups.map(g => [g.harnessId, g.accounts.length])).toEqual([
+      ["antigravity", 2], ["claude-code", 2], ["codex", 2], ["zcode", 2],
+    ]);
+    const agy = groups[0]!.accounts.find(a => a.sources.length === 2)!;
+    expect(agy.sources.map(s => s.installationId)).toEqual(["win", "mac"]);
+    expect(agy.agent.windows.map(v => v.provider)).toEqual(["Gemini", "Claude and GPT"]);
+    expect(groups[1]!.accounts.filter(a => a.agent.accountId)).toHaveLength(1);
+    expect(groups[2]!.accounts.every(a => a.agent.accountId)).toBe(true);
+    const zcode = groups[3]!.accounts;
+    expect(zcode.find(a => a.agent.plan === "GLM Pro")?.agent.windows.map(v => v.usedPercent)).toEqual([17]);
+    expect(zcode.find(a => a.agent.plan === "Z.ai Max")?.agent.windows.map(v => v.usedPercent)).toEqual([84]);
+    const ids = (input: typeof groups) => input.flatMap(g => g.accounts.map(a => a.id));
+    expect(ids(project([...reports].reverse()))).toEqual(ids(groups));
+    expect(ids(project(reports, "another-owner"))).not.toContain(agy.id);
+    expect(JSON.stringify(groups)).not.toContain("antigravity-user-v1");
   });
 });

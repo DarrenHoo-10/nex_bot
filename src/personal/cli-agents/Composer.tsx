@@ -1,3 +1,4 @@
+import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight } from "lucide-react";
@@ -6,16 +7,17 @@ import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
+import { useAnchoredPopover } from "../components/anchored-popover";
 import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
 import type { CliQueue } from "./api";
 import { isVisibleQueueEntry } from "./use-queue";
 import { ImageLightbox } from "../components/ImageLightbox";
-import { PixelCompanions } from "./PixelCompanions";
+import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 
@@ -23,6 +25,18 @@ import type { ComposerTelemetryData } from "./composer-telemetry";
 const drafts = new Map<string, string>();
 
 export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
+
+/** What was typed while a session was being started follows it to the session it became. */
+export function transferComposerDraft(from:string,to:string){
+  if(from===to)return;
+  const text=drafts.get(from);
+  if(text && !drafts.get(to))drafts.set(to,text);
+  const extra=getExtras(from), current=getExtras(to);
+  if((extra.files.length||extra.restored.length) && !current.files.length && !current.restored.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored});
+  transferGoal(from,to);
+  discardComposerDraft(from);
+  saveLaunch(from,{model:"",effort:""});savePermission(from,null);
+}
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
@@ -127,15 +141,22 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const realQueue = !draft && showsQueue ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
+  const [dictating, setDictating] = useState(false);
   const draftRef=useRef<HTMLTextAreaElement>(null);
   const formRef=useRef<HTMLFormElement>(null);
+  const contextPanel = useRef<HTMLDivElement>(null);
+  useAnchoredPopover(
+    panel === "context", contextPanel, () => formRef.current,
+    () => Array.from(formRef.current?.querySelectorAll('[data-panel-trigger="context"]') ?? []),
+    () => setPanel(null), "content", "end", true, "full-content",
+  );
   useEffect(()=>{
     if(!panel)return;
     if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
     // A press anywhere but the open panel and the button that opened it closes the panel, the
     // message field included. The CLI model menu is its own popover and closes itself.
     const dismiss=(e:Event)=>{
-      if(panel==="model"&&!review)return;
+      if(panel==="context"||(panel==="model"&&!review))return;
       const form=formRef.current,target=e.target as Node;
       const triggers=form?Array.from(form.querySelectorAll(`[data-panel-trigger="${panel}"]`)):[];
       const inside=[form?.querySelector(".na-compose-pop"),...triggers,panel==="skill"?draftRef.current:null];
@@ -303,6 +324,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   // the paused note matters only while something waits in the queue
   const pausedNote = !review && queue?.paused && realQueue.length > 0;
   const submit = async () => {
+    if (dictating) return;
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
@@ -411,26 +433,17 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
         <div className="na-composer-chips">
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
           {notes.length > 0 ? (
-            <button
-              className="na-notes-chip"
-              type="button"
-              data-panel-trigger="notes"
-              data-open={panel === "notes" ? "1" : undefined}
-              aria-expanded={panel === "notes"}
-              title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
-              onClick={() => {
-                if (panel === "notes") {
-                  setPanel(null);
-                  setEditingNote(null);
-                } else {
-                  setPanel("notes");
-                }
-              }}
-            >
-              <MessageSquareText size={14} aria-hidden="true"/>
-              <span>{notes.length} 条注释</span>
-              {panel === "notes" ? <span className="na-notes-chip-close" aria-hidden="true"><X size={10} strokeWidth={2.6}/></span> : null}
-            </button>
+            <span className="na-notes-chip" data-panel-trigger="notes" data-open={panel === "notes" ? "1" : undefined}>
+              <button type="button" className="na-notes-chip-toggle" aria-expanded={panel === "notes"}
+                title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
+                onClick={() => { setEditingNote(null); setPanel(panel === "notes" ? null : "notes"); }}>
+                <MessageSquareText size={14} aria-hidden="true"/><span>{notes.length} 条注释</span>
+              </button>
+              <button type="button" className="na-notes-chip-close" aria-label="清除待发送注释" title="清除待发送注释"
+                onClick={() => { onNotes?.([]); setEditingNote(null); setPanel(null); draftRef.current?.focus(); }}>
+                <X size={12} aria-hidden="true"/>
+              </button>
+            </span>
           ) : null}
         </div>
       )}
@@ -456,7 +469,11 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           }
         }}
       />
-      {panel && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
+      {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
+        popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>
+        <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>
+      </div>}
+      {panel && panel !== "context" && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
         {panel==="add" && <div className="na-add-menu" role="group" onKeyDown={event=>{
           if(event.key!=="ArrowDown" && event.key!=="ArrowUp")return;
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
@@ -470,7 +487,6 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel==="context"?<ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>:null}
         {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
           setSkill((session.engine === "codex" ? "$" : "/") + row.name);
           if (slashSearch) change("");
@@ -587,9 +603,12 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           )}
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
         </>
+        <DictationButton key={JSON.stringify([key, revisionId])} field={draftRef} change={change} error={setError}
+          disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
+          canSend={(!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
-        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
+        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
       </div>
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {mode.kind==="send" && mode.outside && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}

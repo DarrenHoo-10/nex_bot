@@ -15,6 +15,8 @@ import {
   parseCliDeviceView,
   parseCliGitBranches,
   parseCliItems,
+  parseCliNamedWorktree,
+  parseCliNamedWorktrees,
   parseCliRequestView,
   parseCliSessionView,
   type CliDelivery,
@@ -25,6 +27,7 @@ import {
   type CliItem,
   type CliLaunchOptions,
   type CliModelCatalog,
+  type CliNamedWorktree,
   type CliDirListing,
   type CliAnswerDecision,
   type CliRequestView,
@@ -52,6 +55,18 @@ import type {
 } from "../../../shared/cli-stats";
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
+
+export function fetchSummarySettings(signal: AbortSignal) {
+  return call<{available:boolean}>("/summary-settings",undefined,"GET",signal);
+}
+
+export function fetchSessionSummary(key: string, signal: AbortSignal) {
+  return call<{summary?:import("../../../shared/cli-timeline").SavedSessionSummary}>("/session-summary?key="+encodeURIComponent(key),undefined,"GET",signal);
+}
+
+export function fetchTimeline(from: number, to: number, signal: AbortSignal) {
+  return call<import("../../../shared/cli-timeline").CliTimeline>(`/timeline?from=${from}&to=${to}`, undefined, "GET", signal);
+}
 
 export class CliApiError extends Error {
   /** `detail` is the wording Core sent in the response, which may be the device's own message. */
@@ -95,6 +110,21 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
     throw new CliApiError(detail ?? httpErrorText(response.status), code, response.status, detail);
   }
   return data as T;
+}
+
+/** A file on the session's computer, for the file viewer. */
+export function fetchFile(key: string, path: string, signal?: AbortSignal) {
+  return call<import("../../../shared/cli-files").CliFileView>(`/file?key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}`, undefined, "GET", signal);
+}
+
+/** A sandboxed page address that runs an HTML file with its folder's assets. */
+export function filePage(key: string, path: string) {
+  return call<{ url: string; path: string }>("/file/site", { key, path });
+}
+
+/** The bytes of a file: images and video in the viewer, or a download. */
+export function fileRawUrl(key: string, path: string, download = false) {
+  return `/api/cli-agents/file/raw?key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`;
 }
 
 export interface CliSnapshot { devices: CliDeviceView[]; sessions: CliSessionView[]; requests: CliRequestView[] }
@@ -215,14 +245,17 @@ export const startSession = (
   deviceId: string,
   engine: CliEngine,
   cwd: string,
-  options: { branch?: string; worktreeBranch?: string; worktreeBaseBranch?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
+  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
 ) =>
   call<{ key: CliSessionKey; cwd?: string }>("/start", {
     deviceId, engine, cwd,
     ...(options.createDir ? { createDir: true } : {}),
     ...(options.branch ? { branch: options.branch } : {}),
+    ...(options.branch && options.branchDirty ? { branchDirty: options.branchDirty } : {}),
+    ...(options.branch && options.branchCreate ? { branchCreate: true } : {}),
     ...(options.worktreeBranch ? { worktreeBranch: options.worktreeBranch } : {}),
     ...(options.worktreeBaseBranch ? { worktreeBaseBranch: options.worktreeBaseBranch } : {}),
+    ...(options.worktreeName ? { worktreeName: options.worktreeName } : {}),
     ...(options.requestId ? { requestId: options.requestId } : {}),
     ...(options.parentId ? { parentId: options.parentId } : {}),
     ...(options.forkFrom ? { forkFrom: options.forkFrom } : {}),
@@ -252,6 +285,37 @@ export async function fetchBranches(deviceId: string, cwd: string, signal?: Abor
   const result = parseCliGitBranches(data);
   if (!result) throw new CliApiError("分支列表格式不对");
   return result;
+}
+
+/** User-named favorite worktrees for this account (optionally scoped by device & repo). */
+export async function fetchNamedWorktrees(deviceId?: string, repoRoot?: string, signal?: AbortSignal): Promise<CliNamedWorktree[]> {
+  const query = new URLSearchParams();
+  if (deviceId) query.set("deviceId", deviceId);
+  if (repoRoot) query.set("repoRoot", repoRoot);
+  const qs = query.toString();
+  const data = await call<{ worktrees?: unknown }>(`/worktrees${qs ? `?${qs}` : ""}`, undefined, "GET", signal);
+  return parseCliNamedWorktrees(data.worktrees) ?? [];
+}
+
+/** Binds or updates a user-named favorite worktree alias. */
+export async function saveNamedWorktree(input: { deviceId: string; repoRoot: string; path: string; name: string }): Promise<CliNamedWorktree> {
+  const data = await call<{ worktree?: unknown }>("/worktrees", input);
+  const parsed = parseCliNamedWorktree(data.worktree);
+  if (!parsed) throw new CliApiError("工作树映射格式不对");
+  return parsed;
+}
+
+/** Renames an existing named worktree alias. */
+export async function renameNamedWorktree(id: string, name: string): Promise<CliNamedWorktree> {
+  const data = await call<{ worktree?: unknown }>("/worktrees/rename", { id, name });
+  const parsed = parseCliNamedWorktree(data.worktree);
+  if (!parsed) throw new CliApiError("工作树映射格式不对");
+  return parsed;
+}
+
+/** Removes a named worktree alias mapping (does not touch the local directory). */
+export async function deleteNamedWorktree(id: string): Promise<{ ok: boolean }> {
+  return call<{ ok: boolean }>("/worktrees/delete", { id });
 }
 
 export async function fetchSkills(deviceId: string, engine: CliEngine, cwd: string, key: string | undefined, signal: AbortSignal) {
@@ -428,6 +492,7 @@ export interface CliGitInfo {
   source: "worktree" | "folder" | "none" | "failed";
   project?: string;
   worktree?: string;
+  worktreeName?: string;
   branch?: string;
   head?: string;
   files?: string[];
@@ -512,6 +577,7 @@ export async function fetchGit(key: CliSessionKey): Promise<CliGitInfo> {
     source,
     ...(typeof data.project === "string" ? { project: data.project } : {}),
     ...(typeof data.worktree === "string" ? { worktree: data.worktree } : {}),
+    ...(typeof data.worktreeName === "string" && data.worktreeName.trim() ? { worktreeName: data.worktreeName.trim() } : {}),
     ...(typeof data.branch === "string" ? { branch: data.branch } : {}),
     ...(typeof data.head === "string" ? { head: data.head } : {}),
     ...(Array.isArray(data.files) ? { files: data.files.filter((file): file is string => typeof file === "string") } : {}),

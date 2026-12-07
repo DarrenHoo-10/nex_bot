@@ -42,6 +42,34 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try decode(LoginTransaction.self, #"{"transactionId":"t"}"#))
     }
 
+    func testTodoSummaryFromOwnerState() throws {
+        let state = try decode(WorkspaceState.self, """
+        {"sync":{"coreId":"fixture","bootId":"one"},"todoSummary":{"date":"2026-12-05",
+         "overdue":2,"dueToday":3,"review":1,"total":6,"attention":true,"dailyPanel":false,"dailyPanelEnabled":true}}
+        """)
+        let summary = try XCTUnwrap(state.todoSummary)
+        XCTAssertEqual(summary.date, "2026-12-05")
+        XCTAssertEqual([summary.overdue, summary.dueToday, summary.review, summary.total], [2, 3, 1, 6])
+        XCTAssertTrue(summary.attention)
+        XCTAssertFalse(summary.dailyPanel)
+        XCTAssertTrue(summary.dailyPanelEnabled)
+        XCTAssertNil(try decode(WorkspaceState.self, #"{"sync":{}}"#).todoSummary)
+    }
+
+    func testMessageTodoArrayTakesPrecedenceOverLastWrite() throws {
+        let single = try decode(AgentMessage.self, #"{"todo":{"id":"a","action":"save"}}"#)
+        XCTAssertEqual(single.todos.map(\.id), ["a"])
+        XCTAssertEqual(single.todos.first?.action, .save)
+        let multi = try decode(AgentMessage.self, """
+        {"todos":[{"id":"a","action":"save"},{"id":"b","action":"delete"}],"todo":{"id":"b","action":"delete"}}
+        """)
+        XCTAssertEqual(multi.todos.map(\.id), ["a", "b"])
+        XCTAssertEqual(multi.todos.last?.action, .delete)
+        XCTAssertEqual(multi.todos.last, multi.todo)
+        XCTAssertTrue(try decode(AgentMessage.self, #"{"todos":[],"todo":{"id":"b","action":"delete"}}"#).todos.isEmpty)
+        XCTAssertTrue(try decode(AgentMessage.self, #"{"todo":{"id":"x","action":"unknown"}}"#).todos.isEmpty)
+    }
+
     func testWorkspaceStateDecoding() throws {
         let json = """
         {"sync":{"cursor":12,"privacyEpoch":1.0,"coreId":"c1","bootId":"b"},"extra":{"a":1},
@@ -111,6 +139,40 @@ final class ProtocolTests: XCTestCase {
         let v = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"a":1,"b":2.5,"c":"3","d":true,"e":null,"f":[1]}"#.utf8))
         XCTAssertEqual(v["a"]?.intValue, 1); XCTAssertEqual(v["b"]?.doubleValue, 2.5); XCTAssertEqual(v["c"]?.intValue, 3)
         XCTAssertEqual(v["a"]?.stringValue, "1"); XCTAssertEqual(v["d"]?.boolValue, true); XCTAssertNil(v["e"]?.stringValue)
+    }
+
+    func testManagedDevicesAndTelemetry() throws {
+        let json = """
+        {"sessions":[],"currentSessionId":"s1","devices":[
+          {"id":"dev-1","kind":"computer","deviceId":"dev-1","sessionId":"s1","name":"Linux Dev","platform":"linux","osLabel":"Linux · 6.8 · x64","online":true,"isCurrent":true,"isHost":false,"lastSeenAt":1760000000000,"activeSessions":2,"engines":["claude","codex"],
+           "telemetry":{"sampledAt":1760000000000,"cpuPercent":42,"cpuHistory":[30,38,42],"cpuCores":16,"cpuModel":"AMD EPYC","loadAvg":[1.2,1.5,1.1],"memUsedBytes":17179869184,"memTotalBytes":34359738368,"diskUsedBytes":107374182400,"diskTotalBytes":214748364800,"diskMount":"/","uptimeSec":7200}},
+          {"id":"session:s2","kind":"client","sessionId":"s2","name":"iPhone 16 Pro","platform":"mobile","online":false,"isCurrent":false,"lastSeenAt":1759990000000,"activeSessions":0,"engines":[]}
+        ]}
+        """
+        let list = try decode(ClientSessionList.self, json)
+        XCTAssertEqual(list.devices?.count, 2)
+        let dev = try XCTUnwrap(list.devices?.first)
+        XCTAssertTrue(dev.isComputer)
+        XCTAssertEqual(dev.platform, "linux")
+        XCTAssertEqual(dev.activeSessions, 2)
+        XCTAssertEqual(dev.telemetry?.cpuPercent, 42)
+        XCTAssertEqual(dev.telemetry?.memPercent, 50)
+        XCTAssertEqual(dev.telemetry?.diskPercent, 50)
+        XCTAssertEqual(dev.telemetry?.loadAvg, [1.2, 1.5, 1.1])
+
+        let legacy = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"s1","name":"MacBook Pro","created_at":1000,"expires_at":4102444800000,"last_seen_at":4102444800000,"revoked_at":null},{"session_id":"s2","name":"iPhone","created_at":2000,"expires_at":4102444800000,"last_seen_at":1,"revoked_at":null}],"currentSessionId":"s1"}"#)
+        XCTAssertNil(legacy.devices)
+        let fallback = ManagedDevice.synthesize(from: legacy.sessions, currentSessionID: legacy.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
+        XCTAssertEqual(fallback.count, 2)
+        XCTAssertTrue(fallback[0].isCurrent)
+        XCTAssertTrue(fallback[0].isComputer)
+        XCTAssertEqual(fallback[1].platform, "mobile")
+        XCTAssertFalse(fallback[1].online)
+
+        // Ordering stays stable by created_at even when last_seen_at flips on a later poll.
+        let stableRaw = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"a","name":"Mac A","created_at":1000,"expires_at":4102444800000,"last_seen_at":1759999990000,"revoked_at":null},{"session_id":"b","name":"Mac B","created_at":2000,"expires_at":4102444800000,"last_seen_at":1760000000000,"revoked_at":null}],"currentSessionId":"other"}"#)
+        let stable = ManagedDevice.synthesize(from: stableRaw.sessions, currentSessionID: stableRaw.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
+        XCTAssertEqual(stable.map(\.id), ["session:a", "session:b"])
     }
 }
 

@@ -150,6 +150,8 @@ struct AgentDetailView: View {
             PreviewCard(item: preview) { PreviewCenter.shared.items[botID] = nil }
         }
 
+        AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
+
         let openJobs = state?.openJobs(botID: botID) ?? []
         if !openJobs.isEmpty {
             VStack(alignment: .leading, spacing: 0) {

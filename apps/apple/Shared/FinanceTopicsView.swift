@@ -123,10 +123,13 @@ struct FinanceTopicsView: View {
     @State private var topics: [FinanceTopic] = []
     @State private var selected: String?
     @State private var messages: [AgentMessage] = []
+    @State private var messageSelection: Set<String>?
     @State private var hasOlder = false
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @State private var drafts: [String: String] = [:]
     @State private var pending: TopicInput?
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
     @State private var sending = false
     @State private var errorText: String?
     @State private var generation = 0
@@ -154,10 +157,11 @@ struct FinanceTopicsView: View {
             ?? selected.flatMap { id in workspace.conversation(for: botID).topics.first { $0.id == id } }
     }
     private var draft: Binding<String> {
-        Binding(get: { drafts[selected ?? "new"] ?? "" }, set: { drafts[selected ?? "new"] = $0 })
+        let key = selected ?? "new"
+        return Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })
     }
     private var canSend: Bool {
-        !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var body: some View {
@@ -271,7 +275,11 @@ struct FinanceTopicsView: View {
                         .padding(.horizontal, 16).padding(.bottom, 4)
                 }
 
-                if onClose == nil || current != nil {
+                if messageSelection != nil {
+                    ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection) { ids in
+                        messages.removeAll { ids.contains($0.id) }
+                    }
+                } else if onClose == nil || current != nil {
                     composerDock
                 }
             }
@@ -292,6 +300,7 @@ struct FinanceTopicsView: View {
         })
         .task(id: workspace.sync) { await reload() }
         .task(id: selected) { workspace.watchTopic(botID: botID, conversationID: selected); await loadSelected() }
+        .onChange(of: selected) { messageSelection = nil }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
         .onChange(of: workspace.connection) { _, value in
@@ -433,6 +442,7 @@ struct FinanceTopicsView: View {
         }
         ForEach(messages) { message in
             topicMessageRow(message, topicID: topic.id)
+                .chatSelectable(message.id, selection: $messageSelection)
                 .id(message.id)
         }
         ForEach(workspace.approvals.filter { approval in taskRows.contains { $0.id == approval.taskID } }) { approval in
@@ -550,6 +560,9 @@ struct FinanceTopicsView: View {
                 }
                 .padding(.trailing, 28)
             }
+            if !message.todos.isEmpty {
+                TodoCardView(workspace: workspace, entries: message.todos).padding(.leading, 34)
+            }
             ForEach(files) { link in
                 Button { Task { await downloadAttachment(link) } } label: {
                     HStack(spacing: 8) {
@@ -595,48 +608,56 @@ struct FinanceTopicsView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    current.map { "回复「\($0.title)」…" } ?? "开始新话题…",
-                    text: draft,
-                    axis: .vertical
-                )
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .disabled(sending || pending != nil)
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .onSubmit {
-                    #if os(macOS)
-                    if canSend { Task { await send() } }
-                    #endif
-                }
-                if let current, current.activeTask != nil {
-                    Button { Task { await stop(current.id) } } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .frame(width: 34, height: 34)
-                            .background(Theme.danger, in: Circle())
+            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && pending == nil && workspace.connection == .connected) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(
+                        current.map { "回复「\($0.title)」…" } ?? "开始新话题…",
+                        text: draft,
+                        axis: .vertical
+                    )
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .disabled(sending || pending != nil)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .onSubmit {
+                        #if os(macOS)
+                        if canSend { Task { await send() } }
+                        #endif
+                    }
+                    DictationButton(controller: dictation, client: workspace.client, draft: draft,
+                                    disabled: sending || pending != nil || workspace.connection != .connected,
+                                    onSend: { Task { await send() } }) { errorText = $0 }
+                        .id([botID, selected ?? "", editingMessageID ?? ""])
+                    if let current, current.activeTask != nil {
+                        Button { Task { await stop(current.id) } } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Theme.primaryForeground)
+                                .frame(width: 34, height: 34)
+                                .background(Theme.danger, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("停止本题").accessibilityLabel("停止本题")
+                    }
+                    Button { Task { await send() } } label: {
+                        Group {
+                            if sending { ProgressView().controlSize(.small) }
+                            else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
+                        }
+                        .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
+                        .frame(width: 34, height: 34)
+                        .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("停止本题").accessibilityLabel("停止本题")
+                    .disabled(!canSend)
+                    .help(pending == nil ? "发送" : "重试原消息")
+                    .accessibilityLabel(pending == nil ? "发送" : "重试原消息")
                 }
-                Button { Task { await send() } } label: {
-                    Group {
-                        if sending { ProgressView().controlSize(.small) }
-                        else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
-                    }
-                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 34, height: 34)
-                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .help(pending == nil ? "发送" : "重试原消息")
-                .accessibilityLabel(pending == nil ? "发送" : "重试原消息")
             }
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
             .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+            .onChange(of: [botID, selected ?? "", editingMessageID ?? ""]) { dictation.cancel() }
         }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -718,7 +739,7 @@ struct FinanceTopicsView: View {
     }
 
     private func send() async {
-        guard !sending, workspace.connection == .connected else { return }
+        guard !dictating, !sending, workspace.connection == .connected else { return }
         let input = pending ?? TopicInput(botID: botID, text: draft.wrappedValue, conversationID: selected, editingMessageID: editingMessageID)
         pending = input; sending = true; errorText = nil
         defer { sending = false }

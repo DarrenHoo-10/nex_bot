@@ -2,14 +2,14 @@
 // Core never runs git: the executor answers the `git` op for a session's cwd
 // with a status snapshot, and creates an independent worktree for the
 // new-session dialog. Every call is `git --no-optional-locks -C <dir>` with an
-// argument array — no shell — and results never carry absolute paths.
+// argument array. Checkout paths refer to the device's filesystem.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CLI_BRANCH_LIMIT, isCliBranchName, isSafeCliArg } from "../../../shared/cli-agents.ts";
-import type { CliGitBranches, CliGitInfo } from "../../../shared/cli-agents.ts";
+import { CLI_BRANCH_LIMIT, CLI_LIMITS, isAbsoluteCwd, isCliBranchName, isSafeCliArg } from "../../../shared/cli-agents.ts";
+import type { CliGitBranches, CliGitInfo, CliGitWorktree } from "../../../shared/cli-agents.ts";
 
 export interface DeviceGitOptions {
   platform?: NodeJS.Platform;
@@ -20,6 +20,22 @@ export interface DeviceGitOptions {
 }
 
 const DEFAULT_TIMEOUT = 8000;
+
+function listedWorktrees(porcelain: string): CliGitWorktree[] {
+  const trees: CliGitWorktree[] = [];
+  for (const record of porcelain.split("\0\0")) {
+    const fields = record.split("\0");
+    if (!fields[0].startsWith("worktree ") || fields.includes("bare")) continue;
+    const checkout = path.normalize(fields[0].slice("worktree ".length));
+    if (!isAbsoluteCwd(checkout) || !existsSync(path.join(checkout, ".git"))) continue;
+    if (fields.some((field) => field === "prunable" || field.startsWith("prunable "))) continue;
+    const prefix = "branch refs/heads/";
+    const branch = fields.find((field) => field.startsWith(prefix))?.slice(prefix.length, prefix.length + CLI_LIMITS.gitBranch);
+    trees.push({ path: checkout, ...(branch ? { branch } : {}) });
+    if (trees.length === CLI_BRANCH_LIMIT) break;
+  }
+  return trees;
+}
 
 function sanitizedEnv(options: DeviceGitOptions): NodeJS.ProcessEnv {
   // the same guards the review fixture uses: no user hooks, no system config
@@ -126,11 +142,12 @@ export class DeviceGit {
         return "";
       });
     try {
-      const [inside, currentRaw, refsRaw, statusRaw] = await Promise.all([
+      const [inside, currentRaw, refsRaw, statusRaw, treesRaw] = await Promise.all([
         soft(this.run(cwd, ["rev-parse", "--is-inside-work-tree"])),
         soft(this.run(cwd, ["branch", "--show-current"])),
         soft(this.run(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])),
         soft(this.run(cwd, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=all"])),
+        soft(this.run(cwd, ["worktree", "list", "--porcelain", "-z"])),
       ]);
       if (inside.trim() !== "true") return { git: false, branches: [] };
       const current = isCliBranchName(currentRaw.trim()) ? currentRaw.trim() : undefined;
@@ -147,17 +164,19 @@ export class DeviceGit {
         ...(current ? { current } : {}),
         ...(statusRaw.trim() ? { dirty: true } : {}),
         branches: ordered,
+        worktrees: listedWorktrees(treesRaw),
       };
     } catch {
       return { git: false, branches: [] };
     }
   }
 
-  /** Switches `cwd` to an existing local branch. `dirty` decides what happens to
-   * uncommitted changes: the default refuses to switch, "discard" wipes them
-   * (`reset --hard` + `clean -fd`), "keep" lets git carry them over (it fails on
-   * a conflicting change). Already being on `branch` is a no-op either way. */
-  async switchBranch(cwd: string, branch: string, dirty?: "discard" | "keep"): Promise<{ ok: true } | { ok: false; error: string }> {
+  /** Switches `cwd` to a local branch (or creates & switches with `create: true`).
+   * `dirty` decides what happens to uncommitted changes: the default refuses to
+   * switch, "discard" wipes them (`reset --hard` + `clean -fd`), "keep" lets git
+   * carry them over (it fails on a conflicting change). Already being on `branch`
+   * is a no-op either way. */
+  async switchBranch(cwd: string, branch: string, dirty?: "discard" | "keep", create = false): Promise<{ ok: true } | { ok: false; error: string }> {
     if (!isCliBranchName(branch) || !isSafeCliArg(branch)) return { ok: false, error: "分支名不合法" };
     if (dirty !== undefined && dirty !== "discard" && dirty !== "keep") return { ok: false, error: "未提交改动处理方式不合法" };
     try {
@@ -182,7 +201,11 @@ export class DeviceGit {
           return false;
         },
       );
-      if (!exists) return { ok: false, error: `找不到本地分支 ${branch}` };
+      if (!exists) {
+        if (!create) return { ok: false, error: `找不到本地分支 ${branch}` };
+        await this.run(cwd, ["switch", "-c", branch]);
+        return { ok: true };
+      }
       await this.run(cwd, ["switch", branch]);
       return { ok: true };
     } catch (error) {

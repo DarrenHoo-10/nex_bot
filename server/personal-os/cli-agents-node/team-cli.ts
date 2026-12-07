@@ -4,15 +4,11 @@
 //
 // Zero global CLI config mutations: everything lives inside the executor's own
 // data directory and is injected per launched session via PATH/env/argv.
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
-
-export const LEAD_EDIT_GUARD_MESSAGE =
-  "当前会话处于协作模式（主控角色）：主 Agent 只做规划、派发与决策，不能直接编写或修改项目文件。请将实现或修复任务派发给协作者（使用 `nex send <工人> --file .nex-team/fixes.md` 或 `nex start <agent> ...`），等其汇报后再请审查员复审；若需为 `nex --file` 准备临时说明文件，请写入工作区 `.nex-team/` 目录或系统临时目录。";
 
 /** Returns true when `target` is equal to or lexically inside `root`. */
 export function isInsideDir(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -57,236 +53,6 @@ export function isSafeAutoApproveNexCommand(
   return true;
 }
 
-/** Returns true ONLY when `filePath` targets a temporary collaboration spec file inside
- * `<sessionCwd>/.nex-team/` or the OS temp directory (never a project source/deliverable file). */
-export function isLeadAllowedTempFilePath(
-  filePath: unknown,
-  sessionCwd: string | undefined,
-  platform: NodeJS.Platform = process.platform,
-  tmpDir: string = os.tmpdir(),
-): boolean {
-  if (typeof filePath !== "string") return false;
-  const raw = filePath.trim();
-  if (!raw || raw.includes("\0") || raw.startsWith("~") || /^[\\/]{2}/.test(raw)) return false;
-
-  const pathApi = platform === "win32" ? path.win32 : path.posix;
-  // Allow Git Bash POSIX `/tmp/...` paths on Windows when lexically clean without `..`.
-  if (platform === "win32" && (raw.startsWith("/tmp/") || raw.startsWith("/var/tmp/"))) {
-    const normalizedPosix = path.posix.normalize(raw);
-    return (
-      (normalizedPosix.startsWith("/tmp/") && normalizedPosix.length > 5) ||
-      (normalizedPosix.startsWith("/var/tmp/") && normalizedPosix.length > 9)
-    );
-  }
-
-  let candidate: string;
-  if (pathApi.isAbsolute(raw)) {
-    candidate = pathApi.resolve(raw);
-  } else {
-    if (!sessionCwd || !pathApi.isAbsolute(sessionCwd)) return false;
-    candidate = pathApi.resolve(sessionCwd, raw);
-  }
-
-  const isSameDir = (a: string, b: string) =>
-    pathApi.relative(platform === "win32" ? a.toLowerCase() : a, platform === "win32" ? b.toLowerCase() : b) === "";
-
-  // If the candidate lies inside the active workspace, ONLY allow files strictly inside
-  // `<sessionCwd>/.nex-team/` — never fall through to OS temp roots even when the workspace
-  // itself resides under `/tmp` or `%TEMP%`.
-  if (sessionCwd && pathApi.isAbsolute(sessionCwd)) {
-    const resolvedCwd = pathApi.resolve(sessionCwd);
-    if (isInsideDir(resolvedCwd, candidate, platform)) {
-      const teamDir = pathApi.join(resolvedCwd, ".nex-team");
-      if (!isInsideDir(teamDir, candidate, platform) || isSameDir(teamDir, candidate)) {
-        return false;
-      }
-      return ancestorInsideRoot(candidate, teamDir, pathApi, platform, resolvedCwd);
-    }
-  }
-
-  const tmpRoots: string[] = [];
-  if (tmpDir && pathApi.isAbsolute(tmpDir)) tmpRoots.push(pathApi.resolve(tmpDir));
-  if (platform !== "win32") {
-    for (const posixTmp of ["/tmp", "/var/tmp"]) {
-      if (!tmpRoots.includes(posixTmp)) tmpRoots.push(posixTmp);
-    }
-  }
-
-  for (const root of tmpRoots) {
-    if (!isInsideDir(root, candidate, platform) || isSameDir(root, candidate)) continue;
-    if (ancestorInsideRoot(candidate, root, pathApi, platform)) return true;
-  }
-  return false;
-}
-
-function ancestorInsideRoot(
-  candidate: string,
-  root: string,
-  pathApi: typeof path.posix | typeof path.win32,
-  platform: NodeJS.Platform,
-  parentRoot?: string,
-): boolean {
-  let cursor = candidate;
-  for (let depth = 0; depth < 32; depth++) {
-    if (existsSync(cursor)) {
-      try {
-        const realCursor = realpathSync(cursor);
-        if (existsSync(root)) {
-          return isInsideDir(realpathSync(root), realCursor, platform);
-        }
-        // `.nex-team/` does not exist yet: ensure the existing ancestor doesn't escape `sessionCwd` via symlink.
-        if (parentRoot && existsSync(parentRoot)) {
-          return isInsideDir(realpathSync(parentRoot), realCursor, platform);
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    const parent = pathApi.dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  return false;
-}
-
-const LEAD_MUTATING_INPLACE_RE = /(?:^|[\s;&|()])(?:sed\s+-[A-Za-z]*i|perl\s+-[A-Za-z]*i|git\s+apply\b|apply_patch\b|patch\b)/i;
-const LEAD_PWSH_WRITE_RE = /\b(?:Set-Content|Add-Content|Out-File|WriteAllText|WriteAllLines|WriteAllBytes)\b/i;
-const LEAD_INLINE_SCRIPT_WRITE_RE = /\b(?:python3?|py|node)\b[\s\S]*?(?:\s-(?:c|e)\b|--eval\b)[\s\S]*?(?:writeFile|appendFile|createWriteStream|write_text|write_bytes|open\s*\([^)]*['"][wa+])/i;
-
-function isNullDevice(token: string): boolean {
-  const clean = token.trim().replace(/^['"]|['"]$/g, "").toLowerCase();
-  return clean === "/dev/null" || clean === "nul" || clean === "$null";
-}
-
-function isAllowedShellWriteTarget(
-  token: string,
-  sessionCwd: string | undefined,
-  platform: NodeJS.Platform,
-  tmpDir: string,
-): boolean {
-  const clean = token.trim().replace(/^['"]|['"]$/g, "");
-  if (!clean) return false;
-  if (isNullDevice(clean)) return true;
-  if (/^(?:\$TMPDIR|\$\{TMPDIR\}|\$TEMP|\$TMP|\$env:TEMP|\$env:TMP|%TEMP%|%TMP%)[\\/]/i.test(clean) && !clean.includes("..")) {
-    return true;
-  }
-  return isLeadAllowedTempFilePath(clean, sessionCwd, platform, tmpDir);
-}
-
-/** Extracts unquoted `>` / `>>` redirection targets from a shell command string. */
-function extractShellRedirectTargets(command: string): string[] {
-  const targets: string[] = [];
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
-    if (quote) {
-      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch !== ">") continue;
-    // Skip `>&` (fd duplication like `2>&1`)
-    if (command[i + 1] === "&") {
-      i++;
-      continue;
-    }
-    let j = i + 1;
-    if (command[j] === ">") j++;
-    if (command[j] === "|") j++; // noclobber `>|`
-    if (command[j] === "&") continue;
-    while (j < command.length && /\s/.test(command[j]!)) j++;
-    let target = "";
-    let tq: "'" | '"' | null = null;
-    while (j < command.length) {
-      const c = command[j]!;
-      if (tq) {
-        if (c === tq) tq = null;
-        else target += c;
-        j++;
-        continue;
-      }
-      if (c === "'" || c === '"') {
-        tq = c;
-        j++;
-        continue;
-      }
-      if (/[\s;&|<>()]/.test(c)) break;
-      target += c;
-      j++;
-    }
-    if (target) targets.push(target);
-    i = j - 1;
-  }
-  return targets;
-}
-
-/** Removes heredoc body lines so content written into an allowed temp spec never false-triggers,
- * while preserving all command lines before and after the heredoc for inspection. */
-function stripHeredocBodies(command: string): string {
-  const lines = command.split(/\r?\n/);
-  const out: string[] = [];
-  let delimiter: string | null = null;
-  for (const line of lines) {
-    if (delimiter !== null) {
-      if (line.trim() === delimiter) delimiter = null;
-      continue;
-    }
-    out.push(line);
-    const match = /<<-?\s*['"]?([A-Za-z0-9_]+)['"]?/.exec(line);
-    if (match?.[1]) delimiter = match[1];
-  }
-  return out.join("\n");
-}
-
-/** Returns true when a shell command executed by an active collaboration lead attempts to
- * mutate project files directly instead of delegating to a worker. Standalone `nex`
- * commands, read-only inspections, and writing temp files into `.nex-team/` or temp dir pass. */
-export function isLeadBlockedShellCommand(
-  command: unknown,
-  sessionCwd: string | undefined,
-  platform: NodeJS.Platform = process.platform,
-  tmpDir: string = os.tmpdir(),
-): boolean {
-  if (typeof command !== "string") return false;
-  const trimmed = command.trim();
-  if (!trimmed) return false;
-  if (parsePureNexCommand(trimmed) !== null) return false;
-
-  const shellOnly = stripHeredocBodies(trimmed);
-  const targets = extractShellRedirectTargets(shellOnly);
-  if (targets.some((t) => !isAllowedShellWriteTarget(t, sessionCwd, platform, tmpDir))) {
-    return true;
-  }
-
-  if (LEAD_MUTATING_INPLACE_RE.test(shellOnly)) return true;
-
-  for (const segment of shellOnly.split(/[;\r\n]+|&&|\|\|/)) {
-    if (LEAD_PWSH_WRITE_RE.test(segment)) {
-      const allowedHint = /(?:^|[\s"'(=])(?:\.nex-team[\\/]|(?:\$env:TEMP|\$env:TMP|%TEMP%|%TMP%)[\\/])/i.test(segment);
-      if (!allowedHint) return true;
-    }
-    const teeMatch = /(?:^|[\s|()])tee\s+(?:-[a-z]+\s+)*([^\s|()]+)/i.exec(segment);
-    if (teeMatch && (!teeMatch[1] || !isAllowedShellWriteTarget(teeMatch[1], sessionCwd, platform, tmpDir))) {
-      return true;
-    }
-  }
-
-  if (LEAD_INLINE_SCRIPT_WRITE_RE.test(shellOnly)) {
-    const touchesOnlyTemp = /\.nex-team[\\/]|\/tmp\/|os\.tmpdir|tempfile/i.test(shellOnly);
-    if (!touchesOnlyTemp) return true;
-  }
-
-  return false;
-}
-
 export interface TeamBinPaths {
   binDir: string;
   mcpScript: string;
@@ -326,9 +92,9 @@ export const NEX_MCP_TOOL_NAMES = [
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   if (mode === "auto") {
-    return "支持 NexAgent 协作模式（`nex` / `nex_*`）：用户要求协作或适合并行/独立审查时，先执行 `nex guide`；开启协作后主会话只做规划、派发与决策，不直接修改项目代码。";
+    return "支持 NexAgent 协作模式（`nex` / `nex_*`）：用户要求协作或适合并行/独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
   }
-  return "支持 NexAgent 协作模式（`nex` / `nex_*`）：仅在用户要求多 Agent 协作或独立审查时，先执行 `nex guide`；开启协作后主会话只做规划、派发与决策，不直接修改项目代码。";
+  return "支持 NexAgent 协作模式（`nex` / `nex_*`）：仅在用户要求多 Agent 协作或独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
 }
 
 const NEX_TODO_INSTRUCTION =

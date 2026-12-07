@@ -25,6 +25,9 @@ struct ComposerView: View {
     @Binding var quote: QuoteDraft?
     @Binding var menu: ComposerMenu?
     @Environment(Navigation.self) private var nav
+    @StateObject private var dictation = DictationController()
+    private var dictating: Bool { dictation.isActive }
+    private var canDictationSend: Bool { hasModel && !workspace.isSavingAgentModel(botID) && !conversation.isSending && !conversation.isUploadingAttachments }
     @State private var stopping = false
     @State private var showMentionsDismissed = false
     @State private var showFiles = false
@@ -41,7 +44,7 @@ struct ComposerView: View {
     @State private var revokingRule = false
 
     private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
+    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
     private var bot: Bot? { workspace.bot(botID) }
     /// The assistant's own model; empty while it follows the default.
     private var chatModel: String { bot?.selectedModel ?? "" }
@@ -76,50 +79,61 @@ struct ComposerView: View {
                 if !conversation.attachments.isEmpty {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
                 }
-                TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
-                    .lineLimit(3...6)
-                    .padding(.horizontal, 7).padding(.top, 7)
-                    .accessibilityLabel("发送给 Agent 的消息")
-                    .onChange(of: conversation.draft) { showMentionsDismissed = false; menu = nil }
-            HStack(spacing: 5) {
-                Button { toggle(.add) } label: {
-                    Image(systemName: "plus").font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                        .frame(width: 36, height: 36)
-                        .background(menu == .add ? Theme.wash : .clear, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(conversation.isSending || conversation.isUploadingAttachments)
-                .accessibilityLabel("添加文件或指令")
-                Spacer(minLength: 4)
-                ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
-                // While the agent works and nothing is typed, the send key stops it (web composer).
-                if showStop {
-                    Button { Task { await stopAll() } } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 13, weight: .semibold))
-                            .frame(width: 36, height: 36)
-                            .foregroundStyle(Theme.primaryForeground)
-                            .background(Theme.primary, in: Circle())
-                    }
-                    .disabled(stopping || allCancelling || workspace.connection == .resyncing)
-                    .accessibilityLabel("停止任务")
-                } else {
-                    Button { Task { await send() } } label: {
-                        Group {
-                            if conversation.isSending { ProgressView() }
-                            else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold)) }
+                DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
+                    VStack(spacing: 4) {
+                        TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
+                            .lineLimit(3...6)
+                            .padding(.horizontal, 7).padding(.top, 7)
+                            .accessibilityLabel("发送给 Agent 的消息")
+                            .onChange(of: conversation.draft) { showMentionsDismissed = false; menu = nil }
+                        HStack(spacing: 5) {
+                            Button { toggle(.add) } label: {
+                                Image(systemName: "plus").font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
+                                    .frame(width: 36, height: 36)
+                                    .background(menu == .add ? Theme.wash : .clear, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(conversation.isSending || conversation.isUploadingAttachments)
+                            .accessibilityLabel("添加文件或指令")
+                            Spacer(minLength: 4)
+                            ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                            DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
+                                            disabled: workspace.connection != .connected || conversation.isSending,
+                                            onSend: { Task { await send() } }) { actionError = $0 }
+                                .id([botID, conversation.replyJob?.id ?? ""])
+                            // While the agent works and nothing is typed, the send key stops it (web composer).
+                            if showStop {
+                                Button { Task { await stopAll() } } label: {
+                                    Image(systemName: "stop.fill").font(.system(size: 13, weight: .semibold))
+                                        .frame(width: 36, height: 36)
+                                        .foregroundStyle(Theme.primaryForeground)
+                                        .background(Theme.primary, in: Circle())
+                                }
+                                .disabled(stopping || allCancelling || workspace.connection == .resyncing)
+                                .accessibilityLabel("停止任务")
+                            } else {
+                                Button { Task { await send() } } label: {
+                                    Group {
+                                        if conversation.isSending { ProgressView() }
+                                        else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold)) }
+                                    }
+                                    .frame(width: 36, height: 36)
+                                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
+                                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
+                                }
+                                .disabled(!canSend)
+                                .accessibilityLabel("发送消息")
+                            }
                         }
-                        .frame(width: 36, height: 36)
-                        .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                        .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                     }
-                    .disabled(!canSend)
-                    .accessibilityLabel("发送消息")
                 }
-            }
             }
             .padding(.leading, 6).padding(.trailing, 5).padding(.vertical, 5)
             .glass(RoundedRectangle(cornerRadius: 25, style: .continuous), strong: true)
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 25)
+            .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
+            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(.easeOut(duration: 0.12), value: menu)

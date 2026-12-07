@@ -24,3 +24,12 @@ END;
 CREATE INDEX todos_updated ON todos(workspace_id,deleted_at,updated_at);
 ${["INSERT", "UPDATE", "DELETE"].map((op) => `CREATE TRIGGER sync_todos_${op} AFTER ${op} ON todos BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`).join("\n")}
 `;
+
+export const todoInboxSchema = `
+ALTER TABLE todos ADD COLUMN undated INTEGER NOT NULL DEFAULT 0 CHECK(undated IN (0,1));
+CREATE TABLE user_preferences (
+ key TEXT PRIMARY KEY, value_json TEXT NOT NULL,
+ version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL
+) STRICT;
+${["INSERT", "UPDATE"].map((op) => `CREATE TRIGGER sync_user_preferences_${op} AFTER ${op} ON user_preferences BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`).join("\n")}
+`;

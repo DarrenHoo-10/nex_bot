@@ -108,6 +108,9 @@ export interface CliTeamDeviceConfig {
   networkProxy?: CliNetworkProxyMode;
   /** Lead session refs currently owning an active or paused collaboration run on this device. */
   activeLeadRefs?: CliSessionRef[];
+  /** Collaboration runs on this device that are still active or paused. Absent from older Cores:
+   * the device then keeps every worker terminal it launched instead of retiring finished ones. */
+  activeTeamRuns?: string[];
 }
 
 /** Metadata sent with `cli.op start` when Core launches a team worker. */
@@ -699,6 +702,9 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const activeLeadRefs = Array.isArray(row.activeLeadRefs)
     ? [...new Set(row.activeLeadRefs.slice(0, 100).filter(isRef))]
     : undefined;
+  const activeTeamRuns = Array.isArray(row.activeTeamRuns)
+    ? [...new Set(row.activeTeamRuns.slice(0, 200).filter((id): id is string => typeof id === "string" && RUN_ID_RE.test(id)))]
+    : undefined;
   const networkProxy = typeof row.networkProxy === "string" && (CLI_NETWORK_PROXY_MODES as readonly string[]).includes(row.networkProxy)
     ? row.networkProxy as CliNetworkProxyMode
     : undefined;
@@ -707,5 +713,6 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
     allowNexInAsk: row.allowNexInAsk,
     ...(networkProxy ? { networkProxy } : {}),
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
+    ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
   };
 }

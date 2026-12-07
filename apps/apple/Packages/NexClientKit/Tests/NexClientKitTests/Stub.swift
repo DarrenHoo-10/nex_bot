@@ -5,6 +5,7 @@ struct StubResponse {
     var status = 200
     var headers: [String: String] = [:]
     var body = Data()
+    var release: AsyncStream<Void>?
     var delay: Double = 0
     static func json(_ object: Any, status: Int = 200, delay: Double = 0) -> StubResponse {
         StubResponse(status: status, headers: ["Content-Type": "application/json"], body: try! JSONSerialization.data(withJSONObject: object), delay: delay)
@@ -47,10 +48,11 @@ final class StubCore: @unchecked Sendable {
 }
 
 final class StubProtocol: URLProtocol, @unchecked Sendable {
+    private var gatedDelivery: Task<Void, Never>?
     private var delivery: DispatchWorkItem?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() { delivery?.cancel() }
+    override func stopLoading() { delivery?.cancel(); gatedDelivery?.cancel() }
     override func startLoading() {
         let url = request.url!
         var body = request.httpBody ?? Data()
@@ -68,7 +70,13 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didLoad: response.body)
             client?.urlProtocolDidFinishLoading(self)
         }
-        if response.delay > 0 {
+        if let release = response.release {
+            gatedDelivery = Task {
+                var iterator = release.makeAsyncIterator()
+                _ = await iterator.next()
+                if !Task.isCancelled { deliver() }
+            }
+        } else if response.delay > 0 {
             let work = DispatchWorkItem(block: deliver)
             delivery = work
             DispatchQueue.global().asyncAfter(deadline: .now() + response.delay, execute: work)

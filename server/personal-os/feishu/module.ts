@@ -1,9 +1,10 @@
+import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
-import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, secretRefsIn, type MaskEntry } from "../../../shared/secrets.ts";
+import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, type MaskEntry } from "../../../shared/secrets.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -12,10 +13,12 @@ import { connectorAccess } from "../connectors.ts";
 import { feishuOrigins, FeishuApi, FeishuApiError, missingScope, type Brand, type UserTokenGrant } from "./api.ts";
 import { wsTransportFactory, type FeishuTransport, type TransportFactory, type RegisterAppFn, normalizeFeishuEvent } from "./transport.ts";
 import { feishuTools, parseToolCall, queryString } from "./tools.ts";
-import { ensureFeishuDeliverySchema, postWindowExpired, retryAt, FEISHU_UUID_WINDOW_MS } from "./delivery.ts";
-import { FeishuStickerStore } from "./stickers.ts";
+import { ensureFeishuDeliverySchema, recentFeishuChatRows, postWindowExpired, retryAt, FEISHU_UUID_WINDOW_MS } from "./delivery.ts";
+import { FeishuStickerStore, type FeishuStickerView } from "./stickers.ts";
 import {
-  evaluateJevScores,
+  chooseGroupInteraction,
+  type GroupInteraction,
+  type JevAssessment,
   evaluatePreGate,
   jevApiKey,
   judgeGroupMessageWithJev,
@@ -298,6 +301,8 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   destinationAllowed?: (appId:string,actor:string,chatId:string,audience:string)=>boolean;
   authorizeActor?: (appId:string,actor:string,chatId:string,chatType:string)=>Promise<boolean>;
   sendRequest?: (appId: string, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, beforeSend?:()=>void) => Promise<Record<string, unknown>>;
+  uploadImage?: (appId: string, bytes: Uint8Array<ArrayBuffer>, mime: string, filename: string, beforeSend?: () => void) => Promise<string>;
+  otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
 }
 
@@ -446,37 +451,7 @@ export class FeishuModule {
    * 飞书里直接回复回报消息时，后台任务这一轮本身就有映射。只用于来源追溯（拦截、审批卡片、审计），回复投递用 replyMappingFor。
    */
   private mappingFor(taskId: string): Row | undefined {
-    const visited = new Set<string>();
-    const queue: string[] = [taskId];
-    const enqueue = (candidate: unknown) => {
-      if (typeof candidate === "string" && candidate && !visited.has(candidate)) {
-        queue.push(candidate);
-      }
-    };
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (!current || visited.has(current)) continue;
-      visited.add(current);
-
-      const direct = this.directMappingFor(current);
-      if (direct) return direct;
-
-      // Walk delegation ancestors (parent & root tasks).
-      const link = this.store.get("SELECT parent_task_id, root_task_id FROM a2a_messages WHERE child_task_id=? LIMIT 1", current);
-      if (link) {
-        enqueue(link.parent_task_id);
-        enqueue(link.root_task_id);
-      }
-      // Walk background job origin task.
-      const job = this.store.get(
-        "SELECT j.origin_task_id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=? LIMIT 1",
-        current,
-      );
-      if (job) {
-        enqueue(job.origin_task_id);
-      }
-    }
-    return undefined;
+    return channelOrigin(this.store, taskId, id => this.directMappingFor(id));
   }
 
   /** 直接对应某条飞书消息的任务（含排队输入被接收后的任务）。 */
@@ -800,8 +775,6 @@ export class FeishuModule {
     if (args.action === "connector.tools") return { connectorId: row.id, connectorVersion: row.version, tools: feishuTools };
     if (args.tool === "feishu_delivery") {
       await authorize();
-      const mapping = this.mappingFor(String(call.task_id ?? ""));
-      if (mapping && (mapping.chat_type !== "p2p" || mapping.sender_open_id !== this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
       const params = record(args.parameters);
       const value = this.manageDelivery(call,params);
       return { text: JSON.stringify(value), images: [] };
@@ -822,7 +795,7 @@ export class FeishuModule {
       // Generic message/file/webhook writes have no verified public content view. Managed delivery uses the ledger.
       if (request.method !== "GET" && /^\/open-apis\/(im|bot|application)\//.test(request.path)) throw new Error("消息投递必须使用已核实内容和目的地的投递通道");
       const origin = this.mappingFor(String(call.task_id ?? ""));
-      if (origin?.chat_type === "group" && request.as === "user") throw new Error("群话题不能使用主人的私人飞书授权");
+      if (request.as === "user" && (origin?.chat_type === "group" || this.options.otherChannelGroup?.(String(call.task_id)))) throw new Error("群话题不能使用主人的私人飞书授权");
       if (!this.store.get("SELECT 1 FROM personal_feishu_apps WHERE connector_id=?", String(row.id))) throw new Error("飞书应用不存在");
       let result: Record<string, unknown>;
       try {
@@ -1116,7 +1089,7 @@ export class FeishuModule {
   }
   manageDelivery(call:Row,args:Record<string,unknown>) {
     const mapping=this.mappingFor(String(call.task_id??""));
-    if(mapping&&(mapping.chat_type!=="p2p"||mapping.sender_open_id!==this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
+    if(this.options.otherChannelGroup?.(String(call.task_id)) || mapping && (mapping.chat_type!=="p2p"||mapping.sender_open_id!==this.app(String(mapping.app_id))?.owner_open_id)) throw new Error("投递设置仅在本人私人话题操作");
     if(args.operation==="list")return this.subscriptions();
     if(args.operation!=="upsert")throw new Error("未知投递设置操作");
     return this.store.transaction(()=>{
@@ -1128,7 +1101,7 @@ export class FeishuModule {
     });
   }
 
-  setRouting(options: Pick<FeishuModuleOptions,"routeInbound"|"sharedApp"|"sendRequest"|"authorizeActor"|"destinationAllowed">) { Object.assign(this.options,options); }
+  setRouting(options: Pick<FeishuModuleOptions,"routeInbound"|"sharedApp"|"sendRequest"|"uploadImage"|"authorizeActor"|"destinationAllowed">) { Object.assign(this.options,options); }
 
   private app(appId: string): Row | undefined {
     return this.options.sharedApp?.(appId) ?? this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?", appId);
@@ -1196,7 +1169,7 @@ export class FeishuModule {
       }
       catch (error) {
         if(this.closed)break;
-        this.store.run("UPDATE personal_feishu_messages SET state='retry',attempts=attempts+1,next_at=?,error=? WHERE app_id=? AND chat_id=? AND message_id=?", retryAt(Number(row.attempts)), safe(error), row.app_id, row.chat_id, row.message_id);
+        this.store.run("UPDATE personal_feishu_messages SET state='retry',attempts=attempts+1,next_at=?,error=? WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", retryAt(Number(row.attempts)), safe(error), row.app_id, row.chat_id, row.message_id);
       }
     }
     void this.flushOutbox();
@@ -1223,7 +1196,7 @@ export class FeishuModule {
   private async routeMessage(row: Row) {
     const appId = String(row.app_id), chatId = String(row.chat_id), messageId = String(row.message_id), actor = String(row.sender_open_id);
     const app = this.app(appId);
-    const ignore = () => this.store.run("UPDATE personal_feishu_messages SET state='ignored' WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId);
+    const ignore = () => this.store.run("UPDATE personal_feishu_messages SET state='ignored' WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId);
     if (!app || app.enabled !== 1) { ignore(); return; }
     const event = record(safeJson(row.payload)), envelope = record(event.message);
     const msgType = pick(envelope, ["message_type", "msg_type"]) ?? "text";
@@ -1338,7 +1311,10 @@ export class FeishuModule {
         const botNames = [...new Set([botName, ...(app.bot_name ? [String(app.bot_name)] : []), ...jevConfig.aliases].map((v) => v.trim()).filter(Boolean))];
         const isReplyToBot = this.isReplyToBotMessage(appId, chatId, botOpenId, parentId, envelopeRootId);
         const cleanedForGate = this.stripMentions(envelope, content, botOpenId).trim();
+        const recent = this.recentChatHistory(appId, chatId, jevConfig.jevContextCount, messageId, threadId, envelopeRootId);
+        const isAssistant = (item: typeof recent[number]) => item.isBot && (item.senderOpenId === botOpenId || item.senderOpenId === appId);
         const pre = evaluatePreGate({
+          recentAssistant: recent.some(item => isAssistant(item) && item.createdAt >= now() - 30 * 60_000),
           isSelf: !!botOpenId && actor === botOpenId,
           isOtherBot: false,
           mentionedBot: mentioned,
@@ -1353,12 +1329,12 @@ export class FeishuModule {
           this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "ignored", reason: pre.reason });
           ignore(); return;
         }
-        if (pre.decision === "allow") {
+        const decider = this.options.jevDecider;
+        const apiKey = jevApiKey();
+        if (pre.decision === "allow" && !decider && !apiKey) {
           triggerReason = pre.reason;
           this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "allowed", reason: pre.reason });
         } else {
-          const decider = this.options.jevDecider;
-          const apiKey = jevApiKey();
           if (!decider && !apiKey) {
             this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "error", reason: "no_api_key", error: "未配置 TYPESAFE_API_KEY" });
             ignore(); return;
@@ -1368,7 +1344,7 @@ export class FeishuModule {
             try {
               imagePayload = await this.api.downloadMessageResource(this.credentials(app), messageId, imageKey, "image");
             } catch {
-              if (!cleanedForGate) {
+              if (!cleanedForGate && pre.decision !== "allow") {
                 this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: "[图片下载失败]", outcome: "ignored", reason: "image_download_failed" });
                 ignore(); return;
               }
@@ -1376,16 +1352,19 @@ export class FeishuModule {
           }
           if (parentId) quotedTextForJev = await this.fetchQuotedMessage(appId, chatId, parentId);
           if (this.closed) return;
-          const recent = this.recentChatHistory(appId, chatId, jevConfig.jevContextCount, messageId);
           const recentMessages: JevMessageContextItem[] = recent.map((item) => ({
             sender: item.senderName || item.senderOpenId,
-            is_assistant: item.isBot && (!botOpenId || item.senderOpenId === botOpenId),
+            is_assistant: isAssistant(item),
             text: item.textContent,
             mentions: item.mentions.map((m) => m.name || m.openId),
             has_image: item.msgType === "image" || item.msgType === "sticker",
           }));
           try {
+            const stickers = jevConfig.banterEnabled && jevConfig.interactionStyle !== "quiet"
+              ? this.stickers.groupCandidates(appId, chatId, jevConfig.interactionStyle === "lively" ? 60_000 : 5 * 60_000, resolvedText, jevConfig.observeSocial)
+              : [];
             const judgeInput = {
+              stickers,
               groupName: typeof group?.name === "string" && group.name ? group.name : chatId,
               assistantName: botName,
               aliases: jevConfig.aliases,
@@ -1395,6 +1374,7 @@ export class FeishuModule {
                 text: resolvedText || (msgType === "sticker" ? "[表情]" : "[图片]"),
                 mentions: mentionsList.map((m) => m.name || m.openId),
                 is_reply_to_assistant: isReplyToBot,
+                addressed_explicitly: pre.decision === "allow",
                 ...(quotedTextForJev ? { quoted_text: quotedTextForJev } : {}),
                 has_image: hasImage,
               },
@@ -1402,21 +1382,36 @@ export class FeishuModule {
               config: jevConfig,
             };
             const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(judgeInput, apiKey!);
-            const decision = evaluateJevScores(scores, jevConfig);
-            this.recordJevDecision({
-              appId,
-              chatId,
-              messageId,
-              senderName: resolvedSenderName,
-              preview: resolvedText || (hasImage ? "[图片]" : ""),
-              outcome: decision.allow ? "allowed" : "ignored",
-              reason: decision.reason,
-              named: scores.named,
-              followup: scores.followup,
-              banter: scores.banter,
-            });
-            if (!decision.allow) { ignore(); return; }
-            triggerReason = decision.reason;
+            if (this.closed || this.groupSetting(appId, chatId)?.version !== group?.version ||
+                canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(jevConfig)) return;
+            const sticker = scores.sticker;
+            const assessment = sticker && !stickers.some(candidate => candidate.id === sticker.value) ? { ...scores, sticker: undefined } : scores;
+            let decision = chooseGroupInteraction(assessment, jevConfig, pre.decision === "allow");
+            if (decision.action === "react" && pre.decision !== "allow") {
+              const last = this.store.get("SELECT created_at FROM feishu_jev_decisions WHERE app_id=? AND chat_id=? AND (outcome IN ('sent','unconfirmed') OR (?=1 AND outcome='observed')) AND reason='social_ack' ORDER BY created_at DESC LIMIT 1", appId, chatId, Number(jevConfig.observeSocial));
+              const pause = { quiet: 120_000, natural: 45_000, lively: 15_000 }[jevConfig.interactionStyle];
+              if (last && Number(last.created_at) > now() - pause) decision = { action: "silence", reason: "reaction_cooldown" };
+            }
+            const entry = {
+              appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""),
+              named: scores.named, followup: scores.followup, banter: scores.banter, reason: decision.reason,
+              interaction: { decision, scores, style: jevConfig.interactionStyle },
+            };
+            if (decision.action === "react" || decision.action === "sticker") {
+              if (jevConfig.observeSocial) {
+                this.store.transaction(() => { this.recordJevDecision({ ...entry, outcome: "observed" }); ignore(); });
+              } else {
+                const claimed = this.store.transaction(() => {
+                  const result = this.store.run("UPDATE personal_feishu_messages SET state='social_claimed',trigger_reason=? WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", decision.action, appId, chatId, messageId);
+                  return result.changes ? this.recordJevDecision({ ...entry, outcome: "unconfirmed" }) : undefined;
+                });
+                if (claimed) await this.deliverSocial(row, app, decision, claimed, inline, jevConfig, Number(group?.version));
+              }
+              return;
+            }
+            this.recordJevDecision({ ...entry, outcome: decision.action === "text" ? "allowed" : "ignored" });
+            if (decision.action === "silence") { ignore(); return; }
+            triggerReason = "jev_text";
           } catch (error) {
             this.recordJevDecision({
               appId,
@@ -1428,11 +1423,12 @@ export class FeishuModule {
               reason: "jev_error",
               error: safe(error),
             });
-            ignore(); return;
+            if (pre.decision !== "allow") { ignore(); return; }
+            triggerReason = pre.reason;
           }
         }
         content = cleanedForGate || (msgType === "sticker" ? "[表情]" : hasImage ? "[图片]" : "");
-        if (!content) { ignore(); return; }
+        if (!content && pre.decision !== "allow") { ignore(); return; }
       } else {
         const respond = mentioned || trigger === "never" || (trigger === "topic" && participated) || (trigger === "ambient" && mentions.length === 0);
         if (!respond) { ignore(); return; }
@@ -1467,6 +1463,7 @@ export class FeishuModule {
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
     this.store.transaction(() => {
+      if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) return;
       const directJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
       const aliasTopic = alias ? this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
       const useTopic = !inline || !!aliasTopic;
@@ -1493,6 +1490,42 @@ export class FeishuModule {
       this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,trigger_reason=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, triggerReason, appId, chatId, messageId);
     });
     this.changed();
+  }
+
+  // The inbound primary key is claimed before posting. An interrupted or ambiguous POST must never start another turn.
+  private async deliverSocial(row: Row, app: Row, decision: Extract<GroupInteraction, { action: "react" | "sticker" }>, decisionId: string, inline: boolean, config: FeishuJevConfig, version: number) {
+    const appId = String(app.app_id), chatId = String(row.chat_id), messageId = String(row.message_id);
+    const guard = () => {
+      const settings = this.groupSetting(appId, chatId);
+      const part = { app_id: appId, chat_id: chatId, actor_open_id: row.sender_open_id, audience: "public", scenario: "conversation", content_kind: "answer" };
+      if (!this.deliveryAllowed(part) || settings?.in_group !== 1 || settings.trigger !== "jev" || settings.version !== version ||
+          canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(config)) throw new DeliveryCancelled("群互动设置或授权已变化");
+    };
+    try {
+      if (this.options.authorizeActor && !await this.options.authorizeActor(appId, String(row.sender_open_id), chatId, "group")) throw new DeliveryCancelled("群授权已变化");
+      guard();
+      if (decision.action === "react") {
+        const response = await this.requestForApp(appId, "POST", "/open-apis/im/v1/messages/" + encodeURIComponent(messageId) + "/reactions",
+          { reaction_type: { emoji_type: decision.emoji } }, guard);
+        if (!pick(record(response.data), ["reaction_id"])) throw new Error("飞书表情回应结果未确认");
+      } else {
+        const sticker = this.stickers.get(decision.stickerId);
+        if (!sticker) throw new DeliveryCancelled("表情包已移除");
+        const sent = await this.sendGroupSticker(app, chatId, sticker, messageId, !inline, { uuid: decisionId, guard });
+        if (!sent) throw new DeliveryCancelled("表情包本地图片缺失且无法以原生表情发送");
+      }
+      this.store.transaction(() => {
+        this.store.run("UPDATE feishu_jev_decisions SET outcome='sent' WHERE id=?", decisionId);
+        this.store.run("UPDATE personal_feishu_messages SET state='social_sent' WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId);
+      });
+    } catch (error) {
+      // Leave unknown network outcomes visible for inspection; do not follow them with text or another sticker.
+      const outcome = (error instanceof FeishuApiError && error.status < 500) || error instanceof DeliveryCancelled ? "error" : "unconfirmed";
+      this.store.transaction(() => {
+        this.store.run("UPDATE feishu_jev_decisions SET outcome=?,error=? WHERE id=?", outcome, safe(error), decisionId);
+        this.store.run("UPDATE personal_feishu_messages SET state=?,error=? WHERE app_id=? AND chat_id=? AND message_id=?", "social_" + outcome, safe(error), appId, chatId, messageId);
+      });
+    }
   }
 
   private groupSetting(appId: string, chatId: string) {
@@ -1728,7 +1761,7 @@ export class FeishuModule {
   /** Explicit publication ids avoid racing simultaneous topic completions. Recovery enumerates all unsent publications. */
   onPublished(botId?: string, publication?: { messageId: string }) {
     if (this.closed) return;
-    const rows = publication ? this.store.all("SELECT * FROM agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
+    const rows = publication ? this.store.all("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM visible_agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
     for (const message of rows) {
       if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
       const mapping = this.replyMappingFor(String(message.task_id ?? ""));
@@ -1822,6 +1855,16 @@ export class FeishuModule {
     return this.api.request(this.credentials(app),method,path,maskedBody,()=>{
       const current=this.store.get("SELECT c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?",appId);
       if(this.closed||this.quiesced.has(appId)||current?.enabled!==1)throw new DeliveryCancelled("channel_changed");
+      beforeSend?.();
+    });
+  }
+
+  async uploadImageWithCredentials(appId: string, bytes: Uint8Array<ArrayBuffer>, mime: string, filename: string, beforeSend?: () => void) {
+    const local = () => this.store.get("SELECT a.*,c.enabled FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id=?", appId);
+    const app = local();
+    if (!app || app.enabled !== 1 || !await this.channelAvailable(appId, "send")) throw new DeliveryCancelled("channel_changed");
+    return this.api.uploadImage(this.credentials(app), bytes, mime, filename, () => {
+      if (this.closed || this.quiesced.has(appId) || local()?.enabled !== 1) throw new DeliveryCancelled("channel_changed");
       beforeSend?.();
     });
   }
@@ -1946,19 +1989,6 @@ export class FeishuModule {
     } finally { this.draining = false;for(const resolve of this.drainWaiters)resolve();this.drainWaiters.clear(); }
   }
 
-  /** 判断待审批调用是否涉及密钥（仅允许在 NexBot 应用内查看和审批，飞书不展示参数与场景名）。 */
-  private isSecretApproval(toolName: unknown, argumentsJson: unknown, snapshotJson: unknown): boolean {
-    if (typeof toolName === "string" && toolName.startsWith("secret.")) return true;
-    const snap = record(safeJson(snapshotJson));
-    if (snap.secretOriginMismatch === true || snap.rememberDisabled === true) return true;
-    if (typeof argumentsJson === "string" && argumentsJson.includes("{{secret:")) return true;
-    try {
-      return secretRefsIn(safeJson(argumentsJson)).length > 0;
-    } catch {
-      return true;
-    }
-  }
-
   /** 有飞书来源任务等待审批时发审批卡片；changed() 触发，去重靠 outbound 表。 */
   scanApprovals() {
     if (this.closed || this.scanning) return;
@@ -1975,7 +2005,7 @@ export class FeishuModule {
           if (!app || app.enabled !== 1) continue;
           const privateDestination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_type='p2p' AND actor_open_id=? AND enabled=1",mapping.app_id,app.owner_open_id);
           if (!privateDestination) continue;
-          const card = this.isSecretApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json)
+          const card = appOnlyApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json)
             ? markdownCard("有一项涉及密钥的操作需要审批，请在 NexBot 应用内处理。")
             : markdownCard(`${job ? `后台任务「${String(job.title)}」\n` : ""}请求批准：${String(row.tool_name)}\n${JSON.stringify(record(safeJson(row.arguments_json))).slice(0, 800)}`, [
                 { text: "同意", value: { kind: "approval", id: row.approval_id, hash: row.argument_hash, decision: "allow" }, style: "primary" },
@@ -2003,7 +2033,7 @@ export class FeishuModule {
       if (value.kind === "approval") {
         const approvalId = typeof value.id === "string" ? value.id : "", digest = typeof value.hash === "string" ? value.hash : "";
         const task = this.store.get("SELECT t.task_id,t.tool_name,t.arguments_json,t.authorization_snapshot_json FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.id=?",approvalId);
-        if (task && this.isSecretApproval(task.tool_name, task.arguments_json, task.authorization_snapshot_json)) {
+        if (task && appOnlyApproval(task.tool_name, task.arguments_json, task.authorization_snapshot_json)) {
           return { toast: { type: "error", content: "涉及密钥的审批请在 NexBot 应用内处理" } };
         }
         const mapping = task ? this.mappingFor(String(task.task_id)) : undefined;
@@ -2080,15 +2110,18 @@ export class FeishuModule {
     messageId: string;
     senderName: string;
     preview: string;
-    outcome: "allowed" | "ignored" | "error";
+    outcome: "allowed" | "ignored" | "error" | "observed" | "unconfirmed";
+    interaction?: { decision: GroupInteraction; scores: JevAssessment; style: FeishuJevConfig["interactionStyle"] };
     reason: string;
     named?: number;
     followup?: number;
     banter?: number;
     error?: string;
   }) {
+    const decisionId = id();
     this.store.insert("feishu_jev_decisions", {
-      id: id(),
+      id: decisionId,
+      interaction_json: entry.interaction ? JSON.stringify(entry.interaction) : null,
       app_id: entry.appId,
       chat_id: entry.chatId,
       message_id: entry.messageId,
@@ -2108,6 +2141,7 @@ export class FeishuModule {
       )`,
       entry.appId, entry.chatId, entry.appId, entry.chatId,
     );
+    return decisionId;
   }
 
   jevDecisions(data: Record<string, unknown>) {
@@ -2125,6 +2159,7 @@ export class FeishuModule {
       senderName: String(row.sender_name ?? ""),
       preview: String(row.preview ?? ""),
       outcome: String(row.outcome),
+      interaction: row.interaction_json ? safeJson(row.interaction_json) : null,
       reason: String(row.reason),
       named: row.named === null || row.named === undefined ? null : Number(row.named),
       followup: row.followup === null || row.followup === undefined ? null : Number(row.followup),
@@ -2198,13 +2233,12 @@ export class FeishuModule {
   }
 
   private isReplyToBotMessage(appId: string, chatId: string, botOpenId: string, parentId?: string, rootId?: string): boolean {
-    const refs = [parentId, rootId].filter((v): v is string => !!v);
-    for (const ref of refs) {
-      const hist = this.store.get("SELECT is_bot,sender_open_id FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, ref);
-      if (hist && Number(hist.is_bot) === 1 && (!botOpenId || String(hist.sender_open_id) === botOpenId || String(hist.sender_open_id) === appId)) return true;
-      if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, ref)) return true;
-      if (this.store.get("SELECT 1 FROM feishu_task_actions WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, ref)) return true;
-    }
+    const ref = parentId || rootId;
+    if (!ref) return false;
+    const hist = this.store.get("SELECT is_bot,sender_open_id FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, ref);
+    if (hist) return Number(hist.is_bot) === 1 && (hist.sender_open_id === botOpenId || hist.sender_open_id === appId);
+    if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, ref)) return true;
+    if (this.store.get("SELECT 1 FROM feishu_task_actions WHERE app_id=? AND chat_id=? AND message_id=? AND action IN ('send','sticker')", appId, chatId, ref)) return true;
     return false;
   }
 
@@ -2251,12 +2285,9 @@ export class FeishuModule {
     );
   }
 
-  recentChatHistory(appId: string, chatId: string, limit: number, excludeMessageId?: string) {
+  recentChatHistory(appId: string, chatId: string, limit: number, excludeMessageId?: string, threadId?: string, rootId?: string) {
     const cap = Math.max(1, Math.min(30, limit));
-    const rows = excludeMessageId
-      ? this.store.all("SELECT * FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id!=? ORDER BY created_at DESC, rowid DESC LIMIT ?", appId, chatId, excludeMessageId, cap)
-      : this.store.all("SELECT * FROM feishu_chat_history WHERE app_id=? AND chat_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", appId, chatId, cap);
-    return rows.reverse().map((row) => {
+    return recentFeishuChatRows(this.store, appId, chatId, excludeMessageId ?? "", cap, { threadId, rootId }).map((row) => {
       const parsedMentions = safeJson(row.mentions_json);
       const mentions = Array.isArray(parsedMentions)
         ? parsedMentions.map((m) => ({ openId: String(record(m).openId ?? ""), name: String(record(m).name ?? "") }))
@@ -2315,7 +2346,7 @@ export class FeishuModule {
     const taskId = String(call.task_id ?? "");
     const origin = this.mappingFor(taskId);
     const requireOwnerPrivate = () => {
-      if (origin && (origin.chat_type !== "p2p" || origin.sender_open_id !== app.owner_open_id)) {
+      if (this.options.otherChannelGroup?.(taskId) || origin && (origin.chat_type !== "p2p" || origin.sender_open_id !== app.owner_open_id)) {
         throw new Error("此配置工具仅限在本人私聊或 NexBot 内操作");
       }
     };
@@ -2513,59 +2544,11 @@ export class FeishuModule {
       }
       const replyTo = typeof params.reply_to === "string" && params.reply_to.trim() ? params.reply_to.trim() : undefined;
       const replyInThread = !!replyTo && origin.inline !== 1;
-      const endpoint = replyTo
-        ? `/open-apis/im/v1/messages/${encodeURIComponent(replyTo)}/reply`
-        : "/open-apis/im/v1/messages?receive_id_type=chat_id";
-      const sendPayload = async (msgType: "sticker" | "image", content: string) => {
-        const body = replyTo
-          ? { msg_type: msgType, content, ...(replyInThread ? { reply_in_thread: true } : {}) }
-          : { receive_id: chatId, msg_type: msgType, content };
-        const res = await this.requestForApp(appId, "POST", endpoint, body);
-        return pick(record(res.data), ["message_id"]) ?? "";
-      };
-
-      const keys = this.stickers.getKeys(sticker.id, appId);
-      let sentMessageId = "";
-      let sentType: "sticker" | "image" = "image";
-      if (keys.stickerFileKey) {
-        try {
-          sentMessageId = await sendPayload("sticker", JSON.stringify({ file_key: keys.stickerFileKey }));
-          sentType = "sticker";
-        } catch { /* fall back to image upload below */ }
-      }
-      if (!sentMessageId) {
-        let imageKey = keys.imageKey;
-        if (!imageKey) {
-          const img = this.stickers.getImage(sticker.id);
-          if (!img) return { text: JSON.stringify({ ok: false, error: "表情包本地图片缺失且无法以原生表情发送" }), images: [], isError: true };
-          if (app.app_secret) {
-            imageKey = await this.api.uploadImage(this.credentials(app), new Uint8Array(img.bytes), img.mime, `${sticker.id}.png`);
-          } else if (this.options.sendRequest) {
-            const uploaded = await this.options.sendRequest(appId, "POST", "/open-apis/im/v1/images", { image_type: "message", stickerId: sticker.id });
-            imageKey = pick(record(uploaded.data), ["image_key"]);
-          }
-          if (!imageKey) throw new Error("上传表情包图片失败");
-          this.stickers.setKey(sticker.id, appId, { imageKey });
-        }
-        sentMessageId = await sendPayload("image", JSON.stringify({ image_key: imageKey }));
-        sentType = "image";
-      }
-
-      this.stickers.recordUse(sticker.id);
+      const sent = await this.sendGroupSticker(app, chatId, sticker, replyTo, replyInThread);
+      if (!sent) return { text: JSON.stringify({ ok: false, error: "表情包本地图片缺失且无法以原生表情发送" }), images: [], isError: true };
+      const { sentMessageId, sentType } = sent;
       recordAction("sticker", sentMessageId || null, { stickerId: sticker.id, name: sticker.name, sentType, replyTo: replyTo ?? null });
       if (sentMessageId) {
-        this.recordChatHistory({
-          appId,
-          chatId,
-          messageId: sentMessageId,
-          senderOpenId: String(app.bot_open_id ?? appId),
-          senderName: botName,
-          isBot: true,
-          msgType: sentType,
-          textContent: `[表情包：${sticker.name}]`,
-          parentId: replyTo,
-          rootId: replyTo ?? sentMessageId,
-        });
         if (origin.conversation_id) {
           const aliasRoot = origin.inline === 1 ? sentMessageId : String(origin.root_id ?? sentMessageId);
           this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,NULL)", appId, chatId, sentMessageId, String(origin.conversation_id), aliasRoot);
@@ -2575,6 +2558,70 @@ export class FeishuModule {
     }
 
     return { text: JSON.stringify({ error: "未知飞书工具" }), images: [], isError: true };
+  }
+
+  private async sendGroupSticker(app: Row, chatId: string, sticker: FeishuStickerView, replyTo: string | undefined, replyInThread: boolean, delivery?: { uuid: string; guard: () => void }) {
+    const appId = String(app.app_id);
+    const endpoint = replyTo
+      ? `/open-apis/im/v1/messages/${encodeURIComponent(replyTo)}/reply`
+      : "/open-apis/im/v1/messages?receive_id_type=chat_id";
+    let sentThreadId: string | undefined;
+    const sendPayload = async (msgType: "sticker" | "image", content: string) => {
+      const body = replyTo
+        ? { msg_type: msgType, content, ...(replyInThread ? { reply_in_thread: true } : {}) }
+        : { receive_id: chatId, msg_type: msgType, content };
+      const res = await this.requestForApp(appId, "POST", endpoint, { ...body, ...(delivery ? { uuid: delivery.uuid } : {}) }, delivery?.guard);
+      const sent = pick(record(res.data), ["message_id"]);
+      if (sent) sentThreadId = pick(record(res.data), ["thread_id"]);
+      if (!sent && delivery) throw new Error("飞书发送结果未确认");
+      return sent ?? "";
+    };
+
+    const keys = this.stickers.getKeys(sticker.id, appId);
+    let sentMessageId = "";
+    let sentType: "sticker" | "image" = "image";
+    if (keys.stickerFileKey) {
+      try {
+        sentMessageId = await sendPayload("sticker", JSON.stringify({ file_key: keys.stickerFileKey }));
+        sentType = "sticker";
+      } catch (error) {
+        // A timeout can mean Feishu accepted the native sticker. Never send a second format on an uncertain result.
+        if (delivery && (!(error instanceof FeishuApiError) || error.status >= 500)) throw error;
+      }
+    }
+    if (!sentMessageId) {
+      let imageKey = keys.imageKey;
+      if (!imageKey) {
+        const img = this.stickers.getImage(sticker.id);
+        if (!img) return undefined;
+        const bytes = new Uint8Array(img.bytes);
+        const filename = sticker.id + ".png";
+        if (app.app_secret) imageKey = await this.uploadImageWithCredentials(appId, bytes, img.mime, filename, delivery?.guard);
+        else if (this.options.uploadImage) imageKey = await this.options.uploadImage(appId, bytes, img.mime, filename, delivery?.guard);
+        if (!imageKey) throw new Error("上传表情包图片失败");
+        this.stickers.setKey(sticker.id, appId, { imageKey });
+      }
+      sentMessageId = await sendPayload("image", JSON.stringify({ image_key: imageKey }));
+      sentType = "image";
+    }
+
+    this.stickers.recordUse(sticker.id);
+    if (sentMessageId) {
+      this.recordChatHistory({
+        appId,
+        chatId,
+        messageId: sentMessageId,
+        senderOpenId: String(app.bot_open_id ?? appId),
+        senderName: String(this.store.get("SELECT name FROM bots WHERE id=?", app.bot_id)?.name ?? app.bot_name ?? "助手"),
+        isBot: true,
+        msgType: sentType,
+        textContent: `[表情包：${sticker.name}]`,
+        parentId: replyTo,
+        rootId: replyTo ?? sentMessageId,
+        threadId: sentThreadId,
+      });
+    }
+    return { sentMessageId, sentType };
   }
 
   private async send(app: Row, chatId: string, content: string, replyMessageId?: string) {

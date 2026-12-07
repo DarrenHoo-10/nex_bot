@@ -46,7 +46,7 @@ it("opens a child workspace's active Web QR from an anonymous phone and revokes 
   const start = await api("auth/start", { account: "other@example.test", name: "other" });
   token = (await api<{token: string}>("auth/respond", { ...start, password: " synthetic password " })).token;
   expect(service.workspaces.size).toBe(1);
-  const { botId } = await api<{botId: string}>("agents/finance");
+  const { id: botId } = await api<{id: string}>("bots", { name: "飞书助手" });
   const begin = async () => {
     await api("feishu/register/start", { botId });
     const job = (await api<{feishu: {job: {scanPath: string}}}>("state")).feishu.job;

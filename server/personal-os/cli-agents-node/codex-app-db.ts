@@ -12,7 +12,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import { CLI_LIMITS, MAX_SESSIONS, PAGE_SIZE, isCliNativeId, type CliItem } from "../../../shared/cli-agents.ts";
-import { clipUnits, codexThreadItemToItems, imageLocator, itemHasImage, type TranscriptImage, type LocalSession } from "./items.ts";
+import { clipUnits, codexThreadItemToItems, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
 
 const DAY_MS = 86_400_000;
 const TITLE_CHARS = 60;
@@ -294,7 +294,7 @@ export class CodexAppDb {
   }
 
   /** One page of the chat, newest last; `before` is an item id and the page ends right before it. */
-  async page(threadId: string, options: { before?: string; limit?: number } = {}): Promise<{ items: CliItem[]; more: boolean }> {
+  async page(threadId: string, options: { before?: string; limit?: number; rawTools?: LedgerToolInputs } = {}): Promise<{ items: CliItem[]; more: boolean }> {
     const file = await latestDb(this.home, "thread_history");
     if (!file) return { items: [], more: false };
     const limit = Math.max(1, options.limit ?? PAGE_SIZE);
@@ -303,7 +303,7 @@ export class CodexAppDb {
       try {
         const items: CliItem[] = [];
         let seeking = options.before;
-        for (const item of historyBackwards(db, threadId, seeking)) {
+        for (const item of historyBackwards(db, threadId, seeking, options.rawTools)) {
           if (seeking !== undefined) {
             if (item.id === seeking) seeking = undefined;
           } else if (items.length === limit) return { items: items.reverse(), more: true };
@@ -321,7 +321,7 @@ export class CodexAppDb {
 
 /** Walk the same turn/record order as the App, stopping as soon as the caller
  * has a page plus one item. A long thread isn't a reason to cut off history. */
-function* historyBackwards(db: DatabaseSync, threadId: string, before?: string): Generator<CliItem> {
+function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, rawTools?: LedgerToolInputs): Generator<CliItem> {
   const turnCols = columnsOf(db, "thread_turns"), itemCols = columnsOf(db, "thread_items");
   if (!itemCols.has("item_json") || !itemCols.has("item_id")) return;
   const optional = (cols: Set<string>, name: string) => cols.has(name) ? name : `NULL AS ${name}`;
@@ -334,6 +334,10 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string):
       if (!item || typeof item !== "object") continue;
       if (typeof item.type !== "string") item.type = text(row.item_type);
       if (typeof item.id !== "string") item.id = String(row.item_id);
+      if (rawTools && typeof item.id === "string") rawTools.set(item.id, {
+        input: item.arguments ?? item.input ?? item.params ?? { command: item.command },
+        output: item.aggregated_output ?? item.aggregatedOutput ?? item.output ?? item.stdout,
+      });
       yield* codexThreadItemToItems(item, { imageRef: imageLocator, segment: threadId, offset: num(row.rollout_ordinal) ?? 0 }, epochMs(row.created_at_ms) ?? fallbackTs).reverse();
     }
   }

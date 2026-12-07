@@ -13,7 +13,7 @@ import {
 import { openAiBase } from "../../../shared/model-catalog.mjs";
 import { jevAvailable, tryJevTranslationFilter } from "./translation-jev.ts";
 
-interface Selection { connectionId: string; model: string }
+import { selectedConnection, type ModelSelection as Selection } from "./model-selection.ts";
 interface TranslationModel extends Selection {
   version: number;
   settingsVersion: number;
@@ -230,7 +230,7 @@ export class CliTranslation {
 
   settings() {
     const { selection, version } = this.readSettings();
-    return { selection, version, available: !!(selection && this.connection(selection)) };
+    return { selection, version, available: !!(selection && selectedConnection(this.store, selection)) };
   }
 
   saveSettings(data: Record<string, unknown>) {
@@ -238,7 +238,7 @@ export class CliTranslation {
       const previous = this.readSettings();
       if (data.version !== previous.version) throw new Error("翻译设置已在其他设备修改，请重试");
       const selection = data.selection === null ? null : this.parseSelection(data.selection);
-      if (selection && !this.connection(selection)) throw new Error("所选翻译模型不可用");
+      if (selection && !selectedConnection(this.store, selection)) throw new Error("所选翻译模型不可用");
       this.store.run(
         "INSERT INTO cli_translation_settings(id,connection_id,model,version) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET connection_id=excluded.connection_id,model=excluded.model,version=excluded.version",
         selection?.connectionId ?? null, selection?.model ?? null, previous.version + 1,
@@ -255,18 +255,9 @@ export class CliTranslation {
     return { connectionId: text(row.connectionId, 100), model: text(row.model, 200) };
   }
 
-  private connection({ connectionId, model }: Selection) {
-    const connection = this.store.connection(connectionId);
-    if (!connection?.enabled || connection.status !== "active" || connection.workspace_id !== this.store.workspace || connection.owner_user_id !== this.store.owner ||
-        !connection.credential_ref || !this.store.get("SELECT id FROM secrets WHERE id=?", connection.credential_ref)) return;
-    const enabled = this.store.modelVisibility(connectionId).models;
-    if (enabled && !enabled.includes(model)) return;
-    return connection;
-  }
-
   private currentModel(): TranslationModel | undefined {
     const { selection, version } = this.readSettings();
-    const connection = selection && this.connection(selection);
+    const connection = selection && selectedConnection(this.store, selection);
     if (selection && connection) return { ...selection, settingsVersion: version, version: Number(connection.version) };
   }
 
