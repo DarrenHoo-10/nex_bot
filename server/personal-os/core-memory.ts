@@ -210,7 +210,8 @@ export class CoreMemory {
       }
       const result: CoreResult = { saved: true, scope, version, changed, tokens: tokens(scope === 'bot' ? this.render(key) : renderCore(emptyCore(), next, version)), limit: CORE_MEMORY_TOKENS };
       if (source.callId) this.store.insert('core_memory_receipts', { tool_call_id: source.callId, scope, bot_id: key, expected_version: expectedVersion, committed_version: version, result_json: JSON.stringify(result), committed_at: now() });
-      this.store.audit('memory.core.update', 'core_memory', key || 'workspace', { scope, botId: key, expectedVersion, version, changed, actor: source.actor, callId: source.callId ?? null });
+      // Core's own background passes record only what they changed; a call by the model or the owner is always recorded.
+      if (changed || source.actor !== 'core') this.store.audit('memory.core.update', 'core_memory', key || 'workspace', { scope, botId: key, expectedVersion, version, changed, actor: source.actor, callId: source.callId ?? null });
       return result;
     });
   }

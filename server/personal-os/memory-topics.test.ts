@@ -10,7 +10,7 @@ import { startFakeRetrieval } from './testing/fake-retrieval.ts';
 import { tokens } from './token-estimate.ts';
 import { CORE_MEMORY_TOKENS } from './core-memory.ts';
 import { RETAIN_INSTRUCTION } from './assistant-memory.ts';
-import { CORE_PATCH_FACTS, CORE_PATCH_INTERVAL_MS, JOB_FACTS, MIGRATION_NAME, TOPIC_BODY_TOKENS, containment } from './topic-memory.ts';
+import { CORE_PATCH_FACTS, CORE_PATCH_INTERVAL_MS, JOB_FACTS, MIGRATION_NAME, TOPIC_BODY_TOKENS, WAITING_RETRY_MS, containment } from './topic-memory.ts';
 import { assistantMemoriesTable } from './topic-schema.ts';
 
 // Topic entries, their merge, the core memory index, the stricter extraction and the one-time migration
@@ -293,6 +293,27 @@ describe('core memory index', () => {
     expect(tokens(app.runtime.memory.prompt(bot))).toBeLessThanOrEqual(CORE_MEMORY_TOKENS);
     expect(core.read('bot', bot).content.about).toHaveLength(2);
     expect(state(app, bot)).toMatchObject({ facts_since_patch: 0 });
+  }, 60000);
+
+  it('lets a line that does not fit wait without measuring it again every round, and places it once the core memory has room', async () => {
+    const { app, bot } = await fixture(), time = clock(), core = app.runtime.memory.core, indexer = personal(app).topics;
+    core.update(bot, { patch: { about: { add: ['关于用户：' + '长期偏好说明'.repeat(40), '称呼：' + '常用设备说明'.repeat(40)] } }, expectedVersion: core.read('bot', bot).version });
+    for (let n = 1; n <= 6; n++) { makeTopic(app, bot, `主题${n}`, `这个主题${n}的说明，` + '内容细节'.repeat(25)); indexer.indexTopics(bot); }
+    const indexed = coreLines(app, bot).length;
+    expect(indexed).toBeLessThan(6);
+    const audits = () => Number(app.store.get("SELECT COUNT(*) n FROM audit_records WHERE action='memory.core.update'")!.n);
+    const before = audits(), version = core.read('bot', bot).version, pass = vi.spyOn(indexer.core, 'background');
+    // Not due and nothing changed: the memory pump's rounds neither measure the waiting lines again nor commit or record anything.
+    for (let round = 0; round < 5; round++) { time.advance(5000); expect(indexer.indexTopics(bot)).toBe(false); }
+    expect(pass).not.toHaveBeenCalled(); expect(audits()).toBe(before); expect(core.read('bot', bot).version).toBe(version);
+    // It still looks again now and then; a pass that changes nothing leaves no audit record.
+    time.advance(WAITING_RETRY_MS); expect(indexer.indexTopics(bot)).toBe(false);
+    expect(pass).toHaveBeenCalledTimes(1); expect(audits()).toBe(before); expect(core.read('bot', bot).version).toBe(version);
+    // Room in the core memory (the owner removed the long lines) lets the next round place a waiting line at once.
+    const current = core.read('bot', bot);
+    core.replace('bot', bot, { about: [], topics: current.content.topics }, current.version);
+    time.advance(5000); expect(indexer.indexTopics(bot)).toBe(true);
+    expect(pass).toHaveBeenCalledTimes(2); expect(coreLines(app, bot).length).toBeGreaterThan(indexed);
   }, 60000);
 });
 

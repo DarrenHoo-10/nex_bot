@@ -71,8 +71,13 @@ export interface Item { row: Row; text: string; content: string; vector?: Float3
 export interface Job { topic?: Item; items: Item[]; user?: boolean }
 interface Written { title: string; summary: string; body: string; facts?: string[] }
 
+/** How often a pass that is not due looks again at topic lines that did not fit, when nothing it can see has changed. */
+export const WAITING_RETRY_MS = 10 * 60_000;
+
 export class TopicMemory {
   readonly core: CoreMemory;
+  /** Per assistant: the topics the last pass that was not due left waiting, with the core memory they did not fit. */
+  private readonly waiting = new Map<string, { key: string; at: number }>();
   constructor(readonly memory: AssistantMemory) { this.core = new CoreMemory(memory.store); }
   private get store(): CoreStore { return this.memory.store; }
 
@@ -356,11 +361,18 @@ export class TopicMemory {
     const muted = (row?: Row) => !!row && (metas.get(String(row.id))?.special != null || (!!metas.get(String(row.id))?.parent_id && metas.get(String(metas.get(String(row.id))!.parent_id))?.special != null));
     const fresh = topics.filter((row) => !parentOf(row) && !muted(row) && metas.get(String(row.id))?.indexed_at == null).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
     if (!due && !fresh.length) return false;
+    // A line that does not fit waits for the cadence. Until the core memory, the waiting topics or the cadence change, a
+    // pass would only measure the same lines again: the memory pump repeated that every round (2026-12-08: about 550
+    // empty core memory commits an hour, each with an audit record). It is still retried every WAITING_RETRY_MS, in case
+    // something it does not key on (the resident user topics) made room.
+    const waitingKey = (ids: string[]) => JSON.stringify([this.core.read('bot', botId).version, this.core.read('workspace').version, [...ids].sort()]);
+    const last = this.waiting.get(botId);
+    if (!due && last && now() - last.at < WAITING_RETRY_MS && last.key === waitingKey(fresh.map((row) => String(row.id)))) return false;
     const all = new Map(this.store.all("SELECT * FROM assistant_memories WHERE kind='topic' AND (bot_id=? OR id IN (SELECT value FROM json_each(?)))", botId, JSON.stringify(topics.map((row) => String(row.id)))).map((row) => [`memory:${row.id}`, row]));
     const hidden = (row?: Row) => !!row && metas.get(String(row.id))?.role === 'container' && !containers.has(String(row.id));
     const lineOf = (row: Row) => containers.has(String(row.id)) ? this.containerLine(row, kids.get(String(row.id))?.length ?? 0) : this.line(row);
     const written = new Map<string, CoreTopic>(), released = new Set<string>();
-    return this.store.transaction(() => {
+    const placed = this.store.transaction(() => {
       this.core.background(botId, (content: CoreContent) => {
         written.clear(); released.clear();
         let lines = [...content.topics];
@@ -420,6 +432,10 @@ export class TopicMemory {
       if (due) this.store.run('UPDATE assistant_topic_state SET core_patched_at=?,facts_since_patch=0 WHERE bot_id=?', now(), botId);
       return written.size > 0;
     });
+    const left = fresh.map((row) => String(row.id)).filter((key) => !written.has(key));
+    if (!due && left.length) this.waiting.set(botId, { key: waitingKey(left), at: now() });
+    else this.waiting.delete(botId);
+    return placed;
   }
 
   // ---- the one-time migration (plan section 5, items 1-3) ----------------------------------------------------
