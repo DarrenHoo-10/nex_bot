@@ -220,6 +220,7 @@ struct AgentSessionDetail: View {
     let model: CliAgentsModel
     let workspace: WorkspaceStore
     let key: CliSessionKey
+    var autoFocusComposer: Bool = false
     let openAssistant: (String) -> Void
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
@@ -473,6 +474,7 @@ struct AgentSessionDetail: View {
                     sessionTelemetry: session.telemetry
                 ),
                 celebrateNonce: celebrateNonce,
+                autoFocus: autoFocusComposer,
                 pending: $pending,
                 guides: $guides,
                 notes: $notes,
@@ -2717,6 +2719,7 @@ private struct AgentComposer: View {
     let session: CliSession
     let telemetry: AgentComposerTelemetrySnapshot?
     let celebrateNonce: Int
+    var autoFocus: Bool = false
     @Binding var pending: [AgentPendingSend]
     @Binding var guides: [AgentGuide]
     @Binding var notes: [CliNote]
@@ -2855,6 +2858,7 @@ private struct AgentComposer: View {
             restoredAttachments = AgentDrafts.restored[session.key] ?? []
             goal = AgentDrafts.goals[session.key]
             permission = AgentDrafts.permissions[session.key]
+            if autoFocus { composerFocused = true }
         }
         .onChange(of: revision) { _, next in
             guard let next else { return }
@@ -3515,6 +3519,7 @@ private struct AgentComposer: View {
 
     private func send() async {
         guard canSend else { return }
+        let keepKeyboard = composerFocused
         deliveryNotice = nil
         let rawDraft = draft
         let submittedBody = composedText
@@ -3538,6 +3543,7 @@ private struct AgentComposer: View {
         )
         pending.append(entry)
         draft = ""; images = []; files = []; restoredAttachments = []; notes = []
+        if keepKeyboard { composerFocused = true }
         sending = true; error = ""
         defer { sending = false }
 

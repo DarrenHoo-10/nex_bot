@@ -5,6 +5,7 @@ import NexClientKit
 /// Every category stays mounted while hidden so unsaved drafts survive switching.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(UIState.self) private var ui
     @Environment(LocalDeviceController.self) private var device
     @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.account
     @State private var confirmingLogout = false
@@ -25,7 +26,7 @@ struct SettingsView: View {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
                         pane(.memory) { scroll { SettingsMemoryPane(workspace: ws, active: category == .memory) } }
                         pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
-                        pane(.stats) { AgentStatsView(client: ws.client, devices: [], active: category == .stats) }
+                        pane(.stats) { AgentStatsView(client: ws.client, devices: [], active: category == .stats, focusDate: ui.statsFocusDate, focusNonce: ui.statsFocusNonce) }
                         pane(.connectors) { SettingsConnectorsPane(workspace: ws) }
                         pane(.secrets) { scroll { SecretsManagementView(workspace: ws, active: category == .secrets) } }
                         pane(.devices) { SettingsDevicesPane(workspace: ws) }

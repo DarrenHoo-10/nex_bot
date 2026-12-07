@@ -46,7 +46,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   stats: "用量统计",
   about: "关于",
 };
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, statsFocusDate, statsFocusNonce, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const categories: Array<{ id: SettingsCategory; label: string; icon: typeof UserRound }> = [
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
@@ -104,7 +104,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <TeamSettings active={category === "team"}/>
         </section>
         <section id={`${sectionId}-stats`} hidden={category !== "stats"} aria-label="用量统计" className="preferences-panel preferences-panel-stats">
-          <StatsDashboard embedded active={category === "stats"}/>
+          <StatsDashboard embedded active={category === "stats"} focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>
         </section>
         <section id={`${sectionId}-about`} hidden={category !== "about"} aria-label="关于" className="preferences-panel">
           <AboutSettings/>

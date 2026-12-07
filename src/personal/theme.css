@@ -259,6 +259,20 @@
     overflow: clip;
   }
 
+  /* Android WebView: size the shell via synchronous CSS percentages instead of JS-driven --nex-vh so
+     keyboard resizes happen in the same layout frame without 1-frame rubber-banding. */
+  :root[data-android-webview="1"],
+  :root[data-android-webview="1"] body,
+  :root[data-android-webview="1"] #root {
+    height: 100%;
+    overflow: hidden;
+  }
+  :root[data-android-webview="1"] .workspace-stage,
+  :root[data-android-webview="1"] .workspace-stage > .app.rk-workspace {
+    height: 100%;
+    max-height: 100%;
+  }
+
   .rk-workspace {
     font-family: var(--font-sans);
     font-size: 14px;
@@ -5196,12 +5210,12 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 11px;
-    margin-bottom: 14px;
+    gap: 10px;
+    margin: 0;
   }
   .na-stage .cli-app .na-new .na-new-hero h2 {
     margin: 0;
-    font-size: 24px;
+    font-size: 23px;
     font-weight: 700;
     letter-spacing: -0.03em;
     color: var(--na-ink);
@@ -5254,8 +5268,8 @@
   }
   @media (max-width: 720px) {
     .na-stage .cli-app .na-new .na-new-stack form.na-message-box {
-      width: auto;
-      margin: 0 10px;
+      width: 100%;
+      margin: 0;
     }
     .na-stage .cli-app .na-new .na-new-options {
       gap: 6px;

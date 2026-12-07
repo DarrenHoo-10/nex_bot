@@ -103,11 +103,13 @@ export interface ComposerProps {
   telemetry?: ComposerTelemetryData;
   /** show pixel companions perched on the composer top border (default true) */
   companionsEnabled?: boolean;
+  /** focus the textarea when mounted (e.g. continuing straight from the new-session composer) */
+  autoFocus?: boolean;
   /** bumped on turn completion to play a celebration sparkle on companions */
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, celebrateNonce }: ComposerProps) {
+export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const showsQueue = mode.kind === "send" || (mode.kind === "stopped" && !mode.hint);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
@@ -323,9 +325,14 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
   const steerLabel = steerQuestionId ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导";
   // the paused note matters only while something waits in the queue
   const pausedNote = !review && queue?.paused && realQueue.length > 0;
+  useEffect(() => {
+    if (autoFocus) draftRef.current?.focus({ preventScroll: true });
+  }, [autoFocus]);
+
   const submit = async () => {
     if (dictating) return;
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
+    const keepFocus = document.activeElement === draftRef.current || Boolean(formRef.current?.contains(document.activeElement));
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
       drafts.delete(key);saveExtras(key,{files:[],goal:null});
@@ -338,6 +345,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
     drafts.delete(key);saveExtras(key,{files:[],restored:[],goal:extra.goal});
     setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
     setError("");setNote("");
+    if (keepFocus) draftRef.current?.focus({ preventScroll: true });
     // uploads take a while: the button shows it, typing stays open
     const uploads=kept.files.length>0;
     submitting.current = true;
@@ -447,7 +455,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           ) : null}
         </div>
       )}
-      <textarea ref={draftRef} autoFocus={!!draft || !!starter} readOnly={!!draft && (busy || draft.busy)}
+      <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
         placeholder={starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
         rows={Math.min(5, Math.max(1, text.split("\n").length))}
@@ -608,7 +616,7 @@ export function Composer({ session, onSend, onUploadPreview, onInterrupt, notes=
           canSend={(!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
-        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
+        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
       </div>
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {mode.kind==="send" && mode.outside && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}

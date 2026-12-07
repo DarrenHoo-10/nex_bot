@@ -1,7 +1,7 @@
 // Monthly Token activity heatmap calendar with skin-harmonized tonal ramps,
 // quantile intensity scaling, token-only cells, and hover date tooltips.
 // Reused in both Settings -> 用量统计 and the NexAgent New Session page.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight, Flame } from "lucide-react";
 import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 
@@ -11,6 +11,10 @@ export interface TokenActivityCalendarProps {
   activeDays?: number;
   /** Compact visual density for the New Session landing page. */
   compact?: boolean;
+  /** Controlled active date (YYYY-MM-DD), e.g. when StatsDashboard is inspecting one day. */
+  selectedDate?: string | null;
+  /** Invoked when the user clicks a recorded day cell (YYYY-MM-DD). */
+  onSelectDate?(date: string): void;
 }
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as const;
@@ -96,6 +100,8 @@ export function TokenActivityCalendar({
   streakDays = 0,
   activeDays: totalActiveDays,
   compact = false,
+  selectedDate,
+  onSelectDate,
 }: TokenActivityCalendarProps) {
   const records = useMemo(
     () => days.filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day.date)).sort((a, b) => a.date.localeCompare(b.date)),
@@ -106,9 +112,17 @@ export function TokenActivityCalendar({
   const shanghaiToday = useMemo(shanghaiTodayString, []);
   const latestMonth = last?.slice(0, 7) ?? shanghaiToday.slice(0, 7);
 
-  const [chosenMonth, setChosenMonth] = useState<string | null>(null);
+  const [chosenMonth, setChosenMonth] = useState<string | null>(() =>
+    selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate) ? selectedDate.slice(0, 7) : null,
+  );
   const [selected, setSelected] = useState<string | null>(null);
   const [hoveredDate, setHoveredDate] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      setChosenMonth(selectedDate.slice(0, 7));
+    }
+  }, [selectedDate]);
 
   const month =
     chosenMonth && first && chosenMonth >= first.slice(0, 7) && chosenMonth <= latestMonth
@@ -128,7 +142,8 @@ export function TokenActivityCalendar({
   // Quantile-based scaling across active days so light, medium, heavy, and peak days remain visually distinct.
   const cellLevel = useMemo(() => buildLevelClassifier(records), [records]);
 
-  const activeSelected = selected && byDate.has(selected) && selected.startsWith(month) ? selected : null;
+  const effectiveSelected = selectedDate !== undefined ? selectedDate : selected;
+  const activeSelected = effectiveSelected && byDate.has(effectiveSelected) && effectiveSelected.startsWith(month) ? effectiveSelected : null;
   const summaryDate =
     activeSelected ?? monthRecords.filter((d) => d.totalTokens > 0).at(-1)?.date ?? monthRecords.at(-1)?.date;
   const detail = summaryDate ? byDate.get(summaryDate) : undefined;
@@ -226,6 +241,10 @@ export function TokenActivityCalendar({
               onBlur={() => setHoveredDate((cur) => (cur === date ? null : cur))}
               onClick={() => {
                 if (!record) return;
+                if (onSelectDate) {
+                  onSelectDate(date);
+                  return;
+                }
                 setSelected((cur) => (cur === date ? null : date));
               }}
             >

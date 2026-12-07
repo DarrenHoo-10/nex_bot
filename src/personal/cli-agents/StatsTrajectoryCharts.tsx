@@ -110,10 +110,12 @@ function buildTrendAxis(
     .filter((pt) => Number.isFinite(pt.time))
     .sort((a, b) => a.time - b.time);
 
-  if (range && (period === "today" || period === "7d" || period === "30d")) {
+  const rawHourly = points.some((pt) => /[ T]\d{2}:/.test(pt.bucket));
+  if (range && (period === "today" || period === "7d" || period === "30d" || period === "custom")) {
     const from = Date.parse(range.from);
     const to = Date.parse(range.to);
-    const unit = period === "today" ? HOUR_MS : DAY_MS;
+    const singleDayHourly = period === "today" || (period === "custom" && Number.isFinite(from) && Number.isFinite(to) && to - from <= DAY_MS && rawHourly);
+    const unit = singleDayHourly ? HOUR_MS : DAY_MS;
     if (Number.isFinite(from) && Number.isFinite(to)) {
       const startBucket = Math.floor((from + BEIJING_OFFSET_MS) / unit) * unit - BEIJING_OFFSET_MS;
       const endBucket = Math.floor((to + BEIJING_OFFSET_MS) / unit) * unit - BEIJING_OFFSET_MS;
@@ -126,7 +128,7 @@ function buildTrendAxis(
           if (hit) return hit;
           const bucket = new Date(time + BEIJING_OFFSET_MS)
             .toISOString()
-            .slice(0, period === "today" ? 16 : 10)
+            .slice(0, singleDayHourly ? 16 : 10)
             .replace("T", " ");
           return {
             bucket,

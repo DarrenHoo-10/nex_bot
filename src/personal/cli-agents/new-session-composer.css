@@ -1,24 +1,30 @@
-/* The new-session page: the message box in the middle of the pane, with the project, CLI and session-option tabs above it. */
+/* The new-session page: hero + heatmap showcase paired above the composer dock (chips + message box). */
 .na-new { --nn-ink: var(--na-ink, #20362b); --nn-muted: var(--na-muted, #52685a); --nn-line: var(--na-line, #d2e1d6); --nn-paper: var(--na-paper, #fff); --nn-hover: var(--na-inset, #eff6ef); --nn-soft: var(--na-soft, #cde8d8); --nn-accent: var(--na-accent, #176643); }
-/* too little room (a phone's keyboard is up): the page scrolls under its header, nothing is drawn over it */
-.na-new .na-new-body { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: safe center; gap: 10px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 24px clamp(16px, 5vw, 64px) 14vh; }
-.na-new .na-new-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: min(820px, 100%); }
+/* Desktop: centered composition scrolling smoothly as a whole when the window is short. */
+.na-new .na-new-shell { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: safe center; gap: 20px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 28px clamp(16px, 5vw, 64px) 10vh; }
+.na-new .na-new-shell:has(.na-new-heatmap) { padding-bottom: 36px; }
+.na-new .na-new-body { flex: none; width: min(780px, 100%); }
+.na-new .na-new-upper { display: flex; flex-direction: column; align-items: center; gap: 16px; width: 100%; }
+.na-new .na-new-dock { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: min(780px, 100%); flex: none; }
 .na-stage .cli-app .na-new .na-new-stack .cli-composer { box-sizing: border-box; width: 100%; margin: 0; }
 .na-stage .cli-app .na-new .na-new-stack .cli-composer textarea { min-height: 72px; }
 .na-new .na-new-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 4px; }
 .na-new .na-new-path { min-width: 0; padding: 0 8px; overflow: hidden; color: #b4232a; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
-/* phones: the box sits at the bottom, in reach of the thumb and right above the keyboard; the brand fills the space
-   above it, and the three tabs stay in one row. When the keyboard leaves too
-   little room, brand, tabs and box keep their size and go up together: the body scrolls, the box stays in view */
+/* Phones: upper showcase (brand + heatmap) scrolls cleanly from the top while the composer dock stays pinned
+   at the bottom. Opening the soft keyboard moves the dock straight up without squashing or reflowing the upper UI. */
 @media (max-width: 720px) {
-  .na-new .na-new-body { align-items: stretch; justify-content: safe flex-end; padding: 0 0 max(10px, env(safe-area-inset-bottom)); }
-  .na-new .na-new-stack { display: flex; flex: 1 0 auto; flex-direction: column; gap: 10px; width: 100%; }
-  .na-new .na-new-stack > * { flex: none; }
-  .na-stage .cli-app .na-new .na-new-hero { flex: 1 0 auto; min-height: 56px; margin: 0; }
-  .na-stage .cli-app .na-new .na-new-options { margin: 0 10px; }
-  .na-new .na-new-path { padding: 0 14px; }
-  .na-stage .cli-app .na-new .na-new-stack .cli-composer { width: auto; margin: 0 10px; }
+  .na-new .na-new-shell,
+  .na-new .na-new-shell:has(.na-new-heatmap) { align-items: stretch; justify-content: flex-start; gap: 0; overflow: hidden; padding: 0; }
+  .na-new .na-new-body { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; width: 100%; overflow-y: auto; overscroll-behavior: contain; padding: 16px 10px 14px; }
+  .na-new .na-new-body:not(:has(.na-new-heatmap)) { justify-content: safe center; }
+  .na-new .na-new-upper { align-items: stretch; gap: 12px; }
+  .na-stage .cli-app .na-new .na-new-hero { flex: none; min-height: 0; margin: 0; padding: 2px 0; gap: 9px; }
+  .na-stage .cli-app .na-new .na-new-hero h2 { font-size: 20px; }
+  .na-new .na-new-dock { width: 100%; gap: 8px; padding: 8px 10px max(10px, env(safe-area-inset-bottom)); }
+  .na-stage .cli-app .na-new .na-new-options { margin: 0; }
+  .na-new .na-new-path { padding: 0 4px; }
+  .na-stage .cli-app .na-new .na-new-stack .cli-composer { width: 100%; margin: 0; }
 }
 
 .na-new .na-pick-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

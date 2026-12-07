@@ -382,6 +382,8 @@ public struct CliStatsQuotaHarness: Identifiable, Sendable {
 extension CoreClient {
     private static func statsQuery(
         range: String? = nil,
+        from: String? = nil,
+        to: String? = nil,
         deviceId: String? = nil,
         installationId: String? = nil,
         agent: String? = nil,
@@ -393,6 +395,8 @@ extension CoreClient {
     ) -> [(String, String)] {
         var q: [(String, String)] = []
         if let range, !range.isEmpty { q.append(("range", range)) }
+        if let from, !from.isEmpty { q.append(("from", from)) }
+        if let to, !to.isEmpty { q.append(("to", to)) }
         if let deviceId, !deviceId.isEmpty { q.append(("deviceId", deviceId)) }
         if let installationId, !installationId.isEmpty { q.append(("installationId", installationId)) }
         if let agent, !agent.isEmpty { q.append(("agent", agent)) }
@@ -406,6 +410,8 @@ extension CoreClient {
 
     public func cliStatsOverview(
         range: String = "30d",
+        from: String? = nil,
+        to: String? = nil,
         deviceId: String? = nil,
         installationId: String? = nil,
         agent: String? = nil,
@@ -414,13 +420,15 @@ extension CoreClient {
     ) async throws -> CliStatsOverviewResponse {
         try await get(
             Self.cliBase + "/stats/overview",
-            query: Self.statsQuery(range: range, deviceId: deviceId, installationId: installationId, agent: agent, model: model, tzOffsetMinutes: tzOffsetMinutes),
+            query: Self.statsQuery(range: range, from: from, to: to, deviceId: deviceId, installationId: installationId, agent: agent, model: model, tzOffsetMinutes: tzOffsetMinutes),
             timeout: 15
         )
     }
 
     public func cliStatsModels(
         range: String = "30d",
+        from: String? = nil,
+        to: String? = nil,
         deviceId: String? = nil,
         installationId: String? = nil,
         agent: String? = nil,
@@ -429,20 +437,22 @@ extension CoreClient {
     ) async throws -> CliStatsModelsResponse {
         try await get(
             Self.cliBase + "/stats/models",
-            query: Self.statsQuery(range: range, deviceId: deviceId, installationId: installationId, agent: agent, model: model, mode: mode),
+            query: Self.statsQuery(range: range, from: from, to: to, deviceId: deviceId, installationId: installationId, agent: agent, model: model, mode: mode),
             timeout: 15
         )
     }
 
     public func cliStatsSkills(
         range: String = "30d",
+        from: String? = nil,
+        to: String? = nil,
         deviceId: String? = nil,
         installationId: String? = nil,
         agent: String? = nil
     ) async throws -> CliStatsSkillsResponse {
         try await get(
             Self.cliBase + "/stats/skills",
-            query: Self.statsQuery(range: range, deviceId: deviceId, installationId: installationId, agent: agent),
+            query: Self.statsQuery(range: range, from: from, to: to, deviceId: deviceId, installationId: installationId, agent: agent),
             timeout: 15
         )
     }

@@ -38,6 +38,7 @@ struct AgentSessionsView: View {
     let model: CliAgentsModel
     let workspace: WorkspaceStore
     let openModelSettings: () -> Void
+    var openStatsDate: ((String) -> Void)? = nil
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
@@ -46,8 +47,9 @@ struct AgentSessionsView: View {
     #if os(macOS)
     @Binding var timelineOpen: Bool
     @Binding var composing: AgentNewTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+    init(model: CliAgentsModel, workspace: WorkspaceStore, composing: Binding<AgentNewTarget?>, timelineOpen: Binding<Bool> = .constant(false), openModelSettings: @escaping () -> Void, openStatsDate: ((String) -> Void)? = nil, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
+        self.openStatsDate = openStatsDate
         self.model = model
         self.workspace = workspace
         self._timelineOpen = timelineOpen
@@ -59,6 +61,7 @@ struct AgentSessionsView: View {
     @State private var composing: AgentNewTarget?
     @State private var timelineOpen = false
     @State private var pushed: CliSessionKey?
+    @State private var autoFocusKey: CliSessionKey?
     init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
         self.model = model
@@ -137,7 +140,7 @@ struct AgentSessionsView: View {
             banner
             Group {
                 if let target = composing {
-                    AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
+                    AgentNewSessionPage(model: model, client: workspace.client, target: target, onOpenStatsDate: openStatsDate) { _ in composing = nil }.id(target.id)
                 } else if timelineOpen {
                     AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
                         timelineOpen = false
@@ -180,7 +183,7 @@ struct AgentSessionsView: View {
     private var layout: some View {
         VStack(spacing: 0) {
             banner
-            list { key in model.select(key); pushed = key }
+            list { key in autoFocusKey = nil; model.select(key); pushed = key }
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .navigationDestination(isPresented: $timelineOpen) {
@@ -198,7 +201,7 @@ struct AgentSessionsView: View {
         }
         .navigationDestination(item: $pushed) { key in
             Group {
-                AgentSessionDetail(model: model, workspace: workspace, key: key, openAssistant: openAssistant) { next in
+                AgentSessionDetail(model: model, workspace: workspace, key: key, autoFocusComposer: autoFocusKey == key, openAssistant: openAssistant) { next in
                     guard pushed == key else { return }
                     model.select(next); pushed = next
                 }
@@ -210,6 +213,7 @@ struct AgentSessionsView: View {
         .navigationDestination(item: $composing) { target in
             AgentNewSessionPage(model: model, client: workspace.client, target: target) { key in
                 composing = nil
+                autoFocusKey = key
                 DispatchQueue.main.async { pushed = key }
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
@@ -228,7 +232,10 @@ struct AgentSessionsView: View {
             }
         }
         .onChange(of: model.selectedKey) { previous, next in
-            if CliLaunches.isLaunchKey(previous), pushed == previous { pushed = next }
+            if CliLaunches.isLaunchKey(previous), pushed == previous {
+                if autoFocusKey == previous { autoFocusKey = next }
+                pushed = next
+            }
         }
     }
     #endif
