@@ -31,7 +31,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     names.push(...page.items.map((item) => item.action));
     offset = page.nextOffset;
   }
-  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "job.start", "job.list", "job.message", "job.stop"]));
+  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "job.start", "job.list", "job.message", "job.stop"]));
   expect(names.length).toBe(new Set(names).size);
   const result = searchTools(store, bot, { query: "routine.save" });
   expect(result.items[0]).toMatchObject({ action: "routine.save", common: false, parameters: {

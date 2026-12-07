@@ -10,8 +10,8 @@ import { ClientUpdateSource, parseManifest } from "./client-updates.ts";
 import { normalizePairingCode, PAIRING_CODE_TTL_MS } from "./devices.ts";
 import { createPersonalApp } from "./index.ts";
 import { linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
+import { toolCatalog } from "./tool-catalog.ts";
 import { NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
-import { actions } from "./policy.ts";
 import { captureLoginEnv, coreOrigin, EXIT_NOT_PAIRED, main, parseArgs, parseLoginEnv, type CommandIo } from "./linux-node.ts";
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
@@ -85,7 +85,7 @@ describe("Linux pairing codes", () => {
 
 describe("AI entry points", () => {
   it("offers the install command to assistants and NexAgent sessions", () => {
-    expect(actions).toContain("device.linux_command");
+    expect(toolCatalog.some((entry) => entry.action === "device.linux_command")).toBe(true);
     expect(NEX_MCP_TOOL_NAMES).toContain("nex_linux_command");
     expect(sessionInstruction("off")).toContain("nex linux command");
   });
