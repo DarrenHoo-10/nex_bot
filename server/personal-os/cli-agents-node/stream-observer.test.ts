@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliRef, type CliSessionTelemetry } from "../../../shared/cli-agents.ts";
 import { StreamObserver, readClaudeSettingsEnv, rotateMetricsFile } from "./stream-observer.ts";
+import type { SystemPortRanges } from "./quiet-port.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -175,6 +176,110 @@ describe("StreamObserver", () => {
     expect(finalSnap?.medianTps).toBeGreaterThan(0);
     expect(finalSnap?.sampleCount).toBe(1);
     expect(seen.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("StreamObserver across a client restart", () => {
+  const ID = "00000000-0000-4000-8000-000000000077";
+  const REF = cliRef("claude", ID);
+
+  async function upstreamServer(): Promise<{ port: number; paths: string[] }> {
+    const paths: string[] = [];
+    const server = http.createServer((req, res) => {
+      paths.push(req.url ?? "");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("unexpected upstream address");
+    return { port: address.port, paths };
+  }
+
+  function make(home: string, extra: { rebindDelaysMs?: number[]; portRanges?: () => Promise<SystemPortRanges> } = {}): StreamObserver {
+    const observer = new StreamObserver({
+      platform: "linux",
+      env: {},
+      homedir: home,
+      metricsDir: path.join(home, "metrics"),
+      settingsDir: path.join(home, "observer"),
+      stateFile: path.join(home, "observer", "relay.json"),
+      ...extra,
+    });
+    cleanups.push(() => observer.close());
+    return observer;
+  }
+
+  async function launched(home: string, observer: StreamObserver) {
+    const claudeDir = path.join(home, ".claude");
+    const upstream = await upstreamServer();
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${upstream.port}` } }));
+    const launch = await observer.sessionLaunchFor("claude", ID, {}, { claudeConfigDir: claudeDir });
+    expect(launch.port).toEqual(expect.any(Number));
+    return { launch, upstream };
+  }
+
+  it("serves the same address after a restart, so a session launched before it still reaches its upstream", async () => {
+    const home = makeTempDir("nex-so-restart-");
+    const first = make(home);
+    const { launch, upstream } = await launched(home, first);
+    await first.close();
+    // the CLI keeps its --settings file: the session runs on in its terminal
+    expect(readFileSync(launch.argv[1]!, "utf8")).toContain(launch.env.ANTHROPIC_BASE_URL);
+
+    const second = make(home);
+    expect(await second.listen()).toBe(launch.port);
+    expect(second.routeState(REF, launch.port!)).toBe("ok");
+    const response = await fetch(`${launch.env.ANTHROPIC_BASE_URL}/v1/messages`, { method: "POST", body: "{}" });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(upstream.paths).toEqual(["/v1/messages"]);
+  });
+
+  it("takes another port when the saved one stays taken, and reports sessions launched on it as stale", async () => {
+    const home = makeTempDir("nex-so-taken-");
+    const first = make(home);
+    const { launch } = await launched(home, first);
+    await first.close();
+    const squatter = http.createServer((_req, res) => res.end());
+    await new Promise<void>((resolve) => squatter.listen(launch.port, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => squatter.close(() => resolve())));
+
+    const second = make(home, { rebindDelaysMs: [0, 20] });
+    const port = await second.listen();
+    expect(port).toEqual(expect.any(Number));
+    expect(port).not.toBe(launch.port);
+    expect(second.routeState(REF, launch.port!)).toBe("stale");
+    // launched again, the session gets the new address, which a later restart keeps
+    const again = await second.sessionLaunchFor("claude", ID, {}, { claudeConfigDir: path.join(home, ".claude") });
+    expect(again.port).toBe(port);
+    expect(second.routeState(REF, port!)).toBe("ok");
+    await second.close();
+    expect(JSON.parse(readFileSync(path.join(home, "observer", "relay.json"), "utf8"))).toMatchObject({ version: 1, port });
+  });
+
+  it("takes its first port outside the system's dynamic range and reserved blocks", async () => {
+    const home = makeTempDir("nex-so-quiet-");
+    const observer = make(home, { portRanges: async () => ({ dynamic: { start: 1024, end: 60_000 }, excluded: [{ start: 60_001, end: 60_010 }] }) });
+    const port = await observer.listen();
+    expect(port).toBeGreaterThan(60_010);
+    await observer.close();
+    expect(JSON.parse(readFileSync(path.join(home, "observer", "relay.json"), "utf8"))).toMatchObject({ port });
+  });
+
+  it("forgets routes not launched for a month", async () => {
+    const home = makeTempDir("nex-so-ttl-");
+    mkdirSync(path.join(home, "observer"), { recursive: true });
+    const route = { ref: REF, engine: "claude", nativeId: ID, anthropicUpstream: "https://api.anthropic.com", openaiUpstream: "https://api.openai.com/v1" };
+    writeFileSync(path.join(home, "observer", "relay.json"), JSON.stringify({
+      version: 1,
+      routes: { abc123: { ...route, port: 1, at: Date.now() - 40 * 24 * 3_600_000 } },
+    }));
+    const observer = make(home);
+    const port = await observer.listen();
+    expect(observer.routeState(REF, port!)).toBe("stale");
   });
 });
 

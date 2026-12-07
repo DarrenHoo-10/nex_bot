@@ -364,7 +364,7 @@ describe("start with forkFrom", () => {
     // the CLI finds a transcript by its project directory: the fork runs where the parent does
     expect(terminal.cwd).toBe(path.resolve(workDir));
     expect(result.cwd).toBe(path.resolve(workDir));
-    expect(terminal.labels).toEqual({ nexbot: "1", "nexbot.engine": "claude", "nexbot.native": newId });
+    expect(terminal.labels).toEqual({ nexbot: "1", "nexbot.engine": "claude", "nexbot.native": newId, "nexbot.relay": "off" });
     expect(t.sessions().find((row) => row.nativeId === newId)).toMatchObject({ liveIn: "nexbot", terminal: result.terminal });
   });
 
@@ -428,7 +428,7 @@ describe("start", () => {
     const terminal = hc.terminals.get(result.terminal)!;
     expect(terminal.argv).toEqual(["/fake/bin/claude", "--session-id", result.ref.slice("claude:".length), "--effort", "high", "--dangerously-skip-permissions"]);
     expect(terminal.cwd).toBe(path.resolve(workDir));
-    expect(terminal.labels).toEqual({ nexbot: "1", "nexbot.engine": "claude", "nexbot.native": result.ref.slice("claude:".length) });
+    expect(terminal.labels).toEqual({ nexbot: "1", "nexbot.engine": "claude", "nexbot.native": result.ref.slice("claude:".length), "nexbot.relay": "off" });
     expect(hc.runs[0]).toMatchObject({ size: { cols: 100, rows: 30 }, keep: false });
     expect(t.sessions().find((row) => `claude:${row.nativeId}` === result.ref)).toMatchObject({ liveIn: "nexbot", terminal: result.terminal, state: "idle" });
   });
@@ -1529,6 +1529,70 @@ describe("idle hibernation", () => {
     await t.start();
     await resumed(t, 1);
     expect(await t.bridge.sweepIdleSessions(Date.now() + 100 * HOUR)).toEqual([]);
+  });
+});
+
+describe("model relay self-heal", () => {
+  const HOUR = 3_600_000;
+  const listed = () => new Promise((resolve) => setTimeout(resolve, 150));
+  /** The first terminal plays one an earlier client launched: its CLI calls a relay port nobody serves now. */
+  const firstOnStalePort = () => {
+    let runs = 0;
+    hc.onRun = (terminal) => {
+      if (runs++ === 0) terminal.labels["nexbot.relay"] = "5803";
+    };
+  };
+
+  it("ends an idle session stuck on an unserved relay address, even with idle hibernation off, and continue resumes it", async () => {
+    claudeTranscript(CID(1), "session 1", 10 * HOUR);
+    firstOnStalePort();
+    const t = setup({ hibernate: false });
+    await t.start();
+    const reply = await t.call("continue", { ref: `claude:${CID(1)}` });
+    expect(reply.ok).toBe(true);
+    const address = (reply.result as { terminal: string }).terminal;
+    await listed();
+    const pid = hc.terminals.get(address)!.pid!;
+    expect(await t.bridge.sweepStaleSessions()).toEqual([`claude:${CID(1)}`]);
+    expect(hc.killed).toEqual([pid]);
+    await until(() => t.sessions().find((row) => row.nativeId === CID(1))?.state === "stopped");
+    const again = await t.call("continue", { ref: `claude:${CID(1)}` });
+    expect(again.ok).toBe(true);
+    const fresh = (again.result as { terminal: string }).terminal;
+    expect(fresh).not.toBe(address);
+    expect(hc.terminals.get(fresh)!.labels["nexbot.relay"]).toBe("off");
+    expect(await t.bridge.sweepStaleSessions()).toEqual([]);
+  });
+
+  it("resumes a session stuck on an unserved relay address before a message goes out", async () => {
+    claudeTranscript(CID(2), "session 2", 10 * HOUR);
+    firstOnStalePort();
+    const t = setup({ hibernate: false });
+    await t.start();
+    const reply = await t.call("continue", { ref: `claude:${CID(2)}` });
+    expect(reply.ok).toBe(true);
+    const address = (reply.result as { terminal: string }).terminal;
+    const sent = await t.call("send", { ref: `claude:${CID(2)}`, text: "继续" }, "send-1", 20_000);
+    expect(sent).toMatchObject({ ok: true });
+    expect(hc.terminals.get(address)!.state).toBe("finished");
+    expect(hc.terminals.get(address)!.sent).toEqual([]);
+    const fresh = hc.last();
+    expect(fresh.address).not.toBe(address);
+    expect(fresh.sent.map((entry) => entry.text)).toEqual(["继续"]);
+  });
+
+  it("reports herdr-core's refusal to start a terminal as the terminal component, never as an unknown outcome", async () => {
+    const { HcError } = await import("./hc.ts");
+    const t = setup();
+    await t.start();
+    hc.run = async () => {
+      throw new HcError("unavailable", "no holder: holder build 1:2:3:4 / login x is not current for core build 1:5:6:7 / login x (draining=false)");
+    };
+    expect(await t.call("start", { engine: "claude", cwd: workDir })).toMatchObject({ ok: false, error: { code: "hc_unavailable" } });
+    hc.run = async () => {
+      throw new HcError("spawn_failed", "check the program name and cwd");
+    };
+    expect(await t.call("start", { engine: "claude", cwd: workDir })).toMatchObject({ ok: false, error: { code: "hc_unavailable" } });
   });
 });
 

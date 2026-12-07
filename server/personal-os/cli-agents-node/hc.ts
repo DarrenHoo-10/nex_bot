@@ -10,10 +10,10 @@
 // Deliberately not wrapped: machine.*, file.*, templates.*, server.stop and
 // doc.set. Agent mode never needs another machine, a file API or the core's
 // lifecycle, and `call()` refuses them by name.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { closeSync, cpSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -132,28 +132,38 @@ export function locateHerdrCore(options: LocateOptions = {}): string | null {
 export interface StageHerdrCoreOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  homedir?: string;
   /** Override the runtime cache directory (tests). */
   targetRoot?: string;
 }
 
-/** On Windows, herdr-core (and its conpty OpenConsole.exe) outlives the desktop
- * client so Agent terminals survive updates. Running it directly from the app's
- * install folder locks those binaries during NSIS upgrades (and causes NSIS to
- * kill live Agent terminals). Copy the packaged herdr-core directory into a
- * version+hash-keyed folder under `%LOCALAPPDATA%\NexBotClient\runtime\herdr-core`
- * so updates never collide with running terminals. */
+/** Where staged herdr-core copies live, per platform. */
+export function stagedRuntimeRoot(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, homedir = os.homedir()): string {
+  if (platform === "win32") return path.join(env.LOCALAPPDATA?.trim() || os.tmpdir(), "NexBotClient", "runtime", "herdr-core");
+  if (platform === "darwin") return path.join(homedir, "Library", "Application Support", "NexBot", "runtime", "herdr-core");
+  return path.join(env.XDG_DATA_HOME?.trim() || path.join(homedir, ".local", "share"), "nexbot", "runtime", "herdr-core");
+}
+
+/** herdr-core (and on Windows its conpty OpenConsole.exe) outlives the desktop client so Agent
+ * terminals survive updates, and it starts each terminal's holder from its own binary file. Run
+ * from the app's install folder, an update replaces that file under the running core:
+ * - Windows: the NSIS upgrade finds the binaries locked (and kills live Agent terminals);
+ * - macOS and Linux: the file is swapped, and the core refuses every holder built from the new
+ *   one ("not current for core build"), so no terminal can start until the core is restarted.
+ * So the packaged herdr-core folder is copied into a version+hash-keyed folder (see
+ * `stagedRuntimeRoot`) and run from there; an update adds a folder and never touches one in use. */
 export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCoreOptions = {}): string {
   const platform = options.platform ?? process.platform;
-  if (platform !== "win32") return binary;
   const env = options.env ?? process.env;
   if (env.NEX_HERDR_CORE_PATH?.trim()) return binary;
   const resolved = path.resolve(binary);
   if (!existsSync(resolved)) return binary;
 
-  const baseRoot = options.targetRoot ?? path.join(env.LOCALAPPDATA?.trim() || os.tmpdir(), "NexBotClient", "runtime", "herdr-core");
+  const baseRoot = options.targetRoot ?? stagedRuntimeRoot(platform, env, options.homedir);
   const normalizedRoot = path.resolve(baseRoot);
   const rootPrefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : normalizedRoot + path.sep;
-  if (resolved.toLowerCase().startsWith(rootPrefix.toLowerCase())) return resolved;
+  const fold = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  if (fold(resolved).startsWith(fold(rootPrefix))) return resolved;
 
   const sourceDir = path.dirname(resolved);
   const exeName = path.basename(resolved);
@@ -175,13 +185,24 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
   const marker = path.join(destDir, ".staged-ok");
   try {
     if (existsSync(marker) && existsSync(destExe) && statSync(destExe).size === sourceSize) {
-      pruneStagedRuntimes(normalizedRoot, destDir);
+      pruneStagedRuntimes(normalizedRoot, destDir, Date.now(), platform);
       return destExe;
     }
-    mkdirSync(normalizedRoot, { recursive: true });
+    mkdirSync(normalizedRoot, { recursive: true, mode: 0o700 });
     const tmpDir = path.join(normalizedRoot, `.stage-${process.pid}-${randomBytes(4).toString("hex")}`);
     try {
       cpSync(sourceDir, tmpDir, { recursive: true, force: true });
+      if (platform !== "win32") {
+        chmodSync(path.join(tmpDir, exeName), 0o755);
+        // a copy keeps the download's quarantine flag, which would send the signed binary to Gatekeeper again
+        if (platform === "darwin") {
+          try {
+            execFileSync("/usr/bin/xattr", ["-dr", "com.apple.quarantine", tmpDir], { stdio: "ignore", timeout: 10_000 });
+          } catch {
+            // not quarantined, or xattr unavailable
+          }
+        }
+      }
       writeFileSync(path.join(tmpDir, ".staged-ok"), `${HC_VERSION}-${hash}\n`);
       try {
         renameSync(tmpDir, destDir);
@@ -194,7 +215,7 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
         rmSync(destDir, { recursive: true, force: true });
         renameSync(tmpDir, destDir);
       }
-      pruneStagedRuntimes(normalizedRoot, destDir);
+      pruneStagedRuntimes(normalizedRoot, destDir, Date.now(), platform);
       return destExe;
     } catch {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -206,10 +227,10 @@ export function stageHerdrCoreForRuntime(binary: string, options: StageHerdrCore
 }
 
 /** Removes staged herdr-core copies other than `keep`. A copy whose programs are still running
- * (an older server that kept its terminals across an update) is skipped: Windows refuses to open
- * a running image for writing, while renaming or partly deleting its folder would succeed and
- * break the next terminal it starts. Unfinished `.stage-*` folders go after an hour. */
-export function pruneStagedRuntimes(root: string, keep: string, now = Date.now()): string[] {
+ * (an older server that kept its terminals across an update) is skipped: it starts every new
+ * terminal's holder from its own file, so deleting it would break that server. Unfinished
+ * `.stage-*` folders go after an hour. */
+export function pruneStagedRuntimes(root: string, keep: string, now = Date.now(), platform: NodeJS.Platform = process.platform): string[] {
   const removed: string[] = [];
   let entries: Dirent[];
   try {
@@ -217,11 +238,13 @@ export function pruneStagedRuntimes(root: string, keep: string, now = Date.now()
   } catch {
     return removed;
   }
-  const kept = path.resolve(keep).toLowerCase();
+  const fold = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  const kept = fold(path.resolve(keep));
+  let running: string[] | null | undefined;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(root, entry.name);
-    if (path.resolve(dir).toLowerCase() === kept) continue;
+    if (fold(path.resolve(dir)) === kept) continue;
     if (entry.name.startsWith(".stage-")) {
       try {
         if (now - statSync(dir).mtimeMs < 3_600_000) continue;
@@ -229,7 +252,14 @@ export function pruneStagedRuntimes(root: string, keep: string, now = Date.now()
         continue;
       }
     }
-    if (programsInUse(dir)) continue;
+    if (platform === "win32") {
+      if (programsInUse(dir)) continue;
+    } else {
+      // a running binary can be deleted here without an error, so ask which programs run
+      running ??= runningCommands();
+      const prefix = path.resolve(dir) + path.sep;
+      if (running === null || running.some((command) => command.includes(prefix))) continue;
+    }
     try {
       rmSync(dir, { recursive: true, force: true });
       removed.push(dir);
@@ -238,6 +268,17 @@ export function pruneStagedRuntimes(root: string, keep: string, now = Date.now()
     }
   }
   return removed;
+}
+
+/** The command lines of every process on this macOS or Linux machine; null when they cannot be read. */
+function runningCommands(): string[] | null {
+  try {
+    return execFileSync("ps", ["ax", "-o", "args="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, maxBuffer: 16 * 1024 * 1024 })
+      .split("\n")
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
 }
 
 /** Whether any program or library under `dir` cannot be opened for writing (running, or unreadable). */

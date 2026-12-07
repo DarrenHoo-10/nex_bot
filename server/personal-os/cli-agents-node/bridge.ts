@@ -77,7 +77,7 @@ import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
-import { sweepIdleHerdrCores } from "./hc-sweep.ts";
+import { stopHerdrCoreIfIdle, sweepIdleHerdrCores, type IdleStopOutcome } from "./hc-sweep.ts";
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
@@ -257,6 +257,9 @@ interface TerminalInfo {
   seen: boolean;
   /** The collaboration run a worker terminal was launched for (kept in its label across client restarts). */
   teamRun?: string;
+  /** The model relay port its CLI was launched with, "off" when it talks to its upstream directly;
+   * absent on terminals an older executor launched (see `modelPathStale`). */
+  relay?: string;
   /** Last send, steer, interrupt, answer or terminal view from a user, for idle hibernation. */
   usedAt?: number;
 }
@@ -280,6 +283,13 @@ interface Watch {
 const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
+/** The model relay port a terminal's CLI was launched with ("off": none). It lives on the terminal, so a
+ * restarted client knows which running sessions it still serves. */
+const RELAY_LABEL = "nexbot.relay";
+/** While a terminal's model relay address is stale, idle ones are looked at this often. */
+const STALE_SWEEP_MS = 10_000;
+/** herdr-core's refusal of a holder whose binary differs from its own (an update replaced the file). */
+const STALE_CORE_BUILD = /not current for core build/i;
 /** Ops that mean someone is using the session now; background reads and scans do not count. */
 const USER_OPS: ReadonlySet<CliOp> = new Set<CliOp>(["continue", "send", "steer", "interrupt", "answer", "attach"]);
 /** herdr-core events after which the list of terminals may differ; status, title and size do not matter here */
@@ -345,6 +355,10 @@ export class CliAgentBridge {
   /** Runs Core still holds open on this device; null until a Core that reports them says so. */
   private activeTeamRuns: Set<string> | null = null;
   private hibernateTimer: NodeJS.Timeout | null = null;
+  /** Repeats the stale-relay sweep while a terminal still points at an address this relay does not serve. */
+  private staleTimer: NodeJS.Timeout | null = null;
+  private staleSoon: NodeJS.Timeout | null = null;
+  private sweepingStale = false;
   private housekeepingTimer: NodeJS.Timeout | null = null;
   private sweepingIdle = false;
   private herdrCoresSwept = false;
@@ -378,10 +392,13 @@ export class CliAgentBridge {
       env: options.env ?? process.env,
       homedir: options.homedir,
       settingsDir: path.join(options.dir, "stream-observer"),
+      stateFile: path.join(options.dir, "stream-observer", "relay.json"),
       disabled: Boolean(options.claudeDirs),
       onTelemetry: (ref, telemetry) => this.pushSessionTelemetry(ref, telemetry),
       log: (level, message) => this.log(level, message),
     });
+    // Sessions that outlived the previous client call the relay at once, so it does not wait for a launch.
+    void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
     const agyDir = options.agyDir ?? agyConfigDir(options.env, options.homedir);
     const defaultGeminiDir = path.join(options.homedir ?? os.homedir(), ".gemini");
     const desktopDir = options.agyDesktopDir ?? (!options.claudeDirs && !options.agyDir && agyDir === path.join(defaultGeminiDir, "antigravity-cli")
@@ -686,6 +703,9 @@ export class CliAgentBridge {
     this.screenTimer = null;
     if (this.hibernateTimer) clearInterval(this.hibernateTimer);
     this.hibernateTimer = null;
+    if (this.staleTimer) clearInterval(this.staleTimer);
+    if (this.staleSoon) clearTimeout(this.staleSoon);
+    this.staleTimer = this.staleSoon = null;
     if (this.housekeepingTimer) clearInterval(this.housekeepingTimer);
     this.housekeepingTimer = null;
     this.screens.clear();
@@ -1251,7 +1271,7 @@ export class CliAgentBridge {
     if (this.options.binary !== undefined) return this.options.binary;
     const found = locateHerdrCore(this.options.env ? { env: this.options.env } : {});
     if (!found) return null;
-    return stageHerdrCoreForRuntime(found, { platform: this.platform, env: this.options.env });
+    return stageHerdrCoreForRuntime(found, { platform: this.platform, env: this.options.env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
   }
 
   private scopeFor(): HcScope {
@@ -1416,6 +1436,7 @@ export class CliAgentBridge {
         ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
         ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
         ...(known?.usedAt ? { usedAt: known.usedAt } : {}),
+        ...(labels[RELAY_LABEL] ? { relay: labels[RELAY_LABEL] } : {}),
       };
       this.terminals.set(terminal.address, info);
       if (!this.store.terminal(terminal.address)) {
@@ -1436,6 +1457,7 @@ export class CliAgentBridge {
     }
     this.discovery.reapply({ flush: true });
     this.tryClaims();
+    this.scheduleStaleSweep();
   }
 
   private nexbotTerminals(): Map<string, string> {
@@ -1929,6 +1951,123 @@ export class CliAgentBridge {
     });
   }
 
+  // -- internals: model relay self-heal ---------------------------------------------------
+  //
+  // A NexBot terminal's CLI was told the model relay's loopback address once, at launch, and the terminal
+  // outlives the client. The relay keeps its port and routes across restarts, so that address normally
+  // stays served. When it is not (the port was taken meanwhile, the routes were lost, or an older
+  // executor launched the terminal on a port that died with it), the CLI can no longer reach the model:
+  // such a session is ended once idle, and the next message resumes it on the relay served now.
+
+  /** Whether this terminal's CLI points at a model relay address this executor does not serve. */
+  private modelPathStale(info: TerminalInfo): boolean {
+    if (!info.nativeId || info.relay === "off") return false;
+    // An older executor's Claude terminals carry no label: all of them were launched through its relay.
+    if (info.relay === undefined) return info.engine === "claude" && this.streamObserver.enabled;
+    const port = Number(info.relay);
+    if (!Number.isInteger(port) || port <= 0) return false;
+    let ref: CliSessionRef;
+    try {
+      ref = cliRef(info.engine, info.nativeId);
+    } catch {
+      return false;
+    }
+    return this.streamObserver.routeState(ref, port) === "stale";
+  }
+
+  /** Runs the stale-relay sweep soon, and every STALE_SWEEP_MS while a stale terminal is left. */
+  private scheduleStaleSweep(): void {
+    if (this.detached) return;
+    const stale = [...this.terminals.values()].some((info) => info.seen && this.modelPathStale(info));
+    if (!stale) {
+      if (this.staleTimer) clearInterval(this.staleTimer);
+      this.staleTimer = null;
+      return;
+    }
+    if (!this.staleTimer) {
+      this.staleTimer = setInterval(() => this.track(this.sweepStaleSessions()), STALE_SWEEP_MS);
+      this.staleTimer.unref?.();
+    }
+    if (this.staleSoon) return;
+    this.staleSoon = setTimeout(() => {
+      this.staleSoon = null;
+      this.track(this.sweepStaleSessions());
+    }, 1000);
+    this.staleSoon.unref?.();
+  }
+
+  /** Ends the idle sessions whose model relay address is stale, so the next message resumes them. A running
+   * turn is left to finish (its tools' work is kept; its model calls fail and end it), and so are the lead
+   * and workers of an open collaboration, which their next message restarts instead. */
+  async sweepStaleSessions(): Promise<string[]> {
+    if (this.detached || this.sweepingStale) return [];
+    const hc = this.getHc();
+    if (!hc || hc.state().status !== "ready") return [];
+    this.sweepingStale = true;
+    const ended: string[] = [];
+    try {
+      // ending a terminal deletes its entry, which a Map iterator tolerates
+      for (const info of this.terminals.values()) {
+        if (this.detached) break;
+        if (!info.seen || !info.nativeId || info.teamRun || !this.modelPathStale(info)) continue;
+        let ref: CliSessionRef;
+        try {
+          ref = cliRef(info.engine, info.nativeId);
+        } catch {
+          continue;
+        }
+        if (this.activeLeadRefs.has(ref) || this.discovery.get(ref)?.state !== "idle") continue;
+        try {
+          if (await this.exclusive(ref, () => this.retireStale(ref, info.address))) ended.push(ref);
+        } catch (error) {
+          if (!(error instanceof OpFailure && error.code === "busy")) this.log("warn", `restarting ${ref} on the model relay failed: ${String(error)}`);
+        }
+      }
+    } finally {
+      this.sweepingStale = false;
+    }
+    this.scheduleStaleSweep();
+    return ended;
+  }
+
+  /** Ends an idle terminal whose model relay address is stale; the transcript stays for `continue`.
+   * The caller holds the session (`exclusive`). */
+  private async retireStale(ref: CliSessionRef, address: string): Promise<boolean> {
+    const info = this.terminals.get(address);
+    if (!info || !this.modelPathStale(info) || this.discovery.get(ref)?.state !== "idle") return false;
+    const hc = this.getHc();
+    const term = hc ? await hc.get(address).catch(() => null) : null;
+    if (term?.state !== "live" || !term.pid) return false;
+    if (!(await (this.options.endProcess ?? endProcessTree)(term.pid))) {
+      this.log("warn", `session ${ref} on a stale model relay address did not exit`);
+      return false;
+    }
+    this.log("info", `ended ${ref}: its model relay address is no longer served; the next message resumes it`);
+    this.terminalEnded(address, undefined);
+    return true;
+  }
+
+  /** `retireStale`, then waits until herdr-core no longer lists the terminal as live, so a `continue`
+   * right after launches a new one instead of reusing it. */
+  private async retireStaleNow(ref: CliSessionRef, address: string): Promise<boolean> {
+    if (!(await this.retireStale(ref, address))) return false;
+    const hc = this.getHc();
+    for (let end = Date.now() + 3000; hc && Date.now() < end; ) {
+      const term = await hc.get(address).catch(() => null);
+      if (term?.state !== "live") break;
+      await sleep(100);
+    }
+    return true;
+  }
+
+  /** A message for a session stuck on a stale model relay address: resumes it on the relay served now
+   * (keeping the model it ran with) before the message goes out. The caller holds the session. */
+  private async healStale(ref: CliSessionRef, budget: number): Promise<void> {
+    const address = this.addressFor(ref);
+    if (!address || !(await this.retireStaleNow(ref, address))) return;
+    await this.opContinue({ ref }, Math.max(5000, budget));
+  }
+
   /** Once per bridge: other scopes' herdr-core servers without live terminals are stopped. */
   private sweepOtherHerdrCores(): void {
     if (this.herdrCoresSwept || this.detached || !this.hcScope) return;
@@ -2155,9 +2294,37 @@ export class CliAgentBridge {
     try {
       return await hc.run(params);
     } catch (error) {
-      if ((error as { kind?: string }).kind !== "name_taken") throw error;
-      return hc.run({ ...params, name: terminalName(engine, randomBytes(4).toString("hex")) });
+      const kind = (error as { kind?: string }).kind;
+      const message = error instanceof Error ? error.message : String(error);
+      if (kind === "name_taken") return hc.run({ ...params, name: terminalName(engine, randomBytes(4).toString("hex")) });
+      if (kind === "unavailable" && STALE_CORE_BUILD.test(message)) {
+        const fresh = await this.replaceStaleCore();
+        if (fresh) return fresh.run(params);
+        throw new OpFailure("hc_unavailable", "终端组件已更新，需先结束本机正在运行的会话");
+      }
+      // nothing started: herdr-core could not spawn the program or has no holder for it
+      if (kind === "unavailable" || kind === "spawn_failed") {
+        this.log("warn", `herdr-core could not start a terminal: ${message}`);
+        throw new OpFailure("hc_unavailable");
+      }
+      throw error;
     }
+  }
+
+  /** herdr-core outlives the client and refuses holders built from a binary other than its own, so a core
+   * left from before an update cannot start terminals. An idle one is stopped and the current binary
+   * started instead; one with live terminals keeps running for them. Returns the new client, or null. */
+  private async replaceStaleCore(): Promise<HcLike | null> {
+    const socket = this.hcScope?.socket;
+    if (!socket || this.options.hc) return null;
+    const outcome = await stopHerdrCoreIfIdle(socket).catch((): IdleStopOutcome => "unknown");
+    if (outcome !== "stopped") {
+      this.log("warn", `herdr-core from an older build could not be replaced (${outcome})`);
+      return null;
+    }
+    this.log("info", "replaced an idle herdr-core left from an older build");
+    this.dropHc();
+    return this.requireHc();
   }
 
   private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string): TerminalInfo {
@@ -2165,6 +2332,7 @@ export class CliAgentBridge {
     const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now,
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
       ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
+      ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
     };
     this.terminals.set(terminal.address, info);
     this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd });
@@ -2373,6 +2541,7 @@ export class CliAgentBridge {
     // the fork reads the parent from the config home the parent lives in
     if (fork) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
     let claudeSettingsWritten = false;
+    let relayPort: number | undefined;
     if (nativeId) {
       const observer = await this.streamObserver.sessionLaunchFor(
         args.engine,
@@ -2381,11 +2550,13 @@ export class CliAgentBridge {
         { claudeConfigDir: fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
       );
       plan.env = { ...plan.env, ...observer.env };
+      relayPort = observer.port;
       if (observer.argv.length) {
         plan.argv.push(...observer.argv);
         claudeSettingsWritten = true;
       }
     }
+    plan.labels[RELAY_LABEL] = relayPort ? String(relayPort) : "off";
     if (!claudeSettingsWritten) {
       await this.writeClaudeNetworkSettings(args.engine, plan, proxyEnv);
     }
@@ -2427,8 +2598,8 @@ export class CliAgentBridge {
     const hc = await this.requireHc();
     await this.refreshTerminals();
     const mapped = this.addressFor(args.ref);
-    // already running in our terminal: the CLI keeps the model it runs with
-    if (mapped) return { ref: args.ref, terminal: mapped };
+    // already running in our terminal: the CLI keeps the model it runs with, unless it can no longer reach it
+    if (mapped && !(await this.retireStaleNow(args.ref, mapped))) return { ref: args.ref, terminal: mapped };
 
     // One more look right before launching: single writer (plan 3.5).
     await this.discovery.refresh({ flush: true });
@@ -2458,6 +2629,7 @@ export class CliAgentBridge {
       { claudeConfigDir: row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
     );
     plan.env = { ...plan.env, ...observer.env };
+    plan.labels[RELAY_LABEL] = observer.port ? String(observer.port) : "off";
     if (observer.argv.length) {
       plan.argv.push(...observer.argv);
     } else {
@@ -2725,6 +2897,7 @@ export class CliAgentBridge {
   private async opSend(args: CliOpArgs["send"], deadline: number, steer = false): Promise<CliOpResult["send"]> {
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    if (!steer) await this.healStale(args.ref, deadline - Date.now() - 5000);
     const managedAddress = this.addressFor(args.ref);
     const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
     if ((args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {

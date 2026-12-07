@@ -21,6 +21,7 @@ import zlib from "node:zlib";
 import type { CliEngine, CliSessionRef, CliSessionTelemetry } from "../../../shared/cli-agents.ts";
 import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate.ts";
 import { agyProxyEnvironment } from "./agy-native.ts";
+import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
 
 const MIN_OUTPUT_TOKENS = 16;
 const MIN_DECODE_MS = 300;
@@ -66,7 +67,32 @@ interface SessionRoute {
   nativeId: string;
   anthropicUpstream: string;
   openaiUpstream: string;
+  /** The loopback port this session's CLI was launched with. */
+  port: number;
+  /** When the session was last launched through this relay. */
+  at: number;
 }
+
+/** A session's CLI keeps the loopback address it was launched with for its whole life, and its herdr-core
+ * terminal outlives the client: so the port and every route are saved, and a restarted client serves the
+ * same address again instead of a fresh random one that no running session knows. */
+interface RelayState {
+  version: 1;
+  port?: number;
+  routes: Record<string, SessionRoute>;
+}
+
+/** Routes of sessions not launched for this long are forgotten (with their `--settings` file). */
+const ROUTE_TTL_MS = 30 * 24 * 3_600_000;
+const MAX_ROUTES = 500;
+/** A restart retries the saved port while the previous process may still hold it, then takes another one. */
+const REBIND_DELAYS_MS = [0, 250, 500, 1000, 2000, 3000];
+/** Quiet ports tried before settling for one the system hands out. */
+const QUIET_PORT_TRIES = 12;
+
+/** `ok`: a CLI launched on that port reaches this relay with its route. `stale`: it does not (another port,
+ * a forgotten route, or no relay). `pending`: the relay is still binding. */
+export type RelayRouteState = "ok" | "stale" | "pending";
 
 interface SessionMetricsBucket {
   samples: number[];
@@ -101,6 +127,13 @@ export interface StreamObserverOptions {
   metricsDir?: string;
   /** Directory for per-session Claude `--settings` override files. Default: `<metricsDir>/.claude-settings`. */
   settingsDir?: string;
+  /** Saves the port and the session routes here so a restart serves the same address. Without it both
+   * live only as long as this object. */
+  stateFile?: string;
+  /** Pauses before each try of the saved port (tests shorten them). */
+  rebindDelaysMs?: readonly number[];
+  /** The system's dynamic and reserved port ranges, which a new port avoids (tests pass their own). */
+  portRanges?: () => Promise<SystemPortRanges>;
   disabled?: boolean;
   onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   log?: (level: "debug" | "warn", message: string) => void;
@@ -109,6 +142,8 @@ export interface StreamObserverOptions {
 export interface StreamObserverLaunch {
   env: Record<string, string>;
   argv: string[];
+  /** The relay port the CLI is pointed at; absent when it talks to its upstream directly. */
+  port?: number;
 }
 
 function estimateChunkTokens(text: string): number {
@@ -245,6 +280,15 @@ export function readClaudeSettingsEnv(
     }
   }
   return { anthropicBaseUrl, noProxy };
+}
+
+function isSessionRoute(value: unknown): value is SessionRoute {
+  if (!value || typeof value !== "object") return false;
+  const route = value as Record<string, unknown>;
+  return typeof route.ref === "string" && route.ref.startsWith(`${String(route.engine)}:`) &&
+    (route.engine === "claude" || route.engine === "codex") && typeof route.nativeId === "string" &&
+    typeof route.anthropicUpstream === "string" && typeof route.openaiUpstream === "string" &&
+    Number.isInteger(route.port) && Number.isFinite(route.at);
 }
 
 function sanitizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -532,15 +576,21 @@ export class StreamObserver {
   private readonly homedir: string;
   private readonly metricsDir: string;
   private readonly settingsDir: string;
+  private readonly stateFile?: string;
+  private readonly rebindDelaysMs: readonly number[];
+  private readonly portRanges: () => Promise<SystemPortRanges>;
   private readonly disabled: boolean;
   private readonly onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   private readonly log?: (level: "debug" | "warn", message: string) => void;
 
   private server: http.Server | null = null;
   private port: number | null = null;
+  /** The port saved by an earlier run, tried first so running sessions keep reaching this relay. */
+  private savedPort: number | null = null;
   private starting: Promise<number | null> | null = null;
   private closed = false;
   private proxyEnvPromise: Promise<Record<string, string>> | null = null;
+  private saving: Promise<void> = Promise.resolve();
 
   private readonly routesByToken = new Map<string, SessionRoute>();
   private readonly tokenByRef = new Map<CliSessionRef, string>();
@@ -554,41 +604,162 @@ export class StreamObserver {
     this.homedir = options.homedir ?? os.homedir();
     this.metricsDir = options.metricsDir ?? path.join(this.homedir, ".nexbot", "stream-metrics");
     this.settingsDir = options.settingsDir ?? path.join(this.metricsDir, ".claude-settings");
+    this.stateFile = options.stateFile;
+    this.rebindDelaysMs = options.rebindDelaysMs ?? REBIND_DELAYS_MS;
+    this.portRanges = options.portRanges ?? (() => systemPortRanges(this.platform));
     this.disabled = options.disabled === true || envLookup(this.env, "NEX_DISABLE_STREAM_OBSERVER", this.platform) === "1";
     this.onTelemetry = options.onTelemetry;
     this.log = options.log;
+    if (!this.disabled) this.loadState();
   }
 
-  /** Lazily starts the loopback HTTP observer on `127.0.0.1:0`. Returns null on failure (fail-safe). */
+  /** Whether launches go through this relay at all. */
+  get enabled(): boolean {
+    return !this.disabled;
+  }
+
+  /** Starts serving now (on the saved port when it can) instead of at the first launch: sessions that
+   * outlived the previous client are already calling it. Resolves to the port, or null without a relay. */
+  listen(): Promise<number | null> {
+    return this.ensurePort();
+  }
+
+  /** Whether a CLI launched for `ref` against `port` still reaches its upstream through this relay. */
+  routeState(ref: CliSessionRef, port: number): RelayRouteState {
+    if (this.disabled || this.closed) return "stale";
+    if (this.port === null) return this.starting ? "pending" : "stale";
+    const token = this.tokenByRef.get(ref);
+    return this.port === port && token !== undefined && this.routesByToken.has(token) ? "ok" : "stale";
+  }
+
   private async ensurePort(): Promise<number | null> {
     if (this.disabled || this.closed) return null;
     if (this.port !== null) return this.port;
-    if (!this.starting) {
-      this.starting = new Promise<number | null>((resolve) => {
-        const srv = http.createServer((req, res) => {
-          void this.handleRequest(req, res);
-        });
-        srv.on("error", (err) => {
-          this.log?.("warn", `stream observer failed to bind: ${String(err)}`);
-          this.server = null;
-          this.port = null;
-          resolve(null);
-        });
-        srv.listen(0, "127.0.0.1", () => {
-          const addr = srv.address() as AddressInfo | null;
-          if (!addr || typeof addr.port !== "number") {
-            srv.close();
-            resolve(null);
-            return;
-          }
-          srv.unref();
-          this.server = srv;
-          this.port = addr.port;
-          resolve(addr.port);
-        });
-      });
-    }
+    this.starting ??= this.bind().then((port) => {
+      // a failed bind is tried again by the next launch
+      if (port === null) this.starting = null;
+      return port;
+    });
     return this.starting;
+  }
+
+  /** Binds the saved port (waiting out a previous process that still holds it), else any free one.
+   * Null when nothing can be bound: launches then talk to their upstream directly. */
+  private async bind(): Promise<number | null> {
+    const saved = this.savedPort;
+    if (saved !== null) {
+      for (const delay of this.rebindDelaysMs) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay).unref?.());
+        if (this.closed) return null;
+        const attempt = await this.listenOn(saved);
+        if ("server" in attempt) return this.adopt(attempt.server, saved);
+        if (attempt.code !== "EADDRINUSE") break;
+      }
+      this.log?.("warn", `stream observer could not take back port ${saved}; sessions launched on it restart at their next message`);
+    }
+    // A port kept for good is chosen where outgoing connections and system reservations do not reach.
+    if (this.stateFile) {
+      const ranges = await this.portRanges().catch(() => null);
+      for (const port of ranges ? quietPortCandidates(ranges, QUIET_PORT_TRIES) : []) {
+        if (this.closed) return null;
+        const attempt = await this.listenOn(port);
+        if ("server" in attempt) return this.adopt(attempt.server, port);
+      }
+    }
+    if (this.closed) return null;
+    const attempt = await this.listenOn(0);
+    if (!("server" in attempt)) {
+      this.log?.("warn", `stream observer failed to bind: ${attempt.code}`);
+      return null;
+    }
+    const address = attempt.server.address() as AddressInfo | null;
+    if (!address || typeof address.port !== "number") {
+      attempt.server.close();
+      return null;
+    }
+    return this.adopt(attempt.server, address.port);
+  }
+
+  private listenOn(port: number): Promise<{ server: http.Server } | { code: string }> {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        void this.handleRequest(req, res);
+      });
+      const onError = (error: NodeJS.ErrnoException) => resolve({ code: error.code ?? String(error) });
+      server.once("error", onError);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", onError);
+        server.on("error", (error) => this.log?.("warn", `stream observer error: ${String(error)}`));
+        resolve({ server });
+      });
+    });
+  }
+
+  private adopt(server: http.Server, port: number): number | null {
+    if (this.closed) {
+      server.close();
+      return null;
+    }
+    server.unref();
+    this.server = server;
+    this.port = port;
+    if (this.savedPort !== port) {
+      this.savedPort = port;
+      this.saveState();
+    }
+    return port;
+  }
+
+  private loadState(): void {
+    if (!this.stateFile) return;
+    let state: RelayState;
+    try {
+      state = JSON.parse(readFileSync(this.stateFile, "utf8")) as RelayState;
+    } catch {
+      return; // first run, or unreadable: start empty
+    }
+    if (!state || typeof state !== "object" || state.version !== 1) return;
+    if (Number.isInteger(state.port) && (state.port as number) > 0 && (state.port as number) < 65536) this.savedPort = state.port as number;
+    const cutoff = Date.now() - ROUTE_TTL_MS;
+    const routes = Object.entries(state.routes && typeof state.routes === "object" ? state.routes : {})
+      .filter(([token, route]) => /^[a-f0-9]+$/.test(token) && isSessionRoute(route))
+      .sort((a, b) => b[1].at - a[1].at);
+    const forgotten: string[] = [];
+    for (const [index, [token, route]] of routes.entries()) {
+      if (route.at < cutoff || index >= MAX_ROUTES || this.tokenByRef.has(route.ref)) {
+        forgotten.push(token);
+        continue;
+      }
+      this.routesByToken.set(token, route);
+      this.tokenByRef.set(route.ref, token);
+    }
+    if (forgotten.length) {
+      void Promise.allSettled(forgotten.map((token) => rm(path.join(this.settingsDir, `claude-${token}.json`), { force: true })));
+      this.saveState();
+    }
+  }
+
+  /** Writes the port and routes atomically, one write at a time. Never throws. */
+  private saveState(): void {
+    const file = this.stateFile;
+    if (!file || this.disabled) return;
+    const state: RelayState = {
+      version: 1,
+      ...(this.savedPort !== null ? { port: this.savedPort } : {}),
+      routes: Object.fromEntries(this.routesByToken),
+    };
+    const body = JSON.stringify(state);
+    this.saving = this.saving.then(async () => {
+      const temp = `${file}.${process.pid}.tmp`;
+      try {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        await writeFile(temp, body, { encoding: "utf8", mode: 0o600 });
+        await rename(temp, file);
+      } catch (error) {
+        this.log?.("warn", `stream observer could not save its routes: ${String(error)}`);
+        await rm(temp, { force: true }).catch(() => undefined);
+      }
+    });
   }
 
   /** Returns zero-config env + CLI flag overrides for a NexBot-launched CLI session.
@@ -638,7 +809,8 @@ export class StreamObserver {
       envLookup(childEnv, "OPENAI_BASE_URL", this.platform),
       DEFAULT_OPENAI_UPSTREAM,
     );
-    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream });
+    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream, port, at: Date.now() });
+    this.saveState();
 
     const existingNoProxy =
       claudeSettings.noProxy ??
@@ -664,7 +836,7 @@ export class StreamObserver {
       } catch (err) {
         this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
       }
-      return { env, argv };
+      return { env, argv, port };
     }
     return {
       env: {
@@ -673,6 +845,7 @@ export class StreamObserver {
         no_proxy: nextNoProxy,
       },
       argv: [],
+      port,
     };
   }
 
@@ -785,6 +958,8 @@ export class StreamObserver {
     }
   }
 
+  /** Stops serving. With a state file the routes and each Claude `--settings` file stay: the sessions keep
+   * running in their terminals and the next client serves them again. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -795,9 +970,10 @@ export class StreamObserver {
     this.tokenByRef.clear();
     this.externalStreams.clear();
     for (const bucket of this.buckets.values()) clearTimeout(bucket.expiry);
-    const files = [...this.createdSettingsFiles];
+    const files = this.stateFile ? [] : [...this.createdSettingsFiles];
     this.createdSettingsFiles.clear();
     await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    await this.saving;
     this.buckets.clear();
     if (srv) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
