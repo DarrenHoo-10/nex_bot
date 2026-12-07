@@ -208,7 +208,15 @@ export type SecretCallHandler = (
   command: string,
   args: Record<string, unknown>,
 ) => Promise<Awaited<ReturnType<TeamCallHandler>> & { undelivered?: () => void }>;
+/** Answers read-only `nex todo` queries from live NexBot-launched CLI sessions. */
+export type TodoCallHandler = (
+  deviceId: string,
+  ref: CliSessionRef,
+  command: string,
+  args: Record<string, unknown>,
+) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
 type SecretCallMessage = Extract<DeviceCliMessage, { type: "cli.secret.call" }>;
+type TodoCallMessage = Extract<DeviceCliMessage, { type: "cli.todo.call" }>;
 
 /** The workbench module answers this for the hub: which outbox belongs to a
  * native session key, so a browser that just subscribed gets the queue too. */
@@ -256,6 +264,8 @@ export class CliAgentHub {
   private readonly sessionsSynced = new Set<string>();
   /** `cli.secret.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
   private readonly heldSecretCalls = new Map<string, Array<{ message: SecretCallMessage; timer: NodeJS.Timeout }>>();
+  /** `cli.todo.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
+  private readonly heldTodoCalls = new Map<string, Array<{ message: TodoCallMessage; timer: NodeJS.Timeout }>>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
@@ -280,6 +290,7 @@ export class CliAgentHub {
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
+  private todoCallHandler: TodoCallHandler | null = null;
   private readonly queueListeners = new Set<(message: ServerMessage) => void>();
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
@@ -341,9 +352,11 @@ export class CliAgentHub {
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
     for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
+    for (const deviceId of [...this.heldTodoCalls.keys()]) this.releaseHeldTodoCalls(deviceId, false);
     this.coreAnswerHandlers.clear();
     this.teamCallHandler = null;
     this.secretCallHandler = null;
+    this.todoCallHandler = null;
     this.secretRequestsProvider = null;
     this.teamSnapshot = null;
   }
@@ -386,6 +399,7 @@ export class CliAgentHub {
     this.sessionsSynced.delete(deviceId);
     // The device already failed these calls when its link dropped.
     this.releaseHeldSecretCalls(deviceId, false);
+    this.releaseHeldTodoCalls(deviceId, false);
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
@@ -479,6 +493,9 @@ export class CliAgentHub {
         break;
       case "cli.secret.call":
         this.onSecretCallMessage(deviceId, message);
+        break;
+      case "cli.todo.call":
+        this.onTodoCallMessage(deviceId, message);
         break;
     }
   }
@@ -594,6 +611,91 @@ export class CliAgentHub {
     for (const { message, timer } of held) {
       clearTimeout(timer);
       if (replay) this.onSecretCallMessage(deviceId, message);
+    }
+  }
+
+  private sendTodoResult(deviceId: string, reply: Extract<CoreCliMessage, { type: "cli.todo.result" }>): boolean {
+    try {
+      this.link.sendCli(deviceId, reply);
+      return true;
+    } catch {
+      return false; // device link dropped
+    }
+  }
+
+  private onTodoCallMessage(deviceId: string, message: TodoCallMessage) {
+    const handler = this.todoCallHandler;
+    if (!handler) {
+      this.sendTodoResult(deviceId, { type: "cli.todo.result", callId: message.callId, ok: false, error: "待办服务未就绪" });
+      return;
+    }
+    if (!this.sessionsSynced.has(deviceId)) {
+      this.holdTodoCall(deviceId, message);
+      return;
+    }
+    if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+      this.sendTodoResult(deviceId, { type: "cli.todo.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用待办命令" });
+      return;
+    }
+    const gen = this.linkGens.get(deviceId);
+    void handler(deviceId, message.ref, message.command, message.args)
+      .catch((): Awaited<ReturnType<TodoCallHandler>> => ({
+        ok: false,
+        error: "待办命令处理失败",
+      }))
+      .then((result) => {
+        if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) return;
+        if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+          this.sendTodoResult(deviceId, { type: "cli.todo.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回待办结果" });
+          return;
+        }
+        this.sendTodoResult(deviceId, {
+          type: "cli.todo.result",
+          callId: message.callId,
+          ok: result.ok,
+          ...(result.text !== undefined ? { text: result.text } : {}),
+          ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(!result.ok ? { error: (result.error || "待办命令失败").slice(0, CLI_LIMITS.message) } : {}),
+        });
+      });
+  }
+
+  private holdTodoCall(deviceId: string, message: TodoCallMessage) {
+    const held = this.heldTodoCalls.get(deviceId) ?? [];
+    if (held.length >= SECRET_HELD_MAX) {
+      this.replyTodoNotReady(deviceId, message.callId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const list = this.heldTodoCalls.get(deviceId);
+      const index = list ? list.findIndex((entry) => entry.message === message) : -1;
+      if (!list || index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.heldTodoCalls.delete(deviceId);
+      this.replyTodoNotReady(deviceId, message.callId);
+    }, this.tuning.secretSyncMs ?? SECRET_SYNC_MS);
+    timer.unref?.();
+    held.push({ message, timer });
+    this.heldTodoCalls.set(deviceId, held);
+  }
+
+  private replyTodoNotReady(deviceId: string, callId: string) {
+    this.sendTodoResult(deviceId, {
+      type: "cli.todo.result",
+      callId,
+      ok: false,
+      error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      data: { retryable: true },
+    });
+  }
+
+  private releaseHeldTodoCalls(deviceId: string, replay: boolean) {
+    const held = this.heldTodoCalls.get(deviceId);
+    if (!held) return;
+    this.heldTodoCalls.delete(deviceId);
+    for (const { message, timer } of held) {
+      clearTimeout(timer);
+      if (replay) this.onTodoCallMessage(deviceId, message);
     }
   }
 
@@ -726,6 +828,7 @@ export class CliAgentHub {
     if (message.full) {
       this.sessionsSynced.add(deviceId);
       this.releaseHeldSecretCalls(deviceId, true);
+      this.releaseHeldTodoCalls(deviceId, true);
     }
   }
 
@@ -1028,6 +1131,11 @@ export class CliAgentHub {
   onSecretCall(handler: SecretCallHandler): () => void {
     this.secretCallHandler = handler;
     return () => { if (this.secretCallHandler === handler) this.secretCallHandler = null; };
+  }
+
+  onTodoCall(handler: TodoCallHandler): () => void {
+    this.todoCallHandler = handler;
+    return () => { if (this.todoCallHandler === handler) this.todoCallHandler = null; };
   }
 
   notifyRequestsChanged(key: string): void {

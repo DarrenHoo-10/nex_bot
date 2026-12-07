@@ -63,7 +63,7 @@ import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
-import { codexMcpArgs, ensureTeamBin, leadInstruction, prependPath, type TeamBinPaths } from "./team-cli.ts";
+import { codexMcpArgs, ensureTeamBin, prependPath, sessionInstruction, type TeamBinPaths } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits } from "./items.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
@@ -295,6 +295,7 @@ export class CliAgentBridge {
   private teamBin: TeamBinPaths | null = null;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingTodoCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
@@ -554,6 +555,7 @@ export class CliAgentBridge {
     this.hooks?.linkLost();
     this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
     this.failPendingSecretCalls("设备与 Core 断开连接");
+    this.failPendingTodoCalls("设备与 Core 断开连接");
   }
 
   /** Core asked for the whole list again, or the link was just re-established. */
@@ -590,6 +592,7 @@ export class CliAgentBridge {
     this.hooks = null;
     this.failPendingTeamCalls("本机控制已停止");
     this.failPendingSecretCalls("本机控制已停止");
+    this.failPendingTodoCalls("本机控制已停止");
     if (hooks) this.track(hooks.close());
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
     for (const driver of this.drivers.values()) {
@@ -648,6 +651,9 @@ export class CliAgentBridge {
       case "cli.secret.result":
         this.onSecretResult(message);
         return;
+      case "cli.todo.result":
+        this.onTodoResult(message);
+        return;
     }
   }
 
@@ -667,6 +673,27 @@ export class CliAgentBridge {
   private failPendingSecretCalls(error: string): void {
     for (const [callId, entry] of Array.from(this.pendingSecretCalls)) {
       this.pendingSecretCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
+    }
+  }
+
+  private onTodoResult(message: Extract<CoreCliMessage, { type: "cli.todo.result" }>): void {
+    const entry = this.pendingTodoCalls.get(message.callId);
+    if (!entry) return;
+    this.pendingTodoCalls.delete(message.callId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: message.ok,
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.error !== undefined ? { error: message.error } : {}),
+    });
+  }
+
+  private failPendingTodoCalls(error: string): void {
+    for (const [callId, entry] of Array.from(this.pendingTodoCalls)) {
+      this.pendingTodoCalls.delete(callId);
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
     }
@@ -746,6 +773,27 @@ export class CliAgentBridge {
       const sent = this.sendJson({ type: "cli.secret.call", callId, ref, command, args });
       if (!sent) {
         this.pendingSecretCalls.delete(callId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "当前电脑未连接到 Core" });
+      }
+    });
+  }
+
+  private callCoreTodo(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.detached || !this.link_) {
+      return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
+    }
+    const callId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingTodoCalls.delete(callId)) return;
+        resolve({ ok: false, error: "待办请求响应超时" });
+      }, 60_000);
+      timer.unref?.();
+      this.pendingTodoCalls.set(callId, { resolve, timer });
+      const sent = this.sendJson({ type: "cli.todo.call", callId, ref, command, args });
+      if (!sent) {
+        this.pendingTodoCalls.delete(callId);
         clearTimeout(timer);
         resolve({ ok: false, error: "当前电脑未连接到 Core" });
       }
@@ -1032,6 +1080,7 @@ export class CliAgentBridge {
           isActiveTeamLead: (ref) => this.isActiveTeamLead(ref),
           teamCall: (ref, command, args) => this.callCoreTeam(ref, command, args),
           secretCall: (ref, command, args) => this.callCoreSecret(ref, command, args),
+          todoCall: (ref, command, args) => this.callCoreTodo(ref, command, args),
           platform: this.platform,
           ...(this.options.hookSocketDir ? { socketDir: this.options.hookSocketDir } : {}),
           ...(this.options.hookTtlMs ? { ttlMs: this.options.hookTtlMs } : {}),
@@ -1988,7 +2037,7 @@ export class CliAgentBridge {
       // Codex single-launch overrides: lead instructions + out-of-sandbox MCP bridge (Phase 0 verified).
       if (args.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable))) {
         if (!args.team) {
-          const prompt = leadInstruction(this.teamConfig.dispatchMode);
+          const prompt = sessionInstruction(this.teamConfig.dispatchMode);
           if (prompt) plan.argv.push("-c", `developer_instructions=${JSON.stringify(prompt)}`);
         }
         if (teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {

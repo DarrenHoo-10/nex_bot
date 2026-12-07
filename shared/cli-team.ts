@@ -3,6 +3,7 @@
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
+import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -419,6 +420,8 @@ const ESCAPED_QUOTE_RE = /\\['"]/;
 const PURE_NEX_BIN_RE = /^(?:nex|nex\.cmd|nex\.exe)$/i;
 /** `nex secret` subcommands safe to auto-approve in ask mode. `run` is deliberately excluded because it executes an arbitrary child command. */
 export const CLI_SECRET_AUTO_APPROVE_SUBCOMMANDS = ["list", "show", "request", "reveal", "put", "rename", "delete"] as const;
+/** Read-only `nex todo` subcommands safe to auto-approve in ask mode. */
+export const CLI_TODO_AUTO_APPROVE_SUBCOMMANDS = ["list", "show"] as const;
 
 export interface ParsedPureNexCommand {
   bin: string;
@@ -474,6 +477,16 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       subcommand: parsedSecret.sub ? `secret ${parsedSecret.sub}` : "secret",
       tokens,
       fileArgs: parsedSecret.fileArgs,
+    };
+  }
+  if (sub === "todo") {
+    const parsedTodo = parseNexTodoArgs(tokens.slice(2));
+    if (!parsedTodo.ok) return null;
+    return {
+      bin,
+      subcommand: parsedTodo.sub ? `todo ${parsedTodo.sub}` : "todo",
+      tokens,
+      fileArgs: parsedTodo.fileArgs,
     };
   }
   if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {

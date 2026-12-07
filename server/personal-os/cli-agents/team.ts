@@ -872,6 +872,10 @@ export class CliAgentTeamScheduler {
       "- 使用已保存凭据执行命令：`nex secret run <id> [--env VAR=field]... -- <命令...>`。`run` 会把凭据注入子进程环境变量，并对 stdout/stderr 实时遮挡（非 TTY 模式，需要交互式终端的命令不适用）。",
       "- 用户想查看某个密钥时，用 `nex secret reveal <id>` 发起阅后即焚查看卡。",
       "- 管理命令：`nex secret show <id>`、`nex secret rename <id> --scene <新场景> --version <v>`、`nex secret delete <id> --version <v>`（删除或更新现有项需用户确认）；若手里已有值可直接通过 stdin 管道 `nex secret put --scene <场景> --form <表单>` 保存。",
+      "",
+      "## 待办（`nex todo`）",
+      "- 查看用户 NexBot 待办列表（默认返回未完成待办）：`nex todo list [关键词] [--status open|all|todo|running|review|done] [--owner me|<助手>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]`（MCP 工具：`nex_todo_list`）。",
+      "- 查看单条待办完整详情、步骤、执行结果与操作记录：`nex todo show <id> [--json]`（MCP 工具：`nex_todo_show`）。",
     ].join("\n");
     return { ok: true, text, data: { dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers } };
   }

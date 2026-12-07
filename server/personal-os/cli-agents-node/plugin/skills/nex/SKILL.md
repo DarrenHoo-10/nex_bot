@@ -1,6 +1,6 @@
 ---
 name: nex
-description: NexAgent 协作模式（多 Agent 协作，nex CLI）：将实现、审查或并行任务委派给其他 Agent（Claude/Codex/AGY）。当用户提及协作模式或要求跨 Agent 协作时先运行 nex guide。
+description: NexAgent CLI（nex）：多 Agent 协作、密钥凭据（nex secret）与读取用户 NexBot 待办（nex todo）。当用户提及协作模式、凭据或要求查看 NexBot 待办时使用。
 ---
 
 # NexAgent Multi-Agent Collaboration (`nex`)
@@ -20,3 +20,8 @@ When the user asks to collaborate with other agents, delegate implementation/rev
 - Use `nex secret run <id> [--env VAR=field]... -- <command...>` to inject secrets into child process env with automatic stdout/stderr masking (non-TTY; not suitable for interactive prompts).
 - When the user wants to inspect a secret, call `nex secret reveal <id>` to send a one-time burn-after-reading card.
 - Never pass secret values on command-line arguments; `nex secret put` reads JSON values strictly from stdin (updating or deleting an existing item requires user confirmation in NexBot).
+
+## Todos (`nex todo`)
+
+- Read the user's NexBot todo list with `nex todo list [query] [--status open|all|todo|running|review|done] [--owner me|<bot>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]` (defaults to open/incomplete items; MCP tool: `nex_todo_list`).
+- Read full details, checklist steps, linked task result, and recent log entries of a single todo with `nex todo show <id> [--json]` (MCP tool: `nex_todo_show`).

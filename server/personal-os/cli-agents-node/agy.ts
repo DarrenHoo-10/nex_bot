@@ -14,7 +14,7 @@ import {
   isLeadAllowedTempFilePath,
   isLeadBlockedShellCommand,
   isSafeAutoApproveNexCommand,
-  leadInstruction,
+  sessionInstruction,
 } from "./team-cli.ts";
 import { execCli } from "../../procs.ts";
 import { AgyAcp, AgyAcpError } from "./agy-acp.ts";
@@ -502,7 +502,7 @@ export class AgyRuntime {
         throw new AgyError("invalid", "此 Antigravity CLI 版本无法续接会话");
       }
       if (!resume && !session.isWorker) {
-        const prompt = leadInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
+        const prompt = sessionInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
         if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
       }
       const response = resume

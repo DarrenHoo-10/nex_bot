@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
+import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
 
 export const LEAD_EDIT_GUARD_MESSAGE =
   "当前会话处于协作模式（主控角色）：主 Agent 只做规划、派发与决策，不能直接编写或修改项目文件。请将实现或修复任务派发给协作者（使用 `nex send <工人> --file .nex-team/fixes.md` 或 `nex start <agent> ...`），等其汇报后再请审查员复审；若需为 `nex --file` 准备临时说明文件，请写入工作区 `.nex-team/` 目录或系统临时目录。";
@@ -314,6 +315,8 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_secret_reveal",
   "nex_secret_rename",
   "nex_secret_delete",
+  "nex_todo_list",
+  "nex_todo_show",
 ] as const;
 
 /** Restrained, static lead-session trigger injected ONLY on new sessions
@@ -326,6 +329,17 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
     return "支持 NexAgent 协作模式（`nex` / `nex_*`）：用户要求协作或适合并行/独立审查时，先执行 `nex guide`；开启协作后主会话只做规划、派发与决策，不直接修改项目代码。";
   }
   return "支持 NexAgent 协作模式（`nex` / `nex_*`）：仅在用户要求多 Agent 协作或独立审查时，先执行 `nex guide`；开启协作后主会话只做规划、派发与决策，不直接修改项目代码。";
+}
+
+const NEX_TODO_INSTRUCTION =
+  "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。";
+
+/** Static session prompt injected ONLY on new AGY / Codex sessions (never
+ * mutated on resume to preserve KV prefix cache): combines collaboration lead
+ * instructions (when dispatch is enabled) with always-on read-only `nex` tools. */
+export function sessionInstruction(mode: CliTeamDispatchMode): string {
+  const lead = leadInstruction(mode);
+  return lead ? `${lead}\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
 /** Single-launch Codex `-c` overrides to mount the out-of-sandbox MCP bridge
@@ -561,7 +575,16 @@ function usage() {
     "主会话命令: agents | models | start | status | inbox | send | reply | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
-    "运行 \`nex guide\` 查看完整协作与密钥说明。",
+    "待办命令:   todo list | show",
+    "运行 \`nex guide\` 查看完整协作、密钥与待办说明。",
+  ].join("\\n");
+}
+
+function todoUsage() {
+  return [
+    "用法: nex todo <子命令> [选项]",
+    "  list [关键词] [--status <open|all|todo|running|review|done>] [--owner <me|botId|名称>] [--date <YYYY-MM-DD|today|overdue|undated>] [--limit <n>] [--json]",
+    "  show <id> [--json]",
   ].join("\\n");
 }
 
@@ -747,7 +770,7 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS)
     throw new Error("只能在 NexBot 启动的会话里使用 nex 命令。");
   }
   const payload = { v: 1, kind, token, command, args };
-  const route = kind === "secret" ? "/secret" : "/team";
+  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : "/team";
   if (pipe) {
     try {
       return await callPipe(pipe, payload, timeoutMs);
@@ -805,6 +828,9 @@ function parseFormInput(raw) {
 
 // --- Shared secret arg parser (embedded verbatim from shared/cli-secret-args.mjs) ---
 ${parseNexSecretArgs.toString()}
+
+// --- Shared todo arg parser (embedded verbatim from shared/cli-todo-args.mjs) ---
+${parseNexTodoArgs.toString()}
 
 // Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
 async function sendSecretRequest(command, args, timeoutMs = TIMEOUT_MS) {
@@ -1047,10 +1073,65 @@ async function runSecretCli(rawArgv) {
   process.exit(ok ? 0 : 1);
 }
 
+async function sendTodoRequest(command, args, timeoutMs = TIMEOUT_MS) {
+  for (let attempt = 0; ; attempt++) {
+    const reply = await sendRequest(command, args, "todo", timeoutMs);
+    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+async function runTodoCli(rawArgv) {
+  const sub = rawArgv[0];
+  if (!sub || sub === "--help" || sub === "-h") {
+    process.stdout.write(todoUsage() + "\\n");
+    process.exit(0);
+  }
+  const parsedTodo = parseNexTodoArgs(rawArgv);
+  if (!parsedTodo.ok) {
+    throw new Error(parsedTodo.error + (parsedTodo.error.startsWith("未知的待办子命令") ? "\\n" + todoUsage() : ""));
+  }
+  if (parsedTodo.help) {
+    process.stdout.write(todoUsage() + "\\n");
+    process.exit(0);
+  }
+  const { json, positional, flags } = parsedTodo;
+  const args = {};
+  if (parsedTodo.sub === "list") {
+    if (flags.query !== undefined) args.query = flags.query;
+    else if (positional.length) args.query = positional.join(" ");
+    if (flags.status !== undefined) args.status = flags.status;
+    if (flags.owner !== undefined) args.owner = flags.owner;
+    if (flags.date !== undefined) args.date = flags.date;
+    if (flags.limit !== undefined) {
+      const n = Number(flags.limit);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) throw new Error("--limit 须为正整数");
+      args.limit = n;
+    }
+  } else if (parsedTodo.sub === "show") {
+    if (!positional[0]) throw new Error("用法: nex todo show <id>");
+    args.todoId = positional[0];
+  } else {
+    throw new Error(\`未知的待办子命令: \${String(parsedTodo.sub)}\\n\` + todoUsage());
+  }
+
+  const reply = await sendTodoRequest(parsedTodo.sub, args);
+  const ok = Boolean(reply && reply.ok);
+  if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+  else if (ok) {
+    if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
+  } else process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "待办命令失败") + "\\n");
+  process.exit(ok ? 0 : 1);
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === "secret") {
     await runSecretCli(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === "todo") {
+    await runTodoCli(rawArgv.slice(1));
     return;
   }
   const { json, positional, flags } = parseCliArgs(rawArgv);
@@ -1279,6 +1360,27 @@ const TOOLS = [
       required: ["itemId", "expectedVersion"],
     },
   },
+  {
+    name: "nex_todo_list", kind: "todo", command: "list", description: "读取用户的 NexBot 待办列表（默认返回未完成待办，支持按状态、负责人、日期、关键词筛选）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "按标题、详情、步骤或负责人关键词筛选" },
+        status: { type: "string", enum: ["open", "all", "todo", "running", "review", "done"], description: "默认 open（未完成）" },
+        owner: { type: "string", description: "me 或助手 ID/名称" },
+        date: { type: "string", description: "YYYY-MM-DD、today、overdue 或 undated" },
+        limit: { type: "integer", description: "最多返回条数，默认 50" },
+      },
+    },
+  },
+  {
+    name: "nex_todo_show", kind: "todo", command: "show", description: "查看单条 NexBot 待办的完整详情、步骤、执行结果与操作记录。",
+    inputSchema: {
+      type: "object",
+      properties: { todoId: { type: "string", description: "待办 ID" } },
+      required: ["todoId"],
+    },
+  },
 ];
 
 const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
@@ -1368,34 +1470,45 @@ async function invokeTool(tool, rawArgs) {
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
-  const kind = tool.kind === "secret" ? "secret" : "team";
-  const route = kind === "secret" ? "/secret" : "/team";
+  const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : "team";
+  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : "/team";
   const timeoutMs = kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true)) ? 560_000 : TIMEOUT_MS;
   const payload = { v: 1, kind, token, command: tool.command, args };
-  if (pipe) {
-    try {
-      return await callPipe(pipe, payload, timeoutMs);
-    } catch (error) {
-      const code = error && typeof error === "object" ? error.code : undefined;
-      const msg = error instanceof Error ? error.message : String(error);
-      // Only fall back to loopback HTTP when connecting failed BEFORE sending, never after a mutating write.
-      if (httpUrl && !msg.startsWith("UNCERTAIN_") && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
-        return await callHttp(httpUrl, token, payload, route, timeoutMs);
+  const sendOnce = async () => {
+    if (pipe) {
+      try {
+        return await callPipe(pipe, payload, timeoutMs);
+      } catch (error) {
+        const code = error && typeof error === "object" ? error.code : undefined;
+        const msg = error instanceof Error ? error.message : String(error);
+        // Only fall back to loopback HTTP when connecting failed BEFORE sending, never after a mutating write.
+        if (httpUrl && !msg.startsWith("UNCERTAIN_") && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
+          return await callHttp(httpUrl, token, payload, route, timeoutMs);
+        }
+        if (msg.startsWith("UNCERTAIN_")) {
+          if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
+          return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+        }
+        return { ok: false, error: msg };
       }
+    }
+    try {
+      return await callHttp(httpUrl, token, payload, route, timeoutMs);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
       if (msg.startsWith("UNCERTAIN_")) {
+        if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
         return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
       }
       return { ok: false, error: msg };
     }
-  }
-  try {
-    return await callHttp(httpUrl, token, payload, route, timeoutMs);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.startsWith("UNCERTAIN_")) {
-      return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+  };
+  for (let attempt = 0; ; attempt++) {
+    const reply = await sendOnce();
+    if (attempt >= 2 || (kind !== "secret" && kind !== "todo") || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) {
+      return reply;
     }
-    return { ok: false, error: msg };
+    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
 
