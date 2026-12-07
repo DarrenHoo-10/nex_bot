@@ -1,7 +1,7 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
+import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
 import type { NexAgentSkinId } from "./skins";
 import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
@@ -69,15 +69,17 @@ const HARNESS_SAMPLES = {
   "deepseek-harness":"DeepSeek Harness",opencode:"OpenCode",pi:"Pi",workbuddy:"WorkBuddy",
   "doubao-work":"Doubao Work",droid:"Droid",qoder:"Qoder",zcode:"Zcode"
 };
-type Selection = {row:CliSessionView;x:number;y:number};
-const actionIcons={id:Fingerprint,fork:GitFork,archive:Archive,delete:Trash2};
+/** A running session is listed twice (进行中 and its project); only the copy acted on turns into the name field. */
+type RowSlot = "active"|"tree";
+type Selection = {row:CliSessionView;x:number;y:number;slot:RowSlot};
+const actionIcons={id:Fingerprint,rename:Pencil,fork:GitFork,archive:Archive,delete:Trash2};
 interface PendingFork {
   parent: CliSessionView;
   title: string;
   known: Set<CliSessionKey>;
   key?: CliSessionKey;
 }
-type Action = "id"|"fork"|"archive"|"delete";
+type Action = "id"|"rename"|"fork"|"archive"|"delete";
 
 const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort", ACTIVE_KEY="nexagent.activeFolded";
 type ProjectOrder = Record<string, string[]>;
@@ -113,10 +115,10 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   const [managing,setManaging]=useState<string|null>(null);
   const listRef=useRef<HTMLElement>(null);
   const searchRef=useRef<HTMLInputElement>(null);
-  const [menu,setMenu]=useState<Selection|null>(null),[dialog,setDialog]=useState<{row:CliSessionView;action:Exclude<Action,"fork">}|null>(null);
+  const [menu,setMenu]=useState<Selection|null>(null),[dialog,setDialog]=useState<{row:CliSessionView;action:Exclude<Action,"fork"|"rename">}|null>(null);
   /** the project row whose ⋮ menu is open, with its anchor position */
   const [projectMenu,setProjectMenu]=useState<{device:string;key:string;label:string;x:number;y:number}|null>(null);
-  const [editing,setEditing]=useState<{key:CliSessionKey; title:string}|null>(null);
+  const [editing,setEditing]=useState<{key:CliSessionKey; title:string; slot:RowSlot}|null>(null);
   const [forking,setForking]=useState<PendingFork|null>(null);
   const forkPending=useRef(false);
   const saving=useRef(false);
@@ -199,9 +201,11 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
     if(selectedKey===forking.parent.key)onSelect(forkKey);
   },[forkReady,forkKey,forking,selectedKey,onSelect]);
 
-  async function choose(row:CliSessionView,action:Action) {
+  async function choose(row:CliSessionView,action:Action,slot:RowSlot) {
     setMenu(null);
     setError("");
+    // Touch screens have no double-click, so renaming is also offered here.
+    if(action==="rename"){edit(row,slot);return}
     if(action!=="fork"){setDialog({row,action});return}
     if(forkPending.current)return;
     if(!review && !wbActions)return;
@@ -222,9 +226,9 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
       setForking(null);
     }
   }
-  function edit(row:CliSessionView) {
+  function edit(row:CliSessionView,slot:RowSlot) {
     if((!review && !wbActions) || saving.current)return;
-    setEditing({key:row.key,title:label(row)});
+    setEditing({key:row.key,title:label(row),slot});
     setError("");
   }
   async function saveName(row:CliSessionView) {
@@ -334,14 +338,15 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         ? (tone==="running"||tone==="waiting"||tone==="reported"||tone==="failed" ? TEAM_WORKER_STATUS_LABEL[tone==="running"?"running":tone==="waiting"?"waiting":tone==="reported"?"reported":"failed"] : baseTone==="offline"?"电脑离线":"")
         : (["waiting","running","offline"].includes(baseTone)?sessionStatusLabel(shown):"");
       const snippet=query?contentHits.get(s.key):undefined;
+      const slot:RowSlot=options?.activeSection?"active":"tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
       return <>
-        <div className={rowClass} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY})}}>
+        <div className={rowClass} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {has?twist(s.key,label(s)):<span className="na-twist"/>}
-          {editing?.key===s.key ? <div className="cli-row-main na-editing-name">
+          {editing?.key===s.key && editing.slot===slot ? <div className="cli-row-main na-editing-name">
             <HarnessMark agentId={s.engine} size="sm"/>
             <input autoFocus aria-label="会话名称" maxLength={200} value={editing.title}
-              onFocus={e=>e.target.select()} onChange={e=>{setEditing({key:s.key,title:e.target.value});setError("")}}
+              onFocus={e=>e.target.select()} onChange={e=>{setEditing({key:s.key,title:e.target.value,slot});setError("")}}
               onBlur={()=>{if(!saving.current){setEditing(null);setError("")}}}
               onKeyDown={e=>{
                 if(e.nativeEvent.isComposing || e.keyCode===229)return;
@@ -349,7 +354,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
                 if(e.key==="Escape" && !saving.current){setEditing(null);setError("")}
               }}/>
           </div> : <button type="button" className="cli-row-main" title={label(s)}
-            onDoubleClick={()=>edit(s)} onKeyDown={e=>{if(e.key==="F2"){e.preventDefault();edit(s)}}} aria-current={selectedKey===s.key?"true":undefined} onClick={()=>onSelect(s.key)}>
+            onDoubleClick={()=>edit(s,slot)} onKeyDown={e=>{if(e.key==="F2"){e.preventDefault();edit(s,slot)}}} aria-current={selectedKey===s.key?"true":undefined} onClick={()=>onSelect(s.key)}>
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
             <span className="cli-row-title">{label(s)}</span>
@@ -362,7 +367,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
               : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
               : null}
           </button>}
-          <button type="button" className="icon-button na-more" title="会话操作" aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button>
+          <button type="button" className="icon-button na-more" title="会话操作" aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.right,y:b.bottom,slot})}}><Ellipsis size={15}/></button>
         </div>
         {snippet?<p className="na-snippet" title={snippet}>{snippet}</p>:null}
       </>;
@@ -375,7 +380,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
     const shown=askedSession(s,pending?.get(s.key)||0);
     return s.key===selectedKey || (shown.online && (shown.state==="running"||shown.state==="waiting")) || now-s.lastActivityAt<=RECENT_MS;
   };
-  const actions:Record<Action,string>={fork:"创建分支",archive:"归档会话",delete:"删除会话",id:"查看会话 ID"};
+  const actions:Record<Action,string>={rename:"重命名",fork:"创建分支",archive:"归档会话",delete:"删除会话",id:"查看会话 ID"};
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
   const haystack=(s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
@@ -541,7 +546,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         const manageHint=!dev?.online?"电脑离线":"电脑端版本过旧，升级后可用";
         return <button role="menuitem" disabled={manageBlocked} title={manageBlocked?manageHint:undefined} onClick={()=>{const run=review?review.run("restore",menu.row.key):wbActions!.archive(menu.row,ownRow(menu.row.key),false);void run.then(()=>setArchived(false)).catch(e=>setError(e.message));setMenu(null)}}><ArchiveRestore size={14}/>恢复会话</button>;
       })():null}
-      {(["id",...((review||wbActions)?(archived?["delete"]:isWorker(menu.row)?["archive","delete"]:["fork","archive","delete"]):[])] as Action[]).map(action=>{
+      {(["id",...((review||wbActions)?(archived?["delete"]:isWorker(menu.row)?["rename","archive","delete"]:["rename","fork","archive","delete"]):[])] as Action[]).map(action=>{
         const p=meta(menu.row.key)?.parent,limit=action==="fork"&&p&&meta(p)?.parent;
         const dev=deviceOf(menu.row.deviceId);
         // a real fork needs an executor that lists the engine; an older one would open a blank session
@@ -553,7 +558,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         const manageHint=!dev?.online?"电脑离线":"电脑端版本过旧，升级后可用";
         const hint=forkUnavailable?forkHint:manageHint;
         const Icon=actionIcons[action];
-        return <button key={action} role="menuitem" className={action==="delete"?"na-danger":""} disabled={!!limit||unavailable||(action==="fork" && !!forking)} title={unavailable?hint:undefined} onClick={()=>choose(menu.row,action)}><Icon size={14}/>{limit?"已达两级分支上限":actions[action]}</button>
+        return <button key={action} role="menuitem" className={action==="delete"?"na-danger":""} disabled={!!limit||unavailable||(action==="fork" && !!forking)} title={unavailable?hint:undefined} onClick={()=>choose(menu.row,action,menu.slot)}><Icon size={14}/>{limit?"已达两级分支上限":actions[action]}</button>
       })}
     </div>,document.body)}
     {projectMenu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="项目操作" onKeyDown={e=>{
