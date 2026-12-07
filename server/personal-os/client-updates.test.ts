@@ -214,9 +214,26 @@ describe("windows client installer handoff", () => {
     expect(decoded).toContain(`Start-Process -FilePath '${downloaded.replace(/'/g, "''")}' -ArgumentList '/S --updated' -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop`);
     expect(decoded).toContain("$installer.WaitForExit(300000)");
     expect(decoded).toContain("taskkill.exe");
-    expect(decoded).toContain("Start-Process -FilePath 'D:\\harness\\nexbot\\NexBot Client.exe'");
+    expect(decoded).toContain("$clientExe = 'D:\\harness\\nexbot\\NexBot Client.exe'");
+    expect(decoded).toContain("Start-Process -FilePath $clientExe -ArgumentList");
     expect(decoded).toContain("--profile=C:\\Users\\demo''s\\profile");
     expect(decoded).toContain("--origin=https://bot.nexorai.com.cn");
+    // The relaunch is retried until the client runs, then this handoff's success line is logged.
+    expect(decoded).toContain("for ($attempt = 1; $attempt -le 5 -and -not (Test-Running $clientExe); $attempt++)");
+    expect(decoded).toContain("if (Test-Running $clientExe) { Write-UpdateLog $done }");
+
+    // A second hidden PowerShell is the watchdog: it leaves on the success line, otherwise starts the client.
+    const scripts = [...launcherCommand.matchAll(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/g)]
+      .map((match) => Buffer.from(match[1], "base64").toString("utf16le"));
+    expect(scripts).toHaveLength(2);
+    const watchdog = scripts[1];
+    const done = /\$done = '(handoff [0-9a-f-]{36}: client running)'/.exec(decoded)?.[1];
+    expect(done).toBeDefined();
+    expect(watchdog).toContain(`$done = '${done}'`);
+    expect(watchdog).toContain("Select-String -LiteralPath $logFile -SimpleMatch -Pattern $done -Quiet)) { exit 0 }");
+    expect(watchdog).toContain(`while ((Test-Running '${downloaded.replace(/'/g, "''")}')`);
+    expect(watchdog).toContain('Start-Client "watchdog"');
+    expect(watchdog).toContain("--origin=https://bot.nexorai.com.cn");
   });
 
   it("rejects when the installer file is missing or the launcher fails or times out", async () => {

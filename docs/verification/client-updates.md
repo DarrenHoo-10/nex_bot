@@ -47,6 +47,13 @@ prefer Setup once it is mirrored. The updater downloads in the background and
 verifies file size and SHA-256 before showing "新版本 x 已就绪 / 立即更新". A
 hidden PowerShell waits for the app to exit, runs Setup against the registered
 directory, and reopens the client with the same `--profile`/`--origin` arguments.
+Remote devices must not be left offline by an update: the relaunch is retried (five
+attempts, 10 s apart) until the client is seen running, and a second hidden watchdog
+starts the client after Setup ends if the updater itself died. The watchdog exits as
+soon as `updater.log` records this handoff's success line. On 2026-12-07 a 0.9.82
+client's handoff exited 140 ms in at its old `Wait-Process` / `exit 1` check, so
+neither Setup nor the client ran. `410272b4`, shipped in 0.9.83, replaced that wait
+for updates started from 0.9.83 onwards.
 
 Android (`android/app/.../update/AppUpdater.kt`) checks after sign-in and every
 six hours, downloads the APK into its cache, keeps it only when size and digest

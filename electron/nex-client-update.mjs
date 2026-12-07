@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
@@ -473,6 +473,10 @@ export class ClientUpdater {
  * independent hidden PowerShell via `Start-Process`, wait for both the client and
  * lingering processes in `$INSTDIR`, run Setup with a bounded timeout, and always
  * relaunch the client afterwards.
+ *
+ * Remote devices depend on the client coming back: the relaunch is retried until the
+ * client is seen running, and a second hidden watchdog starts the client if the updater
+ * itself dies. The watchdog leaves as soon as this handoff's success line is logged.
  */
 export async function runInstallerAfterExit({
   downloaded,
@@ -494,9 +498,22 @@ export async function runInstallerAfterExit({
   }).join(" ");
   const argumentList = launchArgs ? ` -ArgumentList ${quote(launchArgs)}` : "";
   const resolvedLog = logFile ?? path.join(path.dirname(downloaded), "updater.log");
-  const script = [
+  const shared = [
     `$logFile = ${quote(resolvedLog)}`,
+    // Unique per handoff so a success line left by an earlier update never satisfies this watchdog.
+    `$done = ${quote(`handoff ${randomUUID()}: client running`)}`,
+    `$clientExe = ${quote(currentExe)}`,
     `function Write-UpdateLog([string]$msg) { try { Add-Content -LiteralPath $logFile -Value ("[" + (Get-Date -Format 'o') + "] " + $msg) -ErrorAction SilentlyContinue } catch {} }`,
+    `function Test-Running([string]$file) { [bool](Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($file)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $file }) }`,
+    `function Start-Client([string]$reason) {`,
+    `  if (Test-Running $clientExe) { return }`,
+    `  if (-not (Test-Path -LiteralPath $clientExe)) { Write-UpdateLog "client executable missing ($reason)"; return }`,
+    `  try { Start-Process -FilePath $clientExe${argumentList} -WorkingDirectory $env:TEMP -ErrorAction Stop; Write-UpdateLog "client started ($reason)" }`,
+    `  catch { Write-UpdateLog ("client start failed ($reason): " + $_.Exception.Message) }`,
+    `}`,
+  ];
+  const script = [
+    ...shared,
     `try { Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue } catch {}`,
     `Write-UpdateLog ("handoff started pid=${pid} installer=" + ${quote(downloaded)})`,
     // Avoid Wait-Process: Windows PowerShell 5.1 calls Process.EnableRaisingEvents -> OpenProcess(PROCESS_ALL_ACCESS),
@@ -537,14 +554,24 @@ export async function runInstallerAfterExit({
     `} catch {`,
     `  Write-UpdateLog ("installer failed: " + $_.Exception.Message)`,
     `} finally {`,
-    `  if (Test-Path -LiteralPath ${quote(currentExe)}) {`,
-    `    Write-UpdateLog "relaunching client"`,
-    `    Start-Process -FilePath ${quote(currentExe)}${argumentList} -WorkingDirectory $env:TEMP`,
-    `  }`,
+    `  for ($attempt = 1; $attempt -le 5 -and -not (Test-Running $clientExe); $attempt++) { Start-Client "relaunch $attempt"; Start-Sleep -Seconds 10 }`,
+    `  if (Test-Running $clientExe) { Write-UpdateLog $done } else { Write-UpdateLog "client is not running after 5 relaunch attempts" }`,
     `}`,
-  ].join("\n");
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  const launcher = `Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','${encoded}') -ErrorAction Stop`;
+  ];
+  // Independent of the updater: once Setup has had time to finish, bring the client back if nothing else did.
+  const watchdog = [
+    ...shared,
+    `$until = (Get-Date).AddSeconds(180)`,
+    `while ((Get-Date) -lt $until) {`,
+    `  if ((Test-Path -LiteralPath $logFile) -and (Select-String -LiteralPath $logFile -SimpleMatch -Pattern $done -Quiet)) { exit 0 }`,
+    `  Start-Sleep -Seconds 3`,
+    `}`,
+    `$deadline = (Get-Date).AddMinutes(20)`,
+    `while ((Test-Running ${quote(downloaded)}) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }`,
+    `Start-Client "watchdog"`,
+  ];
+  const hidden = (lines) => `Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','${Buffer.from(lines.join("\n"), "utf16le").toString("base64")}') -ErrorAction Stop`;
+  const launcher = `${hidden(script)}; ${hidden(watchdog)}`;
   const child = launch(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", launcher],
