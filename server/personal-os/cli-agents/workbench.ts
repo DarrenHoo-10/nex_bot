@@ -57,6 +57,8 @@ export interface WorkbenchSubmitResult {
   delivery?: CliDelivery;
   /** a session outside nex_bot's terminals that was waiting on a question when the message went */
   waiting?: boolean;
+  /** an idle Claude session outside nex_bot's terminals did not take it in: Claude holds it for approval on that computer */
+  held?: boolean;
 }
 
 export interface WorkbenchEntryInput {
@@ -104,7 +106,7 @@ class DispatchFailure extends Error {
 }
 
 /** What a successful send to a session outside nex_bot's terminals reported back. */
-interface DispatchOutcome { started?: boolean; turn?: number; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean }
+interface DispatchOutcome { started?: boolean; turn?: number; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean }
 
 /** Outbox statuses a browser is shown, oldest queue position first. */
 const LIVE_STATUSES: readonly CliQueueStatus[] = ["pending", "claimed", "sent", "uncertain", "failed"];
@@ -571,11 +573,12 @@ export class CliAgentWorkbench {
         outcome.turn = turn;
       }
       if (interruptWaiting && started) this.awaitingTurnEnd.set(String(entry.workbench_id), null);
-      const { delivery, waiting, nativeQueued } = result as DispatchOutcome;
+      const { delivery, waiting, nativeQueued, held } = result as DispatchOutcome;
       // A repeated HTTP request returns the same native receipt without dispatching the entry again.
       const acknowledgedBody = op === "send" && nativeQueued === true ? this.store.encrypt(JSON.stringify({ ...body, nativeQueued: true })) : null;
       if (outcome && (delivery === "confirmed" || delivery === "unconfirmed")) outcome.delivery = delivery;
       if (outcome && waiting === true) outcome.waiting = true;
+      if (outcome && held === true && delivery === "unconfirmed") outcome.held = true;
       this.store.run(
         "UPDATE cli_agent_outbox SET status=?,op_id=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=?",
         delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,

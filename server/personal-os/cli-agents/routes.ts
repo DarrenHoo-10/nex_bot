@@ -908,6 +908,7 @@ export class CliAgentRoutes {
         ...(result.delivery ? { delivery: result.delivery } : {}),
         ...(result.waiting ? { waiting: true } : {}),
         ...(result.nativeQueued ? { nativeQueued: true } : {}),
+        ...(result.held ? { held: true } : {}),
       },
     };
   }

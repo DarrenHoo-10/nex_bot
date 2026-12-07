@@ -563,6 +563,8 @@ describe("parseCliOpResult", () => {
     const queued = { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
     expect(parseCliOpResult("send", queued)).toEqual(queued);
     expect(parseCliOpResult("send", { ...queued, nativeQueued: "yes" })).toBeNull();
+    // an idle Claude holding the message for approval on the computer; an older Core drops the field like any extra one
+    expect(parseCliOpResult("send", { turn: 0, started: false, delivery: "unconfirmed", held: true })).toEqual({ turn: 0, started: false, delivery: "unconfirmed", held: true });
     expect(parseCliOpResult("send", { turn: 0, started: false, delivery: "unconfirmed", waiting: true, extra: 1 })).toEqual({ turn: 0, started: false, delivery: "unconfirmed", waiting: true });
     expect(parseCliOpResult("interrupt", { outcome: "interrupted" })).toEqual({ outcome: "interrupted" });
     expect(parseCliOpResult("archive", {})).toEqual({});

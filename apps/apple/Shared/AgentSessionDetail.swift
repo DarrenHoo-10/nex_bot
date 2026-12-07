@@ -3725,9 +3725,12 @@ private struct AgentComposer: View {
             if queued {
                 try await model.enqueue(targetKey, text: message)
                 pending.removeAll { $0.id == entry.id }
-            } else if try await model.send(targetKey, text: message, revisesMessageId: canDispatchQueued || wasStopped ? currentRevision?.messageId : nil)?.nativeQueued == true,
-                      let index = pending.firstIndex(where: { $0.id == entry.id }) {
-                pending[index].nativeQueued = true
+            } else {
+                let sent = try await model.send(targetKey, text: message, revisesMessageId: canDispatchQueued || wasStopped ? currentRevision?.messageId : nil)
+                if sent?.nativeQueued == true, let index = pending.firstIndex(where: { $0.id == entry.id }) {
+                    pending[index].nativeQueued = true
+                }
+                if sent?.held == true { self.error = CliSendResult.heldNote }
             }
             if currentRevision != nil { revision = nil }
             // Delete notes that were consumed in this send (best-effort)

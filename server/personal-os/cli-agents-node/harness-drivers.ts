@@ -88,7 +88,7 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
           ...(host.inboxConfirmMs === undefined ? {} : { confirmMs: host.inboxConfirmMs }),
         },
       );
-      return { turn: 0, started: false, delivery: result.delivery, ...(result.waiting ? { waiting: true } : {}) };
+      return { turn: 0, started: false, delivery: result.delivery, ...(result.waiting ? { waiting: true } : {}), ...(result.held ? { held: true } : {}) };
     },
     async steer(args, row, managedAddress) {
       const route = host.discovery.routeFor(args.ref);

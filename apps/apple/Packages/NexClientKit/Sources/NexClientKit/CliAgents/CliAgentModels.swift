@@ -719,7 +719,11 @@ public struct CliSendResult: Decodable, Sendable {
     let status: String?
     let delivery: String?
     public let nativeQueued: Bool?
+    /// An idle Claude session on the computer did not take the message in: Claude holds it for approval there.
+    public let held: Bool?
     public var dispatched: Bool { status == nil || status == "sent" || status == "confirmed" }
+    /// What the composer says after a send that Claude is holding.
+    public static let heldNote = "Claude 尚未收下，可能需在电脑上批准"
 }
 struct CliOutcomeResult: Decodable, Sendable { let outcome: String? }
 

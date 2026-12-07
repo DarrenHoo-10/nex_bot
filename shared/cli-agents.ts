@@ -1172,7 +1172,9 @@ export interface CliOpResult {
   unwatch: Record<string, never>;
   start: { ref: CliSessionRef; terminal?: string; cwd?: string };
   continue: { ref: CliSessionRef; terminal?: string };
-  send: { turn: number; started: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean };
+  /** `held`: an idle Claude session outside nex_bot's terminals did not take the message in; Claude Code
+   * holds it until someone allows it on that computer (with `unconfirmed`). */
+  send: { turn: number; started: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean };
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
@@ -2067,6 +2069,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY) : undefined,
       waiting: optBool(o, "waiting"),
       nativeQueued: optBool(o, "nativeQueued"),
+      held: optBool(o, "held"),
     }),
   steer: (o) => pick({ accepted: bool(o.accepted), started: optBool(o, "started"), delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY) : undefined }),
   interrupt: (o) => ({ outcome: str(o.outcome, CLI_LIMITS.reason) }),

@@ -2922,7 +2922,7 @@ export class CliAgentBridge {
             state: row.state,
             ...(this.options.inboxConfirmMs === undefined ? {} : { confirmMs: this.options.inboxConfirmMs }),
           });
-          return { turn: 0, started: false, delivery: receipt.delivery, ...(receipt.waiting ? { waiting: true } : {}) };
+          return { turn: 0, started: false, delivery: receipt.delivery, ...(receipt.waiting ? { waiting: true } : {}), ...(receipt.held ? { held: true } : {}) };
         } catch (error) {
           // Fall back to terminal only when no connection was established.
           if (!(error instanceof InboxError) || (error.code !== "not_in_terminal" && error.code !== "stopped")) throw error;
