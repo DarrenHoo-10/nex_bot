@@ -1,6 +1,6 @@
 # NexAgent 按需安装运行工具（设计稿）
 
-状态：设计稿，未实现（2026-12-07）。来源待办：`tool:7bdd4666`「NexAgent 支持按需安装运行工具（harness）」。
+状态（2026-12-07）：第 1 阶段（重新检测）已实现，见第 6 节；第 2 阶段（安装）仍是设计稿。来源待办：`tool:7bdd4666`「NexAgent 支持按需安装运行工具（harness）」。
 
 目标：新建会话时，如果目标电脑缺少所选的运行工具（Claude Code、Codex CLI、Antigravity CLI），显示明确的安装入口。用户确认后只安装这一个工具；装好后自动重新检测，保留当前输入，用户可以继续创建会话。
 
@@ -113,21 +113,24 @@ interface CliInstallJob {
 
 ## 4. 各平台安装方式（官方原生安装器：用户目录、不需要管理员、不依赖 Node）
 
+统一用 curl 下载（2026-12-07 用户确认：我们本身基于 CLI）。macOS 自带 `/usr/bin/curl`，Windows 10 1803 起自带 `C:\Windows\System32\curl.exe`。官方的 mac 安装命令本来就是 `curl -fsSL <url> | bash`。我们拆成「curl 下载到临时文件 → 运行」两步，以便检查下载结果、记录退出码，并在取消时结束进程。
+
 | 工具 | Windows | macOS |
 |---|---|---|
-| Claude Code | `https://claude.ai/install.ps1` → `%USERPROFILE%\.local\bin\claude.exe` | `https://claude.ai/install.sh` → `~/.local/bin/claude` |
+| Claude Code | `https://claude.ai/install.cmd`（cmd 运行；没有时用 `install.ps1`）→ `%USERPROFILE%\.local\bin\claude.exe` | `https://claude.ai/install.sh` → `~/.local/bin/claude` |
 | Codex CLI | `https://chatgpt.com/codex/install.ps1`，设 `CODEX_NON_INTERACTIVE=1` | `https://chatgpt.com/codex/install.sh`，同上 |
 | Antigravity CLI | `https://antigravity.google/cli/install.ps1` | `https://antigravity.google/cli/install.sh` |
 | ZCode | 不支持（桌面应用） | 不支持 |
 
 **执行方式**：所有命令都是写死在电脑端的固定参数，不经 shell 拼接。
-1. **下载**：放进新建的临时目录。
-   - mac：`/usr/bin/curl -fsSL --proto =https --tlsv1.2`
-   - Windows：`powershell.exe -NoProfile -NonInteractive` 调用 `Invoke-WebRequest`，路径通过环境变量传入
+1. **下载**：两端都用 `curl -fsSL --proto =https --tlsv1.2 -o <临时文件> <固定 URL>`。
+   - 放进新建的临时目录。
+   - 代理通过 `HTTPS_PROXY` 环境变量传给 curl。
    - 文件为空或是 HTML 错误页时，判为 network。
+   - 另一种做法：直接在 NexBot 托管的终端里运行官方的一行命令，用户能看到全部输出，也能回答安装器的提问。但这样拿不到可靠的退出码，难以判断成败，所以作为安装失败时的退路（「在终端中安装」），不作为默认方式。
 2. **运行**：
    - mac：`/bin/bash <file>`（Codex 用 `/bin/sh`）
-   - Windows：`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <file>`
+   - Windows：`.cmd` 用 `cmd.exe /d /c <file>`，`.ps1` 用 `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <file>`
    - 工作目录设为用户主目录，结束后删除临时目录。
 3. **代理**：规则与 `applyNetwork` 一致，使用系统代理环境变量；设置为「不干预」时不加。
 4. **检测**：
@@ -135,10 +138,11 @@ interface CliInstallJob {
    - claude 的查找目录补上 `%USERPROFILE%\.local\bin`。
    - 然后 `clearCliCache()`，`resolveCli` 不用缓存，`cliVersion` 取版本；agy 还要通过 `supportsAgyAcp`。
 
-**前提条件**：Windows 只需要 System32 下的 PowerShell，mac 只需要 curl 和 bash，缺少时判为 unsupported。不安装 Node，第一版也不走 npm。Claude 在 Windows 上建议装 Git for Windows，我们不自动装。
+**前提条件**：Windows 需要 System32 下的 curl.exe 和 PowerShell，mac 需要 curl 和 bash，缺少时判为 unsupported。不安装 Node，第一版也不走 npm。Claude 在 Windows 上建议装 Git for Windows，我们不自动装。
 
 **实现前必须在真机上核实**（厂商页面无法直接抓取，以下来自搜索摘要和第三方镜像）：
 - 各安装脚本「下载成文件再运行」（不是官方的 `irm|iex` / `curl|bash` 写法）是否仍然正常。
+- Claude 的 `install.cmd` 是否仍然提供；Codex 和 Antigravity 在 Windows 上是否有 cmd 版本。
 - 安装脚本内部下载二进制时是否走代理。
 - `CODEX_NON_INTERACTIVE` 在已有 npm 版 Codex 时的行为。
 - Windows arm64 是否支持。
@@ -185,8 +189,13 @@ interface CliInstallJob {
   - 最后都要实际创建会话，确认首条消息能送达。
 
 **阶段**
-1. **重新检测**（不安装，单独就能解决 G1、G3、G4、G5）：
-   - 电脑端：`probe` 操作、`cli.capability` 推送、claude 的 Windows 目录、Windows PATH 合并
-   - 客户端：「重新检测」按钮、缺失工具的明确提示，菜单里缺失的工具可选
+1. **重新检测**（已实现，2026-12-07）：
+   - 共享：新特性 `probe`、设备操作 `probe {}` → `{capability}`（不改变状态，可重发，超时 20 s）。没有另加 `cli.capability` 推送：Core 收到结果后直接更新设备能力，再经已有的设备推送发给所有客户端。
+   - 电脑端：`bridge.reprobe()` 依次执行：Windows 合并注册表 PATH（`windows-path.ts`）→ `clearCliCache()` → 重新 `prepare()`。并发请求合并为一次。claude 的查找目录补上 `%USERPROFILE%\.local\bin`。
+   - Core：`hub.probe()`，路由 `POST /api/cli-agents/probe {deviceId}` → `{device}`。电脑端没有 `probe` 特性时提示 `CLI_OUTDATED_TEXT`。
+   - 客户端：
+     - 电脑支持 `probe` 时，菜单里缺失的工具可选，标「未安装」，用户选中后不再被自动切走；旧电脑仍为「不可用」。
+     - 状态行写「找不到 Codex」，旁边是「重新检测」按钮。
+     - 检测到后，网页清掉这台电脑的模型列表缓存，Apple 重新加载模型列表；输入、目录和选项都保留。
 2. **安装**：`install.ts`、Hub 任务表与限制、审计、网页安装条、Apple 安装条。
 3. **后续（可选）**：登录提示、agy 更新、npm 兜底。

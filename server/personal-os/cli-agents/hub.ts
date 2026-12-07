@@ -1522,6 +1522,20 @@ export class CliAgentHub {
     return this.op(actor, deviceId, null, "dirs", { path });
   }
 
+  /** Has a computer look for its CLIs again: one installed or updated since it connected becomes startable without a
+   * reconnect. Every page gets the computer's new row; the caller gets it back as well (null once it went offline). */
+  async probe(actor: string, deviceId: string): Promise<CliDeviceView | null> {
+    if (!this.caps.has(deviceId)) throw new CliOpError("device_offline");
+    this.requireFeature(deviceId, "probe");
+    const { capability } = await this.op(actor, deviceId, null, "probe", {});
+    if (!this.caps.has(deviceId)) return null;
+    this.caps.set(deviceId, capability);
+    this.lastCaps.set(deviceId, capability);
+    this.emitDeviceDelta(deviceId);
+    this.refreshSummary();
+    return this.listDevices().find((device) => device.id === deviceId) ?? null;
+  }
+
   async branches(actor: string, deviceId: string, cwd: string): Promise<CliGitBranches> {
     this.requireFeature(deviceId, "gitBranch");
     return this.op(actor, deviceId, null, "branches", { cwd });

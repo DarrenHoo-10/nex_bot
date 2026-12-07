@@ -34,6 +34,7 @@ const fixture = vi.hoisted(() => ({
   deleteNote: vi.fn(),
   fetchModels: vi.fn(),
   listDirs: vi.fn(),
+  probeDevice: vi.fn(),
   fetchBranches: vi.fn(),
   saveNamedWorktree: vi.fn(),
   renameNamedWorktree: vi.fn(),
@@ -970,6 +971,48 @@ describe("new session", () => {
     expect(disconnected.textContent).toContain("离线");
     await click(online);
     expect(page.querySelector(".na-new-path")?.textContent).toBe("终端组件不可用");
+  });
+
+  it("keeps a missing CLI the user picked, names it and looks for it again on the computer", async () => {
+    const base = capable();
+    const claudeOnly = device({ cliAgents: { ...base.cliAgents!, engines: ["claude"], features: [...base.cliAgents!.features!, "probe"] } });
+    const found = device({ cliAgents: { ...claudeOnly.cliAgents!, engines: ["claude", "codex"] } });
+    fixture.probeDevice.mockResolvedValue(found);
+    await mount({ devices: [claudeOnly], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await typeInto(page.querySelector("textarea")!, "装好后继续");
+    await click(page.querySelector('button[aria-label="运行工具"]'));
+    const codex = [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="option"]')].find((row) => row.textContent?.includes("Codex"))!;
+    expect(codex.disabled).toBe(false);
+    expect(codex.textContent).toContain("未安装");
+    await click(codex);
+    await flush();
+    expect(page.querySelector(".na-new-path")?.textContent).toBe("找不到 Codex");
+    expect(page.querySelector('button[aria-label="运行工具"]')?.textContent).toContain("Codex");
+
+    await click(page.querySelector(".na-new-probe"));
+    await flush();
+    expect(fixture.probeDevice).toHaveBeenCalledWith("dev1");
+    // the computer's new row arrives with the device list: the CLI and the typed message are still there
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "list", devices: [found], sessions: [session({ cwd: ALPHA })] });
+    });
+    await flush();
+    expect(page.querySelector(".na-new-path")).toBeNull();
+    expect(page.querySelector(".na-new-probe")).toBeNull();
+    expect(page.querySelector('button[aria-label="运行工具"]')?.textContent).toContain("Codex");
+    expect(page.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("装好后继续");
+  });
+
+  it("still moves off a missing CLI on a computer that cannot look for it again", async () => {
+    const claudeOnly = device({ cliAgents: { ...capable().cliAgents!, engines: ["claude"] } });
+    await mount({ devices: [claudeOnly], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await click(page.querySelector('button[aria-label="运行工具"]'));
+    const codex = [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="option"]')].find((row) => row.textContent?.includes("Codex"))!;
+    expect(codex.disabled).toBe(true);
+    expect(codex.textContent).toContain("不可用");
   });
 
   it("replaces an open picker when another trigger is activated and dismisses on an outside tap", async () => {

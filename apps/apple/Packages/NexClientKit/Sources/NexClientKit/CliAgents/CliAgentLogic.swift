@@ -263,8 +263,15 @@ public enum CliSessions {
         if engine == .zcode { return agents.engines.contains(.zcode) ? nil : "找不到 ZCode" }
         if engine == nil && (agents.engines.contains(.agy) || agents.engines.contains(.zcode)) { return nil }
         if !agents.terminal.ready { return (agents.terminal.error?.isEmpty == false ? agents.terminal.error : nil) ?? "终端组件不可用" }
+        if let engine, !agents.engines.contains(engine) { return "找不到 \(engine == .claude ? "Claude Code" : engine.label)" }
         if agents.engines.isEmpty { return agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到可用的运行工具" }
         return nil
+    }
+
+    /// The chosen CLI is missing on an online computer that can look for its CLIs again (`probe`): the new-session form offers 重新检测.
+    public static func canReprobe(_ device: CliDevice?, engine: CliEngine) -> Bool {
+        guard let device, device.online, let agents = device.cliAgents else { return false }
+        return !agents.engines.contains(engine) && agents.features.contains("probe")
     }
 
     /// Sessions waiting for the user: waiting by their own state, or holding a pending request (`asked` holds their keys).

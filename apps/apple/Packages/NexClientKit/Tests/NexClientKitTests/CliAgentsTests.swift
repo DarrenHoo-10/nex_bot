@@ -380,6 +380,15 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertNil(CliSessions.deviceBlocker(zcode))
         XCTAssertNil(CliSessions.deviceBlocker(zcode, engine: .zcode))
         XCTAssertEqual(CliSessions.deviceBlocker(agy, engine: .zcode), "找不到 ZCode")
+        // a missing CLI is named; 重新检测 only where the computer can look for its CLIs again
+        let claudeOnly = CliDevice(id: "d", name: "n", online: true, cliAgents: ready)
+        XCTAssertEqual(CliSessions.deviceBlocker(claudeOnly, engine: .codex), "找不到 Codex")
+        XCTAssertNil(CliSessions.deviceBlocker(claudeOnly, engine: .claude))
+        XCTAssertFalse(CliSessions.canReprobe(claudeOnly, engine: .codex))
+        let probing = CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [.claude], terminal: CliTerminalCapability(ready: true), features: ["probe"]))
+        XCTAssertTrue(CliSessions.canReprobe(probing, engine: .codex))
+        XCTAssertFalse(CliSessions.canReprobe(probing, engine: .claude))
+        XCTAssertFalse(CliSessions.canReprobe(CliDevice(id: "d", name: "n", online: false, cliAgents: probing.cliAgents), engine: .codex))
         var zcodeManaged = cliSession(state: .running, liveIn: .background, terminal: nil, engine: .zcode)
         zcodeManaged.sendVia = "host"
         XCTAssertEqual(CliSessions.composerMode(zcodeManaged), .send(running: true))

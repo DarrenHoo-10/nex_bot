@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
-import { canAttach, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("grouping", () => {
   it("groups by computer, then agent, newest first, online computers first", () => {
@@ -140,6 +140,18 @@ describe("new session blockers", () => {
     expect(composerMode(session({ engine: "zcode", liveIn: "background", terminal: undefined, sendVia: "host", state: "running" }))).toEqual({ kind: "send", running: true });
     expect(composerMode(session({ engine: "zcode", liveIn: "desktop", terminal: undefined, state: "running" }))).toEqual({ kind: "blocked", hint: "在 ZCode 桌面应用中打开" });
     expect(deviceBlocker(device({ cliAgents: { version: 1, engines: ["claude"], terminal: { name: "herdr-core", version: "0.1.21", ready: false } } }))).toBe("终端组件不可用");
+  });
+
+  it("names a missing CLI and offers to look again where the computer can", () => {
+    const terminal = { name: "herdr-core" as const, version: "0.1.21", ready: true };
+    const claudeOnly = device({ cliAgents: { version: 1, engines: ["claude"], terminal } });
+    expect(deviceBlocker(claudeOnly, "claude")).toBeNull();
+    expect(deviceBlocker(claudeOnly, "codex")).toBe("找不到 Codex");
+    expect(canReprobe(claudeOnly, "codex")).toBe(false);
+    const probing = device({ cliAgents: { version: 1, engines: ["claude"], terminal, features: ["probe"] } });
+    expect(canReprobe(probing, "codex")).toBe(true);
+    expect(canReprobe(probing, "claude")).toBe(false);
+    expect(canReprobe({ ...probing, online: false }, "codex")).toBe(false);
   });
 });
 

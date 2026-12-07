@@ -1,6 +1,6 @@
 // Pure helpers over the session rows Core sends: grouping, labels and what the
 // composer may do. No React, no network.
-import { CLI_ENGINES, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ENGINES, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 
 export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", agy: "Antigravity" };
 /** The agent names the session list groups by. */
@@ -312,8 +312,15 @@ export function deviceBlocker(device: CliDeviceView | undefined, engine?: CliEng
   if (engine === "zcode") return engines.includes("zcode") ? null : "找不到 ZCode";
   if (!engine && (engines.includes("agy") || engines.includes("zcode"))) return null;
   if (!terminal.ready) return terminal.error || "终端组件不可用";
+  if (engine && !engines.includes(engine)) return `找不到 ${AGENT_LABEL[engine]}`;
   if (!engines.length) return agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到可用的运行工具";
   return null;
+}
+
+/** The chosen CLI is missing on an online computer that can look for its CLIs again (`probe`): the new-session form offers 重新检测. */
+export function canReprobe(device: CliDeviceView | undefined, engine: CliEngine): boolean {
+  const agents = device?.online ? device.cliAgents : null;
+  return !!agents && !agents.engines.includes(engine) && hasCliFeature(agents, "probe");
 }
 
 /** Sessions waiting for the user: waiting by their own state, or holding a pending request (`asked` holds their keys). */

@@ -202,6 +202,10 @@ export class CliAgentRoutes {
         case "/api/cli-agents/send": return await this.send(request, data);
         case "/api/cli-agents/steer-waiting": return await this.steerWaiting(request, data);
         case "/api/cli-agents/interrupt": return await this.interrupt(request, data);
+        case "/api/cli-agents/probe": {
+          if (!isCliDeviceId(data.deviceId)) return cliErrorResult("invalid");
+          return { status: 200, body: { device: await this.hub.probe(request.sessionId, data.deviceId) } };
+        }
         case "/api/cli-agents/open-local": return { status: 410, body: { error: "「在电脑上打开」已下线，请使用远程终端并更新客户端", code: "unsupported" } };
         case "/api/cli-agents/answer": return await this.answer(request, data);
         case "/api/cli-agents/fork": return await this.fork(request, data);
@@ -1056,6 +1060,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/send",
   "/api/cli-agents/steer-waiting",
   "/api/cli-agents/interrupt",
+  "/api/cli-agents/probe",
   "/api/cli-agents/open-local",
   "/api/cli-agents/hide",
   "/api/cli-agents/answer",

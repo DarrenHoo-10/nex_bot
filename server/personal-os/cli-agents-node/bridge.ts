@@ -108,6 +108,7 @@ import { TranscriptReader } from "./reader.ts";
 import { searchSessions, type SearchSource } from "./search.ts";
 import { cliModels } from "./models.ts";
 import { ensureDir, listDirs } from "./dirs.ts";
+import { refreshWindowsPath } from "./windows-path.ts";
 import { FileReadError, readDeviceFile } from "./file-read.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
 import { StreamObserver } from "./stream-observer.ts";
@@ -318,6 +319,8 @@ export class CliAgentBridge {
   private engines: Array<{ engine: CliEngine; version: string | null }> = [];
   private agyNeedsUpdate = false;
   private prepared: Promise<void> | null = null;
+  /** a `probe` in progress; a second one waits for it */
+  private reprobing: Promise<CliAgentsCapability> | null = null;
   private scope: { origin: string; workspaceId: string } = { origin: "local", workspaceId: "local" };
   private hc: HcLike | null = null;
   private hcScope: HcScope | null = null;
@@ -560,6 +563,23 @@ export class CliAgentBridge {
       this.engines = found.sort((a, b) => a.engine.localeCompare(b.engine));
     })();
     return this.prepared;
+  }
+
+  /** Looks for the CLIs again, so one installed or updated since the computer connected shows up. On Windows the PATH an
+   * installer wrote to the registry is read first (this process still has the PATH it started with). Never throws. */
+  reprobe(): Promise<CliAgentsCapability> {
+    this.reprobing ??= (async () => {
+      try {
+        if (this.platform === "win32" && process.platform === "win32" && !this.options.env) await refreshWindowsPath();
+        clearCliCache();
+        this.prepared = null;
+        await this.prepare();
+        return this.capability();
+      } finally {
+        this.reprobing = null;
+      }
+    })();
+    return this.reprobing;
   }
 
   capability(): CliAgentsCapability {
@@ -1734,6 +1754,8 @@ export class CliAgentBridge {
         const row = this.session(query.ref);
         return readDeviceFile(query.path, { cwd: row.cwd, root: query.root, maxBytes: query.maxBytes, platform: this.platform, homedir: this.options.homedir });
       }
+      case "probe":
+        return { capability: await this.reprobe() };
       default:
         throw new OpFailure("invalid", "this operation is not available on this computer yet");
     }

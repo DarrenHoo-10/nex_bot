@@ -667,11 +667,12 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
- * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`). */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files";
+ * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
+ * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe"];
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -966,6 +967,7 @@ export const CLI_OPS = [
   "archive",
   "delete",
   "file",
+  "probe",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
@@ -1039,6 +1041,8 @@ export interface CliOpArgs {
   /** read-only: the first `maxBytes` of a file. `path` is absolute or relative to the
    * session's folder; with `root` (an absolute folder) the file must lie inside it. */
   file: { ref: CliSessionRef; path: string; root?: string; maxBytes: number };
+  /** look for the CLIs again; only sent to executors that list `probe` */
+  probe: Record<string, never>;
 }
 
 export interface CliSearchHit {
@@ -1183,6 +1187,8 @@ export interface CliOpResult {
   archive: Record<string, never>;
   delete: Record<string, never>;
   file: CliFileRead;
+  /** what the computer found when it looked for its CLIs again */
+  probe: { capability: CliAgentsCapability };
 }
 
 /** A file the device read for `file`: its resolved absolute path, its full size and
@@ -1217,6 +1223,8 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   archive: 20_000,
   delete: 20_000,
   file: 30_000,
+  // each CLI answers `--version` within 3 s; Windows first reads the PATH from the registry
+  probe: 20_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1991,6 +1999,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (path.includes("\0") || (root !== undefined && !isAbsoluteCwd(root))) fail();
     return pick({ ref: ref(o.ref), path, root, maxBytes: int(o.maxBytes, 1, CLI_FILE_MAX_BYTES) });
   },
+  probe: () => ({}),
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -2108,6 +2117,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
     if (!isAbsoluteCwd(path) || base64DecodedLength(data) < 0) fail();
     return { path, size: int(o.size, 0, Number.MAX_SAFE_INTEGER), mtime: int(o.mtime, 0, Number.MAX_SAFE_INTEGER), data, truncated: bool(o.truncated) };
   },
+  probe: (o) => ({ capability: capability(o.capability) }),
 };
 
 export interface SkillOption { name: string; description: string }

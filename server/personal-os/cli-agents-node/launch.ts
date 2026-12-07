@@ -276,6 +276,11 @@ const LAUNCH_STRATEGIES = new Map<string, HarnessLaunchStrategy>([
     "claude",
     {
       acceptsPluginDir: true,
+      // the official native installer puts claude.exe here, and may not add it to PATH
+      windowsExtraDirs(env) {
+        const home = envValue(env, "USERPROFILE", "win32");
+        return home && path.win32.isAbsolute(home) ? [path.win32.join(home, ".local", "bin")] : [];
+      },
       modeArgs(mode, ids) {
         if (!ids.nativeId) throw new LaunchError("invalid_argument", "a Claude session needs a session id");
         assertSafeId(ids.nativeId, "the Claude session");

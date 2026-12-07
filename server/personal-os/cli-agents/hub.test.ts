@@ -1409,6 +1409,21 @@ describe("search, launch options and attachments", () => {
     await until(() => byKey().get("c1")?.context?.used === 90000, "usage updated");
   });
 
+  it("has a computer look for its CLIs again and shows what it found, and refuses an executor that cannot", async () => {
+    const f = await fixture();
+    const cap = { ...FULL, engines: ["claude"], features: [...FULL.features, "probe"] };
+    const device = await connectDevice(f, "probe", { cap });
+    const old = await connectDevice(f, "probe-old", { cap: FULL });
+    device.onOp = (message) => message.op === "probe" ? { ok: true, result: { capability: { ...cap, engines: ["claude", "codex"] } } } : defaultOp(message);
+    const probed = await f.call("cli-agents/probe", { deviceId: device.id });
+    expect(probed).toMatchObject({ status: 200, data: { device: { id: device.id, online: true, cliAgents: { engines: ["claude", "codex"] } } } });
+    expect(device.ops("probe")).toHaveLength(1);
+    expect(f.app.cliHub.list().devices.find((entry) => entry.id === device.id)?.cliAgents?.engines).toEqual(["claude", "codex"]);
+    expect((await f.call("cli-agents/probe", { deviceId: "not a device" })).status).toBe(400);
+    expect((await f.call("cli-agents/probe", { deviceId: old.id })).status).toBe(400);
+    expect(old.ops("probe")).toHaveLength(0);
+  });
+
   it("lists a computer's folders and starts in a folder it creates, and refuses an executor that cannot", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "dirs", { cap: { ...FULL, features: [...FULL.features, "dirs"] } });

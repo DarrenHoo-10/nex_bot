@@ -10,6 +10,10 @@
 .na-stage .cli-app .na-new .na-new-stack .cli-composer textarea { min-height: 72px; }
 .na-new .na-new-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 4px; }
 .na-new .na-new-path { min-width: 0; padding: 0 8px; overflow: hidden; color: #b4232a; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.na-new .na-new-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.na-new .na-new-probe { flex: none; padding: 0 8px; border: 1px solid var(--nn-line); border-radius: 6px; background: var(--nn-paper); color: var(--nn-ink); font: inherit; font-size: 12px; line-height: 22px; cursor: pointer; }
+.na-new .na-new-probe:hover:not(:disabled) { background: var(--nn-hover); }
+.na-new .na-new-probe:disabled { color: var(--nn-muted); cursor: default; }
 
 /* Phones: upper showcase (brand + heatmap) scrolls cleanly from the top while the composer dock stays pinned
    at the bottom. Opening the soft keyboard moves the dock straight up without squashing or reflowing the upper UI. */

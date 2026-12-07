@@ -346,6 +346,22 @@ ${engine}`;
   return value;
 }
 
+/** Drops a computer's model lists, so a CLI found since they were read gets its own. */
+export function forgetModels(deviceId: string): void {
+  // deleting the entry being visited is safe in a Map iteration
+  for (const id of modelLists.keys()) if (id.startsWith(`${deviceId}\n`)) modelLists.delete(id);
+}
+
+/** Has the computer look for its CLIs again (one installed since it connected shows up); its new row also reaches every page. */
+export async function probeDevice(deviceId: string): Promise<CliDeviceView | null> {
+  const data = await call<{ device?: unknown }>("/probe", { deviceId });
+  forgetModels(deviceId);
+  if (data.device === null || data.device === undefined) return null;
+  const device = parseCliDeviceView(data.device);
+  if (!device) throw new CliApiError("电脑信息格式不对");
+  return device;
+}
+
 export interface CliSearchHit { key: CliSessionKey; snippet: string }
 
 /** Sessions whose messages hold every word of `query`, newest activity first. */

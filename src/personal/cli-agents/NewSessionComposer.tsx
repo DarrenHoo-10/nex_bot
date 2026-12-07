@@ -6,6 +6,7 @@ import { Check, ChevronDown, GitBranch, Layers, PanelLeftOpen, ShieldAlert, Shie
 import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
+  hasCliFeature,
   cliPermissionModes,
   normalizeWorktreePathKey,
   type CliDeviceView,
@@ -19,13 +20,13 @@ import {
 import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
-import { fetchBranches } from "./api";
+import { cliErrorText, fetchBranches, probeDevice } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
 import { Composer } from "./Composer";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
-import { deviceBlocker } from "./session-model";
+import { canReprobe, deviceBlocker } from "./session-model";
 import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches";
 import { BrandMark } from "../components/BrandMark";
 import { TokenActivityCalendar } from "./TokenActivityCalendar";
@@ -60,6 +61,11 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const device = devices.find((entry) => entry.id === deviceId);
   const engines = useMemo(() => STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine)), [device]);
   const [engine, setEngine] = useState<CliEngine>(engines[0] ?? "claude");
+  // A computer that can look for its CLIs again keeps a missing CLI the user picked (the form says it is missing and offers 重新检测).
+  const missingPickable = !!device?.online && hasCliFeature(device.cliAgents, "probe");
+  const picked = useRef(false);
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState("");
   // The draft belongs to this form while the device list and tool capabilities load.
   const [draftKey] = useState(() => `${deviceId || "none"}:${engine}:new-session` as CliSessionKey);
   const blocker = deviceBlocker(device, engine);
@@ -95,8 +101,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setDeviceId(deviceId);
     if (defaultPath) setDir((picked) => picked ?? { path: defaultPath, create: false });
   }, [selectedDeviceId, deviceId, defaultPath]);
-  useEffect(() => { if (engines.length && !engines.includes(engine)) setEngine(engines[0]); }, [engines, engine]);
-  useEffect(() => { setChoice({ model: "", effort: "" }); }, [engine, deviceId]);
+  useEffect(() => { if (engines.length && !engines.includes(engine) && !(picked.current && missingPickable)) setEngine(engines[0]); }, [engines, engine, missingPickable]);
+  useEffect(() => { setChoice({ model: "", effort: "" }); setProbeError(""); }, [engine, deviceId]);
 
   // a worktree or branch switch needs a Git folder that exists
   useEffect(() => {
@@ -282,6 +288,13 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   };
 
   const status = deviceId ? blocker ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
+  const reprobable = !!status && status === blocker && canReprobe(device, engine);
+  // the computer's new row arrives with the device list; the message, folder and options stay as they are
+  const reprobe = async () => {
+    if (!deviceId || probing) return;
+    setProbing(true); setProbeError("");
+    try { await probeDevice(deviceId); } catch (error) { setProbeError(cliErrorText(error, "检测失败")); } finally { setProbing(false); }
+  };
   return (
     <section className="cli-pane na-new" aria-label="新建会话" data-testid="cli-new-session">
       <header className="cli-pane-head">
@@ -312,7 +325,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             <DirectoryPicker devices={devices} disabled={!deviceId}
               deviceId={deviceId} onDevice={(id) => { setDeviceId(id); setDir(null); }} value={dir} onChange={setDir}
               source={source} recents={recent}/>
-            <HarnessPicker engines={engines} value={engine} onChange={setEngine} disabled={!device?.online || !device.cliAgents} agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate}/>
+            <HarnessPicker engines={engines} value={engine} onChange={(next) => { picked.current = true; setEngine(next); }} disabled={!device?.online || !device.cliAgents} agyNeedsUpdate={device?.cliAgents?.agyNeedsUpdate} missingPickable={missingPickable}/>
             <SessionOptions
               git={git}
               dirPath={dir?.path ?? ""}
@@ -372,7 +385,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             />
           </div>
           {/* only what needs attention; the folder's full path is on its chip */}
-          {status ? <span className="na-new-path" role="alert">{status}</span> : null}
+          {status || probeError ? <div className="na-new-status">
+            <span className="na-new-path" role="alert">{probeError || status}</span>
+            {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
+          </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
             starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined}/>
         </div>

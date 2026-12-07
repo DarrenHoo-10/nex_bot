@@ -567,6 +567,10 @@ describe("parseCliOpResult", () => {
     expect(parseCliOpResult("interrupt", { outcome: "interrupted" })).toEqual({ outcome: "interrupted" });
     expect(parseCliOpResult("archive", {})).toEqual({});
     expect(parseCliOpResult("delete", {})).toEqual({});
+    const capability = { version: 1, engines: ["codex", "claude"], features: ["probe", "later"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+    expect(parseCliOpResult("probe", { capability })).toEqual({ capability: { ...capability, features: ["probe"] } });
+    expect(parseCliOpResult("probe", {})).toBeNull();
+    expect(parseCliOpResult("probe", { capability: { ...capability, engines: ["vim"] } })).toBeNull();
   });
   it("rejects invalid results", () => {
     expect(parseCliOpResult("archive", null)).toBeNull();
@@ -709,6 +713,7 @@ describe("parseCoreCliMessage", () => {
       archive: { ref, archived: true },
       delete: { ref },
       file: { ref, path: "docs/design/page.html", root: "D:\\work", maxBytes: 1000 },
+      probe: {},
     };
     expect(Object.keys(ops).sort()).toEqual([...CLI_OPS].sort());
     for (const [op, args] of Object.entries(ops)) {

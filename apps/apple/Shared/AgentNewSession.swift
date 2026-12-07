@@ -294,6 +294,10 @@ struct AgentNewSessionPage: View {
     @Environment(\.dismiss) private var dismiss
     #endif
     @State private var catalog = CliModelCatalog()
+    /// the user chose the CLI: a computer that can look for its CLIs again keeps it even when missing
+    @State private var pickedEngine = false
+    @State private var probing = false
+    @State private var probeError = ""
     @State private var picker: NewSessionPicker?
     @FocusState private var focused: Bool
 
@@ -307,6 +311,8 @@ struct AgentNewSessionPage: View {
     private var device: CliDevice? { model.device(deviceId) }
     private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
+    private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
+    private var reprobable: Bool { status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine) }
     private var permissionModes: [CliPermissionMode] { CliPermissions.modes(engine: engine, features: device?.cliAgents?.features ?? []) }
     private var selectedPermissions: CliPermissionMode {
         let preferred = modeOf[engine] ?? (engine == .agy ? .ask : .full)
@@ -532,7 +538,16 @@ struct AgentNewSessionPage: View {
     private var composerStage: some View {
         VStack(alignment: .leading, spacing: 8) {
             options
-            if let status { Text(status).font(.caption).foregroundStyle(Theme.danger).lineLimit(1).padding(.horizontal, 4) }
+            if let line = probeError.isEmpty ? status : probeError {
+                HStack(spacing: 8) {
+                    Text(line).font(.caption).foregroundStyle(Theme.danger).lineLimit(1)
+                    if reprobable {
+                        Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
+                            .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
             box
         }
         .frame(maxWidth: 780)
@@ -565,9 +580,9 @@ struct AgentNewSessionPage: View {
             onAppear: { setUp(); focused = true },
             onDevicesChange: { setUp() },
             onDeviceChange: { prev in if !prev.isEmpty { dir = nil } },
-            onEnginesChange: { available in if !available.contains(engine), let first = available.first { engine = first } },
+            onEnginesChange: { available in if !available.contains(engine), let first = available.first, !(pickedEngine && missingPickable) { engine = first } },
             onLoadModels: {
-                chosenModel = ""; effort = ""
+                chosenModel = ""; effort = ""; probeError = ""
                 guard !deviceId.isEmpty else { return }
                 catalog = await model.models(deviceId: deviceId, engine: engine)
             },
@@ -575,6 +590,14 @@ struct AgentNewSessionPage: View {
             selectedWorktreeKey: "\(deviceId)\n\(selectedNamed?.id ?? "")\n\(selectedNamed?.path ?? "")",
             onCheckWorktreeGit: { await checkSelectedWorktreeGit() }
         )
+    }
+
+    /// The computer looks for its CLIs again; its new row arrives with the device list, and the message, folder and options stay.
+    private func reprobe() async {
+        guard !deviceId.isEmpty, !probing else { return }
+        probing = true; probeError = ""
+        defer { probing = false }
+        do { try await model.probe(deviceId: deviceId) } catch { probeError = CliErrorText.text(for: error, fallback: "检测失败") }
     }
 
     private func selectNamed(_ item: CliNamedWorktree?) {
@@ -693,11 +716,11 @@ struct AgentNewSessionPage: View {
             Menu {
                 ForEach(startable, id: \.self) { e in
                     let installed = engines.contains(e)
-                    Button { engine = e } label: {
+                    Button { engine = e; pickedEngine = true } label: {
                         if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
-                        else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : " · 不可用")) }
+                        else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
                     }
-                    .disabled(!installed)
+                    .disabled(!installed && !missingPickable)
                 }
             } label: {
                 AgentPickChip {
@@ -1341,7 +1364,8 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
             .onChange(of: deviceId) { previous, _ in onDeviceChange(previous) }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
-            .task(id: "\(deviceId)\n\(engine.rawValue)") { await onLoadModels() }
+            // a CLI found by 重新检测 gets its own model list
+            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(engines.contains(engine))") { await onLoadModels() }
             .task(id: "\(deviceId)\n\(dir?.path ?? "")\n\(dir?.create ?? false)\n\(canPickBranch)") { await onCheckGit() }
             .task(id: selectedWorktreeKey) { await onCheckWorktreeGit() }
     }

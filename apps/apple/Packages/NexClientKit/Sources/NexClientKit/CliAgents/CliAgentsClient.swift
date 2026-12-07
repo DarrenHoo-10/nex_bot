@@ -144,6 +144,15 @@ extension CoreClient {
         try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)])
     }
 
+    /// `POST /api/cli-agents/probe`: the computer looks for its CLIs again (one installed since it connected shows up).
+    /// Returns its new row, nil when it went offline meanwhile; every client also gets the row pushed.
+    public func cliProbe(deviceId: String) async throws -> CliDevice? {
+        struct Body: Encodable { let deviceId: String }
+        struct Response: Decodable, Sendable { let device: CliDevice? }
+        let res: Response = try await post(Self.cliBase + "/probe", body: Body(deviceId: deviceId), timeout: 30)
+        return res.device
+    }
+
     /// `GET /api/cli-agents/branches`: local Git branches and dirty state of an absolute folder on the computer.
     public func cliBranches(deviceId: String, cwd: String) async throws -> CliGitBranches {
         try await get(Self.cliBase + "/branches", query: [("deviceId", deviceId), ("cwd", cwd)])

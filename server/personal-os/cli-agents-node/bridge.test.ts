@@ -238,6 +238,21 @@ describe("capability and first report", () => {
     expect(await t.call("start", { engine: "claude", cwd: workDir })).toMatchObject({ ok: false, error: { code: "cli_missing" } });
   });
 
+  it("finds a CLI installed since it connected when asked to look again", async () => {
+    let installed = false;
+    const t = setup({ resolveCli: async (engine) => (engine === "codex" || (engine === "claude" && installed) ? `/fake/bin/${engine}` : null) });
+    await t.bridge.prepare();
+    expect(t.bridge.capability().engines).toEqual(["codex"]);
+    installed = true;
+    // nothing changes until the computer is asked
+    await t.bridge.prepare();
+    expect(t.bridge.capability().engines).toEqual(["codex"]);
+    await t.start();
+    const reply = await t.call("probe", {});
+    expect(reply).toMatchObject({ ok: true, result: { capability: { engines: ["claude", "codex"] } } });
+    expect(t.bridge.capability().engines).toEqual(["claude", "codex"]);
+  });
+
   it("scopes the herdr-core session to the Core and workspace", async () => {
     const seen: string[] = [];
     const t = setup({
@@ -1269,7 +1284,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {

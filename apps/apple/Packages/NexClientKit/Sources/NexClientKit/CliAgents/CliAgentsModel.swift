@@ -771,6 +771,14 @@ public final class CliAgentsModel {
     }
 
     /// Local Git branches of a folder on a computer, or nil when the executor does not support branch listing or fails.
+    /// Has the computer look for its CLIs again; its row is replaced at once (the pushed list brings the same) and its
+    /// model lists are read afresh, so a CLI installed since it connected can start a session without a reconnect.
+    public func probe(deviceId: String) async throws {
+        let device = try await clientProvider().cliProbe(deviceId: deviceId)
+        catalogs = catalogs.filter { !$0.key.hasPrefix("\(deviceId)\n") }
+        if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
+    }
+
     public func branches(deviceId: String, cwd: String) async -> CliGitBranches? {
         guard device(deviceId)?.cliAgents?.features.contains("gitBranch") == true else { return nil }
         return try? await clientProvider().cliBranches(deviceId: deviceId, cwd: cwd)
