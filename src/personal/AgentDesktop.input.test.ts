@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
 import type { TodoItem } from "../../shared/personal-todos";
 
-const fixture = vi.hoisted(() => ({ api: vi.fn() }));
-vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api }));
+const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as { platform?: string; minimize?: ReturnType<typeof vi.fn> } | undefined }));
+vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api, get desktop() { return fixture.desktop; } }));
 vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null }));
 vi.mock("../../shared/html-preview", async (original) => {
   const actual = await original<typeof import("../../shared/html-preview")>();
@@ -66,6 +66,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => { root.unmount(); });
   container.remove();
+  fixture.desktop = undefined;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -1285,6 +1286,7 @@ describe("Web todo surfaces", () => {
       dispatchEvent: () => false,
     })) as typeof window.matchMedia;
     try {
+      fixture.desktop = { platform: "android", minimize: vi.fn() };
       const item = todo("手机端待办详情");
       await showTodos([item]);
       await click(container.querySelector<HTMLButtonElement>(".todo-entry[aria-label^='待办']")!);
@@ -1307,6 +1309,7 @@ describe("Web todo surfaces", () => {
       await click(container.querySelector<HTMLButtonElement>(".todo-mobile-nav")!);
       expect(container.querySelector(".todo-app .contact-sidebar.is-open")).not.toBeNull();
     } finally {
+      fixture.desktop = undefined;
       window.matchMedia = originalMatchMedia;
     }
   });

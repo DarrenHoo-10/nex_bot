@@ -1587,7 +1587,9 @@ describe("media localization and startup prompts", () => {
     const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
     await until(() => t.messages.some((m) => m.type === "cli.request" && m.ref === ref));
     const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref)!;
-    expect(card.kind).toBe("permission");
+    expect(card.kind).toBe("question");
+    expect(card.tool).toBe("TerminalPrompt");
+    expect(card.questions?.[0]?.options.map((o) => o.label)).toEqual(["Yes, I trust this folder", "No, exit"]);
     const fake = hc.terminals.get(terminal)!;
     hc.onKeys = (term) => { term.screen = "❯ "; };
     expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: true, result: { outcome: "ok" } });
