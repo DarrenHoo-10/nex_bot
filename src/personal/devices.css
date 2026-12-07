@@ -30,6 +30,52 @@
   margin: 0;
 }
 
+.nb-devices-page .nb-devices-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.nb-devices-page .nb-devices-add:hover:not(:disabled) {
+  background: var(--wash);
+}
+
+.nb-devices-page .nb-devices-add:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* The Linux install command dialog renders outside the page. */
+.nb-linux-command {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--wash);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+.nb-linux-command-note {
+  margin: 8px 0 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
 .nb-devices-summary {
   display: flex;
   flex-wrap: wrap;

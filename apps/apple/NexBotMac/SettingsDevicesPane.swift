@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NexClientKit
 
 /// Settings 设备 category: online dev machine load cards, companion clients and unresolved device calls.
@@ -18,6 +19,9 @@ struct SettingsDevicesPane: View {
     @State private var listError = false
     @State private var actionError: String?
     @State private var loaded = false
+    @State private var linuxPairing: LinuxPairing?
+    @State private var pairingBusy = false
+    @State private var commandCopied = false
 
     private var state: WorkspaceState? { workspace.state }
     private var local: LocalDeviceState { device.state }
@@ -32,7 +36,9 @@ struct SettingsDevicesPane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
-                        paneHeader("设备")
+                        paneHeader("设备") {
+                            MBButton(title: "添加 Linux", icon: "terminal", busy: pairingBusy, enabled: !pairingBusy) { addLinux() }
+                        }
                         if loaded && !listError && !devices.isEmpty {
                             DeviceSummaryBar(
                                 onlineCount: onlineCount,
@@ -70,6 +76,7 @@ struct SettingsDevicesPane: View {
             if let target = deleteTarget { deleteDialog(target) }
             if let call = reconcileTarget { reconcileDialog(call) }
             if let call = localReconcile { localReconcileDialog(call) }
+            if let pairing = linuxPairing { linuxDialog(pairing) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
         .task { await poll() }
@@ -187,7 +194,41 @@ struct SettingsDevicesPane: View {
         }
     }
 
+    private func linuxDialog(_ pairing: LinuxPairing) -> some View {
+        MBModal(title: "添加 Linux 机器", width: 480, close: { linuxPairing = nil }) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(pairing.command).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("在 Linux 上运行 · \(pairing.expiresAt.formatted(date: .omitted, time: .shortened)) 前有效 · 仅限一次")
+                    .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                HStack(spacing: 8) {
+                    MBButton(title: commandCopied ? "已复制" : "复制命令", kind: .primary) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(pairing.command, forType: .string)
+                        commandCopied = true
+                    }
+                    MBButton(title: "关闭") { linuxPairing = nil }
+                }
+            }
+        }
+    }
+
     // MARK: Actions
+
+    private func addLinux() {
+        pairingBusy = true
+        actionError = nil
+        Task {
+            defer { pairingBusy = false }
+            do {
+                commandCopied = false
+                linuxPairing = try await workspace.linuxPairing()
+            } catch {
+                actionError = mbFallbackMessage(error)
+            }
+        }
+    }
 
     private func syncDevices() {
         displayedDevices = DevicePresentation.stabilizeOnlineDevices(

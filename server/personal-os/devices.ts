@@ -19,6 +19,16 @@ export const DEVICE_LEASE_MS = 30_000;
 export const DEVICE_DEADLINE_MS = 120_000;
 /** Hard upper bound for transient per-call mask entries retained in memory. */
 const CALL_MASK_TTL_MS = DEVICE_DEADLINE_MS + 60_000;
+/** A Linux pairing code works once, within ten minutes. */
+export const PAIRING_CODE_TTL_MS = 10 * 60_000;
+/** 32 symbols without 0/O/1/I, so a code read off a screen is typed correctly; 12 of them carry 60 random bits. */
+const PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const MAX_PAIRING_CODES = 20;
+
+/** Letters and digits only, upper case: a code pasted with dashes, spaces or in lower case still matches. */
+export function normalizePairingCode(code: unknown) {
+  return typeof code === "string" ? code.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 32) : "";
+}
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
@@ -41,6 +51,8 @@ export class DeviceGateway {
   /** In-memory host load metrics reported periodically by connected dev machines. */
   private readonly telemetry = new Map<string, DeviceTelemetry>();
   private readonly cpuHistories = new Map<string, number[]>();
+  /** Unspent Linux pairing codes by digest. Memory only: a Core restart just invalidates them. */
+  private readonly pairingCodes = new Map<string, { name: string; expiresAt: number }>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -197,10 +209,36 @@ export class DeviceGateway {
     if (!device || !credential) { socket.destroy(); return; }
     this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws));
   };
-  pair(name: string, sessionId?: string) {
+  /** A one-time code a Linux machine exchanges for its own device credential (`claimPairingCode`). */
+  createPairingCode(name = "") {
+    const at = now();
+    for (const [key, entry] of this.pairingCodes) if (entry.expiresAt <= at) this.pairingCodes.delete(key);
+    if (this.pairingCodes.size >= MAX_PAIRING_CODES) throw new Error("未使用的配对码过多，请 10 分钟后再试");
+    let code = "";
+    // 256 is a multiple of 32, so every symbol is equally likely.
+    for (const byte of randomBytes(12)) code += PAIRING_CODE_ALPHABET[byte % PAIRING_CODE_ALPHABET.length];
+    const expiresAt = at + PAIRING_CODE_TTL_MS;
+    this.pairingCodes.set(hash(code), { name: name.trim().slice(0, 80), expiresAt });
+    return { code: `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`, expiresAt };
+  }
+  ownsPairingCode(code: unknown) {
+    const normalized = normalizePairingCode(code);
+    const entry = normalized ? this.pairingCodes.get(hash(normalized)) : undefined;
+    return !!entry && entry.expiresAt > now();
+  }
+  /** Spends the code (even an expired one) and pairs a new Linux device. Undefined when the code is unknown or expired. */
+  claimPairingCode(code: unknown, name: string) {
+    const normalized = normalizePairingCode(code);
+    if (!normalized) return undefined;
+    const key = hash(normalized), entry = this.pairingCodes.get(key);
+    this.pairingCodes.delete(key);
+    if (!entry || entry.expiresAt <= now()) return undefined;
+    return this.pair(entry.name || name || "Linux", undefined, "linux");
+  }
+  pair(name: string, sessionId?: string, platform: "windows" | "macos" | "linux" = "windows") {
     const deviceId = id(), token = randomBytes(32).toString("base64url");
     this.store.transaction(() => {
-      this.store.insert("devices", { id: deviceId, ...this.store.scope(), name: text(name, 80), platform: "windows", protocol_version: "dcp/1", status: "bound", capabilities_json: "[]", session_id: sessionId ?? null, created_at: now() });
+      this.store.insert("devices", { id: deviceId, ...this.store.scope(), name: text(name, 80), platform, protocol_version: "dcp/1", status: "bound", capabilities_json: "[]", session_id: sessionId ?? null, created_at: now() });
       this.store.insert("device_credentials", { id: id(), device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: hash(randomBytes(32).toString("hex")), status: "active", issued_at: now(), access_expires_at: now() + 365 * 86_400_000, refresh_idle_expires_at: now() + 365 * 86_400_000, family_expires_at: now() + 365 * 86_400_000 });
       this.store.audit("device.pair", "device", deviceId, { name });
     });
@@ -243,6 +281,11 @@ export class DeviceGateway {
         if (event.type === "telemetry") {
           const parsed = parseDeviceTelemetry(event.metrics, now());
           if (parsed) this.recordTelemetry(deviceId, parsed);
+          return;
+        }
+        if (event.type === "revoke") {
+          // A node signing out (`nexbot-node logout`) can only remove its own pairing; the Core host never unpairs.
+          if (deviceId !== this.hostDeviceId) this.revoke(deviceId);
           return;
         }
         if (event.type === "collector.bootstrap") {

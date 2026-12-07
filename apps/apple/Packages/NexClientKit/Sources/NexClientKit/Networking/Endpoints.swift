@@ -620,6 +620,8 @@ extension CoreClient {
     /// `POST /api/devices`. The token is shown only once.
     public func pairDevice(name: String) async throws -> DevicePairing { try await post("/api/devices", body: NameBody(name: name)) }
     public func revokeDevice(id: String) async throws { try await post("/api/devices/revoke", body: IDBody(id: id)) }
+    /// `POST /api/devices/pairing-code`: a one-time Linux install command, valid ten minutes. Owner only (403 otherwise).
+    public func linuxPairing() async throws -> LinuxPairing { try await post("/api/devices/pairing-code", body: EmptyBody()) }
     /// `POST /api/node`: sets the backend-readable directory. Loopback clients only; others get 403.
     public func configureNode(root: String) async throws -> NodeState { try await post("/api/node", body: RootBody(root: root)) }
     /// `POST /api/node/reconcile`. Loopback clients only.

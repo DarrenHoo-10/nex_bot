@@ -8,8 +8,11 @@ import { createHmac } from "node:crypto";
  * without GitHub and without exposing OSS credentials.
  */
 export const updatePlatforms = ["windows", "android", "mac", "ios"] as const;
-export type UpdatePlatform = typeof updatePlatforms[number];
-const manifestPlatforms = [...updatePlatforms, "windows-setup"] as const;
+/** The headless Linux node (`nexbot-node`). Installed and updated by its install script, never listed on the download page. */
+export const linuxNodePlatforms = ["linux-x64", "linux-arm64"] as const;
+export type LinuxNodePlatform = typeof linuxNodePlatforms[number];
+export type UpdatePlatform = typeof updatePlatforms[number] | LinuxNodePlatform;
+const manifestPlatforms = [...updatePlatforms, ...linuxNodePlatforms, "windows-setup"] as const;
 /** One installer. `tag`, `notes` and `publishedAt` belong to the release that shipped it, which differs per platform after a partial release. */
 interface AppleDistribution { notarized?: true; testFlightUrl?: string; appStoreUrl?: string }
 export interface ReleaseFile extends AppleDistribution { version: string; file: string; key: string; size: number; sha256: string; tag: string; notes: string; publishedAt: string }
@@ -20,9 +23,11 @@ export const manifestKey = "nexbot/releases/manifest.json";
 const releaseKey = /^nexbot\/releases\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const semver = /^\d+\.\d+\.\d+$/;
 const tagPattern = /^[A-Za-z0-9._-]+$/;
-/** OSS refuses to serve .apk/.ipa from its default domain (ApkDownloadForbidden), so Core relays these. */
-export const relayedPlatforms: ReadonlySet<UpdatePlatform> = new Set(["android", "ios"]);
-const installerTypes: Record<string, string> = { android: "application/vnd.android.package-archive", ios: "application/octet-stream" };
+/** OSS refuses to serve .apk/.ipa from its default domain (ApkDownloadForbidden), so Core relays these. The Linux
+ * node is relayed as well: its install script only ever talks to Core. */
+export const relayedPlatforms: ReadonlySet<UpdatePlatform> = new Set(["android", "ios", ...linuxNodePlatforms]);
+const installerTypes: Record<string, string> = { android: "application/vnd.android.package-archive", ios: "application/octet-stream", "linux-x64": "application/gzip", "linux-arm64": "application/gzip" };
+const checkPlatforms: readonly string[] = [...updatePlatforms, ...linuxNodePlatforms];
 
 /** Numeric x.y.z comparison; anything malformed is never treated as newer. */
 export function newerVersion(candidate: string, current: string) {
@@ -130,7 +135,7 @@ export class ClientUpdateSource {
     return { entry, type: installerTypes[platform], response: await this.mirror.download(entry.key) };
   }
   async check(platform: string, current: string, origin?: string, format?: string | null): Promise<ClientUpdate> {
-    if (!updatePlatforms.includes(platform as UpdatePlatform)) throw new Error("不支持的平台");
+    if (!checkPlatforms.includes(platform)) throw new Error("不支持的平台");
     const target = platform as UpdatePlatform, version = String(current).slice(0, 40);
     const manifest = await this.manifest();
     // Previously released Windows clients only accept a portable executable.
@@ -142,7 +147,7 @@ export class ClientUpdateSource {
   async downloads(origin?: string) {
     const manifest = await this.manifest();
     if (!manifest) return undefined;
-    const result: Partial<Record<UpdatePlatform, AppleDistribution & { name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
+    const result: Partial<Record<typeof updatePlatforms[number], AppleDistribution &{ name: string; url: string; size: number; version: string; tag: string; publishedAt: string; sha256: string }>> = {};
     for (const platform of updatePlatforms) {
       const entry = platform === "windows" ? manifest.platforms["windows-setup"] ?? manifest.platforms.windows : manifest.platforms[platform];
       if (entry) result[platform] = { name: entry.file, url: this.url(platform, entry, origin), size: entry.size, version: entry.version, tag: entry.tag, publishedAt: entry.publishedAt, sha256: entry.sha256,

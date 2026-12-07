@@ -13,6 +13,9 @@ struct DevicesView: View {
     @State private var actionError: String?
     @State private var loaded = false
     @State private var listFailed = false
+    @State private var linuxPairing: LinuxPairing?
+    @State private var pairingBusy = false
+    @State private var commandCopied = false
 
     private var node: NodeState? { workspace.state?.node }
     private var devices: [ManagedDevice] { displayedDevices }
@@ -23,6 +26,8 @@ struct DevicesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            Button { Task { await addLinux() } } label: { Label("添加 Linux", systemImage: "terminal") }
+                .buttonStyle(PillButtonStyle()).disabled(pairingBusy)
             if loaded && !listFailed && !devices.isEmpty {
                 DeviceSummaryBar(
                     onlineCount: onlineCount,
@@ -63,6 +68,7 @@ struct DevicesView: View {
             Button("已核实停止", role: .destructive) { Task { await reconcile(call) } }
             Button("取消", role: .cancel) {}
         } message: { _ in Text("请先检查设备实际执行结果。确认后不会重试原操作。") }
+        .sheet(item: $linuxPairing) { pairing in linuxSheet(pairing) }
         .onDebugUI { cmd, _ in
             if cmd == "d-reconcile" { reconciling = node?.unknownCalls.first }
         }
@@ -81,7 +87,42 @@ struct DevicesView: View {
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    private func linuxSheet(_ pairing: LinuxPairing) -> some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(pairing.command).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("在 Linux 上运行 · \(pairing.expiresAt.formatted(date: .omitted, time: .shortened)) 前有效 · 仅限一次")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                Button(commandCopied ? "已复制" : "复制命令") {
+                    UIPasteboard.general.string = pairing.command
+                    commandCopied = true
+                }
+                .buttonStyle(PillButtonStyle())
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("添加 Linux 机器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { linuxPairing = nil } } }
+        }
+        .presentationDetents([.medium])
+    }
+
     // MARK: Actions
+
+    private func addLinux() async {
+        pairingBusy = true
+        actionError = nil
+        defer { pairingBusy = false }
+        do {
+            commandCopied = false
+            linuxPairing = try await workspace.linuxPairing()
+        } catch {
+            actionError = coreMessage(error)
+        }
+    }
 
     private func syncDevices() {
         displayedDevices = DevicePresentation.stabilizeOnlineDevices(

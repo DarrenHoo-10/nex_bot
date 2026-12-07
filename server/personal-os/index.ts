@@ -74,6 +74,7 @@ import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-dow
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
+import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
@@ -709,7 +710,23 @@ export async function createPersonalApp(options: AppOptions) {
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
     if (url.pathname === "/api/client/downloads" && request.method === "GET") { json(response, 200, { ...await downloads.current(), ...await updates.downloads(requestOrigin) }); return; }
     if (url.pathname === "/api/client/update" && request.method === "GET") { json(response, 200, await updates.check(url.searchParams.get("platform") ?? "", url.searchParams.get("version") ?? "", requestOrigin, url.searchParams.get("format"))); return; }
-    const installer = /^\/api\/client\/installer\/(android|ios)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
+    if (url.pathname === LINUX_INSTALL_PATH && (request.method === "GET" || request.method === "HEAD")) {
+      const script = linuxInstallScript(requestOrigin);
+      response.writeHead(200, { "Content-Type": "text/x-shellscript; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(request.method === "HEAD" ? undefined : script);
+      return;
+    }
+    if (url.pathname === "/api/devices/claim" && request.method === "POST") {
+      // A Linux node exchanges the one-time code from the 设备 page for its own device credential.
+      if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      throttleLogin(remoteAddress);
+      const data = await body(request);
+      const name = typeof data.name === "string" ? Array.from(data.name).filter((char) => char >= " ").join("").trim().slice(0, 80) : "";
+      const pair = gateway.claimPairingCode(data.code, name);
+      if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
+      json(response, 200, { ...pair, coreId: clients.coreId() }); return;
+    }
+    const installer = /^\/api\/client\/installer\/(android|ios|linux-x64|linux-arm64)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     if (installer && request.method === "GET") {
       let found: Awaited<ReturnType<typeof updates.installer>>;
       try { found = await updates.installer(installer[1], installer[2]); } catch { json(response, 502, { error: "安装包暂时无法下载" }); return; }
@@ -1417,6 +1434,12 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
       if (url.pathname === "/api/devices") { json(response, 200, gateway.pair(text(data.name, 80), String(session.id))); return; }
+      if (url.pathname === "/api/devices/pairing-code") {
+        // Linux machines run with the workspace owner's tools, so only the owner adds one.
+        if (session.user_id !== store.owner) { json(response, 403, { error: "只有工作区所有者可以添加 Linux 机器" }); return; }
+        const pairing = gateway.createPairingCode(typeof data.name === "string" ? data.name : "");
+        json(response, 200, { ...pairing, command: linuxInstallCommand(requestOrigin, pairing.code) }); return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);

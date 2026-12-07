@@ -1,5 +1,6 @@
 // Stage the headless `tokendance-collector` sidecar binary for NexBot desktop clients
-// (Windows x64 and macOS arm64/x64 ONLY — mobile clients never bundle it).
+// (Windows x64, macOS arm64/x64) and the Linux node (x64/arm64). Mobile clients never bundle it.
+// A source build only produces the host's own target; any other target needs a prebuilt binary.
 //
 // Resolution order:
 //   1. NEX_SKIP_TOKENDANCE_COLLECTOR=1 -> skip
@@ -30,7 +31,7 @@ export const TOKENDANCE_DEFAULT_GIT_URL = "https://github.com/DarrenHoo-10/token
 const quotaPatch = fileURLToPath(new URL("../third_party/tokendance-collector/quota-windows.patch", import.meta.url));
 const collectorRevision = `${TOKENDANCE_COLLECTOR_COMMIT}-${createHash("sha256").update(readFileSync(quotaPatch)).digest("hex").slice(0, 16)}`;
 
-const SUPPORTED_TARGETS = new Set(["win32-x64", "darwin-arm64", "darwin-x64"]);
+const SUPPORTED_TARGETS = new Set(["win32-x64", "darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);
 
 export function collectorExecutableName(platform = process.platform) {
   return platform === "win32" ? "tokendance-collector.exe" : "tokendance-collector";
@@ -186,6 +187,13 @@ export async function prepareTokenDanceCollector({
   }
 
   const mustStage = required ?? (env.NEX_REQUIRE_TOKENDANCE_COLLECTOR === "1" || env.CI !== "true");
+  // cargo builds for the machine it runs on; a Windows build would hand the Linux node a .exe.
+  if (target !== `${process.platform}-${process.arch}`) {
+    const msg = `Cannot build tokendance-collector for ${target} on ${process.platform}-${process.arch}. Build it on ${target} and pass NEX_TOKENDANCE_COLLECTOR_BIN or NEX_TOKENDANCE_COLLECTOR_CACHE_DIR.`;
+    if (mustStage) throw new Error(msg);
+    console.warn(`[tokendance-collector] ${msg}`);
+    return { staged: false, reason: "cross-target" };
+  }
   const cargoBin = resolveCargoBin(platform);
   if (!cargoBin) {
     const msg = "Rust cargo toolchain not found. Install Rust or point NEX_TOKENDANCE_COLLECTOR_BIN to a binary with a matching sibling .version.";

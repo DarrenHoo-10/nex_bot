@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("resolveCollectorBinary", () => {
-  it("resolves packaged tokendance-collector next to client-node on Windows and macOS", () => {
+  it("resolves packaged tokendance-collector next to client-node on Windows, macOS and Linux", () => {
     const root = makeTempDir("nexbot-collector-pkg-");
     const clientNodeDir = path.join(root, "client-executor", "client-node");
     const collectorDir = path.join(root, "client-executor", "tokendance-collector");
@@ -36,8 +36,10 @@ describe("resolveCollectorBinary", () => {
 
     expect(resolveCollectorBinary({ env: {}, platform: "win32", arch: "x64", moduleUrl })).toBe(winExe);
     expect(resolveCollectorBinary({ env: {}, platform: "darwin", arch: "arm64", moduleUrl })).toBe(macBin);
-    // Non-desktop platforms do not bundle the collector sidecar unless explicitly overridden.
-    expect(resolveCollectorBinary({ env: {}, platform: "linux", arch: "x64", moduleUrl })).toBeUndefined();
+    // The Linux node ships the same layout.
+    expect(resolveCollectorBinary({ env: {}, platform: "linux", arch: "x64", moduleUrl })).toBe(macBin);
+    // Mobile and other platforms never bundle it.
+    expect(resolveCollectorBinary({ env: {}, platform: "android", arch: "arm64", moduleUrl })).toBeUndefined();
   });
 
   it("honors explicit env override even when packaged binary is absent", () => {
