@@ -1,6 +1,6 @@
 # Linux 节点（nexbot-node）
 
-让 NexBot 和 NexAgent 把配置好的 Linux 机器当开发机和服务器来用。2026-12-07 与用户讨论确定范围。
+让 NexBot 和 NexAgent 把配置好的 Linux 机器当开发机和服务器来用。2026-12-07 与用户讨论确定范围。使用教程见 [docs/linux-node.md](../linux-node.md)。
 
 ## 范围
 
