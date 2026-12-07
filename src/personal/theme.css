@@ -259,19 +259,9 @@
     overflow: clip;
   }
 
-  /* Android WebView: size the shell via synchronous CSS percentages instead of JS-driven --nex-vh so
-     keyboard resizes happen in the same layout frame without 1-frame rubber-banding. */
-  :root[data-android-webview="1"],
-  :root[data-android-webview="1"] body,
-  :root[data-android-webview="1"] #root {
-    height: 100%;
-    overflow: hidden;
-  }
-  :root[data-android-webview="1"] .workspace-stage,
-  :root[data-android-webview="1"] .workspace-stage > .app.rk-workspace {
-    height: 100%;
-    max-height: 100%;
-  }
+  /* Android WebView: no percentage or vh heights on the shell. The WebView resolves the
+     viewport height to 0 px, so `height: 100%` from :root collapses the workspace to a blank page
+     (0.9.83). The Android build rewrites 100dvh to the measured --nex-vh instead (f0f4a09d). */
 
   .rk-workspace {
     font-family: var(--font-sans);
