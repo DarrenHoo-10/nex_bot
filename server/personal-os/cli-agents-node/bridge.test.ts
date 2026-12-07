@@ -1607,7 +1607,11 @@ describe("media localization and startup prompts", () => {
     expect(card.questions?.[0]?.options.map((o) => o.label)).toEqual(["Yes, I trust this folder", "No, exit"]);
     const fake = hc.terminals.get(terminal)!;
     hc.onKeys = (term) => { term.screen = "❯ "; };
-    expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    // a choice card is answered with the option the user picked, as the clients send it (keyed by the question)
+    const question = card.questions![0]!.question;
+    expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: false });
+    expect(fake.pressed).toEqual([]);
+    expect(await t.call("answer", { id: card.id, decision: "allow", answers: { [question]: "Yes, I trust this folder" } })).toMatchObject({ ok: true, result: { outcome: "ok" } });
     expect(fake.pressed).toEqual(["enter"]);
   });
 });
