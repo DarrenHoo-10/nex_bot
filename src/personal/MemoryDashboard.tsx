@@ -4,7 +4,7 @@ import { api, listModels, str, type State } from './api';
 import { ModelPicker } from './components/ModelPicker';
 import { CoreMemoryEditor } from './CoreMemoryEditor';
 
-type Summary = { enabled: number; model: string; version: number; totalTokens: number; incomplete: boolean };
+type Summary = { enabled: number; model: string; fallbackModel?: string; version: number; totalTokens: number; incomplete: boolean };
 export function MemoryDashboard({ state, active }: { state: State; active: boolean }) {
   const [summary, setSummary] = useState<Summary>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -28,7 +28,7 @@ export function MemoryDashboard({ state, active }: { state: State; active: boole
     void load(); const timer = setInterval(() => void load(), 5000);
     return () => { generation.current++; clearInterval(timer); };
   }, [active, state.sync.privacyEpoch]);
-  async function save(change: { enabled?: boolean; model?: string }) {
+  async function save(change: { enabled?: boolean; model?: string; fallbackModel?: string }) {
     if (!summary || saving.current) return;
     const current = generation.current;
     saving.current = true; setBusy(true); setError('');
@@ -52,7 +52,8 @@ export function MemoryDashboard({ state, active }: { state: State; active: boole
         <input type="checkbox" role="switch" name="personalMemoryEnabled" checked={!!summary?.enabled} disabled={!summary || busy} onChange={event => void save({ enabled: event.target.checked })}/>
       </label>
       <div className="memory-overview-grid">
-        <div className="field"><span>记忆模型</span><ModelPicker key={JSON.stringify([state.config?.provider_id,state.config?.endpoint])} name="personalMemoryModel" label="选择记忆模型" value={summary?.model ?? ''} emptyLabel={`默认模型 · ${state.config?.default_model || '未配置'}`} disabled={!summary || busy} models={state.modelVisibility?.models} loadModels={()=>listModels({provider:str(state.config?.provider_id),endpoint:str(state.config?.endpoint),apiKey:''})} onChange={model=>void save({model})}/></div>
+        <div className="memory-model-fields"><div className="field"><span>记忆模型</span><ModelPicker key={JSON.stringify([state.config?.provider_id,state.config?.endpoint])} name="personalMemoryModel" label="选择记忆模型" value={summary?.model ?? ''} emptyLabel={`默认模型 · ${state.config?.default_model || '未配置'}`} disabled={!summary || busy} models={state.modelVisibility?.models} loadModels={()=>listModels({provider:str(state.config?.provider_id),endpoint:str(state.config?.endpoint),apiKey:''})} onChange={model=>void save({model})}/></div>
+        <div className="field"><span>备用模型</span><ModelPicker key={JSON.stringify(['fallback',state.config?.provider_id,state.config?.endpoint])} name="personalMemoryFallbackModel" label="选择备用模型" value={summary?.fallbackModel ?? ''} emptyLabel="不使用" disabled={!summary || busy} models={state.modelVisibility?.models} loadModels={()=>listModels({provider:str(state.config?.provider_id),endpoint:str(state.config?.endpoint),apiKey:''})} onChange={fallbackModel=>void save({fallbackModel})}/></div></div>
         <div className="memory-stats"><article><small>总 Token</small><strong data-memory-total>{summary ? `${summary.incomplete ? '≥ ' : ''}${summary.totalTokens.toLocaleString()}` : '—'}</strong></article></div>
       </div>
     </div>

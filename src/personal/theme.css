@@ -1702,8 +1702,14 @@
     gap: 16px;
     align-items: end;
   }
-  .rk-workspace .memory-overview-grid > .field {
+  .rk-workspace .memory-overview-grid > .field,
+  .rk-workspace .memory-model-fields > .field {
     margin: 0;
+  }
+  .rk-workspace .memory-model-fields {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
   }
   .rk-workspace .memory-overview-grid .memory-stats {
     display: grid;

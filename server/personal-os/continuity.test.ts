@@ -195,6 +195,41 @@ describe('Continuous personal assistant and memory',()=>{
     await memory.flush();await memory.flush();
     expect(fake.requests.length).toBeGreaterThan(0);expect(fake.requests.every(request=>request.model==='fixture-chat')).toBe(true);
   });
+  it('sends a failed memory or tidy-up call once more to the backup model, and keeps the backup model setting',async()=>{
+    const {app,bot,fake}=await fixture(),memory=app.runtime.memory.personal;
+    // the primary answers without a result (an outage, as far as Core can tell); the backup answers normally
+    fake.setOverride(body=>body.model==='broken-memory'||body.model==='broken-backup'?{error:{message:'synthetic outage'}}:undefined);
+    const models=()=>fake.requests.map(request=>request.model);
+    const usage=()=>app.store.all('SELECT model,status FROM assistant_usage ORDER BY created_at,rowid').map(row=>`${row.model}:${row.status}`);
+    const call={botId:bot,purpose:'compact',instruction:'summary',content:'source'};
+    expect(await assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'fixture-memory'}})).toBe('已收到，继续沿用已有约束。');
+    expect(models()).toEqual(['broken-memory','fixture-memory']);expect(usage()).toEqual(['broken-memory:invalid','fixture-memory:succeeded']);
+    // both fail: one error naming both; the same model is never tried twice; a cancelled or over-budget call is not retried
+    fake.requests.length=0;
+    await expect(assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'broken-backup'}})).rejects.toThrow('原文已保留；备用模型 broken-backup：模型整理未完整结束');
+    expect(models()).toEqual(['broken-memory','broken-backup']);
+    fake.requests.length=0;
+    await expect(assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'broken-memory'}})).rejects.toThrow('未完整结束');
+    const cancelled=new AbortController();cancelled.abort();
+    await expect(assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'fixture-memory'},signal:cancelled.signal})).rejects.toThrow();
+    await expect(assistantCompletion(app.store,{...call,purpose:'retain',model:'broken-memory',fallback:{model:'fixture-memory'},dailyBudget:1})).rejects.toThrow('预算');
+    expect(models()).toEqual(['broken-memory']);
+    // the setting: saved with the switch, kept when a save leaves it out, cleared with ''; memory upkeep and tidy-up use it
+    expect(()=>memory.saveGlobal({version:0,enabled:true,model:'broken-memory',fallbackModel:123})).toThrow('备用模型');
+    memory.saveGlobal({version:0,enabled:true,model:'broken-memory',fallbackModel:' fixture-memory '});
+    expect(memory.summary()).toMatchObject({model:'broken-memory',fallbackModel:'fixture-memory'});
+    expect(app.runtime.tidyModel(bot)).toMatchObject({model:'broken-memory',fallback:{model:'fixture-memory'}});
+    fake.requests.length=0;app.agents.publish(bot,'user','message','请记住此合成偏好','fallback-preference');
+    await memory.flush();await memory.flush();
+    expect(memory.rows(bot).length).toBeGreaterThan(0);expect(models()).toContain('broken-memory');expect(models()).toContain('fixture-memory');
+    memory.saveGlobal({version:1,enabled:true,model:'fixture-memory'});
+    expect(memory.summary()).toMatchObject({model:'fixture-memory',fallbackModel:'fixture-memory'});
+    const {CoreStore}=await import('./store.ts');const reopened=new CoreStore(app.store.dir,app.store.key,'synthetic-token');
+    try{expect(reopened.get('SELECT fallback_model FROM workspace_memory_settings')?.fallback_model).toBe('fixture-memory');}finally{reopened.close();}
+    memory.saveGlobal({version:2,enabled:true,fallbackModel:''});
+    expect(memory.summary()).toMatchObject({model:'fixture-memory',fallbackModel:''});expect(memory.fallback()).toBeUndefined();
+    expect(app.runtime.tidyModel(bot)).not.toHaveProperty('fallback');
+  });
   it('uses one persistent switch for existing and future assistants and rejects stale changes',async()=>{
     const {app,bot}=await fixture(), memory=app.runtime.memory.personal;
     const other=app.store.createBot('第二助手');

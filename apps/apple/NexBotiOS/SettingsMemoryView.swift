@@ -2,7 +2,8 @@ import SwiftUI
 import NexClientKit
 
 /// Settings 长期记忆 category (web `MemoryDashboard.tsx`): one account-wide switch, one memory model (empty follows the
-/// account default model) and lifetime memory token usage. External Hindsight settings and per-assistant statistics are hidden.
+/// account default model), a backup model (empty: none) and lifetime memory token usage. External Hindsight settings and
+/// per-assistant statistics are hidden.
 struct SettingsMemoryView: View {
     let workspace: WorkspaceStore
 
@@ -10,6 +11,7 @@ struct SettingsMemoryView: View {
     @State private var busy = false
     @State private var error = ""
     @State private var pickerOpen = false
+    @State private var fallbackPickerOpen = false
     /// Bumped on every connection change so a late answer from before is dropped.
     @State private var generation = 0
     @State private var saving = false
@@ -31,6 +33,9 @@ struct SettingsMemoryView: View {
                 ModelPickerField(label: "选择记忆模型", title: "记忆模型", value: summary?.model ?? "", emptyLabel: "默认模型 · \(defaultModel)",
                                  models: workspace.state?.modelVisibility.models, source: workspace.savedModelSource(),
                                  disabled: summary == nil || busy, isOpen: $pickerOpen, onChange: { save(model: $0) })
+                ModelPickerField(label: "选择备用模型", title: "备用模型", value: summary?.fallbackModel ?? "", emptyLabel: "不使用",
+                                 models: workspace.state?.modelVisibility.models, source: workspace.savedModelSource(),
+                                 disabled: summary == nil || busy, isOpen: $fallbackPickerOpen, onChange: { save(fallbackModel: $0) })
             }
             .padding(14).cardStyle()
             VStack(alignment: .leading, spacing: 6) {
@@ -58,7 +63,8 @@ struct SettingsMemoryView: View {
             case "mm-open": pickerOpen = true
             case "mm-close": pickerOpen = false
             case "mm-pick": save(model: arg == "-" ? "" : arg)
-            case "mm-state": mbLogUI("memory enabled=\(summary?.enabled.description ?? "nil") model=\(summary?.model ?? "nil") version=\(summary?.version ?? -1) total=\(summary?.totalLabel ?? "nil") error=\(error)")
+            case "mm-fallback": save(fallbackModel: arg == "-" ? "" : arg)
+            case "mm-state": mbLogUI("memory enabled=\(summary?.enabled.description ?? "nil") model=\(summary?.model ?? "nil") fallback=\(summary?.fallbackModel ?? "nil") version=\(summary?.version ?? -1) total=\(summary?.totalLabel ?? "nil") error=\(error)")
             default: break
             }
         }
@@ -76,14 +82,14 @@ struct SettingsMemoryView: View {
         }
     }
 
-    private func save(enabled: Bool? = nil, model: String? = nil) {
+    private func save(enabled: Bool? = nil, model: String? = nil, fallbackModel: String? = nil) {
         guard let current = summary, !saving else { return }
         let mine = generation
         saving = true; busy = true; error = ""
         Task {
             defer { saving = false; busy = false }
             do {
-                let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model ?? current.model, version: current.version)
+                let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model ?? current.model, fallbackModel: fallbackModel, version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

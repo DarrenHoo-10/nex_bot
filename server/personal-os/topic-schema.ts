@@ -59,6 +59,14 @@ export const nexagentMemorySchema = `
 CREATE TABLE IF NOT EXISTS cli_memory_state(id INTEGER PRIMARY KEY CHECK(id=1),covered_until INTEGER NOT NULL DEFAULT 0,covered_turn TEXT NOT NULL DEFAULT '',failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0) STRICT;
 `;
 
+/**
+ * Migration 86: the backup memory model, one of the default connection's models ('' = none). A memory or tidy-up call
+ * whose primary model fails is sent once more to it (assistant-model.ts). 85 is taken by the Hindsight adapter removal.
+ */
+export const memoryFallbackSchema = `
+ALTER TABLE workspace_memory_settings ADD COLUMN fallback_model TEXT NOT NULL DEFAULT '';
+`;
+
 export const topicSchema = `
 CREATE INDEX IF NOT EXISTS assistant_memories_bank ON assistant_memories(bot_id,status,kind);
 CREATE TABLE IF NOT EXISTS assistant_topic_evidence(topic_id TEXT NOT NULL,memory_id TEXT NOT NULL,added_at INTEGER NOT NULL,PRIMARY KEY(topic_id,memory_id)) STRICT;

@@ -592,10 +592,10 @@ extension WorkspaceStore {
     public func memorySummary() async throws -> MemorySummary {
         do { return try await client.memorySummary() } catch { throw report(error) }
     }
-    /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model).
-    /// `version` is the ``MemorySummary/version`` the caller last saw.
-    public func saveMemorySettings(enabled: Bool, model: String? = nil, version: Int) async throws -> MemorySummary {
-        do { return try await client.saveMemorySettings(enabled: enabled, model: model, version: version) } catch { throw report(error) }
+    /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model) and
+    /// the backup model (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
+    public func saveMemorySettings(enabled: Bool, model: String? = nil, fallbackModel: String? = nil, version: Int) async throws -> MemorySummary {
+        do { return try await client.saveMemorySettings(enabled: enabled, model: model, fallbackModel: fallbackModel, version: version) } catch { throw report(error) }
     }
 }
 

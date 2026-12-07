@@ -39,12 +39,40 @@ export class TruncatedOutput extends Error {
 }
 /** The daily allowance of background work is spent: no fault of the target being summarized. */
 export class BudgetSpent extends Error {}
-interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number }
+/** The backup memory model: where a memory or tidy-up call goes once more when its own model fails. */
+export interface FallbackModel { connectionId?: string; model: string }
+interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number }
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }): Promise<string | { text: string; truncated: boolean }> {
+  const primary = { connectionId: args.connectionId, model: args.model };
+  try {
+    return await completeWith(store, args, primary);
+  } catch (error) {
+    // One more try on the backup model when the primary failed: not for a spent allowance, a cancellation or a cut-off
+    // answer (a paid, valid receipt the caller handles), and never twice on the same model. Each try has its own usage row.
+    const name = args.fallback?.model.trim();
+    const backup = name ? { connectionId: args.fallback?.connectionId ?? args.connectionId, model: name } : undefined;
+    if (!backup || error instanceof BudgetSpent || error instanceof TruncatedOutput || args.signal?.aborted || sameModel(store, args.botId, primary, backup)) throw error;
+    try {
+      return await completeWith(store, args, backup);
+    } catch (second) {
+      if (second instanceof BudgetSpent || second instanceof TruncatedOutput || args.signal?.aborted) throw second;
+      throw new Error(`${errorText(error)}；备用模型 ${backup.model}：${errorText(second)}`, { cause: second });
+    }
+  }
+}
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+/** Whether two choices name the same connection and model (unresolvable ones count as different). */
+function sameModel(store: CoreStore, botId: string, a: { connectionId?: string; model?: string }, b: { connectionId?: string; model?: string }) {
+  try {
+    const first = store.modelConfig(botId, a), second = store.modelConfig(botId, b);
+    return first.connectionId === second.connectionId && first.model === second.model;
+  } catch { return false; }
+}
+async function completeWith(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }, use: { connectionId?: string; model?: string }): Promise<string | { text: string; truncated: boolean }> {
   // Memory and tidy-up name their provider and model; without them the assistant's chat model is used.
-  const model = store.modelConfig(args.botId, { connectionId: args.connectionId, model: args.model });
+  const model = store.modelConfig(args.botId, use);
   const limits = store.modelLimitSettings(model);
   const maximum = Math.min(args.maxOutput ?? 4096, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
   const reserved = tokens(args.instruction + args.content) + 128 + maximum;

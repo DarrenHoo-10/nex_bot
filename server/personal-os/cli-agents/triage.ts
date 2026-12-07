@@ -19,7 +19,7 @@
 // call is made per ended turn at most, the input is a few thousand characters,
 // the output is capped, and each session, each day and each moment has a limit.
 import type { CliRequestQuestion } from "../../../shared/cli-agents.ts";
-import { assistantCompletion } from "../assistant-model.ts";
+import { assistantCompletion, type FallbackModel } from "../assistant-model.ts";
 import type { CoreStore } from "../store.ts";
 
 /** The assistant_usage purpose of these calls, for the user's usage page. */
@@ -251,7 +251,7 @@ export function createTriage(model: ModelCaller, options: TriageOptions = {}): T
 // Core's model
 
 type Completion = (store: CoreStore, args: {
-  botId: string; purpose: string; connectionId?: string; model?: string; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number;
+  botId: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number;
 }) => Promise<string>;
 
 const SPENT = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens+output_tokens ELSE reserved_tokens END),0)";
@@ -273,7 +273,7 @@ export function triageUsage(store: CoreStore): number {
  */
 export function assistantModelCaller(
   store: CoreStore,
-  resolve: (botId: string) => { connectionId?: string; model?: string } = () => ({}),
+  resolve: (botId: string) => { connectionId?: string; model?: string; fallback?: FallbackModel } = () => ({}),
   complete: Completion = assistantCompletion,
 ): ModelCaller {
   return {

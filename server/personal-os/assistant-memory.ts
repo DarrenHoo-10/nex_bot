@@ -1,5 +1,5 @@
 import { CoreStore, hash, id, now, text, type Row } from './store.ts';
-import { assistantCompletion, effectiveDailyBudget, jsonObject, MEMORY_BUDGET_EXHAUSTED, tokens } from './assistant-model.ts';
+import { assistantCompletion, effectiveDailyBudget, jsonObject, MEMORY_BUDGET_EXHAUSTED, tokens, type FallbackModel } from './assistant-model.ts';
 import { policyTools } from './policy.ts';
 import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
@@ -78,13 +78,19 @@ export class AssistantMemory {
   settings(botId: string): Row {
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error('助手不存在');
     const settings = this.store.get('SELECT * FROM assistant_memory_settings WHERE bot_id=?', botId) ?? { bot_id: botId, enabled: 0, daily_budget: 100000, version: 0, cursor_seq: 0, cursor_offset: 0, updated_at: 0, last_success: null, last_error: null, next_attempt: 0, consolidated_at: 0, profile_at: 0 };
-    return { ...settings, model: this.globalSettings().model };
+    const global = this.globalSettings();
+    return { ...settings, model: global.model, fallbackModel: global.fallbackModel };
   }
   enabled(botId: string) {
     const policy = this.store.get('SELECT * FROM bot_policies WHERE bot_id=?', botId);
     return !!this.globalSettings().enabled && !!this.settings(botId).enabled && !!policy && this.store.get('SELECT status FROM bots WHERE id=?',botId)?.status==='active' && policyTools(policy).includes('memory.search');
   }
-  globalSettings() { return this.store.get('SELECT enabled,model,version FROM workspace_memory_settings WHERE id=1')!; }
+  globalSettings() { return this.store.get('SELECT enabled,model,fallback_model fallbackModel,version FROM workspace_memory_settings WHERE id=1')!; }
+  /** The backup model of memory and tidy-up calls, on the default connection like the memory model; undefined when none is set. */
+  fallback(): FallbackModel | undefined {
+    const model = String(this.globalSettings().fallbackModel ?? '').trim();
+    return model ? { connectionId: this.store.defaultConnection()?.id as string | undefined, model } : undefined;
+  }
   summary() {
     const totals = this.store.get("SELECT COALESCE(SUM(COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)),0) tokens,COALESCE(SUM(CASE WHEN u.input_tokens IS NULL OR u.output_tokens IS NULL THEN 1 ELSE 0 END),0) unknown FROM assistant_usage u JOIN bots b ON b.id=u.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND u.purpose NOT IN ('compact','maintain','cli-session-summary')", this.store.workspace, this.store.owner)!;
     return { ...this.globalSettings(), totalTokens: Number(totals.tokens), incomplete: Number(totals.unknown)>0 };
@@ -95,9 +101,11 @@ export class AssistantMemory {
     if (typeof data.enabled!=='boolean') throw new Error('记忆开关无效');
     const model = data.model===undefined ? String(old.model) : data.model;
     if (typeof model!=='string' || model.trim().length>200) throw new Error('记忆模型 ID 无效');
+    const fallbackModel = data.fallbackModel===undefined ? String(old.fallbackModel ?? '') : data.fallbackModel;
+    if (typeof fallbackModel!=='string' || fallbackModel.trim().length>200) throw new Error('备用模型 ID 无效');
     this.pause();
     this.store.transaction(() => {
-      this.store.run('UPDATE workspace_memory_settings SET enabled=?,model=?,version=version+1 WHERE id=1', data.enabled ? 1 : 0,model.trim());
+      this.store.run('UPDATE workspace_memory_settings SET enabled=?,model=?,fallback_model=?,version=version+1 WHERE id=1', data.enabled ? 1 : 0,model.trim(),fallbackModel.trim());
       for (const bot of this.store.all('SELECT id FROM bots WHERE workspace_id=? AND owner_user_id=?',this.store.workspace,this.store.owner)) {
         const settings = this.settings(String(bot.id));
         const starting = !settings.version || (!old.enabled && data.enabled);
@@ -121,7 +129,7 @@ export class AssistantMemory {
     if (model.length > 200) throw new Error('模型 ID 过长');
     if (data.enabled) this.store.modelConfig(botId);
     this.store.transaction(() => {
-      this.saveGlobal({ enabled: data.enabled, model, version: this.globalSettings().version });
+      this.saveGlobal({ enabled: data.enabled, model, fallbackModel: data.fallbackModel, version: this.globalSettings().version });
       this.store.run('UPDATE assistant_memory_settings SET model=?,daily_budget=? WHERE bot_id=?',model,budget,botId);
     });
     this.changed(); return this.settings(botId);
@@ -335,7 +343,7 @@ export class AssistantMemory {
   async call(settings: Row, purpose: string, instruction: string, content: unknown, signal: AbortSignal) {
     this.check(settings, signal);
     const controller=new AbortController();
-    const job=assistantCompletion(this.store, { botId: String(settings.bot_id), purpose, connectionId: this.store.defaultConnection()?.id as string | undefined, model: String(settings.model) || this.store.modelConfig().model, dailyBudget: Number(settings.daily_budget), instruction: rules + '\n' + instruction, content: JSON.stringify(content), signal:AbortSignal.any([signal,controller.signal]) });
+    const job=assistantCompletion(this.store, { botId: String(settings.bot_id), purpose, connectionId: this.store.defaultConnection()?.id as string | undefined, model: String(settings.model) || this.store.modelConfig().model, fallback: this.fallback(), dailyBudget: Number(settings.daily_budget), instruction: rules + '\n' + instruction, content: JSON.stringify(content), signal:AbortSignal.any([signal,controller.signal]) });
     this.requests.set(controller,{botId:String(settings.bot_id),job});
     let result:string;try{result=await job;}finally{this.requests.delete(controller);}
     if(controller.signal.aborted)throw new Error('记忆请求已取消');
