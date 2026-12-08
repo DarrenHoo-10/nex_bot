@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [Core 卡顿：飞书回复补投改为游标 · 仅 Core 部署（2026-12-08）](core-feishu-reply-cursor-20261208.md)
 - [Core 记忆索引空转、Android 白屏与 Windows 更新后重启 · 0.9.84 四端发布记录（2026-12-08）](core-loop-android-blank-0984-release-20261208.md)
 - [Core 卡顿：记忆主题索引空转修复 · 仅 Core 部署（2026-12-08）](core-topic-index-loop-20261208.md)
 - [Codex 分叉接管与目录信任卡片、iOS 发送可靠性及近期优化 · 0.9.83 四端发布记录（2026-12-07）](codex-takeover-trust-ios-send-0983-release-20261207.md)
