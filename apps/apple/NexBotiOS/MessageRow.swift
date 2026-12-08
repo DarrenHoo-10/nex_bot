@@ -36,9 +36,9 @@ struct ChatMarkdown: View {
     }
 
     @ViewBuilder private func ordinary(_ source: String) -> some View {
-        let document = ChatDocument(source)
+        let document = pending ? ChatDocument(source) : ChatDocument.cached(source)
         if let html = document.staticHTML {
-            StaticHTMLMessage(fragment: html, fontSize: size)
+            StaticHTMLMessage(fragment: html, fontSize: size, pending: pending)
         } else {
             ChatMarkdownBlocks(blocks: document.blocks, fontSize: size)
                 .textSelection(.enabled)

@@ -3,12 +3,16 @@ import NexClientKit
 import NexMarkdown
 
 /// Native GFM renderer plus file-path chips and inline attachment links (`Shared/ChatMarkdownBlocks.swift`).
-struct ChatMarkdown: View {
+struct ChatMarkdown: View, Equatable {
     let source: String
     var fontSize: CGFloat = 14
     /// Shrink to the content width (user bubbles) instead of filling the column.
     var hug = false
     var pending = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.source == rhs.source && lhs.fontSize == rhs.fontSize && lhs.hug == rhs.hug && lhs.pending == rhs.pending
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: fontSize * 0.6) {
@@ -22,9 +26,9 @@ struct ChatMarkdown: View {
     }
 
     @ViewBuilder private func ordinary(_ source: String) -> some View {
-        let document = ChatDocument(source)
+        let document = pending ? ChatDocument(source) : ChatDocument.cached(source)
         if let html = document.staticHTML {
-            StaticHTMLMessage(fragment: html, fontSize: fontSize)
+            StaticHTMLMessage(fragment: html, fontSize: fontSize, pending: pending)
         } else {
             ChatMarkdownBlocks(blocks: document.blocks, fontSize: fontSize)
                 .textSelection(.enabled)

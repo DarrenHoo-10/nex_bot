@@ -279,7 +279,7 @@ private struct MessageList: View {
         }
     }
 
-    /// Scrolls to the earliest unread message or unread topic card when entering an unread chat, otherwise to the end.
+    /// Scrolls to the earliest unread message or unread topic card when entering an unread chat, otherwise stays at the end.
     private func settleAtBottom(_ proxy: ScrollViewProxy) async {
         settled = false
         guard conversation.isLoaded else { return }
@@ -287,26 +287,20 @@ private struct MessageList: View {
             if let unreadID = conversation.unreadAnchorID,
                conversation.messages.contains(where: { $0.id == unreadID }) {
                 atBottom = false
-                for delay in [0, 60, 300] {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo("msg:\(unreadID)", anchor: .top)
-                }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo("msg:\(unreadID)", anchor: .top)
             } else if let unreadTopicID = conversation.unreadTopicAnchorID,
                       conversation.topics.contains(where: { $0.id == unreadTopicID }) {
                 atBottom = false
-                for delay in [0, 60, 300] {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
-                }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo("topic:\(unreadTopicID)", anchor: .top)
             } else {
                 atBottom = true
-                for delay in [0, 60, 300] {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
+                await Task.yield()
+                guard !Task.isCancelled, atBottom else { return }
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
         settled = true

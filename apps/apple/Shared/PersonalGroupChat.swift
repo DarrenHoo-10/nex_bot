@@ -40,6 +40,9 @@ struct NativeGroupPanel: View {
     @State private var errorText = ""
     @State private var loadError = ""
     @State private var revision = 0
+    @State private var optimisticMessages: [(afterSeq: Int, message: NativeGroupMessage)] = []
+    @State private var scrollToBottomTick = 0
+    @State private var following = true
     @Environment(\.scenePhase) private var phase
 
     init(workspace: WorkspaceStore, target: NativeGroupTarget) {
@@ -102,7 +105,12 @@ struct NativeGroupPanel: View {
                     if let before { fields["before"] = .number(Double(before)) }
                     let page = try await groupRequest(workspace, "history", fields, as: NativeGroupHistory.self)
                     try Task.checkCancellation()
-                    history = page
+                    if history != page { history = page }
+                    if !optimisticMessages.isEmpty {
+                        optimisticMessages.removeAll { opt in
+                            page.messages.contains { $0.senderId == nil && $0.seq > opt.afterSeq && $0.content == opt.message.content }
+                        }
+                    }
                     loadError = ""
                     if before == nil, let last = page.messages.last?.seq, page.group.readSeq < last {
                         try await workspace.client.post("/api/groups/read", body: ["groupId": .string(groupID), "seq": .number(Double(last))] as GroupFields)
@@ -125,15 +133,24 @@ struct NativeGroupPanel: View {
 
     private func name(_ id: String) -> String { workspace.bots.first { $0.id == id }?.name ?? "已离群助手" }
 
+    private func displayedMessages(_ page: NativeGroupHistory) -> [NativeGroupMessage] {
+        guard !optimisticMessages.isEmpty else { return page.messages }
+        let pending = optimisticMessages.compactMap { opt -> NativeGroupMessage? in
+            page.messages.contains { $0.senderId == nil && $0.seq > opt.afterSeq && $0.content == opt.message.content } ? nil : opt.message
+        }
+        return pending.isEmpty ? page.messages : page.messages + pending
+    }
+
     private func messages(_ page: NativeGroupHistory) -> some View {
-        ScrollViewReader { proxy in
+        let items = displayedMessages(page)
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if page.hasMore, let seq = page.messages.first?.seq {
                         Button("较早消息") { before = seq }
                     }
-                    if before != nil { Button("返回最新消息") { before = nil } }
-                    ForEach(page.messages) { message in
+                    if before != nil { Button("返回最新消息") { before = nil; following = true } }
+                    ForEach(items) { message in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 if let bot = workspace.bots.first(where: { $0.id == message.senderId }) {
@@ -143,10 +160,10 @@ struct NativeGroupPanel: View {
                             }
                             if let quote = message.quoteId {
                                 Button {
-                                    if page.messages.contains(where: { $0.id == quote }) { proxy.scrollTo(quote, anchor: .center) }
+                                    if items.contains(where: { $0.id == quote }) { following = false; proxy.scrollTo(quote, anchor: .center) }
                                     else { jump(to: quote) }
                                 } label: {
-                                    Text("↩ " + (page.messages.first { $0.id == quote }?.content ?? "查看引用原文"))
+                                    Text("↩ " + (items.first { $0.id == quote }?.content ?? "查看引用原文"))
                                         .lineLimit(1).font(.caption)
                                 }
                             }
@@ -158,9 +175,19 @@ struct NativeGroupPanel: View {
                             messageActions(message, page)
                         }.chatSelectable(message.id, selection: $messageSelection).id(message.id)
                     }
+                    Color.clear.frame(height: 1).id("group-bottom")
+                        .onAppear { following = true }
+                        .onDisappear { following = false }
                 }.padding().frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
+            .onChange(of: scrollToBottomTick) { _, _ in
+                following = true
+                proxy.scrollTo("group-bottom", anchor: .bottom)
+            }
+            .onChange(of: items.last?.id) { _, _ in
+                if following { proxy.scrollTo("group-bottom", anchor: .bottom) }
+            }
         }
     }
 
@@ -269,15 +296,35 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
-        guard !dictating else { return }
+        guard !dictating, !busy else { return }
         let fields: GroupFields = ["mentions": .array(targets.map(JSONValue.string))]
         if let assigning { submit("mention", fields.merging(["messageId": .string(assigning.id)]) { _, v in v }, clear: true); return }
         var body = fields
-        body["content"] = .string(draft)
-        body["fileIds"] = .array(attachments.map { .string($0.id) })
-        if let reply { body["quoteId"] = .string(reply.id) }
+        let content = draft
+        let chosenTargets = targets
+        let chosenReply = reply
+        let chosenFiles = attachments
+        body["content"] = .string(content)
+        body["fileIds"] = .array(chosenFiles.map { .string($0.id) })
+        if let chosenReply { body["quoteId"] = .string(chosenReply.id) }
         if discussion { body["summaryBotId"] = .string(summarizer) }
-        submit("send", body, clear: true)
+        let afterSeq = history?.messages.last?.seq ?? 0
+        let tempID = "optimistic:\(UUID().uuidString)"
+        let optimistic = NativeGroupMessage(
+            id: tempID,
+            author: "我",
+            content: content,
+            route: "pending",
+            note: "",
+            seq: afterSeq + 1,
+            senderId: nil,
+            quoteId: chosenReply?.id,
+            mentions: chosenTargets,
+            files: chosenFiles
+        )
+        optimisticMessages.append((afterSeq: afterSeq, message: optimistic))
+        scrollToBottomTick += 1
+        submit("send", body, clear: true, optimisticID: tempID)
     }
 
     private func action(_ op: String, _ message: NativeGroupMessage, _ delivery: NativeGroupDelivery? = nil) {
@@ -286,24 +333,35 @@ struct NativeGroupPanel: View {
         submit(op, fields)
     }
 
-    private func submit(_ op: String, _ fields: GroupFields, clear: Bool = false) {
+    private func submit(_ op: String, _ fields: GroupFields, clear: Bool = false, optimisticID: String? = nil) {
         guard !busy else { return }
         busy = true
         errorText = ""
         let submittedDraft = draft
         let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
+        if clear && optimisticID != nil {
+            draft = ""
+            targets = []; reply = nil; assigning = nil
+            discussion = false; summarizer = ""; attachments = []; before = nil
+        }
         Task {
             defer { busy = false }
             do {
                 _ = try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
                 mutation = NativeGroupMutation()
-                if clear {
+                if clear && optimisticID == nil {
                     if draft == submittedDraft { draft = "" }
                     targets = []; reply = nil; assigning = nil
                     discussion = false; summarizer = ""; attachments = []; before = nil
                 }
                 revision += 1
-            } catch { errorText = CoreError.wrap(error).message }
+            } catch {
+                if let optimisticID {
+                    optimisticMessages.removeAll { $0.message.id == optimisticID }
+                    if draft.isEmpty { draft = submittedDraft }
+                }
+                errorText = CoreError.wrap(error).message
+            }
         }
     }
 

@@ -727,7 +727,7 @@ public struct CliSendResult: Decodable, Sendable {
 }
 struct CliOutcomeResult: Decodable, Sendable { let outcome: String? }
 
-public struct CliQueuedEntry: Decodable, Identifiable, Sendable {
+public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public let id: String
     public let version: Int
     public let text: String
@@ -735,7 +735,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Sendable {
     public var revisesMessageId: String? = nil
     public var errorCode: String? = nil
 }
-public struct CliSessionQueue: Decodable, Sendable {
+public struct CliSessionQueue: Decodable, Equatable, Sendable {
     public let sessionKey: String
     public let entries: [CliQueuedEntry]
     public let paused: Bool
@@ -760,6 +760,7 @@ public enum CliServerMessage: Sendable {
     case summary(waiting: Int, running: Int)
     case requests(key: CliSessionKey, requests: [CliRequest])
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
+    case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -773,6 +774,7 @@ public enum CliServerMessage: Sendable {
     private struct SummaryBody: Decodable { let waiting: Int; let running: Int }
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
+    private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
 
     /// Nil for anything that is not a known, well-formed message.
@@ -808,6 +810,7 @@ public enum CliServerMessage: Sendable {
         case "summary": return body(SummaryBody.self).map { .summary(waiting: $0.waiting, running: $0.running) }
         case "requests": return body(RequestsBody.self).map { b in .requests(key: b.key, requests: b.requests.values.filter { $0.key == b.key }) }
         case "request.resolved": return body(ResolvedBody.self).map { .requestResolved(key: $0.key, id: $0.id, by: $0.by) }
+        case "telemetry": return body(TelemetryBody.self).map { .telemetry(key: $0.key, telemetry: $0.telemetry) }
         case "pong": return .pong
         default: return nil
         }

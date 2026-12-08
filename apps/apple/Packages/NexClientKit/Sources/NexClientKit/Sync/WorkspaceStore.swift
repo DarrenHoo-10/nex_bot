@@ -646,8 +646,11 @@ public final class WorkspaceStore {
     }
 
     func offline() {
-        clearContent(invalidateDisk: false, preserveAcceptedOptimistic: true)
-        connection = .resyncing; notice = Self.resyncMessage
+        // Retain visible messages and state across transient disconnects instead of blanking
+        // the active transcript; generation mismatches still clear content in `handleChange`.
+        needsLiveCatchUp = true
+        connection = .resyncing
+        notice = Self.resyncMessage
     }
 
     /// Routes an error: ends the session when needed, otherwise returns it for display.

@@ -172,7 +172,7 @@ struct FinanceTopicsView: View {
                 topHeader
                 Divider().overlay(Theme.border)
             }
-            if workspace.connection != .connected {
+            if workspace.connection != .connected && topics.isEmpty && messages.isEmpty {
                 VStack(spacing: 10) {
                     Spacer()
                     ProgressView("正在重新同步…")
@@ -211,6 +211,7 @@ struct FinanceTopicsView: View {
                         .padding(.horizontal, 14).padding(.vertical, 14)
                         .frame(maxWidth: .infinity)
                     }
+                    .defaultScrollAnchor(.bottom)
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
@@ -241,18 +242,14 @@ struct FinanceTopicsView: View {
                         guard selected != nil, topicScrollRevision > 0, focusedMessageID == nil else { return }
                         if let target = unreadMessageAnchor, messages.contains(where: { $0.id == target }) {
                             atBottom = false
-                            for delay in [0, 80, 260] {
-                                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-                                guard !Task.isCancelled else { return }
-                                proxy.scrollTo(target, anchor: .top)
-                            }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            proxy.scrollTo(target, anchor: .top)
                         } else if !messages.isEmpty {
                             atBottom = true
-                            for delay in [0, 80, 260] {
-                                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-                                guard !Task.isCancelled else { return }
-                                proxy.scrollTo("topic-bottom", anchor: .bottom)
-                            }
+                            await Task.yield()
+                            guard !Task.isCancelled, atBottom else { return }
+                            proxy.scrollTo("topic-bottom", anchor: .bottom)
                         }
                     }
                     .onChange(of: messages.count) { _, _ in
@@ -261,6 +258,11 @@ struct FinanceTopicsView: View {
                             atBottom = false
                             DispatchQueue.main.async { proxy.scrollTo(focus, anchor: .center) }
                         } else if atBottom && selected != nil {
+                            proxy.scrollTo("topic-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: streaming) { _, next in
+                        if !next.isEmpty && atBottom && selected != nil && focusedMessageID == nil {
                             proxy.scrollTo("topic-bottom", anchor: .bottom)
                         }
                     }
@@ -304,8 +306,8 @@ struct FinanceTopicsView: View {
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
         .onChange(of: workspace.connection) { _, value in
-            if value != .connected {
-                topics = []; messages = []; hasOlder = false; taskRows = []; readSeq = [:]; generation += 1
+            if value == .connected {
+                Task { await reload(); await loadSelected() }
             }
         }
         .onDisappear { generation += 1; workspace.leaveTopics(botID: botID) }

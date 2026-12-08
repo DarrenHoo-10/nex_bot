@@ -147,14 +147,14 @@ struct AgentSessionsView: View {
                         model.select(key)
                     }
                 } else if let key = model.selectedKey, model.selected != nil {
-                    // A session being started is the session itself; the computer starts it in the background.
+                    // Keep the same logical identity across launch -> target promotion so the transcript and composer stay mounted.
                     AgentSessionDetail(
                         model: model,
                         workspace: workspace,
                         key: key,
                         openAssistant: openAssistant
                     ) { model.select($0) }
-                        .id(key)
+                        .id(model.launchedFrom[key] ?? key)
                 } else {
                     VStack(spacing: 12) {
                         BrandMark(size: 40, agent: true)
@@ -205,7 +205,7 @@ struct AgentSessionsView: View {
                     guard pushed == key else { return }
                     model.select(next); pushed = next
                 }
-                .id(key)
+                .id(model.launchedFrom[key] ?? key)
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)

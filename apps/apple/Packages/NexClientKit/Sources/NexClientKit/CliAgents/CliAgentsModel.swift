@@ -37,6 +37,7 @@ public final class CliAgentsModel {
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], more: Bool?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
+    public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     public private(set) var supervision: CliSupervision?
@@ -1137,9 +1138,13 @@ public final class CliAgentsModel {
         case .output:
             terminal?.handle(event)
         case .message(let message):
-            touch()
+            let touchesRequestsOrList: Bool = switch message {
+            case .list, .listDelta, .requests, .requestResolved: true
+            default: false
+            }
+            if touchesRequestsOrList { touch() }
             apply(message)
-            scheduleExpiry()
+            if touchesRequestsOrList { scheduleExpiry() }
             switch message {
             case .termOpened, .termSize, .termClosed, .error: terminal?.handle(event)
             default: break
@@ -1150,7 +1155,10 @@ public final class CliAgentsModel {
     private func apply(_ message: CliServerMessage) {
         switch message {
         case .queue(let queue):
-            if subscribed[queue.sessionKey] != nil { queues[queue.sessionKey] = queue }
+            if subscribed[queue.sessionKey] != nil, queues[queue.sessionKey] != queue { queues[queue.sessionKey] = queue }
+        case .telemetry(let key, let telemetry):
+            guard subscribed[key] != nil else { return }
+            if telemetries[key] != telemetry { telemetries[key] = telemetry }
         case .workbench(let rows):
             workbenchGeneration += 1
             setWorkbench(rows)
@@ -1177,8 +1185,8 @@ public final class CliAgentsModel {
                 if let at = next.firstIndex(where: { $0.key == session.key }) { next[at] = session } else { next.append(session) }
             }
             if !removes.isEmpty { let gone = Set(removes); next.removeAll { gone.contains($0.key) } }
-            sessions = next
-            if let newDevices { devices = newDevices }
+            if sessions != next { sessions = next }
+            if let newDevices, devices != newDevices { devices = newDevices }
             settleLaunches()
             evaluateNotifications()
         case .cachedItems(let key, let items, let more, let snapshot):
@@ -1195,7 +1203,7 @@ public final class CliAgentsModel {
             t.loaded = true
             t.error = nil
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
-            transcripts[key] = t
+            if transcripts[key] != t { transcripts[key] = t }
             let tail = StoredTail(marks: snapshot, items: combined, translationEnabled: t.translationEnabled)
             cachedTails[key] = tail
             Task {
@@ -1224,7 +1232,7 @@ public final class CliAgentsModel {
                 if let more { t.more = more }
             }
             t.loaded = true; t.error = nil
-            transcripts[key] = t
+            if transcripts[key] != t { transcripts[key] = t }
         case .requests(let key, let list):
             requests.setPending(key, list)
             evaluateNotifications()
