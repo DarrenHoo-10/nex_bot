@@ -205,6 +205,7 @@ else {
         createNode: createClientNode,
         changed: () => tray?.refresh(),
         sessionRefreshed,
+        machineId: clientInstanceId(),
       });
     }
     try {
@@ -309,7 +310,9 @@ else {
       await device?.start(saved);
     });
     ipcMain.handle("client:forget-login", async (event) => {
-      validate(event); loginEpoch++; await device?.stop({ revoke: true }); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
+      // Returning to the login screen (e.g. session expiry) stops the local executor without
+      // revoking the device record on Core; explicit logout already calls client:device-stop.
+      validate(event); loginEpoch++; await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
       saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:disconnect", async (event) => {

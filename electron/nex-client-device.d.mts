@@ -36,6 +36,7 @@ export class ClientDevice {
     changed?(): void;
     interval?: number;
     sessionRefreshed?(next: unknown): unknown;
+    machineId?: string;
   });
   timer?: ReturnType<typeof setTimeout>;
   state(): ClientDeviceState;

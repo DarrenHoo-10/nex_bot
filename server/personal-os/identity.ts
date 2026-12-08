@@ -4,7 +4,9 @@ import { ClientIdentity } from "./clients.ts";
 import { identityBase, IdentityError, NexUserProvider, NEX_USER_ORIGIN, type UpstreamSession } from "./identity-provider.ts";
 
 /** Longest a Core login lives without a refresh; the upstream session can end it sooner. */
-export const SESSION_MAX_MS = 90 * 24 * 60 * 60_000;
+export const SESSION_MAX_MS = 30 * 24 * 60 * 60_000;
+/** Within this window of an unextendable upstream expiry, refresh stays idempotent instead of rotating live tokens. */
+const REFRESH_CEILING_WINDOW_MS = 30 * 60_000;
 
 interface LoginClient { name: string; instanceHash?: string }
 interface LoginSecret extends LoginClient { account: string; nonce: string; version: number; purpose: "login" | "link"; operator?: string }
@@ -241,8 +243,14 @@ export class CoreIdentity {
     const upstream = JSON.parse(this.store.decrypt(String(encrypted.ciphertext))) as UpstreamSession;
     const upstreamExpiry = Number(upstream.expiresAt);
     if (!Number.isSafeInteger(upstreamExpiry)) throw new IdentityError(409, "账号会话信息不完整，请重新登录");
-    const at = now(), expiresAt = Math.min(upstreamExpiry, at + SESSION_MAX_MS);
+    const at = now(), currentExpiry = Number(session.expires_at), expiresAt = Math.min(upstreamExpiry, at + SESSION_MAX_MS);
     if (expiresAt <= at) throw new IdentityError(401, "登录已失效，请重新登录");
+    // When already within 30 minutes of a hard upstream ceiling that cannot be extended further,
+    // rotating the token adds zero lifetime while racing with in-flight cookies/requests.
+    if (expiresAt <= currentExpiry && expiresAt - at <= REFRESH_CEILING_WINDOW_MS) {
+      this.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", at, session.id);
+      return { token, sessionId: String(session.id), expiresAt: currentExpiry, coreId: this.clients.coreId(), protocol: "native-v1", version: 1 };
+    }
     const next = randomBytes(32).toString("base64url");
     const rotated = this.store.transaction(() => {
       // The old hash is part of the predicate: two concurrent refreshes cannot

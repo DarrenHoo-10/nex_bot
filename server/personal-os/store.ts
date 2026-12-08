@@ -828,6 +828,12 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });
       });
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=87")) this.transaction(() => {
+      const schema = `ALTER TABLE devices ADD COLUMN machine_id TEXT;
+        CREATE UNIQUE INDEX IF NOT EXISTS devices_machine ON devices(workspace_id, owner_user_id, machine_id) WHERE machine_id IS NOT NULL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 87, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

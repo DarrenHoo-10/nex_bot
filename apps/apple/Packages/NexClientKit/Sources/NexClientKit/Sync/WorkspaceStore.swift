@@ -310,6 +310,7 @@ public final class WorkspaceStore {
     @ObservationIgnored private var tokenGeneration = 0
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var sessionExpiry: Double?
+    @ObservationIgnored private var refreshCeiling: Double?
     @ObservationIgnored private var sessionCoreID: String?
     @ObservationIgnored private var persistRefresh: (@MainActor (LoginSession) async -> Void)?
     /// Clock for the refresh policy; tests replace it.
@@ -490,7 +491,7 @@ public final class WorkspaceStore {
     /// (epoch ms) is within 30 minutes, checked on the fallback tick, on ``start()`` and by ``refreshSessionIfNeeded()``.
     /// `AppModel` does this for you. `persist` runs after the new token is already in use; it must save the credential.
     public func enableSessionRefresh(expiresAt: Double, coreID: String, persist: @escaping @MainActor (LoginSession) async -> Void) {
-        sessionExpiry = expiresAt; sessionCoreID = coreID; persistRefresh = persist
+        sessionExpiry = expiresAt; refreshCeiling = nil; sessionCoreID = coreID; persistRefresh = persist
     }
 
     /// Lead time before expiry at which a refresh starts (30 minutes, as on Android).
@@ -507,6 +508,7 @@ public final class WorkspaceStore {
     public func refreshSessionIfNeeded() async {
         if let task = refreshTask { await task.value; return }
         guard !ended, let expiry = sessionExpiry, Self.shouldRefresh(now: now(), expiresAt: expiry) else { return }
+        if let ceiling = refreshCeiling, expiry <= ceiling { return }
         let task = Task { await performSessionRefresh() }
         refreshTask = task
         await task.value
@@ -518,10 +520,19 @@ public final class WorkspaceStore {
             let granted = try await client.refreshSession()
             guard !granted.token.isEmpty, granted.coreId == (sessionCoreID ?? sync?.coreId ?? granted.coreId), granted.expiresAt > 0 else { return }
             guard !ended else { return }
-            tokenGeneration += 1
-            client = client.withToken(granted.token)
+            if Self.shouldRefresh(now: now(), expiresAt: granted.expiresAt) {
+                refreshCeiling = granted.expiresAt
+            } else {
+                refreshCeiling = nil
+            }
+            let unchanged = granted.token == client.token && granted.expiresAt == sessionExpiry
             sessionExpiry = granted.expiresAt
-            if started { openStream() }
+            guard !unchanged else { return }
+            if granted.token != client.token {
+                tokenGeneration += 1
+                client = client.withToken(granted.token)
+                if started { openStream() }
+            }
             await persistRefresh?(granted)
         } catch {
             let e = CoreError.wrap(error)

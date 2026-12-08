@@ -12,7 +12,7 @@ import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview } from "./file-preview.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
-import { DeviceGateway } from "./devices.ts";
+import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
@@ -725,7 +725,7 @@ export async function createPersonalApp(options: AppOptions) {
       throttleLogin(remoteAddress);
       const data = await body(request);
       const name = typeof data.name === "string" ? Array.from(data.name).filter((char) => char >= " ").join("").trim().slice(0, 80) : "";
-      const pair = gateway.claimPairingCode(data.code, name);
+      const pair = gateway.claimPairingCode(data.code, name, normalizeMachineId(data.machineId));
       if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
       json(response, 200, { ...pair, coreId: clients.coreId() }); return;
     }
@@ -1436,7 +1436,17 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/publish") { json(response, 200, runtime.memory.publish(text(data.botId, 100), text(data.ref, 100), text(data.sourceHash, 100), text(data.intent, 200))); changed(); return; }
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
-      if (url.pathname === "/api/devices") { json(response, 200, gateway.pair(text(data.name, 80), String(session.id))); return; }
+      if (url.pathname === "/api/devices") {
+        const explicitMachine = normalizeMachineId(data.machineId);
+        const sessionClient = !explicitMachine
+          ? store.get("SELECT client_instance_hash FROM client_sessions WHERE session_id=?", String(session.id))
+          : undefined;
+        const machineKey = explicitMachine
+          ?? (typeof sessionClient?.client_instance_hash === "string" && sessionClient.client_instance_hash ? sessionClient.client_instance_hash : undefined);
+        const platform = data.platform === "macos" || data.platform === "linux" || data.platform === "windows" ? data.platform : "windows";
+        json(response, 200, gateway.pair(text(data.name, 80), String(session.id), platform, machineKey));
+        return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);

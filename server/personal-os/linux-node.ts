@@ -8,7 +8,7 @@
 // Only `run` ever creates the DeviceNode: its constructor marks unfinished
 // journal calls unknown, so `status`, `pair` and `logout` read and write the
 // encrypted pairing records directly.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -34,11 +34,23 @@ export function nodeVersion(directory = here) {
   try { return readFileSync(path.join(directory, "..", "VERSION"), "utf8").trim() || "dev"; } catch { return "dev"; }
 }
 
-export interface NodePaths { base: string; data: string; keyFile: string; stateFile: string; serviceFile: string }
+export interface NodePaths { base: string; data: string; keyFile: string; machineIdFile: string; stateFile: string; serviceFile: string }
 export function nodePaths(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): NodePaths {
   const base = env.NEXBOT_NODE_HOME?.trim() || path.join(home, ".local", "share", "nexbot-node");
   const data = path.join(base, "data");
-  return { base, data, keyFile: path.join(data, "key"), stateFile: path.join(base, "state.json"), serviceFile: path.join(base, "service.json") };
+  return { base, data, keyFile: path.join(data, "key"), machineIdFile: path.join(data, "machine-id"), stateFile: path.join(base, "state.json"), serviceFile: path.join(base, "service.json") };
+}
+
+/** Stable per-installation UUID kept across logout/re-pair so Core reuses the same device_id. */
+export function loadMachineId(paths: NodePaths): string {
+  if (existsSync(paths.machineIdFile)) {
+    const saved = readFileSync(paths.machineIdFile, "utf8").trim();
+    if (saved.length >= 8 && saved.length <= 256) return saved;
+  }
+  mkdirSync(paths.data, { recursive: true, mode: 0o700 });
+  const next = randomUUID();
+  writeFileSync(paths.machineIdFile, next + "\n", { mode: 0o600 });
+  return next;
 }
 
 /** The 32-byte key the pairing records are sealed with, readable by this user only. */
@@ -205,7 +217,8 @@ async function pair(flags: ParsedArgs["flags"], io: CommandIo) {
   const paths = nodePaths(io.env);
   if (pairingOf(paths) && flags.force !== true) throw new Error("这台机器已经配对；要换账号先执行 nexbot-node logout");
   const name = typeof flags.name === "string" && flags.name.trim() ? flags.name.trim().slice(0, 80) : os.hostname();
-  const response = await io.fetch(`${origin}/api/devices/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: flags.code, name }), redirect: "error", signal: AbortSignal.timeout(20_000) });
+  const machineId = loadMachineId(paths);
+  const response = await io.fetch(`${origin}/api/devices/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: flags.code, name, machineId }), redirect: "error", signal: AbortSignal.timeout(20_000) });
   const result = await response.json().catch(() => ({})) as { token?: unknown; deviceId?: unknown; error?: unknown };
   if (!response.ok || typeof result.token !== "string") throw new Error(typeof result.error === "string" ? result.error : `配对失败（HTTP ${response.status}）`);
   const key = loadKey(paths, true)!;

@@ -161,7 +161,8 @@ export async function runHost({ input, output, directory, ClientDevice, createNo
     if (!agents || !agentEnv) return createNode(dir, key, changed, origin, options);
     return createNode(dir, key, changed, origin, { ...options, cliAgents: { ...(typeof agents === "object" ? agents : {}), env: agentEnv } });
   };
-  device = new ClientDevice({ directory, safeStorage, request: requestImpl, createNode: createAgentNode, changed: publish });
+  const machineId = typeof init.machineId === "string" && init.machineId.trim() ? init.machineId.trim() : undefined;
+  device = new ClientDevice({ directory, safeStorage, request: requestImpl, createNode: createAgentNode, changed: publish, machineId });
   async function handle(message) {
     switch (message.op) {
       case "start": await loginReady; await device.start(validSession(message.session)); return device.state();
