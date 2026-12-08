@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.85 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.85-preview.1/NexBot-0.9.85-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.84 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.85-preview.1/nexbot-0.2.84-debug.apk) | 可覆盖安装 0.2.83 |
-| Mac（Apple 芯片）· 0.2.78 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.85-preview.1/NexBot-0.2.78-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.71 / 0.2.78 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) | 非中国大陆区可在 App Store 安装 0.2.71 正式版；中国大陆区通过 TestFlight 安装预览版（以邀请页为准） |
-| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.85-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
+| Windows x64 · 0.9.86 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.9.86-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.85 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/nexbot-0.2.85-debug.apk) | 可覆盖安装 0.2.84 |
+| Mac（Apple 芯片）· 0.2.79 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.2.79-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.71 / 0.2.79 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) | 非中国大陆区可在 App Store 安装 0.2.71 正式版；中国大陆区通过 TestFlight 安装预览版（以邀请页为准） |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-全端对话与流式渲染流畅度重构：Core 与设备桥接改为按会话定向推送遥测与增量 diff，Web / Windows / Android / Mac / iOS 统一滚动跟随控制器并消除发消息重复回显、流式输出重排抖动、长文卡片塌缩闪动、切会话闪旧内容及短暂断连清空；后台长时间静置不再因定时器节流误断健康 WebSocket，切回前台立刻探活重连；同机固定复用 `device_id`，登录态有效期延长至 30 天并修复续期死循环；飞书回复补投改为按助手记录游标与索引查询，NexAgent 提问/审批卡片去重并在移动端优化省略截断与字号。Windows 安装包尚无发布者签名。[0.9.85 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.85-preview.1)
+全端语音交互重构与安卓权限修复：重做 Web / Windows / Android / Mac / iOS 按住语音听写全屏深色面板（呼吸光球转实时文字气泡、底部弧形按压区、左滑取消与右滑编辑、默认松手直接发送），移动端空闲输入框支持「可按住 转文字」，桌面端统一右侧麦克风入口，并修复 Android 端未主动唤起系统麦克风权限与永久拒绝跳转设置的问题；修复 NexAgent 会话权限模式未保存回显、会话中途恢复/分叉掉回询问模式的问题，新建会话按运行工具记住上次选择的权限模式；修复空队列点击停止或撤回最后一条排队消息后残留「队列已暂停（已停止）」的问题。Windows 安装包尚无发布者签名。[0.9.86 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.86-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -88,7 +88,7 @@ Android 当前为测试版，尚未上架应用商店。
 - **App Store（非中国大陆区，当前正式版 `0.2.71`）**：直接使用非中国大陆区 Apple ID 在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装与自动更新。
 - **TestFlight（中国大陆区与预览版）**：先在 App Store 安装 Apple 官方的 **TestFlight**，然后在 iPhone 上打开邀请链接安装并自动接收后续预览版更新。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.85-preview.1/NexBot-0.2.78-ios-unsigned.ipa)
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.2.79-ios-unsigned.ipa)
 
 ## 第一次使用
 
