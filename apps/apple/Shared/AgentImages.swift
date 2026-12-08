@@ -76,7 +76,13 @@ struct AgentComposerAdd: View {
                     }
                 } label: {
                     Label("权限模式", systemImage: "shield")
-                    if let pending = permissions.pending { Text(pending) }
+                    if let pending = permissions.pending {
+                        if let value = permissions.value {
+                            Text("\(CliPermissions.label(engine: permissions.engine, mode: value)) · \(pending)")
+                        } else {
+                            Text(pending)
+                        }
+                    }
                 }
                 .pickerStyle(.menu)
             }

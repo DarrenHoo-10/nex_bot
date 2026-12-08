@@ -99,6 +99,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public var forkOf: String?
     /// Native session ID of the parent when this session is a native side-chat (`/btw`).
     public var sideOf: String?
+    /// Last permission mode Core started or continued this session with, when known.
+    public var permissions: CliPermissionMode?
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -121,17 +123,17 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
                 lastActivityAt: Int = 0, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
-                forkOf: String? = nil, sideOf: String? = nil) {
+                forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
         self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
-        self.forkOf = forkOf; self.sideOf = sideOf
+        self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions
     }
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf
+        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions
     }
 
     public init(from decoder: Decoder) throws {
@@ -162,6 +164,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         telemetry = try? c.decodeIfPresent(CliSessionTelemetry.self, forKey: .telemetry)
         forkOf = try? c.decodeIfPresent(String.self, forKey: .forkOf)
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
+        permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
     }
 }
 

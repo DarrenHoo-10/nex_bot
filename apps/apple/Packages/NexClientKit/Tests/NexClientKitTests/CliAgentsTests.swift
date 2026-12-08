@@ -507,6 +507,15 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertTrue(CliPermissions.modes(engine: .claude, features: []).isEmpty)
         XCTAssertEqual(CliPermissions.label(engine: .codex, mode: .ask), "默认")
         XCTAssertEqual(CliPermissions.label(engine: .claude, mode: .edits), "自动接受编辑")
+        let row = CliLaunches.row(CliLaunches.make(CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/work", permissions: .plan), now: 1))
+        XCTAssertEqual(row.permissions, .plan)
+        let validJSON = #"{"key":"d1:claude:s1","deviceId":"d1","hidden":false,"online":true,"engine":"claude","nativeId":"s1","cwd":"/work","title":"","state":"idle","lastActivityAt":1,"permissions":"edits"}"#
+        let decoded = try? JSONDecoder().decode(CliSession.self, from: Data(validJSON.utf8))
+        XCTAssertEqual(decoded?.permissions, .edits)
+        let unknownJSON = #"{"key":"d1:claude:s1","deviceId":"d1","hidden":false,"online":true,"engine":"claude","nativeId":"s1","cwd":"/work","title":"","state":"idle","lastActivityAt":1,"permissions":"future"}"#
+        let unknownDecoded = try? JSONDecoder().decode(CliSession.self, from: Data(unknownJSON.utf8))
+        XCTAssertNotNil(unknownDecoded)
+        XCTAssertNil(unknownDecoded?.permissions)
     }
 
     func testHandledCardLeavesAfterAMoment() throws {

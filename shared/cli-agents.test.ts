@@ -883,6 +883,13 @@ describe("parseServerMessage", () => {
     for (const message of messages) expect(parseServerMessage(message), message.type).toEqual(message);
   });
 
+  it("keeps a valid session permission mode and drops an unknown one without dropping the row", () => {
+    const valid = parseServerMessage({ type: "list", devices: [], sessions: [{ ...view(), permissions: "plan" }] });
+    expect(valid).toEqual({ type: "list", devices: [], sessions: [{ ...view(), permissions: "plan" }] });
+    const unknown = parseServerMessage({ type: "list", devices: [], sessions: [{ ...view(), permissions: "future-mode" }] });
+    expect(unknown).toEqual({ type: "list", devices: [], sessions: [view()] });
+  });
+
   it("rejects invalid input", () => {
     for (const bad of [
       null,

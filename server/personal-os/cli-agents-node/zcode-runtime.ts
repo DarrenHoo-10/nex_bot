@@ -975,7 +975,7 @@ export class ZcodeRuntime {
     if (known) {
       const server = await this.ensureServer();
       if (!known.subscribed) {
-        await this.attachExisting(server, known, settings);
+        await this.attachExisting(server, known, { ...known.settings, ...settings });
       } else if (Object.keys(settings).length > 0) {
         if (known.active) throw new ZcodeError("busy", "等当前轮结束后再更改 ZCode 设置");
         await this.applySettings(server, known, settings);

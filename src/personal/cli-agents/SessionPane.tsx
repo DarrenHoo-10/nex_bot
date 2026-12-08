@@ -273,10 +273,27 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   // The permission mode picked in the + menu. A stopped session and an idle Antigravity session take it with the next
   // message; a CLI running in a terminal has no way in, so it takes it the next time it starts.
   const [permission, setPermission] = useState<PermissionChoice | null>(() => getPermission(session.key));
+  useEffect(() => {
+    setPermission(getPermission(session.key));
+  }, [session.key]);
+  useEffect(() => {
+    if (!session.permissions || !permission?.pending || permission.mode !== session.permissions) return;
+    const synced: PermissionChoice = { mode: session.permissions, pending: false };
+    setPermission(synced);
+    savePermission(session.key, synced);
+  }, [session.key, session.permissions, permission?.pending, permission?.mode]);
   const permissionModes = review || compact ? [] : cliPermissionModes(session.engine, features ?? []);
   const managedProtocol = session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
   const takesNow = session.state === "stopped" || managedProtocol;
-  const choosePermission = (mode: CliPermissionMode) => { const next = { mode, pending: true }; setPermission(next); savePermission(session.key, next); };
+  const effectivePermission = permission?.pending ? permission.mode : (session.permissions ?? permission?.mode);
+  const choosePermission = (mode: CliPermissionMode) => {
+    const matchesActive = session.permissions !== undefined
+      ? session.permissions === mode
+      : (!permission?.pending && permission?.mode === mode);
+    const next: PermissionChoice = { mode, pending: !matchesActive };
+    setPermission(next);
+    savePermission(session.key, next);
+  };
   const tookPermission = (key: CliSessionKey, mode: CliPermissionMode) => { const next = { mode, pending: false }; setPermission(next); savePermission(key, next); };
   const chooseLaunch = (next: LaunchChoice) => {
     // a change not sent yet stays a change after the page reopens
@@ -593,7 +610,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       <Composer
         session={shown} notes={notes} onNotes={updateNotes}
         features={features} launch={launch} onLaunch={chooseLaunch}
-        permissions={permissionModes.length ? { modes: permissionModes, value: permission?.mode, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
+        permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
         onSend={send} onUploadPreview={setUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}

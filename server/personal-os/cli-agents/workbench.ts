@@ -131,6 +131,7 @@ export class CliAgentWorkbench {
   private readonly pumping = new Set<string>();
   private readonly repump = new Set<string>();
   private readonly interruptingForSteer = new Set<string>();
+  private readonly stopping = new Set<string>();
   /** The last dispatch's device answer: did this message begin a turn? */
   /** Queues whose dispatched message started a turn: the next entry waits for
    * that turn's end, whatever the session rows say in between. */
@@ -143,6 +144,16 @@ export class CliAgentWorkbench {
     private readonly images?: CliImages,
   ) {
     hub.workbench = { queueForSessionKey: (key) => this.queueForSessionKey(key), list: () => this.list() };
+    this.store.run(
+      `UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=?
+       WHERE paused=1 AND pause_reason='stopped'
+         AND NOT EXISTS (
+           SELECT 1 FROM cli_agent_outbox
+           WHERE workbench_id=cli_agent_queue_state.workbench_id
+             AND status IN ('pending','claimed','uncertain','failed')
+         )`,
+      now(),
+    );
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
@@ -450,6 +461,7 @@ export class CliAgentWorkbench {
     if (pendingCount >= CLI_LIMITS.requestsPerSession) throw new CliOpError("busy", "排队条目太多，先处理再发");
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    this.clearStaleStoppedPause(workbenchId);
     const queueState = this.queueState(workbenchId);
     const outside = isOutsideChannel(session);
     const endedGuide = input.delivery === "steer" && session.state === "idle" && !input.questionId && !input.interruptWaiting && !this.pendingRequests(key).length;
@@ -661,7 +673,9 @@ export class CliAgentWorkbench {
       now(), input.entryId, input.expectedVersion,
     ).changes);
     if (!changes) throw this.staleEntry(input.entryId);
-    this.pushQueue(String(row.workbench_id));
+    const workbenchId = String(row.workbench_id);
+    this.clearStaleStoppedPause(workbenchId);
+    this.pushQueue(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
   }
 
@@ -716,13 +730,21 @@ export class CliAgentWorkbench {
   }
 
   /** Stops the running turn: the queue pauses before the interrupt leaves, so
-   * no queued message can fire into the turn that follows. */
+   * no queued message can fire into the turn that follows. When no queued
+   * entries exist once the interrupt settles, the stopped pause is cleared so
+   * future queued messages on later turns do not inherit a stale pause. */
   async stop(actor: string, key: string): Promise<{ outcome: string }> {
     const row = this.ensureSession(key);
-    this.pause(String(row.id), "stopped");
-    const result = await this.hub.interrupt(actor, key);
-    this.pushQueue(String(row.id));
-    return result;
+    const workbenchId = String(row.id);
+    this.stopping.add(workbenchId);
+    this.pause(workbenchId, "stopped");
+    try {
+      return await this.hub.interrupt(actor, key);
+    } finally {
+      this.stopping.delete(workbenchId);
+      this.clearStaleStoppedPause(workbenchId);
+      this.pushQueue(workbenchId);
+    }
   }
 
   /** Clears whatever pause holds the queue and tries the head again. */
@@ -772,6 +794,22 @@ export class CliAgentWorkbench {
     const row = this.store.get("SELECT paused,pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId);
     if (!row) return { paused: false };
     return { paused: row.paused === 1, ...(row.pause_reason !== null ? { pauseReason: String(row.pause_reason) } : {}) };
+  }
+
+  private hasQueuedEntries(workbenchId: string): boolean {
+    return Boolean(this.store.get(
+      "SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status IN ('pending','claimed','uncertain','failed') LIMIT 1",
+      workbenchId,
+    ));
+  }
+
+  private clearStaleStoppedPause(workbenchId: string): boolean {
+    if (this.stopping.has(workbenchId)) return false;
+    const state = this.queueState(workbenchId);
+    if (!state.paused || state.pauseReason !== "stopped") return false;
+    if (this.hasQueuedEntries(workbenchId)) return false;
+    this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
+    return true;
   }
 
   private pause(workbenchId: string, reason: "stopped" | "uncertain" | "failed" | "device_offline" | "not_found") {

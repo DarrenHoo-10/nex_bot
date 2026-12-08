@@ -32,6 +32,7 @@ import {
   parseCliKey,
   parseCliOpArgs,
   CLI_BASIC_PERMISSION_MODES,
+  CLI_PERMISSION_MODES,
   parseCliOpResult,
   parseDeviceCliMessage,
   type CliAgentsCapability,
@@ -50,6 +51,7 @@ import {
   type CliOp,
   type CliOpArgs,
   type CliOpResult,
+  type CliPermissionMode,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
   type CliRequestView,
@@ -158,6 +160,7 @@ interface Pending {
   deviceId: string;
   op: CliOp;
   sessionKey: string | null;
+  permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
   timer: NodeJS.Timeout;
@@ -259,6 +262,8 @@ export class CliAgentHub {
   private readonly telemetries = new Map<string, CliSessionTelemetry>();
   /** sessions reported as natively archived by their harness; kept across brief disconnects and cleared on revoke/remove */
   private readonly archivedKeys = new Set<string>();
+  /** Last permission mode Core started or continued each session with, hydrated from `cli_agent_ops`. */
+  private readonly sessionPermissions = new Map<string, CliPermissionMode>();
   /** NexBot-launched sessions reported live on their device's connection, with that connection's generation; cleared on disconnect/stop/remove. */
   private readonly liveNexbotSessions = new Map<string, number>();
   /** Bumped on every device (re)connect, so a `nex secret` answer never crosses to a newer connection. */
@@ -326,6 +331,7 @@ export class CliAgentHub {
     store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,min(?,(SELECT last_activity_at
       FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
     this.prune();
+    this.hydrateSessionPermissions();
     this.pruneTimer = setInterval(() => this.prune(), 3_600_000);
     this.pruneTimer.unref();
     this.sweepTimer = setInterval(() => this.expireRequests(), this.tuning.requestSweepMs);
@@ -363,6 +369,7 @@ export class CliAgentHub {
     this.opSettledListeners.clear();
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
+    this.sessionPermissions.clear();
     for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
     for (const deviceId of [...this.heldTodoCalls.keys()]) this.releaseHeldTodoCalls(deviceId, false);
     this.coreAnswerHandlers.clear();
@@ -441,6 +448,7 @@ export class CliAgentHub {
     this.deviceOffline(deviceId);
     this.lastCaps.delete(deviceId);
     for (const key of [...this.archivedKeys]) if (key.startsWith(deviceId + ":")) this.archivedKeys.delete(key);
+    for (const key of [...this.sessionPermissions.keys()]) if (key.startsWith(deviceId + ":")) this.sessionPermissions.delete(key);
     const removes = this.store.all("SELECT key FROM cli_agent_sessions WHERE device_id=?", deviceId).map((row) => asKey(String(row.key)));
     for (const key of [...this.lastTurns.keys()]) if (key.startsWith(deviceId + ":")) this.lastTurns.delete(key);
     for (const row of this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending'", deviceId.length + 1, deviceId + ":")) {
@@ -851,7 +859,7 @@ export class CliAgentHub {
         this.liveNexbotSessions.delete(key);
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.sessionPermissions.delete(key); this.liveNexbotSessions.delete(key); }
     });
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
@@ -1304,6 +1312,12 @@ export class CliAgentHub {
             ? cliKey(deviceId, result.ref)
             : null;
           this.markOp(pending.opId, "succeeded", undefined, sessionKey);
+          if (sessionKey) {
+            const mode = pending.permissions ?? (pending.op === "continue" && pending.sessionKey && pending.sessionKey !== sessionKey
+              ? this.sessionPermissions.get(pending.sessionKey)
+              : undefined);
+            if (mode) this.recordSessionPermission(sessionKey, mode);
+          }
           pending.resolve(result);
         }
       } else {
@@ -1314,7 +1328,7 @@ export class CliAgentHub {
       return;
     }
     // A late answer to an op Core already gave up on settles the record and notifies reconciliation listeners.
-    const row = this.store.get("SELECT op, status FROM cli_agent_ops WHERE id=? AND device_id=?", message.opId, deviceId);
+    const row = this.store.get("SELECT op, status, session_key, args_json FROM cli_agent_ops WHERE id=? AND device_id=?", message.opId, deviceId);
     if (row?.status !== "unknown") return;
     const op = String(row.op) as CliOp;
     if (message.ok) {
@@ -1327,6 +1341,12 @@ export class CliAgentHub {
         ? cliKey(deviceId, parsed.ref)
         : null;
       this.markOp(message.opId, "succeeded", undefined, sessionKey);
+      if (sessionKey && (op === "start" || op === "continue")) {
+        const previousKey = typeof row.session_key === "string" ? row.session_key : null;
+        const mode = this.permissionFromArgs(row.args_json)
+          ?? (op === "continue" && previousKey && previousKey !== sessionKey ? this.sessionPermissions.get(previousKey) : undefined);
+        if (mode) this.recordSessionPermission(sessionKey, mode);
+      }
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, ...(parsed ? { result: parsed } : {}), sessionKey });
     } else {
       const code = message.error?.code ?? "unknown";
@@ -1407,9 +1427,10 @@ export class CliAgentHub {
       });
     }
     try { onOpId?.(opId); } catch { /* caller persistence hook must not break op */ }
+    const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
-        opId, deviceId, op, sessionKey, resolve: resolve as (value: unknown) => void, reject,
+        opId, deviceId, op, sessionKey, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
         timer: setTimeout(() => this.settleUnknown(pending, "unknown", "device did not answer"), timeout + this.tuning.graceMs),
       };
       pending.timer.unref?.();
@@ -1438,7 +1459,11 @@ export class CliAgentHub {
     if (createDir) this.requireFeature(deviceId, "dirs");
     if (branch) this.requireFeature(deviceId, "gitBranch");
     if (team) this.requireFeature(deviceId, "team");
-    const options = this.launchOptions(deviceId, launch);
+    const inherited = forkFrom ? this.sessionPermissions.get(cliKey(deviceId, forkFrom)) : undefined;
+    const effectiveLaunch: CliLaunchOptions = launch.permissions === undefined && inherited !== undefined
+      ? { ...launch, permissions: inherited }
+      : launch;
+    const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...options }, onOpId).promise;
     return { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
@@ -1587,6 +1612,7 @@ export class CliAgentHub {
     this.contexts.delete(key);
     this.telemetries.delete(key);
     this.archivedKeys.delete(key);
+    this.sessionPermissions.delete(key);
     this.liveNexbotSessions.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
@@ -1644,7 +1670,9 @@ export class CliAgentHub {
 
   async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}): Promise<{ key: CliSessionKey; terminal?: string }> {
     const parsed = this.requireKey(key);
-    const options = this.launchOptions(parsed.deviceId, launch);
+    const remembered = launch.permissions ?? this.sessionPermissions.get(key);
+    const effectiveLaunch: CliLaunchOptions = remembered !== undefined ? { ...launch, permissions: remembered } : launch;
+    const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
     const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
   }
@@ -1791,7 +1819,39 @@ export class CliAgentHub {
     if (context) view.context = { ...context };
     const telemetry = this.telemetries.get(key);
     if (telemetry) view.telemetry = { ...telemetry };
+    const permissions = this.sessionPermissions.get(key);
+    if (permissions) view.permissions = permissions;
     return view;
+  }
+
+  private permissionFromArgs(raw: unknown): CliPermissionMode | undefined {
+    let args: unknown = raw;
+    if (typeof raw === "string") {
+      try { args = JSON.parse(raw); } catch { return undefined; }
+    }
+    if (!args || typeof args !== "object") return undefined;
+    const mode = (args as { permissions?: unknown }).permissions;
+    return CLI_PERMISSION_MODES.find((entry) => entry === mode);
+  }
+
+  private hydrateSessionPermissions() {
+    const rows = this.store.all(
+      `SELECT session_key, args_json FROM cli_agent_ops
+       WHERE op IN ('start','continue') AND status='succeeded' AND session_key IS NOT NULL
+       ORDER BY coalesce(finished_at, created_at) ASC, rowid ASC`,
+    );
+    for (const row of rows) {
+      const mode = this.permissionFromArgs(row.args_json);
+      if (mode) this.sessionPermissions.set(String(row.session_key), mode);
+    }
+  }
+
+  private recordSessionPermission(key: CliSessionKey, mode: CliPermissionMode) {
+    const prev = this.sessionPermissions.get(key);
+    this.sessionPermissions.set(key, mode);
+    if (prev === mode) return;
+    const view = this.viewOf(key);
+    if (view) this.emitList({ upserts: [view], removes: [] });
   }
 
   private listDevices(sessionRows = this.store.all(

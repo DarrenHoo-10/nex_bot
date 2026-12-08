@@ -255,6 +255,8 @@ export interface CliSessionView extends CliSessionWire {
   deviceId: string;
   hidden: boolean;
   online: boolean;
+  /** Last permission mode Core started or continued this session with, when known. */
+  permissions?: CliPermissionMode;
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,7 +1607,8 @@ function sessionView(value: unknown): CliSessionView {
   const deviceId = deviceIdOf(o.deviceId);
   const expected = `${deviceId}:${wire.engine}:${wire.nativeId}` as CliSessionKey;
   if (o.key !== expected) fail();
-  return { ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online) };
+  const permissions = present(o, "permissions") ? guard(() => oneOf(o.permissions, CLI_PERMISSION_MODES)) ?? undefined : undefined;
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), permissions });
 }
 
 function item(value: unknown): CliItem {

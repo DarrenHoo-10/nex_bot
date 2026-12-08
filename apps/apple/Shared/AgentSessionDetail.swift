@@ -2873,14 +2873,26 @@ private struct AgentComposer: View {
     private var selectedEffort: String { CliLaunches.reasoningChoice(effort ?? catalog.currentEffort) }
     private var resolvedEffort: String? { CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: selectedEffort) }
 
+    private var effectivePermission: CliPermissionMode? {
+        if permission?.pending == true { return permission?.mode }
+        return session.permissions ?? permission?.mode
+    }
+
     private var permissionChoice: AgentPermissionChoice? {
         let modes = CliPermissions.modes(engine: session.engine, features: features)
         guard !modes.isEmpty else { return nil }
         let takesNow = session.state == .stopped || managedProtocol
-        return AgentPermissionChoice(engine: session.engine, modes: modes, value: permission?.mode,
+        return AgentPermissionChoice(engine: session.engine, modes: modes, value: effectivePermission,
                                      pending: permission?.pending == true ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : nil) { mode in
-            permission = (mode, true)
-            AgentDrafts.permissions[session.key] = (mode, true)
+            let matchesActive: Bool
+            if let active = session.permissions {
+                matchesActive = (active == mode)
+            } else {
+                matchesActive = (permission?.pending != true && permission?.mode == mode)
+            }
+            let next = (mode, !matchesActive)
+            permission = next
+            AgentDrafts.permissions[session.key] = next
         }
     }
     private var pendingPermission: CliPermissionMode? { permission?.pending == true ? permission?.mode : nil }
@@ -2931,6 +2943,15 @@ private struct AgentComposer: View {
             goal = AgentDrafts.goals[session.key]
             permission = AgentDrafts.permissions[session.key]
             if autoFocus { composerFocused = true }
+        }
+        .onChange(of: session.key) { _, nextKey in
+            AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
+            permission = AgentDrafts.permissions[nextKey]
+        }
+        .onChange(of: session.permissions) { _, active in
+            if let active, permission?.pending == true, permission?.mode == active {
+                tookPermission(session.key, active)
+            }
         }
         .onChange(of: revision) { _, next in
             guard let next else { return }

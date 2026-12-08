@@ -1396,6 +1396,51 @@ describe("search, launch options and attachments", () => {
     expect((await f.call("cli-agents/start", { deviceId: modes.id, engine: "codex", cwd: "C:/proj", permissions: "readonly" })).status).toBe(200);
   });
 
+  it("remembers each session's started or continued permission mode on the session view across restarts", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "perm-echo", { cap: { ...FULL, features: [...FULL.features, "permissions", "permissionModes"] } });
+    const deltas: Array<{ key: string; permissions?: string }> = [];
+    const unsubscribe = f.app.cliHub.onList((delta) => {
+      for (const s of delta.upserts) deltas.push({ key: s.key, permissions: s.permissions });
+    });
+    try {
+      device.onOp = (message) => message.op === "start" || message.op === "continue"
+        ? { ok: true, result: { ref: "claude:e1", terminal: "t" } }
+        : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", permissions: "plan" })).status).toBe(200);
+      device.sessions([wire("e1")], { full: true });
+      await until(() => f.app.cliHub.session(keyOf(device, "e1")) !== null, "listed");
+      expect(f.app.cliHub.session(keyOf(device, "e1"))?.permissions).toBe("plan");
+
+      // continuing without a new permission keeps and re-sends the started permission
+      expect((await f.call("cli-agents/continue", { key: keyOf(device, "e1") })).status).toBe(200);
+      expect(device.ops("continue").at(-1)!.args).toEqual({ ref: "claude:e1", permissions: "plan" });
+      expect(f.app.cliHub.session(keyOf(device, "e1"))?.permissions).toBe("plan");
+
+      // continuing with a new permission updates the view and emits a list delta
+      expect((await f.call("cli-agents/continue", { key: keyOf(device, "e1"), permissions: "ask" })).status).toBe(200);
+      expect(f.app.cliHub.session(keyOf(device, "e1"))?.permissions).toBe("ask");
+      expect(deltas.at(-1)).toEqual({ key: keyOf(device, "e1"), permissions: "ask" });
+
+      // forking without a new permission inherits the parent session's permission mode
+      device.onOp = (message) => message.op === "start"
+        ? { ok: true, result: { ref: "claude:e2", terminal: "t2" } }
+        : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", forkFrom: keyOf(device, "e1") })).status).toBe(200);
+      expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj", forkFrom: "claude:e1", permissions: "ask" });
+
+      // hydrating a fresh hub from the same SQLite store restores the latest permission mode
+      const rehydrated = new CliAgentHub(f.app.store, f.app.cliHub.link, () => undefined);
+      try {
+        expect(rehydrated.session(keyOf(device, "e1"))?.permissions).toBe("ask");
+      } finally {
+        rehydrated.close();
+      }
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("passes each session's context usage to the page, and a change of usage alone", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "context", { cap: FULL });
