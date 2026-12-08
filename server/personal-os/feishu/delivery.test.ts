@@ -5,7 +5,7 @@ import os from 'node:os';
 import { describe,it,expect,afterEach,vi } from 'vitest';
 import { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import { CoreStore } from '../store.ts';
-import { FeishuModule } from './module.ts';
+import { FeishuModule, RECOVER_PUBLISHED_MS } from './module.ts';
 import { FeishuApi } from './api.ts';
 import { ensureFeishuDeliverySchema } from './delivery.ts';
 import { normalizeFeishuEvent } from './transport.ts';
@@ -318,4 +318,32 @@ describe('Feishu durable routing and SDK boundary',()=>{
     expect(f.send.mock.calls[1][1]).toBe('> 引用消息：gpt有点烧心\n\n请查看上述引用消息');
   });
 
+});
+
+describe('Feishu reply recovery cost', () => {
+  it('finds the Feishu message of a reply through an index, and after one full pass recovers missed replies from the last day only', async () => {
+    const f = fixture();
+    const plan = f.store.all("EXPLAIN QUERY PLAN SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1", 'task-x').map((row) => String(row.detail)).join(' | ');
+    expect(plan).toContain('personal_feishu_messages_task');
+    f.channel.receiveMessage('cli_fake', f.event('a')); await settle();
+    f.publishReply('task-1', 'first answer'); await settle();
+    const row = f.store.get("SELECT bot_id FROM agent_messages WHERE task_id='task-1'")!;
+    // A reply whose publication was missed (Core restarted, say), written two days ago.
+    const missed = (id: string, seq: number) => f.store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES(?,?,?,?,?,'assistant','message',?,?,?,?)",
+      id, row.bot_id, f.store.workspace, f.store.owner, seq, 'late answer ' + id, 'task-1', `answer:${id}`, Date.now() - 2 * 24 * 60 * 60_000);
+    const queued = (id: string) => Number(f.store.get("SELECT COUNT(*) n FROM feishu_delivery_parts WHERE source_key LIKE ?", `%${id}%`)!.n);
+    const sweeps: unknown[][] = [];
+    const all = f.store.all.bind(f.store);
+    vi.spyOn(f.store, 'all').mockImplementation(((sql: string, ...args: unknown[]) => { if (sql.includes('FROM visible_agent_messages WHERE role IN')) sweeps.push(args); return all(sql, ...args as never[]); }) as typeof f.store.all);
+    const recover = () => (f.channel as unknown as { recoverPublished(): void }).recoverPublished();
+    missed('old-1', 100);
+    recover();
+    expect(sweeps[0]).toEqual([]);
+    expect(queued('old-1')).toBeGreaterThan(0);
+    missed('old-2', 101);
+    recover();
+    expect(sweeps).toHaveLength(2);
+    expect(Math.abs(Number(sweeps[1][0]) - (Date.now() - RECOVER_PUBLISHED_MS))).toBeLessThan(60_000);
+    expect(queued('old-2')).toBe(0);
+  });
 });

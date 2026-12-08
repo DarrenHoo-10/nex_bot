@@ -58,6 +58,8 @@ export function ensureFeishuDeliverySchema(store: CoreStore) {
     add("feishu_delivery_parts", "inline", "INTEGER NOT NULL DEFAULT 0");
     add("feishu_delivery_parts", "msg_type", "TEXT NOT NULL DEFAULT 'interactive'");
     add("personal_feishu_messages", "inline", "INTEGER NOT NULL DEFAULT 0");
+    // Which Feishu message a task answers is looked up for every published reply; without it each lookup read the whole table.
+    store.db.exec("CREATE INDEX IF NOT EXISTS personal_feishu_messages_task ON personal_feishu_messages(task_id, created_at DESC)");
     add("personal_feishu_messages", "trigger_reason", "TEXT");
     if (store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='personal_feishu_apps'")) {
       add("personal_feishu_apps", "bot_name", "TEXT");

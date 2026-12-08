@@ -256,6 +256,8 @@ function maskPayload(body: unknown, entries: readonly MaskEntry[]): { value: unk
   return { value, count };
 }
 
+/** How far back the every-second reply recovery looks after its first full pass. */
+export const RECOVER_PUBLISHED_MS = 24 * 60 * 60_000;
 const groupCacheMs = 5 * 60_000;
 const maxGroupAvatarBytes = 512 * 1024;
 type GroupAvatar = { bytes: Buffer; mime: string };
@@ -327,6 +329,8 @@ export class FeishuModule {
   private readonly drainWaiters = new Set<()=>void>();
   private readonly recoverWaiters = new Set<()=>void>();
   private readonly recovery: ReturnType<typeof setInterval>;
+  /** Whether the reply recovery has read the whole history once since start. */
+  private recoveredAll = false;
   private readonly connecting = new Set<string>();
   private syncingProfiles = false;
   private readonly memberSyncAt = new Map<string, number>();
@@ -342,7 +346,7 @@ export class FeishuModule {
     // A process may have died after sending but before persisting the provider response.
     store.run("UPDATE feishu_delivery_parts SET state='pending' WHERE state='sending'");
     this.expireUnknownDeliveries();
-    this.recovery = setInterval(() => { if (!this.closed) { this.recoverInbound(); this.onPublished(); void this.flushOutbox(); void this.flushProfiles(); } }, 1000);
+    this.recovery = setInterval(() => { if (!this.closed) { this.recoverInbound(); this.recoverPublished(); void this.flushOutbox(); void this.flushProfiles(); } }, 1000);
     this.recovery.unref();
     this.api = new FeishuApi(options.fetchImpl);
     this.transportFactory = options.transport ?? wsTransportFactory;
@@ -1759,9 +1763,20 @@ export class FeishuModule {
   }
 
   /** Explicit publication ids avoid racing simultaneous topic completions. Recovery enumerates all unsent publications. */
-  onPublished(botId?: string, publication?: { messageId: string }) {
+  /**
+   * The every-second recovery of replies whose publication was missed. Queueing is idempotent, so the first pass after
+   * start reads the whole history and later passes only the last RECOVER_PUBLISHED_MS: reading every reply ever written,
+   * each with a lookup of its Feishu message, every second kept Core's main thread busy for seconds (2026-12-08).
+   */
+  private recoverPublished() {
+    const since = this.recoveredAll ? now() - RECOVER_PUBLISHED_MS : 0;
+    this.recoveredAll = true;
+    this.onPublished(undefined, undefined, since);
+  }
+
+  onPublished(botId?: string, publication?: { messageId: string }, since = 0) {
     if (this.closed) return;
-    const rows = publication ? this.store.all("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM visible_agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : ""), ...(botId ? [botId] : []));
+    const rows = publication ? this.store.all("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM visible_agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : "") + (since ? " AND created_at>=?" : ""), ...(botId ? [botId] : []), ...(since ? [since] : []));
     for (const message of rows) {
       if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
       const mapping = this.replyMappingFor(String(message.task_id ?? ""));
