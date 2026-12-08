@@ -783,6 +783,7 @@ export class CliAgentHub {
     if (!message.full && last !== undefined && message.seq <= last) return;
     this.seqs.set(deviceId, message.seq);
     const upserts: CliSessionKey[] = [], removes: CliSessionKey[] = [];
+    const telemetryUpdates: Array<{ key: CliSessionKey; telemetry?: CliSessionTelemetry }> = [];
     this.store.transaction(() => {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
@@ -831,7 +832,9 @@ export class CliAgentHub {
           );
           upserts.push(key);
         } else if (telemetryChanged) {
-          upserts.push(key);
+          // Live streaming throughput/TTFT changes every ~400ms: notify only active subscribers
+          // of this session instead of broadcasting a global list.delta to every workspace view.
+          telemetryUpdates.push({ key: asKey(key), ...(nextTelemetry ? { telemetry: nextTelemetry } : {}) });
         }
         const at = now();
         if (previous && previous.state !== values.state) this.store.run(
@@ -853,6 +856,9 @@ export class CliAgentHub {
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
     if (views.length || removes.length) this.emitList({ upserts: views, removes });
+    for (const update of telemetryUpdates) {
+      this.notify(update.key, { type: "telemetry", key: update.key, ...(update.telemetry ? { telemetry: update.telemetry } : {}) });
+    }
     this.refreshSummary();
     if (message.full) {
       this.sessionsSynced.add(deviceId);
@@ -1723,6 +1729,8 @@ export class CliAgentHub {
     if (set.size === 1) this.watchOp("watch", key);
     const queue = this.workbench?.queueForSessionKey(key);
     if (queue) listener({ type: "queue", queue });
+    const telemetry = this.telemetries.get(key);
+    if (telemetry) listener({ type: "telemetry", key: asKey(key), telemetry });
     return () => {
       const current = this.watchers.get(key);
       if (!current?.delete(listener) || current.size) return;

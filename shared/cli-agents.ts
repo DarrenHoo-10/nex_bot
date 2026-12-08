@@ -1366,6 +1366,8 @@ export type ServerMessage =
   | { type: "workbench"; sessions: CliWorkbenchSessionView[] }
   /** collaboration runs snapshot (`runs`) or single-run update (`run`) */
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
+  /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
+  | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   | { type: "pong" };
 
 // ---------------------------------------------------------------------------
@@ -2593,6 +2595,12 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           more: optBool(o, "more"),
           continues: optBool(o, "continues"),
           snapshot: present(o, "snapshot") ? arr(o.snapshot, 200).map(v => str(v, 512, 66)) : undefined,
+        });
+      case "telemetry":
+        return pick({
+          type: "telemetry" as const,
+          key: key(o.key),
+          telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
         });
       case "term.opened":
         return {

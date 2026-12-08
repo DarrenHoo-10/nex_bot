@@ -1,6 +1,6 @@
 // Live composer telemetry: combines TokenDance quota/overview snapshots with
 // per-session TTFT and live output TPS.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
 import type {
   CliStatsOverviewResponse,
@@ -301,7 +301,7 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
     };
   }, [enabled, tick]);
 
-  return { overview, quotas, refresh };
+  return useMemo(() => ({ overview, quotas, refresh }), [overview, quotas, refresh]);
 }
 
 interface LiveTracker {

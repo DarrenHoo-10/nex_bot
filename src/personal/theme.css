@@ -3191,6 +3191,15 @@
   }
 
   /* Inline Annotations: blue highlight badge, floating pill input, composer popover & sent pill */
+  ::highlight(na-annotation) {
+    background: rgba(11, 132, 255, 0.24);
+    color: inherit;
+  }
+  :root[data-dark="1"] ::highlight(na-annotation),
+  [data-dark="1"] ::highlight(na-annotation) {
+    background: rgba(56, 152, 255, 0.36);
+    color: inherit;
+  }
   .na-annotated {
     position: relative;
   }
@@ -4759,6 +4768,10 @@
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill strong {
     font-weight: 620;
     color: var(--na-ink);
+  }
+  .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-tps {
+    min-width: 72px;
+    justify-content: center;
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill:hover,
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill[aria-expanded="true"] {

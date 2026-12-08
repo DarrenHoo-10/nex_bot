@@ -37,6 +37,25 @@ function samePins(a: readonly PinLayout[], b: readonly PinLayout[]): boolean {
   return true;
 }
 
+const SHARED_HIGHLIGHT_NAME = "na-annotation";
+const sharedHighlightRanges = new Map<string, Range[]>();
+
+function syncSharedHighlight(ownerKey: string, ranges: Range[]): void {
+  if (!globalThis.CSS?.highlights || typeof Highlight === "undefined") return;
+  if (ranges.length) sharedHighlightRanges.set(ownerKey, ranges);
+  else sharedHighlightRanges.delete(ownerKey);
+  if (sharedHighlightRanges.size === 0) {
+    CSS.highlights.delete(SHARED_HIGHLIGHT_NAME);
+    return;
+  }
+  const all: Range[] = [];
+  for (const list of sharedHighlightRanges.values()) {
+    for (const r of list) all.push(r);
+  }
+  if (all.length) CSS.highlights.set(SHARED_HIGHLIGHT_NAME, new Highlight(...all));
+  else CSS.highlights.delete(SHARED_HIGHLIGHT_NAME);
+}
+
 export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onSide?(quote: string, message: string): Promise<void>; id: string; notes: Note[]; onNotes(next: Note[]): void; children: ReactNode }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -46,17 +65,23 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   const [error, setError] = useState("");
   const [pins, setPins] = useState<PinLayout[]>([]);
   const own = useMemo(() => notes.filter((n) => n.message === id), [notes, id]);
-  const indexById = useMemo(() => new Map(notes.map((n, index) => [n.id, index + 1])), [notes]);
+  const indexById = useMemo(() => (own.length ? new Map(notes.map((n, index) => [n.id, index + 1])) : null), [notes, own.length]);
   const draftNote = edit?.writing && edit.note.message === id && !own.some((n) => n.id === edit.note.id) ? edit.note : null;
-  const highlightKey = "na" + useId().replace(/[^a-zA-Z0-9]/g, "");
+  const highlightOwner = useId();
+  const hasActiveNotes = own.length > 0 || draftNote !== null;
 
   useEffect(() => {
+    if (!hasActiveNotes) {
+      syncSharedHighlight(highlightOwner, []);
+      setPins((prev) => (prev.length ? [] : prev));
+      return;
+    }
     const el = content.current;
     const root = rootRef.current;
     if (!el || !root) return;
     const activeNotes: Array<{ note: Note; num: number; draft?: boolean }> = own.map((note) => ({
       note,
-      num: indexById.get(note.id) ?? note.num,
+      num: indexById?.get(note.id) ?? note.num,
     }));
     if (draftNote) {
       activeNotes.push({ note: draftNote, num: notes.length + 1, draft: true });
@@ -64,12 +89,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
 
     function repaint() {
       if (!el || !root) return;
-      const supportsHighlights = !!globalThis.CSS?.highlights && typeof Highlight !== "undefined";
-      if (!activeNotes.length) {
-        if (supportsHighlights) CSS.highlights.delete(highlightKey);
-        setPins((prev) => (prev.length ? [] : prev));
-        return;
-      }
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const nodes: Array<{ text: Node; offset: number }> = [];
       let at = 0;
@@ -105,10 +124,7 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
           });
         }
       }
-      if (supportsHighlights) {
-        if (ranges.length) CSS.highlights.set(highlightKey, new Highlight(...ranges));
-        else CSS.highlights.delete(highlightKey);
-      }
+      syncSharedHighlight(highlightOwner, ranges);
       setPins((prev) => (samePins(prev, nextPins) ? prev : nextPins));
     }
 
@@ -120,9 +136,9 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     return () => {
       mutationObserver.disconnect();
       resizeObserver?.disconnect();
-      if (globalThis.CSS?.highlights) CSS.highlights.delete(highlightKey);
+      syncSharedHighlight(highlightOwner, []);
     };
-  }, [highlightKey, id, own, draftNote, indexById, notes.length]);
+  }, [hasActiveNotes, highlightOwner, id, own, draftNote, indexById, notes.length]);
 
   function select() {
     const s = getSelection();
@@ -249,7 +265,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
 
   return (
     <div ref={rootRef} className="na-annotated">
-      <style>{`::highlight(${highlightKey}){background:rgba(11,132,255,.24);color:inherit}:root[data-dark="1"] ::highlight(${highlightKey}),[data-dark="1"] ::highlight(${highlightKey}){background:rgba(56,152,255,.36);color:inherit}`}</style>
       <div
         ref={content}
         onMouseUp={select}
@@ -283,7 +298,7 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       {fallbackNotes.length > 0 && (
         <div className="na-ann-fallback">
           {fallbackNotes.map((n) => {
-            const num = indexById.get(n.id) ?? n.num;
+            const num = indexById?.get(n.id) ?? n.num;
             return (
               <button
                 key={n.id}

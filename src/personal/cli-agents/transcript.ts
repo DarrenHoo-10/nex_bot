@@ -1,21 +1,63 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { isCliCommandRecord, modelFailureReason, normalizeCliTaskItem, type CliItem } from "../../../shared/cli-agents";
+import { isCliCommandRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem } from "../../../shared/cli-agents";
+import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
 type ThinkingItem = Extract<CliItem, { kind: "thinking" }>;
 export type ActivityItem = ToolItem | ThinkingItem;
 
+function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** Fast structural check so unchanged items keep their object identity across resets and polls. */
+export function sameCliItem(a: CliItem, b: CliItem): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id || a.ts !== b.ts) return false;
+  switch (a.kind) {
+    case "user":
+      return b.kind === "user" && a.text === b.text && a.queued === b.queued && a.queuedByUser === b.queuedByUser && sameStringList(a.images, b.images);
+    case "assistant":
+      return b.kind === "assistant" && a.text === b.text && a.replyPhase === b.replyPhase;
+    case "thinking":
+      return b.kind === "thinking" && a.text === b.text;
+    case "tool":
+      return b.kind === "tool" && a.name === b.name && a.input === b.input && a.status === b.status && a.output === b.output;
+    case "notice":
+      return b.kind === "notice" && a.level === b.level && a.text === b.text && a.taskEnd?.id === b.taskEnd?.id && a.taskEnd?.state === b.taskEnd?.state;
+    case "turn":
+      return b.kind === "turn" && a.phase === b.phase;
+  }
+}
+
 /** Adds pushed items. An id already shown is replaced in place (a tool call
  * gains its output and status); a new id goes after the last item that is not
  * newer than it. `reset` swaps the whole list for the pushed one. */
 export function mergeItems(existing: readonly CliItem[], incoming: readonly CliItem[], reset = false, appendInRecordOrder = false): CliItem[] {
-  if (reset) return dedupe(incoming);
-  const out = [...existing];
-  const index = new Map(out.map((item, at) => [item.id, at]));
+  if (reset) {
+    const page = dedupe(incoming);
+    if (page.length === existing.length && page.every((item, i) => sameCliItem(existing[i]!, item))) {
+      return existing as CliItem[];
+    }
+    return page;
+  }
+  if (!incoming.length) return existing as CliItem[];
+  let out: CliItem[] | null = null;
+  const index = new Map(existing.map((item, at) => [item.id, at]));
   for (const item of incoming) {
+    const target = out ?? existing;
     const at = index.get(item.id);
-    if (at !== undefined) { out[at] = item; continue; }
+    if (at !== undefined) {
+      if (sameCliItem(target[at]!, item)) continue;
+      if (!out) out = [...existing];
+      out[at] = item;
+      continue;
+    }
+    if (!out) out = [...existing];
     let position = out.length;
     while (!appendInRecordOrder && position > 0 && out[position - 1].ts > item.ts) position--;
     if (position === out.length) {
@@ -28,7 +70,7 @@ export function mergeItems(existing: readonly CliItem[], incoming: readonly CliI
     index.clear();
     out.forEach((entry, i) => index.set(entry.id, i));
   }
-  return out;
+  return out ?? (existing as CliItem[]);
 }
 
 /** Applies a reset page (the newest page sent again). When the page starts at an item already shown,
@@ -36,11 +78,24 @@ export function mergeItems(existing: readonly CliItem[], incoming: readonly CliI
  * rest. A page that shares nothing with what is shown replaces it all. `kept` says whether older
  * items were kept, in which case the page's own `more` no longer describes the list. */
 export function resetItems(existing: readonly CliItem[], incoming: readonly CliItem[]): { items: CliItem[]; kept: boolean } {
-  const page = dedupe(incoming);
+  const existingById = new Map(existing.map((item) => [item.id, item]));
+  const page = dedupe(incoming).map((item) => {
+    const prev = existingById.get(item.id);
+    return prev && sameCliItem(prev, item) ? prev : item;
+  });
   const at = page.length ? existing.findIndex((item) => item.id === page[0].id) : -1;
-  if (at <= 0) return { items: page, kept: false };
+  if (at <= 0) {
+    if (page.length === existing.length && page.every((item, i) => item === existing[i])) {
+      return { items: existing as CliItem[], kept: false };
+    }
+    return { items: page, kept: false };
+  }
   const fresh = new Set(page.map((item) => item.id));
-  return { items: [...existing.slice(0, at).filter((item) => !fresh.has(item.id)), ...page], kept: true };
+  const merged = [...existing.slice(0, at).filter((item) => !fresh.has(item.id)), ...page];
+  if (merged.length === existing.length && merged.every((item, i) => item === existing[i])) {
+    return { items: existing as CliItem[], kept: true };
+  }
+  return { items: merged, kept: true };
 }
 
 /** User messages in the list, to tell whether earlier turns are in view. */
@@ -274,4 +329,33 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
   }
   if (last) tails.add(last);
   return tails;
+}
+
+/** A message sent from this page that the session's records do not hold yet. */
+export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string; nativeQueued?: boolean }
+
+const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
+
+export function isNewAgentItem(item: CliItem, known: ReadonlySet<string>): boolean {
+  return item.kind !== "user" && item.kind !== "turn" && (item.kind !== "notice" || !!item.text) && !known.has(item.id);
+}
+
+/** Drops each pending message once the records hold it: a user item that was not there at its
+ * send with the same text, or (once the agent has answered after it) the earliest such item.
+ * The same list when nothing settled. */
+export function settlePending<T extends { text: string; known?: ReadonlySet<string> }>(list: readonly T[], items: readonly CliItem[]): T[] {
+  if (!list.length) return list as T[];
+  const claimed = new Set<string>();
+  const next = list.filter((entry) => {
+    if (!entry.known) return true;
+    const known = entry.known;
+    const fresh = items.filter((item): item is Extract<CliItem, { kind: "user" }> => item.kind === "user" && !known.has(item.id) && !claimed.has(item.id));
+    const text = plainPendingText(entry.text);
+    const answered = items.some((item) => isNewAgentItem(item, known));
+    const hit = fresh.find((item) => plainPendingText(item.text) === text) ?? (answered ? fresh[0] : undefined);
+    if (!hit) return true;
+    claimed.add(hit.id);
+    return false;
+  });
+  return next.length === list.length ? (list as T[]) : next;
 }

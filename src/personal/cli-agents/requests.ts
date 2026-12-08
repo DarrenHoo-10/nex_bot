@@ -51,7 +51,21 @@ export function setPending(store: RequestStore, key: CliSessionKey, views: reado
   const closed = current.filter((record) => record.closed);
   const seen = new Set(closed.map((record) => record.view.id));
   const open = views.filter((view) => !seen.has(view.id) && view.key === key).map((view) => ({ view, closed: false }) as RequestRecord);
-  return put(store, key, [...closed, ...open]);
+  const combined = [...closed, ...open];
+  if (combined.length === 0 && !store.has(key)) return store;
+  if (
+    combined.length === current.length &&
+    combined.every((record, i) => {
+      const prev = current[i]!;
+      return prev.closed === record.closed &&
+        prev.view.id === record.view.id &&
+        prev.view.expiresAt === record.view.expiresAt &&
+        prev.view.summary === record.view.summary;
+    })
+  ) {
+    return store;
+  }
+  return put(store, key, combined);
 }
 
 /** Adds the pending requests of an HTTP answer. Never removes: a push may
@@ -69,12 +83,15 @@ export function mergePending(store: RequestStore, views: readonly CliRequestView
 /** A fresh list subscription follows with the pending cards of every session
  * that has any, so what was open before is stale. */
 export function dropOpen(store: RequestStore): RequestStore {
+  let changed = false;
   const next = new Map<CliSessionKey, readonly RequestRecord[]>();
   for (const [key, records] of store) {
     const closed = records.filter((record) => record.closed);
-    if (closed.length) next.set(key, closed);
+    if (closed.length !== records.length) changed = true;
+    if (closed.length) next.set(key, closed.length === records.length ? records : closed);
+    else changed = true;
   }
-  return next;
+  return changed ? next : store;
 }
 
 function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always">): RequestStore {

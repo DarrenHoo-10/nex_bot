@@ -10,7 +10,7 @@ import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
 import { localImageURL } from "./composer-additions";
 import { AGENT_LABEL } from "./session-model";
-import { BOTTOM_FOLLOW_THRESHOLD, followBottomGrowth, useBottomFollowResize } from "../../lib/bottom-follow";
+import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, MessageSquareText, Quote, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
@@ -22,7 +22,7 @@ import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
 import type { CliQueueEntry } from "./api";
-import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, toolSummary, userTurns, type ActivityItem, type Block } from "./transcript";
+import { guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, toolSummary, userTurns, type ActivityItem, type Block } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
@@ -46,6 +46,7 @@ type MessageEcho = { text: string; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
 const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
 const NO_HIDDEN: ReadonlySet<string> = new Set();
+const NO_NOTES: Note[] = [];
 type CachedTranscript = { items: CliItem[]; more: boolean; translationEnabled: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; refreshedAt: number };
 // The stream belongs to one mounted, authenticated workspace generation.
 const transcriptCache = new WeakMap<CliStream, Map<CliSessionKey, CachedTranscript>>();
@@ -340,7 +341,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     : persistedVerdict !== undefined
       ? persistedVerdict.offerManual
       : canOfferManualCliTranslation(source);
-  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
+  const offerManual = !!core && !core.debounce && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
@@ -390,48 +391,127 @@ function progressTimestamp(blocks: readonly Block[]): number | undefined {
   return latest > 0 ? latest : undefined;
 }
 
-function BlockView({ block, engine, translations, onEdit, onSelectSession, guideStatus, byline = true, actions = true, local, core, onBranch, progress, annotate, flash = false, findHit = false, findActive = false, pages }: { pages?: { key: CliSessionKey; paths: readonly string[] }; block: Block; guideStatus?:string; engine?: CliEngine; translations?:Record<string,string>; onEdit?:(messageId:string,text:string)=>void; onSelectSession?:(key:CliSessionKey)=>void; byline?: boolean; actions?: boolean; local: boolean; core?: CoreReply; onBranch?(): void; progress?: ReactNode; annotate?: (node: ReactNode) => ReactNode; flash?: boolean; findHit?: boolean; findActive?: boolean }) {
+interface BlockViewProps {
+  block: Block;
+  engine?: CliEngine;
+  translations?: Record<string, string>;
+  onEdit?: (messageId: string, text: string) => void;
+  onSelectSession?: (key: CliSessionKey) => void;
+  guideStatus?: string;
+  byline?: boolean;
+  actions?: boolean;
+  local: boolean;
+  coreKey?: CliSessionKey;
+  coreAuto?: boolean;
+  coreDebounce?: boolean;
+  coreVerdict?: CliTranslationVerdictRecord;
+  onBranch?: (messageId: string) => void;
+  progress?: ReactNode;
+  canAnnotate?: boolean;
+  notes?: Note[];
+  onNotes?: (notes: Note[]) => void;
+  onSide?: (quote: string, message: string) => Promise<void>;
+  flash?: boolean;
+  findHit?: boolean;
+  findActive?: boolean;
+  pagesKey?: CliSessionKey;
+  pagePaths?: readonly string[];
+}
+
+const BlockView = memo(function BlockView({
+  block,
+  engine,
+  translations,
+  onEdit,
+  onSelectSession,
+  guideStatus,
+  byline = true,
+  actions = true,
+  local,
+  coreKey,
+  coreAuto,
+  coreDebounce,
+  coreVerdict,
+  onBranch,
+  progress,
+  canAnnotate = false,
+  notes = NO_NOTES,
+  onNotes,
+  onSide,
+  flash = false,
+  findHit = false,
+  findActive = false,
+  pagesKey,
+  pagePaths,
+}: BlockViewProps) {
+  const core = useMemo<CoreReply | undefined>(
+    () => (coreKey ? { key: coreKey, id: block.id, auto: coreAuto, debounce: coreDebounce, verdict: coreVerdict } : undefined),
+    [coreKey, block.id, coreAuto, coreDebounce, coreVerdict],
+  );
+  const handleBranch = useMemo(
+    () => (onBranch ? () => onBranch(block.id) : undefined),
+    [onBranch, block.id],
+  );
   // onEdit is passed only for a message that may still be revised
   const findAttrs = {
     "data-find-id": block.id,
     "data-find-hit": findHit ? "1" : undefined,
     "data-find-active": findActive ? "1" : undefined,
   };
+  const wrapAnnotated = (node: ReactNode) =>
+    canAnnotate && onNotes
+      ? <AnnotatedMessage onSide={onSide} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
+      : node;
+
   switch (block.kind) {
     case "user": {
-      if(isInterruptRecord(block.item.text))return <div className="cli-notice">你已中断本次请求</div>;
+      if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
       const teamCard = parseTeamCard(block.item.text);
-      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
+      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
-      return (
+      return wrapAnnotated(
         <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs} data-timeline-flash={flash ? "1" : undefined}>
           <UserMessageContent text={fullUserText}/>
-          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={()=>onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
+          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={() => onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
-        </div>
+        </div>,
       );
     }
     case "assistant": {
-      const reply = <ReplyText actions={actions} onBranch={onBranch} source={block.item.text} local={local} core={core} supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
-        after={pages?.paths.length ? <PageCards sessionKey={pages.key} paths={pages.paths}/> : undefined}/>;
+      const reply = (
+        <ReplyText
+          actions={actions}
+          onBranch={handleBranch}
+          source={block.item.text}
+          local={local}
+          core={core}
+          supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
+          after={pagesKey && pagePaths?.length ? <PageCards sessionKey={pagesKey} paths={pagePaths}/> : undefined}
+        />
+      );
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
           {progress}
-          {annotate ? annotate(reply) : reply}
+          {wrapAnnotated(reply)}
         </div>
       );
     }
     case "activity":
-      return <div className="cli-msg is-activity" {...findAttrs}><Activity items={block.items} /></div>;
+      return wrapAnnotated(
+        <div className="cli-msg is-activity" {...findAttrs}>
+          {byline ? <Byline engine={engine} ts={block.items[0]?.ts}/> : null}
+          <Activity items={block.items} />
+        </div>,
+      );
     case "notice": {
       const teamCard = parseTeamCard(block.text);
-      if (teamCard) return <div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>;
-      return <div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>;
+      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
+      return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>);
     }
   }
-}
+});
 
 /** The agent is working on the turn: NexBot's three dots in the conversation; what is happening is only read out.
  * The agent's name heads it only when nothing of this reply is shown yet. */
@@ -630,7 +710,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,engine,notes=[],onNotes,onSide,onItems,onEdit,onBranch,onSelectSession,echo,guides,queueEntries,pending=NO_PENDING,hidden=NO_HIDDEN,working,deliveryLabel,active = false,running = active,compact = false }: { deliveryLabel?:string; guides?:readonly GuideMessage[]; queueEntries?:readonly CliQueueEntry[]; active?:boolean; running?:boolean; compact?:boolean; hidden?:ReadonlySet<string>; echo?:MessageEcho & {at:number}; pending?:readonly (MessageEcho & {id:string; at?:number; known?:ReadonlySet<string>})[]; working?:{label:string}; onItems?(items:CliItem[]):void; onSide?(quote:string,message:string):Promise<void>; onEdit?(messageId:string,text:string):void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; engine?:CliEngine; stream: CliStream; sessionKey: CliSessionKey;notes?:Note[];onNotes?(notes:Note[]):void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, onSelectSession, onEchoSettled, echo, guides, queueEntries, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -653,7 +733,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [items]);
   const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>({});
-  useEffect(()=>{onItems?.(items)},[items,onItems]);
+  useEffect(() => { onItems?.(items); }, [items, onItems]);
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -661,8 +741,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const followingRef = useRef(true);
-  const anchorRef = useRef<{ height: number; top: number } | null>(null);
+  const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
+  const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const latestTranscript = useRef({ sessionKey, items, more, translationEnabled, translationVerdicts });
@@ -713,17 +793,21 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [sessionKey]);
 
   useEffect(() => {
+    const prevKey = prevSessionKeyRef.current;
+    prevSessionKeyRef.current = sessionKey;
+    const promotedFromLaunch = prevKey !== null && isLaunchKey(prevKey) && !isLaunchKey(sessionKey);
     const cache = localTranscripts(stream);
     const memory = cache.get(sessionKey);
     fetchedAt.current = memory?.refreshedAt ?? 0;
-    setItems(memory?.items ?? []);
+    if (!promotedFromLaunch || memory?.items.length) {
+      setItems(memory?.items ?? []);
+    }
     setTranslationEnabled(memory?.translationEnabled);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setMore(memory?.more ?? false);
     setOlderError("");
     setError("");
-    followingRef.current = true;
-    anchorRef.current = null;
+    if (!promotedFromLaunch) scroll.reset(true);
     const scope = localCacheScope(), key = `cli-tail:${sessionKey}`;
     localTail.current = undefined;
     let stopped = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
@@ -835,23 +919,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       off();
       release?.();
     };
-  }, [stream, sessionKey, loadFirst]);
+  }, [stream, sessionKey, loadFirst, scroll.reset]);
+
+  const settledPending = useMemo(() => settlePending(pending, items), [pending, items]);
+  const echoShown = !!echo && !items.some((item) => item.kind === "user");
+  useEffect(() => {
+    if (echo && !echoShown && !isLaunchKey(sessionKey)) {
+      onEchoSettled?.(sessionKey);
+    }
+  }, [echo, echoShown, onEchoSettled, sessionKey]);
 
   // after a render: keep the tail in view while following, or hold the reader's
   // place after older items were put in front
   useLayoutEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const anchor = anchorRef.current;
-    if (anchor) {
-      anchorRef.current = null;
-      scroller.scrollTop = anchor.top + (scroller.scrollHeight - anchor.height);
-      return;
-    }
-    followBottomGrowth(scroller, followingRef.current);
-  }, [items, !!working, pending.length, guides?.length]);
+    scroll.applyLayout();
+  }, [items, !!working, settledPending.length, guides?.length, echoShown, deliveryLabel, scroll.applyLayout]);
 
-  useBottomFollowResize(scrollRef, listRef, followingRef, sessionKey);
+  useLayoutEffect(() => {
+    if (scrollPinNonce > 0) scroll.pinToBottom("auto");
+  }, [scrollPinNonce, scroll.pinToBottom]);
 
   const olderBusy = useRef(false);
   const loadOlder = useCallback(async () => {
@@ -870,7 +956,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         setOlderError("历史游标未前进，请重试");
         return;
       }
-      anchorRef.current = { height: scroller.scrollHeight, top: scroller.scrollTop };
+      scroll.capturePrependAnchor();
       setItems((current) => prependItems(current, page.items));
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
@@ -884,7 +970,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       olderBusy.current = false;
       setLoadingOlder(false);
     }
-  }, [sessionKey]);
+  }, [sessionKey, scroll.capturePrependAnchor]);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [flashTurnId, setFlashTurnId] = useState<string | null>(null);
@@ -917,7 +1003,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const onScroll = () => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    followingRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= BOTTOM_FOLLOW_THRESHOLD;
+    scroll.onScroll();
     // reading upwards loads earlier records without a click
     if (!loading && more && !error && !olderError && scroller.scrollTop < OLDER_SCROLL_PX) void loadOlder();
     if (!compact && scrollRafRef.current === null) {
@@ -933,7 +1019,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!scroller) return;
     for (const node of scroller.querySelectorAll<HTMLElement>("[data-turn-id]")) {
       if (node.dataset.turnId === turnId) {
-        followingRef.current = false;
+        scroll.detach();
         setActiveTurnId(turnId);
         node.scrollIntoView({ behavior: "smooth", block: "start" });
         setFlashTurnId(turnId);
@@ -945,7 +1031,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         break;
       }
     }
-  }, []);
+  }, [scroll.detach]);
 
   // A page is 40 items, which one busy turn can fill: earlier turns load until a few are in view.
   const autoLoads = useRef(0);
@@ -961,7 +1047,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const { itemsWithPending, tailPending } = useMemo(() => {
     const inline: Array<MessageEcho & { id: string; at?: number; known: ReadonlySet<string> }> = [];
     const tail: Array<MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> }> = [];
-    for (const entry of pending) {
+    for (const entry of settledPending) {
       if (entry.known && !entry.images?.length && items.some((item) => !entry.known!.has(item.id))) {
         inline.push(entry as MessageEcho & { id: string; at?: number; known: ReadonlySet<string> });
       } else {
@@ -977,7 +1063,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       else merged.splice(insertAt, 0, synthetic);
     }
     return { itemsWithPending: merged, tailPending: tail };
-  }, [items, pending]);
+  }, [items, settledPending]);
   const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
   const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
@@ -987,21 +1073,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => cancelAnimationFrame(id);
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
   const rows = useMemo(() => transcriptRows(timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [timeline, active, hidden]);
-  const { heads, replying } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
+  const { heads } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
   const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
   const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
-  const echoShown = !!echo && !items.some((item) => item.kind === "user");
   // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
   const [now, setNow] = useState(() => Date.now());
+  const latestUserId = useMemo(() => {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      if (blocks[i]!.kind === "user") return blocks[i]!.id;
+    }
+    return null;
+  }, [blocks]);
+  useEffect(() => {
+    if (!active) setNow(Date.now());
+  }, [active, latestUserId]);
   const editable = useMemo(() => onEdit ? editableMessages(blocks, now, active) : { ids: new Set<string>(), next: null }, [blocks, now, active, onEdit]);
   useEffect(() => {
     if (editable.next === null) return;
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
     return () => clearTimeout(timer);
   }, [editable.next]);
-  useEffect(() => { setNow(Date.now()); }, [items]);
   const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
@@ -1159,35 +1252,57 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       const last = lastScrolledFindRef.current;
       if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
         lastScrolledFindRef.current = { id: activeId, nav: findNavNonce, query: findQuery };
-        followingRef.current = false;
+        scroll.detach();
         (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce]);
+  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
-  function renderBlock(block: Block, folded: boolean, progress?: ReactNode) {
-          const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
-          const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
-          const complete = sameSource && completed.has(block.id);
-          const settled = sameSource && translatable.has(block.id);
+  function renderBlock(block: Block, folded: boolean, showByline: boolean, progress?: ReactNode) {
+    const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
+    const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+    const complete = sameSource && completed.has(block.id);
+    const settled = sameSource && translatable.has(block.id);
 
-          const core = sameSource && translationEnabled === true && !localOnly
-            ? { key: sessionKey, id: block.id, auto: settled, debounce: !settled && running, verdict: translationVerdicts[block.id] }
-            : undefined;
-          const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
-          const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-          const guideStatus = status === "failed" ? "发送失败" : status === "uncertain" || guide?.uncertain ? "待确认" : undefined;
-          // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
-          const conclusion = !folded && complete && tails.has(block.id);
-          const annotate = onNotes && !localOnly
-            ? (node: ReactNode) => <AnnotatedMessage onSide={onSide} key={block.id} id={block.id} notes={notes} onNotes={onNotes}>{node}</AnnotatedMessage>
-            : undefined;
-          const isFindHit = findOpen && findMatchedIds.has(block.id);
-          const isFindActive = findOpen && activeFindMatch?.id === block.id;
-          const message = <BlockView guideStatus={guideStatus} key={block.id} core={core} local={translationEnabled === null && settled} engine={engine} block={block} translations={translations} onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined} onSelectSession={onSelectSession} actions={conclusion} onBranch={conclusion && onBranch ? () => onBranch(block.id) : undefined} byline={block.kind !== "assistant" || heads.has(block.id)} progress={progress} annotate={block.kind === "assistant" ? annotate : undefined} flash={flashTurnId === block.id} findHit={isFindHit} findActive={isFindActive} pages={!folded && turnPages.has(block.id) ? { key: sessionKey, paths: turnPages.get(block.id)! } : undefined}/>;
-          // notes persist in Core in production and in sessionStorage in the review fixture: both annotate
-          return annotate && block.kind !== "assistant" ? annotate(message) : message;
+    const hasCore = sameSource && translationEnabled === true && !localOnly;
+    const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
+    const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
+    const guideStatus = status === "failed" ? "发送失败" : status === "uncertain" || guide?.uncertain ? "待确认" : undefined;
+    // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
+    const conclusion = !folded && complete && tails.has(block.id);
+    const isFindHit = findOpen && findMatchedIds.has(block.id);
+    const isFindActive = findOpen && activeFindMatch?.id === block.id;
+    const pagePaths = !folded ? turnPages.get(block.id) : undefined;
+    return (
+      <BlockView
+        key={block.id}
+        block={block}
+        engine={engine}
+        translations={translations}
+        guideStatus={guideStatus}
+        coreKey={hasCore ? sessionKey : undefined}
+        coreAuto={hasCore ? settled : undefined}
+        coreDebounce={hasCore ? (!settled && running) : undefined}
+        coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
+        local={translationEnabled === null && settled}
+        onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined}
+        onSelectSession={onSelectSession}
+        actions={conclusion}
+        onBranch={conclusion ? onBranch : undefined}
+        byline={showByline}
+        progress={progress}
+        canAnnotate={!!onNotes && !localOnly}
+        notes={notes}
+        onNotes={onNotes}
+        onSide={onSide}
+        flash={flashTurnId === block.id}
+        findHit={isFindHit}
+        findActive={isFindActive}
+        pagesKey={pagePaths?.length ? sessionKey : undefined}
+        pagePaths={pagePaths}
+      />
+    );
   }
   const renderedRows: ReactNode[] = [];
   let seenAssistant = false;
@@ -1198,22 +1313,36 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (next && next.kind === "assistant" && heads.has(next.id)) continue;
       const showByline = !seenAssistant;
       seenAssistant = true;
-      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id}>{() => row.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id} onDetach={scroll.detach}>{() => row.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
       renderedRows.push(showByline
         ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
         : disclosure);
       continue;
     }
-    if (row.kind === "user") seenAssistant = false;
+    if (row.kind === "user") {
+      seenAssistant = false;
+      renderedRows.push(renderBlock(row, false, false));
+      continue;
+    }
+    if (row.kind === "activity") {
+      const showByline = !seenAssistant;
+      seenAssistant = true;
+      renderedRows.push(renderBlock(row, false, showByline));
+      continue;
+    }
     let attachedProgress: ReactNode;
-    if (row.kind === "assistant" && heads.has(row.id)) {
-      const previous = visibleRows[i - 1];
-      if (previous?.kind === "progress") {
-        attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id}>{() => previous.blocks.map(block => renderBlock(block, true))}</MoreContent>;
+    let showByline = false;
+    if (row.kind === "assistant") {
+      showByline = !seenAssistant;
+      if (heads.has(row.id)) {
+        const previous = visibleRows[i - 1];
+        if (previous?.kind === "progress") {
+          attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id} onDetach={scroll.detach}>{() => previous.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
+        }
       }
       seenAssistant = true;
     }
-    renderedRows.push(renderBlock(row, false, attachedProgress));
+    renderedRows.push(renderBlock(row, false, showByline, attachedProgress));
   }
   return (
     <SessionFileContext.Provider value={openFile}>
@@ -1241,9 +1370,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || tailPending.length > 0 || !replying}/> : null}
+          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-          {!loading && !error && !items.length && !echo && !pending.length ? <div className="cli-empty">暂无记录</div> : null}
+          {!loading && !error && !items.length && !echo && !settledPending.length ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>

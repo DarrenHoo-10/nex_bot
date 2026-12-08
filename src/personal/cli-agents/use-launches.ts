@@ -184,11 +184,12 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             // the session must be listed on the computer before files can go next to it
             const references = await attachmentReferences(attempt.files, key, upload);
             const text = [launch.message.trim(), ...references].filter(Boolean).join("\n\n");
-            echoes.current.set(key, { text, at: launch.createdAt });
+            const existingEcho = echoes.current.get(key);
+            echoes.current.set(key, { text, at: launch.createdAt, ...(existingEcho?.images ? { images: existingEcho.images } : {}) });
             const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
             if (outcome.queued) echoes.current.delete(key);
-            else if (outcome.nativeQueued) echoes.current.set(key, { text, at: launch.createdAt, nativeQueued: true });
+            else if (outcome.nativeQueued) echoes.current.set(key, { text, at: launch.createdAt, ...(existingEcho?.images ? { images: existingEcho.images } : {}), nativeQueued: true });
             break;
           } catch (cause) {
             // the computer lists a just-started session once the CLI is up; while a startup approval
@@ -267,5 +268,11 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
     setLaunches((current) => current.filter((entry) => !ids.has(entry.id)));
   }, [done.map((entry) => entry.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return { launches, launch, retry, dismiss, done, echo: (key: CliSessionKey) => echoes.current.get(key) };
+  const clearEcho = useCallback((key: CliSessionKey) => {
+    echoes.current.delete(key);
+  }, []);
+
+  const echo = useCallback((key: CliSessionKey) => echoes.current.get(key), []);
+
+  return { launches, launch, retry, dismiss, done, echo, clearEcho };
 }

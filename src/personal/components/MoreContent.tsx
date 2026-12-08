@@ -13,14 +13,18 @@ export function formatWorkDuration(durationMs?: number): string | undefined {
 }
 
 /** Mount the original output only when the reader opens it. */
-export function MoreContent({ children, durationMs, forceOpen = false }: { children: ReactNode | (() => ReactNode); durationMs?: number; forceOpen?: boolean }) {
+export function MoreContent({ children, durationMs, forceOpen = false, onDetach }: { children: ReactNode | (() => ReactNode); durationMs?: number; forceOpen?: boolean; onDetach?: () => void }) {
   const [open, setOpen] = useState(forceOpen);
   useEffect(() => {
     if (forceOpen) setOpen(true);
   }, [forceOpen]);
   const label = formatWorkDuration(durationMs) ?? "更多内容";
   return <div className="message-progress" data-open={open || undefined}>
-    <button type="button" className="more-content-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button type="button" className="more-content-toggle" aria-expanded={open} onClick={() => {
+      const next = !open;
+      if (next) onDetach?.();
+      setOpen(next);
+    }}>
       <span>{label}</span>
       <ChevronRight size={14} strokeWidth={1.6} className="more-content-chevron" aria-hidden="true" />
     </button>

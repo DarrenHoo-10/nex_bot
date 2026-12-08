@@ -360,8 +360,8 @@
 .na-engine{position:relative}
 .na-engine[data-tone="running"]::after,.na-engine[data-tone="waiting"]::after{content:"";position:absolute;right:-3px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:#2f9e5f;box-shadow:0 0 0 2px var(--na-nav)}
 .na-engine[data-tone="waiting"]::after{background:#d68a12}
-@media(prefers-reduced-motion:no-preference){.na-engine[data-tone="running"]::after{animation:na-breathe 1.8s ease-in-out infinite}}
-@keyframes na-breathe{0%,100%{box-shadow:0 0 0 2px var(--na-nav),0 0 0 2px #2f9e5f33}50%{box-shadow:0 0 0 2px var(--na-nav),0 0 0 5px #2f9e5f1f}}
+@media(prefers-reduced-motion:no-preference){.na-engine[data-tone="running"]::after{animation:na-breathe 1.8s ease-in-out infinite;will-change:transform,opacity}}
+@keyframes na-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.18);opacity:.68}}
 
 
 /* projects are headings; sessions sit flush under them, tree lines only for forks */

@@ -276,8 +276,8 @@ interface Watch {
   ref: CliSessionRef;
   engine: CliEngine;
   reader: TranscriptReader | null;
-  /** a Codex App chat that lives only in the App's database: polled instead of tailed */
-  app?: { timer: NodeJS.Timeout | null; marker: string; busy: boolean };
+  /** a Codex App / ZCode / AGY chat that is polled instead of file-tailed */
+  app?: { timer: NodeJS.Timeout | null; marker: string; busy: boolean; lastItems?: Map<string, string>; lastOrder?: string[] };
 }
 
 const HC_LABELS = { nexbot: "1" } as const;
@@ -1591,14 +1591,26 @@ export class CliAgentBridge {
     });
   }
 
-  /** A chat that exists only in the Codex App's database has no file to tail: its newest page is sent again whenever the database says it changed. */
+  /** A chat that exists only in the Codex App's database has no file to tail: its newest page is diffed whenever the database says it changed, sending incremental updates when possible. */
   private async startAppWatch(watch: Watch, source: { chat: { threadId: string }; db: { marker(id: string): Promise<string>; page(id: string, o?: { before?: string; limit?: number }): Promise<{ items: CliItem[]; more: boolean }> } }): Promise<void> {
     const state: NonNullable<Watch["app"]> = { timer: null, marker: "", busy: false };
     watch.app = state;
     const { chat, db } = source;
+    const recordSnapshot = (items: readonly CliItem[]) => {
+      const map = new Map<string, string>();
+      const order: string[] = [];
+      for (const item of items) {
+        if (map.has(item.id)) continue;
+        map.set(item.id, JSON.stringify(item));
+        order.push(item.id);
+      }
+      state.lastItems = map;
+      state.lastOrder = order;
+    };
     state.marker = await db.marker(chat.threadId);
     const page = await db.page(chat.threadId, { limit: PAGE_SIZE });
     if (watch.app !== state || this.watches.get(watch.ref) !== watch) return;
+    recordSnapshot(page.items);
     this.sendItems(watch.ref, page.items, { reset: true, more: page.more });
     state.timer = setInterval(() => {
       if (state.busy) return;
@@ -1610,7 +1622,37 @@ export class CliAgentBridge {
             if (watch.app !== state || marker === state.marker) return;
             state.marker = marker;
             const latest = await db.page(chat.threadId, { limit: PAGE_SIZE });
-            if (watch.app === state) this.sendItems(watch.ref, latest.items, { reset: true, more: latest.more });
+            if (watch.app !== state) return;
+            const prevItems = state.lastItems;
+            const prevOrder = state.lastOrder;
+            const nextOrder: string[] = [];
+            const nextMap = new Map<string, string>();
+            const deduped: CliItem[] = [];
+            for (const item of latest.items) {
+              if (nextMap.has(item.id)) continue;
+              nextMap.set(item.id, JSON.stringify(item));
+              nextOrder.push(item.id);
+              deduped.push(item);
+            }
+            state.lastItems = nextMap;
+            state.lastOrder = nextOrder;
+
+            // Check whether latest is an append/in-place-update of prevOrder (possibly sliding the
+            // oldest items off the front of the 40-item page window) without reorders or mid-list deletions.
+            if (prevItems && prevOrder && prevOrder.length > 0 && nextOrder.length > 0) {
+              const firstOverlap = prevOrder.indexOf(nextOrder[0]!);
+              if (firstOverlap >= 0) {
+                const expectedPrefix = prevOrder.slice(firstOverlap);
+                const matchesPrefix = expectedPrefix.length <= nextOrder.length &&
+                  expectedPrefix.every((id, index) => nextOrder[index] === id);
+                if (matchesPrefix) {
+                  const changed = deduped.filter((item) => prevItems.get(item.id) !== nextMap.get(item.id));
+                  if (changed.length > 0) this.sendItems(watch.ref, changed);
+                  return;
+                }
+              }
+            }
+            this.sendItems(watch.ref, latest.items, { reset: true, more: latest.more });
           } catch (error) {
             this.log("debug", `reading the App chat failed: ${String(error)}`);
           } finally {

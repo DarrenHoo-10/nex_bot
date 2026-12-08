@@ -275,7 +275,15 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     if (!isLaunchKey(selection)) writeSelected(selection);
   }, [selection]);
 
+  // Stable React pane key across `launch:... -> target` and `continueSession` key promotions
+  // so neither SessionPane, TranscriptView, nor Composer unmounts mid-flight.
+  const paneKeyAliases = useRef(new Map<CliSessionKey, string>());
+  const logicalPaneKey = (key: CliSessionKey) => paneKeyAliases.current.get(key) ?? key;
+
   const replaceSelection = useCallback((previous: CliSessionKey, next: CliSessionKey) => {
+    if (previous !== next) {
+      paneKeyAliases.current.set(next, paneKeyAliases.current.get(previous) ?? previous);
+    }
     setSelectedKey((current) => current === previous ? next : current);
   }, []);
 
@@ -316,16 +324,20 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
   const {draft:sideDraft,session:side,file:sideFile}=sideChats;
   const localDeviceId=useLocalDeviceId();
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const localDeviceIdRef = useRef(localDeviceId);
+  localDeviceIdRef.current = localDeviceId;
   const openFileTab=sideChats.openFile;
   const openFile=useCallback<CliOpenFile>((key,ref,external)=>{
-    const owner=sessions.find(s=>s.key===key);
+    const owner=sessionsRef.current.find(s=>s.key===key);
     // Ctrl/⌘ on the session's own computer: straight to the file's default app
-    if(external && owner && owner.deviceId===localDeviceId && desktop?.openPath){
+    if(external && owner && owner.deviceId===localDeviceIdRef.current && desktop?.openPath){
       void desktop.openPath(resolveFileRef(owner.cwd,ref.path)).then(result=>{if(!result.ok)openFileTab(key,ref)},()=>openFileTab(key,ref));
       return;
     }
     openFileTab(key,ref);
-  },[sessions,localDeviceId,openFileTab]);
+  },[openFileTab]);
   // the right panel's width, dragged on its left edge; remembered, double-click restores the default
   const bodyRef=useRef<HTMLDivElement>(null);
   const [sideWidth,setSideWidth]=useState<number|null>(()=>{try{const value=Number(localStorage.getItem(SIDE_WIDTH_KEY));return value>=SIDE_MIN?value:null}catch{return null}});
@@ -553,7 +565,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   && !!selectedDevice.cliAgents?.forkEngines?.includes(paneSession.engine);
                 return (
                 <SessionPane
-                  key={paneSession.key}
+                  key={logicalPaneKey(paneSession.key)}
                   session={paneSession}
                   device={selectedDevice}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
@@ -576,6 +588,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
+                  onEchoSettled={launcher.clearEcho}
                   status={launching ? launchStatus(launching) : undefined}
                   startFailure={launching?.phase === "failed" ? {
                     error: launching.error ?? "没能启动",

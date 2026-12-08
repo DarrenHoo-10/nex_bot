@@ -245,10 +245,24 @@ export class CliAgentStream {
     connection.subscriptions.delete(key);
     if (connection.subscriptions.size >= MAX_SUBSCRIPTIONS) { this.sendError(connection, "busy", undefined, key); return; }
     const subscription: Subscription = { ready: false, queue: [], off: () => undefined };
+    let guardSig: string | null = null;
+    const isDuplicateReset = (message: ServerMessage): boolean => {
+      if (!guardSig || message.type !== "items") return false;
+      const sigToMatch = guardSig;
+      guardSig = null;
+      if (!message.reset || message.continues || message.items.length > 200) return false;
+      const sig = message.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`).join("|");
+      return sig === sigToMatch;
+    };
     try {
       // Live items that arrive while the first page is being fetched wait behind it, so they never overwrite it.
       subscription.off = this.hub.subscribe(key, (message) => {
-        if (subscription.ready) this.send(connection, message); else subscription.queue.push(message);
+        if (subscription.ready) {
+          if (isDuplicateReset(message)) return;
+          this.send(connection, message);
+        } else {
+          subscription.queue.push(message);
+        }
       });
     } catch (error) { this.sendError(connection, errorCodeOf(error), undefined, key); return; }
     connection.subscriptions.set(key, subscription);
@@ -256,8 +270,11 @@ export class CliAgentStream {
       const page = await this.hub.items(connection.sessionId, key);
       if (connection.subscriptions.get(key) !== subscription) return;
       if (!subscription.queue.some(message => message.type === "items" && message.reset)) {
-        if (known && page.items.length <= 200) {
-          const snapshot = page.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`);
+        const snapshot = page.items.length <= 200
+          ? page.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
+          : null;
+        guardSig = snapshot ? snapshot.join("|") : null;
+        if (known && snapshot) {
           const have = new Set(known);
           const missing = page.items.filter((_, index) => !have.has(snapshot[index]));
           const frame = { type: "items" as const, key: key as CliSessionKey, items: missing, reset: true, more: page.more, snapshot };
@@ -272,7 +289,10 @@ export class CliAgentStream {
     }
     subscription.ready = true;
     this.send(connection, { type: "requests", key: key as CliSessionKey, requests: this.hub.requests(key) });
-    for (const message of subscription.queue.splice(0)) this.send(connection, message);
+    for (const message of subscription.queue.splice(0)) {
+      if (isDuplicateReset(message)) continue;
+      this.send(connection, message);
+    }
   }
 
   private tick() {
