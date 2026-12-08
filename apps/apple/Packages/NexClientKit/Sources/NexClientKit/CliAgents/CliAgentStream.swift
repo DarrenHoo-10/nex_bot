@@ -340,10 +340,21 @@ public actor CliAgentStream {
     }
 
     private func pingLoop(socket: any CliSocket, generation mine: Int) async {
+        var awaitingPongSince: Double?
         while !Task.isCancelled, generation == mine {
             do { try await sleep(Self.pingInterval) } catch { return }
             guard !Task.isCancelled, generation == mine, status == .open else { return }
-            if now() - lastRx > Self.silenceLimit { socket.cancel(); return }
+            let at = now()
+            if let sentAt = awaitingPongSince {
+                if lastRx >= sentAt {
+                    awaitingPongSince = nil
+                } else if at - sentAt > Self.silenceLimit {
+                    socket.cancel(); return
+                }
+            }
+            if awaitingPongSince == nil {
+                awaitingPongSince = at
+            }
             send(["type": "ping"])
         }
     }

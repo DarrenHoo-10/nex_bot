@@ -175,10 +175,15 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   useEffect(() => {
     stream.start();
-    const online = () => stream.reconnectNow();
-    window.addEventListener("online", online);
+    const wake = () => stream.checkAlive();
+    const visible = () => { if (document.visibilityState === "visible") stream.checkAlive(); };
+    window.addEventListener("online", wake);
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", visible);
     return () => {
-      window.removeEventListener("online", online);
+      window.removeEventListener("online", wake);
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", visible);
       stream.stop();
     };
   }, [stream]);

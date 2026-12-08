@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FRAME_PAYLOAD_MAX, WS_PING_MS, WS_PONG_TIMEOUT_MS } from "../../../shared/cli-agents";
 import { decodeTermFrame, encodeTermFrame, TERM_INPUT, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
-import { CLOSE_UNAUTHORIZED, CliStream, createDefaultSocket, reconnectDelay, RECONNECT_MAX_MS, RECONNECT_MIN_MS, type SocketLike, type StreamEvent } from "./stream";
+import { CLOSE_UNAUTHORIZED, CliStream, createDefaultSocket, reconnectDelay, RECONNECT_MAX_MS, RECONNECT_MIN_MS, WS_PROBE_TIMEOUT_MS, type SocketLike, type StreamEvent } from "./stream";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -168,13 +168,40 @@ describe("keep-alive", () => {
     expect(last().json()).toContainEqual({ type: "ping" });
   });
 
-  it("drops a link that went silent and reconnects", () => {
+  it("drops a link that fails to answer a ping and reconnects", () => {
     stream.start();
     last().open();
-    clock = WS_PONG_TIMEOUT_MS + 1;
     vi.advanceTimersByTime(WS_PING_MS);
+    expect(last().json()).toContainEqual({ type: "ping" });
+    expect(statuses().at(-1)).toBe("open");
+    vi.advanceTimersByTime(WS_PROBE_TIMEOUT_MS);
     expect(statuses().at(-1)).toBe("reconnecting");
     vi.advanceTimersByTime(1000);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("keeps a healthy idle socket open after background timer throttling when pong arrives", () => {
+    stream.start();
+    last().open();
+    // Simulate a hidden tray/background window where the timer wakes > WS_PONG_TIMEOUT_MS later.
+    clock = WS_PONG_TIMEOUT_MS + 60_000;
+    vi.advanceTimersByTime(WS_PING_MS);
+    expect(statuses().at(-1)).toBe("open");
+    expect(last().json()).toContainEqual({ type: "ping" });
+    last().receive(JSON.stringify({ type: "pong" }));
+    vi.advanceTimersByTime(WS_PROBE_TIMEOUT_MS);
+    expect(statuses().at(-1)).toBe("open");
+    expect(sockets).toHaveLength(1);
+  });
+
+  it("checkAlive skips reconnect backoff or probes a quiet socket on foreground return", () => {
+    stream.start();
+    last().open();
+    clock = WS_PING_MS;
+    stream.checkAlive();
+    expect(last().json()).toContainEqual({ type: "ping" });
+    last().drop();
+    stream.checkAlive();
     expect(sockets).toHaveLength(2);
   });
 

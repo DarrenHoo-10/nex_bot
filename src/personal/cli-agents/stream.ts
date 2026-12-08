@@ -2,11 +2,13 @@
 // session subscriptions that survive reconnects, terminal streams, binary
 // frames and a keep-alive. Core pings at the protocol level too; this ping is
 // for the proxies in front of it and for noticing a dead link.
-import { parseServerMessage, WS_PING_MS, WS_PONG_TIMEOUT_MS, FRAME_PAYLOAD_MAX, type ClientMessage, type CliSessionKey, type ServerMessage } from "../../../shared/cli-agents";
+import { parseServerMessage, WS_PING_MS, FRAME_PAYLOAD_MAX, type ClientMessage, type CliSessionKey, type ServerMessage } from "../../../shared/cli-agents";
 import { decodeTermFrame, encodeTermFrame, splitPayload, TERM_INPUT, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
 
 export const RECONNECT_MIN_MS = 1000;
 export const RECONNECT_MAX_MS = 30_000;
+/** How long to wait for a pong (or any inbound frame) after sending an actual ping. */
+export const WS_PROBE_TIMEOUT_MS = 10_000;
 /** Core closes with this code when the login ended; reconnecting cannot help. */
 export const CLOSE_UNAUTHORIZED = 4401;
 
@@ -69,6 +71,7 @@ export class CliStream {
   private attempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
+  private probeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastRx = 0;
   private running = false;
   private current: StreamStatus = "idle";
@@ -124,6 +127,20 @@ export class CliStream {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.connect("reconnecting");
+  }
+
+  /** Called when the window returns to the foreground or regains connectivity:
+   * skip any pending reconnect backoff immediately, or probe a quiet open socket. */
+  checkAlive(): void {
+    if (!this.running) return;
+    const socket = this.socket;
+    if (!socket) {
+      this.reconnectNow();
+      return;
+    }
+    if (socket.readyState === OPEN && this.options.now() - this.lastRx >= WS_PING_MS) {
+      this.probe(socket);
+    }
   }
 
   /** Receive session list updates. Counted, so two users of it do not clash. */
@@ -237,6 +254,7 @@ export class CliStream {
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
       this.lastRx = this.options.now();
+      this.clearProbe();
       // a message proves the link works, so the next drop starts from 1 s again
       this.attempt = 0;
       this.receive(event.data);
@@ -290,20 +308,34 @@ export class CliStream {
     this.pingTimer = setInterval(() => {
       const socket = this.socket;
       if (!socket) return;
-      if (this.options.now() - this.lastRx > WS_PONG_TIMEOUT_MS) {
-        // nothing came back for too long: drop it and let onclose reconnect
-        try { socket.close(); } catch { /* ignore */ }
-        // a socket that never reports its own close would hang here, so handle it
-        const dead = socket.onclose;
-        if (this.socket === socket && dead) dead({ code: 1006 });
-        return;
-      }
-      this.send({ type: "ping" });
+      // Probe before declaring a link dead: hidden Electron/browser windows throttle timers
+      // to >= 60 s, which otherwise exceeds the pong window and drops healthy idle sockets.
+      this.probe(socket);
     }, WS_PING_MS);
+  }
+
+  private probe(socket: SocketLike): void {
+    if (this.socket !== socket || socket.readyState !== OPEN) return;
+    this.send({ type: "ping" });
+    if (this.probeTimer) return;
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined;
+      if (this.socket !== socket) return;
+      try { socket.close(); } catch { /* ignore */ }
+      // a socket that never reports its own close would hang here, so handle it
+      const dead = socket.onclose;
+      if (this.socket === socket && dead) dead({ code: 1006 });
+    }, WS_PROBE_TIMEOUT_MS);
+  }
+
+  private clearProbe(): void {
+    clearTimeout(this.probeTimer);
+    this.probeTimer = undefined;
   }
 
   private clearPing(): void {
     clearInterval(this.pingTimer);
     this.pingTimer = undefined;
+    this.clearProbe();
   }
 }
