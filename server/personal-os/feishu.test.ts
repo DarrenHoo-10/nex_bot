@@ -237,7 +237,10 @@ describe("feishu connector in disposable Core", () => {
     expect(reportBody("后台任务「画图」\n已画好\n\n![生成图片](/api/attachments/abc-1)\n\n[下载图片](/api/attachments/abc-1)")).toBe("后台任务「画图」\n已画好\n\n完整结果在 App 中查看");
     expect(f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("执行细节不发飞书"))).toBe(false);
     const report = f.app.store.get("SELECT r.id FROM agent_job_reports r WHERE r.job_id=?", job.jobId)!;
-    expect(f.app.store.get("SELECT message_id FROM personal_feishu_outbound WHERE source_key=?", `reply:job-report:${report.id}`)?.message_id).toMatch(/^om_out_/);
+    // the message id is stored once Feishu's answer to the send comes back, after the fake saw the send
+    const sentId = () => f.app.store.get("SELECT message_id FROM personal_feishu_outbound WHERE source_key=?", `reply:job-report:${report.id}`)?.message_id;
+    await until(() => typeof sentId() === "string");
+    expect(sentId()).toMatch(/^om_out_/);
     // Routine reports still stay in the app.
     const routine = f.app.agents.startRoutine(String(f.bot.id), "例行检查", "例行", "feishu-routine");
     f.model.scripts.push({ kind: "openai-text", text: "例行结果" });
