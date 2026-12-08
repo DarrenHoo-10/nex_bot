@@ -132,3 +132,35 @@ it("releases a late microphone grant without opening a socket after cancellation
   expect(f.contexts[0].state).toBe("closed");
   expect(f.sockets).toHaveLength(0);
 });
+
+it("requests Android native microphone permission before getUserMedia and surfaces settings redirect", async () => {
+  const ensureMicrophone = vi.fn<() => Promise<string>>().mockResolvedValueOnce("settings").mockResolvedValueOnce("granted");
+  const getUserMedia = vi.fn(async () => {
+    const tracks = [{ stop: vi.fn() }];
+    return { getTracks: () => tracks, getAudioTracks: () => tracks };
+  });
+  const f = fixture();
+  (window as unknown as { nex: { ensureMicrophone: typeof ensureMicrophone } }).nex.ensureMicrophone = ensureMicrophone;
+  (navigator as unknown as { mediaDevices: { getUserMedia: typeof getUserMedia } }).mediaDevices.getUserMedia = getUserMedia;
+
+  const blocked = f.hold();
+  await blocked.recording.start();
+  expect(ensureMicrophone).toHaveBeenCalledTimes(1);
+  expect(getUserMedia).not.toHaveBeenCalled();
+  expect(blocked.done).toHaveBeenCalledWith("", "请在系统设置中允许 NexBot 使用麦克风");
+
+  const allowed = f.hold();
+  await allowed.recording.start();
+  expect(ensureMicrophone).toHaveBeenCalledTimes(2);
+  expect(getUserMedia).toHaveBeenCalledOnce();
+  expect(allowed.listening).toHaveBeenCalledOnce();
+});
+
+it("falls back to error.name when microphone startup rejects with an empty DOMException message", async () => {
+  const f = fixture();
+  (navigator as unknown as { mediaDevices: { getUserMedia: () => Promise<never> } }).mediaDevices.getUserMedia =
+    async () => { throw new DOMException("", "NotReadableError"); };
+  const active = f.hold();
+  await active.recording.start();
+  expect(active.done).toHaveBeenCalledWith("", "NotReadableError");
+});

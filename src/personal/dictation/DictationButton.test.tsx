@@ -25,15 +25,15 @@ vi.mock("./recording", () => ({
 let container: HTMLDivElement, root: Root, form: HTMLFormElement, mic: HTMLButtonElement, editor: HTMLTextAreaElement;
 let nowMs = 1000;
 const changed = vi.fn(), sent = vi.fn(), error = vi.fn();
-const panel = () => form.querySelector<HTMLElement>(".dictation-inline");
+const backdrop = () => document.body.querySelector<HTMLElement>(".dictation-backdrop");
 
-function Composer({ initial = "前文后文" }: { initial?: string }) {
+function Composer({ initial = "前文后文", canSend = true }: { initial?: string; canSend?: boolean }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(initial);
   const [dictating, setDictating] = useState(false);
   return <form onSubmit={event => { event.preventDefault(); if (!dictating) sent(draft); }}>
     <textarea ref={field} value={draft} onChange={event => setDraft(event.currentTarget.value)}/>
-    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating}/>
+    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend}/>
     <button type="submit">发送</button>
   </form>;
 }
@@ -60,135 +60,114 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function pointer(type: string, y: number, x = 100) {
-  const target: EventTarget = type === "pointerdown" ? mic : window;
+async function pointer(type: string, y: number, x = 100, targetOverride?: EventTarget) {
+  const target: EventTarget = targetOverride ?? (type === "pointerdown" ? mic : window);
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
   Object.defineProperties(event, { pointerId: { value: 5 }, isPrimary: { value: true } });
   await act(async () => { target.dispatchEvent(event); });
 }
 
-it("morphs the composer inline without a full-screen overlay, hides action buttons during hold, streams preview text, and inserts once at the original caret on hold release", async () => {
-  await pointer("pointerdown", 300);
-  expect(document.querySelector(".dictation-overlay")).toBeNull();
-  expect(form.dataset.dictating).toBe("recording");
-  expect(form.dataset.dictationMode).toBe("hold");
-  expect(panel()?.dataset.mode).toBe("hold");
-  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
-  expect(panel()?.querySelector(".dictation-placeholder")?.textContent).toBe("请开始说话…");
-  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).toBeNull();
-  expect(panel()?.querySelector('button[aria-label="取消听写"]')).toBeNull();
-  expect(panel()?.querySelector('button[aria-label="直接发送"]')).toBeNull();
+it("renders the full-screen dark backdrop with orb-to-bubble transition, two side zones, and sends directly on release", async () => {
+  await pointer("pointerdown", 300, 100);
+  expect(backdrop()).not.toBeNull();
+  expect(backdrop()?.dataset.zone).toBe("send");
+  expect(backdrop()?.querySelector(".dictation-orb")).not.toBeNull();
+  expect(backdrop()?.querySelector(".dictation-bubble")).toBeNull();
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 发送");
+  const pills = Array.from(backdrop()!.querySelectorAll(".dictation-zone-pill")).map(el => el.textContent);
+  expect(pills).toEqual(["取消", "编辑"]);
 
   await act(async () => {
     capture.current!.listening?.();
+    capture.current!.level(0.75);
   });
-  expect(panel()?.querySelector(".dictation-wave")?.getAttribute("data-connecting")).toBeNull();
+  expect(backdrop()?.querySelector(".dictation-orb")?.getAttribute("data-connecting")).toBeNull();
 
   await act(async () => {
     capture.current!.ready?.();
     capture.current!.preview?.("你好");
-    capture.current!.level(0.75);
   });
-  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
-  expect(panel()?.querySelector(".dictation-live")?.textContent).toBe("你好");
-  const bars = panel()!.querySelectorAll<HTMLElement>(".dictation-wave i");
-  expect(bars).toHaveLength(24);
-  expect(Number.parseInt(bars[23].style.height, 10)).toBeGreaterThan(4);
-
-  await pointer("pointermove", 230);
-  expect(form.dataset.dictating).toBe("cancelling");
-  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("松开取消");
-  expect(form.querySelector(".dictation-drag-pill")?.textContent).toContain("松开取消");
-
-  await pointer("pointermove", 275);
-  expect(form.dataset.dictating).toBe("recording");
-  expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+  expect(backdrop()?.querySelector(".dictation-orb")).toBeNull();
+  expect(backdrop()?.querySelector(".dictation-bubble")?.textContent).toBe("你好");
 
   nowMs += 400;
-  await pointer("pointerup", 275);
-  expect(form.dataset.dictating).toBe("finishing");
-  expect(panel()?.querySelector(".dictation-shimmer")?.textContent).toContain("正在整理定稿");
+  await pointer("pointerup", 300, 100);
+  expect(backdrop()?.dataset.phase).toBe("finishing");
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("整理中…");
   expect(capture.stop).toHaveBeenCalledOnce();
-  expect(editor.value).toBe("前文后文");
 
   await act(async () => { capture.current!.done("你好"); capture.current!.done("你好"); });
-  expect(panel()).toBeNull();
-  expect(form.dataset.dictating).toBeUndefined();
+  expect(backdrop()).toBeNull();
   expect(editor.value).toBe("前文你好后文");
   expect(changed.mock.calls).toEqual([["前文你好后文"]]);
-  expect(sent).not.toHaveBeenCalled();
-
-  await act(async () => { container.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
   expect(sent.mock.calls).toEqual([["前文你好后文"]]);
 });
 
-it("promotes a quick tap into hands-free mode and supports direct send or draft insertion", async () => {
-  await pointer("pointerdown", 300);
-  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).toBeNull();
-  nowMs += 80;
-  await pointer("pointerup", 300);
-  expect(panel()).not.toBeNull();
-  expect(form.dataset.dictationMode).toBe("handsfree");
-  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).not.toBeNull();
-  expect(capture.stop).not.toHaveBeenCalled();
+it("slides right into Edit zone to insert into the draft without sending", async () => {
+  await pointer("pointerdown", 300, 100);
+  await act(async () => { capture.current!.ready?.(); capture.current!.preview?.("编辑草稿"); });
 
-  await act(async () => {
-    capture.current!.ready?.();
-    capture.current!.preview?.("直接发");
-  });
-  expect(panel()?.querySelector(".dictation-live")?.textContent).toBe("直接发");
+  await pointer("pointermove", 230, 160);
+  expect(backdrop()?.dataset.zone).toBe("edit");
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 编辑");
+  expect(backdrop()?.querySelector(".dictation-zone-pill.is-edit")?.getAttribute("data-active")).toBe("true");
 
-  await act(async () => {
-    panel()!.querySelector<HTMLButtonElement>('button[aria-label="直接发送"]')!.click();
-  });
+  nowMs += 400;
+  await pointer("pointerup", 230, 160);
   expect(capture.stop).toHaveBeenCalledOnce();
-  expect(form.dataset.dictating).toBe("finishing");
-
-  await act(async () => capture.current!.done("直接发"));
-  expect(panel()).toBeNull();
-  expect(editor.value).toBe("前文直接发后文");
-  expect(sent.mock.calls).toEqual([["前文直接发后文"]]);
+  await act(async () => { capture.current!.done("编辑草稿"); });
+  expect(backdrop()).toBeNull();
+  expect(editor.value).toBe("前文编辑草稿后文");
+  expect(sent).not.toHaveBeenCalled();
 });
 
-it("supports inserting into draft and cancelling via Escape in hands-free mode", async () => {
-  await pointer("pointerdown", 300);
-  nowMs += 60;
-  await pointer("pointerup", 300);
+it("slides left into Cancel zone and discards even an early final transcript", async () => {
+  await pointer("pointerdown", 300, 100);
+  await act(async () => { capture.current!.done("这句取消"); });
+  expect(changed).not.toHaveBeenCalled();
 
-  await act(async () => {
-    panel()!.querySelector<HTMLButtonElement>('button[aria-label="填入草稿"]')!.click();
-  });
-  await act(async () => capture.current!.done("草稿词"));
+  await pointer("pointermove", 230, 40);
+  expect(backdrop()?.dataset.zone).toBe("cancel");
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 取消");
+  expect(backdrop()?.querySelector(".dictation-zone-pill.is-cancel")?.getAttribute("data-active")).toBe("true");
+
+  nowMs += 400;
+  await pointer("pointerup", 230, 40);
+  expect(capture.cancel).toHaveBeenCalledOnce();
+  expect(backdrop()).toBeNull();
+  expect(editor.value).toBe("前文后文");
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it("cancels an accidental short tap instead of entering hands-free mode", async () => {
+  await pointer("pointerdown", 300, 100);
+  nowMs += 80;
+  await pointer("pointerup", 300, 100);
+  expect(capture.cancel).toHaveBeenCalledOnce();
+  expect(capture.stop).not.toHaveBeenCalled();
+  expect(backdrop()).toBeNull();
+});
+
+it("falls back to inserting into the draft when direct send is unavailable", async () => {
+  await act(async () => root.render(<Composer canSend={false}/>));
+  mic = container.querySelector<HTMLButtonElement>(".dictation-key")!;
+  editor = container.querySelector("textarea")!;
+  editor.setSelectionRange(2, 2);
+
+  await pointer("pointerdown", 300, 100);
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 填入");
+  nowMs += 400;
+  await pointer("pointerup", 300, 100);
+  await act(async () => { capture.current!.done("草稿词"); });
   expect(editor.value).toBe("前文草稿词后文");
   expect(sent).not.toHaveBeenCalled();
-
-  await pointer("pointerdown", 300);
-  nowMs += 60;
-  await pointer("pointerup", 300);
-  expect(panel()).not.toBeNull();
-
-  await act(async () => {
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-  });
-  expect(capture.cancel).toHaveBeenCalledOnce();
-  expect(panel()).toBeNull();
 });
 
-it("replaces the selected words only after release when the final transcript arrives early", async () => {
-  editor.setSelectionRange(2, 4);
-  await pointer("pointerdown", 300);
-  await act(async () => capture.current!.done("新词"));
-  expect(editor.value).toBe("前文后文");
+it("preserves draft edits made while finishing and ignores late results after switching conversations", async () => {
+  await pointer("pointerdown", 300, 100);
+  await pointer("pointermove", 230, 160);
   nowMs += 400;
-  await pointer("pointerup", 300);
-  expect(editor.value).toBe("前文新词");
-  expect(sent).not.toHaveBeenCalled();
-});
-
-it("preserves edits made while waiting for the transcript", async () => {
-  await pointer("pointerdown", 300);
-  nowMs += 400;
-  await pointer("pointerup", 300);
+  await pointer("pointerup", 230, 160);
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "刚改的草稿");
     editor.dispatchEvent(new Event("input", { bubbles: true }));
@@ -197,84 +176,73 @@ it("preserves edits made while waiting for the transcript", async () => {
   await act(async () => capture.current!.done("语音"));
   expect(editor.value).toBe("刚改的语音草稿");
   expect(sent).not.toHaveBeenCalled();
-});
 
-it("discards even a final transcript if the finger is released in the cancel area", async () => {
-  await pointer("pointerdown", 300);
-  await act(async () => capture.current!.done("这句取消"));
-  expect(changed).not.toHaveBeenCalled();
+  await pointer("pointerdown", 300, 100);
   nowMs += 400;
-  await pointer("pointerup", 210);
-  expect(capture.cancel).toHaveBeenCalledOnce();
-  expect(panel()).toBeNull();
-  await act(async () => capture.current!.done("迟到的结果"));
-  expect(changed).not.toHaveBeenCalled();
-  expect(editor.value).toBe("前文后文");
-  expect(sent).not.toHaveBeenCalled();
-});
-
-it("ignores a released recording's late result after switching conversations", async () => {
-  await pointer("pointerdown", 300);
-  nowMs += 400;
-  await pointer("pointerup", 300);
+  await pointer("pointerup", 300, 100);
   const previous = capture.current!;
   await act(async () => root.render(<Composer key="another-chat" initial="另一个草稿"/>));
   await act(async () => previous.done("旧会话"));
   expect(capture.cancel).toHaveBeenCalledOnce();
   expect(container.querySelector("textarea")!.value).toBe("另一个草稿");
-  expect(changed).not.toHaveBeenCalled();
+});
+
+it("saves spoken text to draft on unexpected pointercancel and cancels on Escape or page hide", async () => {
+  await pointer("pointerdown", 300, 100);
+  await pointer("pointercancel", 0, 100);
+  expect(capture.stop).toHaveBeenCalledOnce();
+  expect(capture.cancel).not.toHaveBeenCalled();
+  await act(async () => { capture.current!.done("保底文字"); });
+  expect(editor.value).toBe("前文保底文字后文");
   expect(sent).not.toHaveBeenCalled();
-});
 
-it("promotes a non-cancelling pointercancel to hands-free mode and cancels only when already in the cancel zone", async () => {
-  await pointer("pointerdown", 300);
-  // WebView pointercancel can arrive with clientY=0; it must not falsely trigger cancel.
-  await pointer("pointercancel", 0);
+  await pointer("pointerdown", 300, 100);
+  await act(async () => { window.dispatchEvent(new Event("blur")); });
+  expect(backdrop()).not.toBeNull();
   expect(capture.cancel).not.toHaveBeenCalled();
-  expect(form.dataset.dictationMode).toBe("handsfree");
-  expect(panel()?.querySelector('button[aria-label="填入草稿"]')).not.toBeNull();
 
+  Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  try {
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(capture.cancel).toHaveBeenCalledOnce();
+    expect(backdrop()).toBeNull();
+  } finally {
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+  }
+
+  await pointer("pointerdown", 300, 100);
   await act(async () => {
-    panel()!.querySelector<HTMLButtonElement>('button[aria-label="取消听写"]')!.click();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   });
-  expect(capture.cancel).toHaveBeenCalledOnce();
-
-  await pointer("pointerdown", 300);
-  await pointer("pointermove", 220);
-  expect(form.dataset.dictating).toBe("cancelling");
-  await pointer("pointercancel", 220);
   expect(capture.cancel).toHaveBeenCalledTimes(2);
-  expect(panel()).toBeNull();
+  expect(backdrop()).toBeNull();
 });
 
-it("keeps the session alive in hands-free mode when window blurs during a microphone permission prompt", async () => {
-  capture.awaitingPermission = true;
-  await pointer("pointerdown", 300);
-  await act(async () => { window.dispatchEvent(new Event("blur")); });
-  expect(capture.cancel).not.toHaveBeenCalled();
-  expect(panel()).not.toBeNull();
-  expect(form.dataset.dictationMode).toBe("handsfree");
-
-  capture.awaitingPermission = false;
-  await act(async () => { window.dispatchEvent(new Event("blur")); });
-  expect(capture.cancel).toHaveBeenCalledOnce();
-  expect(panel()).toBeNull();
-});
-
-it("shows a subtle slow-connection cue only after waiting on service readiness and clears it on ready", async () => {
+it("shows the idle press-to-talk bar on touch devices where tap focuses typing and hold starts dictation", async () => {
   vi.useFakeTimers();
   try {
-    await pointer("pointerdown", 300);
-    await act(async () => { capture.current!.listening?.(); });
-    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+    (window as unknown as { nex?: { platform: string } }).nex = { platform: "android" };
+    await act(async () => root.render(<Composer key="touch-composer" initial=""/>));
+    form = container.querySelector("form")!;
+    editor = container.querySelector("textarea")!;
+    vi.spyOn(editor, "getBoundingClientRect").mockReturnValue({ top: 10, left: 10, width: 240, height: 44, bottom: 54, right: 250, x: 10, y: 10, toJSON: () => ({}) });
+    vi.spyOn(form, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 320, height: 96, bottom: 96, right: 320, x: 0, y: 0, toJSON: () => ({}) });
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
 
-    await act(async () => { vi.advanceTimersByTime(1900); });
-    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中 · 连接较慢");
-    expect(panel()?.querySelector(".dictation-placeholder")?.textContent).toBe("请开始说话…");
+    const fieldBar = form.querySelector<HTMLButtonElement>(".dictation-field-bar");
+    expect(fieldBar).not.toBeNull();
+    expect(fieldBar?.textContent).toContain("可按住 转文字");
 
-    await act(async () => { capture.current!.ready?.(); });
-    expect(panel()?.querySelector(".dictation-status-text")?.textContent).toBe("聆听中");
+    // Hold for >= 180ms starts full-screen dictation without focusing the textarea.
+    await pointer("pointerdown", 30, 120, fieldBar!);
+    await act(async () => { vi.advanceTimersByTime(200); });
+    expect(backdrop()).not.toBeNull();
+    nowMs += 400;
+    await pointer("pointerup", 30, 120);
+    await act(async () => { capture.current!.done("按住说"); });
+    expect(sent.mock.calls).toEqual([["按住说"]]);
   } finally {
+    delete (window as unknown as { nex?: unknown }).nex;
     vi.useRealTimers();
   }
 });

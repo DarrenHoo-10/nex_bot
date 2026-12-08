@@ -137,6 +137,7 @@ type Bridge = {
   downloadAttachment?(url: string, name: string): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;
+  ensureMicrophone?(): Promise<string>;
   deviceState?(): Promise<LocalDeviceState>;
   setCliAgentsEnabled?(enabled: boolean): Promise<LocalDeviceState>;
   setComputerEnabled?(enabled: boolean): Promise<LocalDeviceState>;

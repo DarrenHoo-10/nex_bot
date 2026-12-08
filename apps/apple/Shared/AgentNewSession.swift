@@ -1230,6 +1230,16 @@ struct AgentNewSessionPage: View {
                     .focused($focused)
                     .disabled(blocker != nil)
                     .onSubmit(start)
+                    .dictationHoldField(
+                        controller: dictation,
+                        client: client,
+                        draft: $message,
+                        focused: focused,
+                        disabled: blocker != nil,
+                        onTapToType: { focused = true },
+                        onSend: start,
+                        onError: { imageError = $0 }
+                    )
                     #if os(macOS)
                     .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError)
                     #endif

@@ -1,36 +1,43 @@
 import SwiftUI
 @preconcurrency import AVFoundation
 import NexClientKit
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 @MainActor
 final class DictationController: ObservableObject {
     enum Phase: Equatable { case idle, recording, finishing }
-    enum InputMode: Equatable { case hold, handsFree, keyboard, accessible }
+    enum InputMode: Equatable { case hold, keyboard, accessible }
+    enum Zone: Equatable { case send, cancel, edit }
 
-    nonisolated static let barCount = 24
     nonisolated static let maxSeconds = 300
     nonisolated static let warnSeconds = 280
-    private static let cancelDistance: CGFloat = 64
-    private static let tapDuration: TimeInterval = 0.26
-    private static let tapMove: CGFloat = 14
+    private static let zoneEnterUp: CGFloat = 48
+    private static let zoneHorizontal: CGFloat = 36
+    private static let shortTapDuration: TimeInterval = 0.18
+    private static let shortTapMove: CGFloat = 14
     private static let waitingMicMs = 600
     private static let slowConnectMs = 1800
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var inputMode: InputMode = .hold
+    @Published private(set) var zone: Zone = .send
     @Published private(set) var micReady = false
     @Published private(set) var waitingMic = false
     @Published private(set) var slowConnect = false
-    @Published private(set) var levels = Array(repeating: 0.0, count: barCount)
+    @Published private(set) var level = 0.0
     @Published private(set) var preview = ""
     @Published private(set) var existingDraft = ""
-    @Published private(set) var cancelling = false
-    @Published private(set) var cancelProgress = 0.0
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var flashToken = 0
 
+    var canSend = true
     var isActive: Bool { phase != .idle }
     var isFinishing: Bool { phase == .finishing }
+    var cancelling: Bool { zone == .cancel }
     private(set) var awaitingPermission = false
 
     private var id: UUID?
@@ -65,21 +72,24 @@ final class DictationController: ObservableObject {
         self.onError = onError
         self.existingDraft = existingDraft
         self.inputMode = mode
+        self.zone = .send
         self.phase = .recording
         self.micReady = false
         self.waitingMic = false
         self.slowConnect = false
         self.awaitingPermission = false
-        self.levels = Array(repeating: 0.0, count: Self.barCount)
+        self.level = 0
         self.preview = ""
-        self.cancelling = false
-        self.cancelProgress = 0
         self.elapsedSeconds = 0
         self.finalText = nil
         self.released = false
         self.sendAfter = false
         self.pointerStartedAt = Date()
         self.maxDragDistance = 0
+
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        #endif
 
         statusCue = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(Self.waitingMicMs)) } catch { return }
@@ -118,7 +128,7 @@ final class DictationController: ObservableObject {
                         guard let self, self.id == id, !self.released else { return }
                         self.micReady = true
                         self.waitingMic = false
-                        self.levels = Array(self.levels.dropFirst()) + [value]
+                        self.level = self.level * 0.35 + value * 0.65
                     }
                 }
                 capturing = true
@@ -183,40 +193,47 @@ final class DictationController: ObservableObject {
         }
     }
 
-    func updateDrag(translation: CGSize) {
+    func updateDrag(translation: CGSize, locationX: CGFloat? = nil, screenWidth: CGFloat? = nil) {
         guard id != nil, inputMode == .hold, !released else { return }
         maxDragDistance = max(maxDragDistance, hypot(translation.width, translation.height))
         let dy = -translation.height
-        cancelProgress = min(1, max(0, Double(dy / Self.cancelDistance)))
-        cancelling = dy >= Self.cancelDistance
+        let nextZone: Zone
+        if dy >= Self.zoneEnterUp {
+            if let locationX, let screenWidth, screenWidth > 0 {
+                nextZone = locationX < screenWidth * 0.48 ? .cancel : .edit
+            } else {
+                nextZone = translation.width >= Self.zoneHorizontal ? .edit : .cancel
+            }
+        } else {
+            nextZone = .send
+        }
+        if nextZone != zone {
+            zone = nextZone
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+        }
     }
 
-    func promoteHandsFree() {
+    func endHold(translation: CGSize, locationX: CGFloat? = nil, screenWidth: CGFloat? = nil) {
         guard id != nil, inputMode == .hold, !released else { return }
-        inputMode = .handsFree
-        cancelling = false
-        cancelProgress = 0
-    }
-
-    func endHold(translation: CGSize) {
-        guard id != nil, inputMode == .hold, !released else { return }
-        let dy = -translation.height
-        if dy >= Self.cancelDistance { cancel(); return }
+        updateDrag(translation: translation, locationX: locationX, screenWidth: screenWidth)
+        if zone == .cancel { cancel(); return }
         let held = Date().timeIntervalSince(pointerStartedAt ?? Date())
         let moved = max(maxDragDistance, hypot(translation.width, translation.height))
-        if held < Self.tapDuration && moved < Self.tapMove {
-            promoteHandsFree()
+        let hasText = !(finalText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if zone == .send && held < Self.shortTapDuration && moved < Self.shortTapMove && !hasText {
+            cancel()
             return
         }
-        finish(send: false)
+        finish(send: zone == .send && canSend)
     }
 
     func finish(send: Bool = false) {
         guard let id, !released else { return }
         released = true
-        sendAfter = send
-        cancelling = false
-        cancelProgress = 0
+        sendAfter = send && canSend
         waitingMic = false
         slowConnect = false
         phase = .finishing
@@ -225,7 +242,7 @@ final class DictationController: ObservableObject {
         clock?.cancel()
         clock = nil
         if let finalText {
-            deliver(id, text: finalText, send: send)
+            deliver(id, text: finalText, send: sendAfter)
             return
         }
         guard capturing else { deliver(id, text: "", send: false); return }
@@ -255,15 +272,14 @@ final class DictationController: ObservableObject {
         pointerStartedAt = nil
         maxDragDistance = 0
         phase = .idle
+        zone = .send
         micReady = false
         waitingMic = false
         slowConnect = false
-        cancelling = false
-        cancelProgress = 0
+        level = 0
         preview = ""
         existingDraft = ""
         elapsedSeconds = 0
-        levels = Array(repeating: 0.0, count: Self.barCount)
     }
 
     private func pump(_ stream: AsyncThrowingStream<Data, Error>, to socket: URLSessionCliSocket, id: UUID) {
@@ -338,7 +354,7 @@ struct DictationButton: View {
         }
         .onKeyPress(keys: [.space, .return], phases: [.down, .up]) { press in
             if press.phase == .down { begin(.keyboard) }
-            else if controller.isActive && controller.inputMode == .keyboard { controller.finish(send: false) }
+            else if controller.isActive && controller.inputMode == .keyboard { controller.finish(send: controller.canSend) }
             return .handled
         }
         .onKeyPress(.escape) {
@@ -346,10 +362,10 @@ struct DictationButton: View {
             controller.cancel()
             return .handled
         }
-        .accessibilityLabel(controller.isFinishing ? "等待识别结果" : controller.isActive ? "结束听写" : "语音输入")
+        .accessibilityLabel(controller.isFinishing ? "等待识别结果" : controller.isActive ? "结束听写" : "按住说话")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
-            if controller.isActive && controller.inputMode == .accessible { controller.finish(send: false) }
+            if controller.isActive && controller.inputMode == .accessible { controller.finish(send: controller.canSend) }
             else { begin(.accessible) }
         }
         .accessibilityAction(named: "取消听写") { controller.cancel() }
@@ -362,20 +378,16 @@ struct DictationButton: View {
             Task { @MainActor in
                 await Task.yield()
                 if controller.isActive && !dragging && controller.inputMode == .hold && !controller.isFinishing {
-                    if controller.cancelling {
+                    if controller.zone == .cancel || controller.awaitingPermission {
                         controller.cancel()
                     } else {
-                        controller.promoteHandsFree()
+                        controller.finish(send: false)
                     }
                 }
             }
         }
         .onChange(of: disabled) { _, value in if value { controller.cancel() } }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive && controller.awaitingPermission {
-                if controller.inputMode == .hold { controller.promoteHandsFree() }
-                return
-            }
             if phase != .active { controller.cancel() }
         }
         .onDisappear { controller.cancel() }
@@ -395,11 +407,11 @@ struct DictationButton: View {
                     pointerStarted = true
                     begin(.hold)
                 }
-                controller.updateDrag(translation: value.translation)
+                controller.updateDrag(translation: value.translation, locationX: value.location.x, screenWidth: currentWindowWidth())
             }
             .onEnded { value in
                 pointerStarted = false
-                controller.endHold(translation: value.translation)
+                controller.endHold(translation: value.translation, locationX: value.location.x, screenWidth: currentWindowWidth())
             })
         #endif
     }
@@ -423,8 +435,18 @@ struct DictationButton: View {
     }
 }
 
+#if os(iOS)
+@MainActor
+func currentWindowWidth() -> CGFloat? {
+    UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap(\.windows)
+        .first(where: \.isKeyWindow)?
+        .bounds.width
+}
+#endif
+
 #if os(macOS)
-import AppKit
 
 /// AppKit sends a held button's drags and release to the view that took the press, even after the
 /// dictation overlay covers the window. A click never takes keyboard focus from the composer;
@@ -508,7 +530,7 @@ private struct MacPressSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Surface {
         let view = Surface()
-        view.toolTip = "语音输入" // The surface covers the key, so it carries the hover hint.
+        view.toolTip = "按住说话" // The surface covers the key, so it carries the hover hint.
         return view
     }
 

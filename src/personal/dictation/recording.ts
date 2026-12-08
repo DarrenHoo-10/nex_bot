@@ -11,8 +11,18 @@ interface Callbacks {
   done(text: string, error?: string): void;
 }
 
+type DictationBridge = {
+  platform?: string;
+  openDictationSocket?: () => SocketLike;
+  ensureMicrophone?: () => Promise<string | boolean>;
+};
+
+function dictationBridge(): DictationBridge | undefined {
+  return (window as unknown as { nex?: DictationBridge }).nex;
+}
+
 function openSocket(): SocketLike {
-  const bridge = (window as unknown as { nex?: { platform?: string; openDictationSocket?: () => SocketLike } }).nex;
+  const bridge = dictationBridge();
   if (bridge?.platform === "android") {
     if (!bridge.openDictationSocket) throw new Error("请更新 Android 客户端以使用听写");
     return bridge.openDictationSocket();
@@ -68,9 +78,21 @@ export class DictationRecording {
       this.audio = audio;
       // Request access in the original gesture. A late permission grant must release its tracks.
       const resume = audio.resume();
+      const worklet = cached ? undefined : audio.audioWorklet.addModule(workletUrl);
       this.permissionPending = true;
-      const microphone = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }).then(stream => {
+      const bridge = dictationBridge();
+      const requestMedia = async () => {
+        if (bridge?.platform === "android" && bridge.ensureMicrophone) {
+          const permission = await bridge.ensureMicrophone();
+          if (this.closed) return undefined;
+          if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
+          if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+        }
+        return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      };
+      const microphone = requestMedia().then(stream => {
         this.permissionPending = false;
+        if (!stream) return undefined;
         if (this.closed) stream.getTracks().forEach(track => track.stop());
         else {
           this.mic = stream;
@@ -83,8 +105,8 @@ export class DictationRecording {
         this.permissionPending = false;
         throw error;
       });
-      const [, stream] = await Promise.all([resume, microphone, cached ? undefined : audio.audioWorklet.addModule(workletUrl)]);
-      if (this.closed) return;
+      const [, stream] = await Promise.all([resume, microphone, worklet]);
+      if (this.closed || !stream) return;
 
       const node = new AudioWorkletNode(audio, "nexbot-dictation", { channelCount: 1, channelCountMode: "explicit", processorOptions: { targetRate: DICTATION_SAMPLE_RATE } });
       this.node = node;
@@ -115,7 +137,10 @@ export class DictationRecording {
       this.startRecognition();
     } catch (error) {
       const reason = error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)
-        ? "请允许使用麦克风" : error instanceof Error ? error.message : "无法启动听写";
+        ? "请允许使用麦克风"
+        : error instanceof Error
+          ? error.message.trim() || error.name || "无法启动听写"
+          : "无法启动听写";
       this.finish("", reason);
     }
   }

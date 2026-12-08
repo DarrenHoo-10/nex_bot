@@ -217,3 +217,12 @@ it("queues the stream open until the native port is connected and only the Andro
   expect(host.nex.platform).toBe("android");
   expect(host.nex.token).toBeUndefined();
 });
+
+it("exposes native microphone permission check through the workspace action channel", async () => {
+  connectNative();
+  const pending = host.nex.ensureMicrophone();
+  const [id, action, value] = native.action.mock.calls[0];
+  expect([action, value]).toEqual(["ensureMicrophone", ""]);
+  host.__nexReply(id, { value: "granted" });
+  expect(await pending).toBe("granted");
+});
