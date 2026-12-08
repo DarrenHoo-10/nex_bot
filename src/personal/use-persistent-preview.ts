@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { cliImageId } from "../../shared/cli-images";
 import { localCacheScope, queueLocalCache, readLocalCache } from "./local-content-cache";
 
@@ -8,6 +8,10 @@ export function usePersistentPreview(path: string, target: RefObject<HTMLElement
   const [preview, setPreview] = useState<{ url: string; source: string; scope: string | undefined }>();
   const scope = localCacheScope();
   const eligible = !!scope && (cli || /^\/api\/attachments\/[a-zA-Z0-9_-]+\?preview=1(?:&compact=1)?$/.test(url));
+  // If this image already rendered using the direct URL before `scope` initialized, keep showing
+  // `url` while IndexedDB/blob hydration runs so the <img> never unmounts and reflashes.
+  const directRenderedUrlRef = useRef<string | null>(null);
+  if (!eligible && url) directRenderedUrlRef.current = url;
   useEffect(() => {
     if (!eligible) return;
     const abort = new AbortController();
@@ -34,5 +38,7 @@ export function usePersistentPreview(path: string, target: RefObject<HTMLElement
     else start();
     return () => { abort.abort(); observer?.disconnect(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [eligible, scope, target, url]);
-  return eligible ? (preview?.url === url && preview.scope === scope ? preview.source : undefined) : url;
+  if (!eligible) return url;
+  if (preview?.url === url && preview.scope === scope) return preview.source;
+  return directRenderedUrlRef.current === url ? url : undefined;
 }

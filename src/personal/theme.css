@@ -550,15 +550,16 @@
   }
   .rk-workspace .transcript-inner {
     min-width: 0;
-    max-width: min(700px, 100%);
-    box-sizing: border-box;
-  }
-  .rk-workspace .transcript-inner:has(.html-preview) {
     max-width: min(1200px, 100%);
+    box-sizing: border-box;
   }
   .rk-workspace .transcript-inner > * {
     min-width: 0;
-    max-width: 100%;
+    max-width: min(700px, 100%);
+    margin-inline: auto;
+  }
+  .rk-workspace .transcript-inner > *:has(.html-preview) {
+    max-width: min(1200px, 100%);
   }
   .rk-workspace .message,
   .rk-workspace .message-body,

@@ -1,7 +1,8 @@
 import { DictationButton } from "../dictation/DictationButton";
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronLeft } from "lucide-react";
+import { useTranscriptScroll } from "../../lib/bottom-follow";
 import { MoreContent } from "./MoreContent";
 import { api, busyJob, jobStageLabels, statuses, str, toolLabel, type JobDetail, type RecordRow, type ToolStep } from "../api";
 
@@ -47,8 +48,14 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
   const [sending, setSending] = useState(false);
   const [outgoing, setOutgoing] = useState<Array<{ id: string; text: string; at: number }>>([]);
   const [refresh, setRefresh] = useState(0);
-  const scroll = useRef<HTMLDivElement>(null);
+  const [sendPinNonce, setSendPinNonce] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const scroll = useTranscriptScroll({ scrollRef, contentRef, observeKey: id });
+  const lastDetailSig = useRef("");
   useEffect(() => {
+    lastDetailSig.current = "";
+    scroll.reset(true);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
@@ -56,7 +63,12 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
       try {
         const next = await api<JobDetail>(`jobs/detail?id=${encodeURIComponent(id)}`, undefined, controller.signal);
         if (controller.signal.aborted) return;
-        setDetail(next); setError("");
+        const sig = JSON.stringify(next);
+        if (sig !== lastDetailSig.current) {
+          lastDetailSig.current = sig;
+          setDetail(next);
+        }
+        setError("");
         poll = next.job.endedAt === null && next.job.stage !== "stopped";
       } catch (failure) {
         if (!controller.signal.aborted) setError(userErrorText(failure, "加载失败"));
@@ -66,7 +78,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [id, refresh]);
+  }, [id, refresh, scroll.reset]);
 
   const job = detail?.job;
   const messages = detail?.messages ?? [];
@@ -155,7 +167,20 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
   entries.sort((a, b) => a.at - b.at);
   const working = !!job && busyJob(job), streaming = detail?.streaming ?? "";
 
-  useEffect(() => { const el = scroll.current; if (el) el.scrollTop = el.scrollHeight; }, [entries.length, streaming, working]);
+  useLayoutEffect(() => {
+    scroll.applyLayout();
+  }, [entries.length, streaming, working, scroll.applyLayout]);
+
+  useLayoutEffect(() => {
+    if (sendPinNonce > 0) scroll.pinToBottom("auto");
+  }, [sendPinNonce, scroll.pinToBottom]);
+
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [draft]);
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
@@ -164,6 +189,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     const keepFocus = document.activeElement === field.current || Boolean(field.current?.form?.contains(document.activeElement));
     const clientId = crypto.randomUUID();
     setSending(true); setDraft(""); setOutgoing((items) => [...items, { id: clientId, text, at: Date.now() }]);
+    setSendPinNonce((n) => n + 1);
     if (keepFocus) field.current?.focus({ preventScroll: true });
     try { await api("jobs/input", { jobId: job.id, text, clientId }); setRefresh((value) => value + 1); }
     catch (failure) {
@@ -179,8 +205,8 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
       {job ? <span className={`job-stage ${job.stage}`}>{jobStageLabels[job.stage] ?? job.stage}</span> : null}
     </div>
     {error ? <div role="alert" className="error-banner">{error}</div> : null}
-    <div className="transcript job-chat" ref={scroll}>
-      <div className="transcript-inner">
+    <div className="transcript job-chat" ref={scrollRef} onScroll={scroll.onScroll}>
+      <div className="transcript-inner" ref={contentRef}>
         {brief ? <details className="job-chat-brief"><summary>任务书</summary><p>{str(brief.content)}</p></details> : null}
         {entries.map((entry) => entry.role === "steps"
           ? <details className="job-chat-steps-wrap" key={entry.key}>
@@ -199,7 +225,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
             : <article className={`message ${entry.role} group-end`} key={entry.key}>
                 {entry.role === "assistant" ? avatar : null}
                 <div className="message-body">
-                  {entry.progress && <MoreContent>{renderContent(entry.progress)}</MoreContent>}
+                  {entry.progress && <MoreContent onDetach={scroll.detach}>{renderContent(entry.progress)}</MoreContent>}
                   <div className="bubble">{renderContent(entry.content)}{entry.question ? <p className="job-question">{entry.question}</p> : null}</div>
                   {entry.pending || entry.role !== "user" ? <div className="message-meta">{entry.pending ? "发送中…" : <time>{clock(entry.at)}</time>}</div> : null}
                 </div>
@@ -217,7 +243,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     <div className="composer-dock">
       <div className="composer-area">
         <form className="composer conversation-input glass" onSubmit={(event) => void send(event)}>
-          <textarea ref={field} aria-label="发送给子代理的消息" placeholder={job ? `给「${job.title}」发消息…` : ""} value={draft} disabled={!job || job.stage === "stopped"} rows={Math.min(5, Math.max(1, draft.split("\n").length))}
+          <textarea ref={field} aria-label="发送给子代理的消息" placeholder={job ? `给「${job.title}」发消息…` : ""} value={draft} disabled={!job || job.stage === "stopped"} rows={1}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}/>
           <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={sending || !job || job.stage === "stopped"} activeChange={setDictating}/>

@@ -1,17 +1,53 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
+import { DOCUMENT_LINES, replyLayout } from "../long-reply";
 
 const CLAMP = 230, HEADINGS = "h1,h2,h3,h4";
 
-/** A long reply: outline chips from its own headings, a clamped body and a toggle. */
-export function DocumentCard({ children, onExpand }: { children: ReactNode; onExpand?: () => void }) {
+function extractOutlineFromMarkdown(markdown: string): string[] {
+  const headings: string[] = [];
+  let fence: string | undefined;
+  for (const raw of markdown.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fence) {
+      if (new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`).test(raw)) fence = undefined;
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
+    if (open) { fence = open[1]; continue; }
+    const h = /^ {0,3}#{1,4}[ \t]+(.+?)[ \t]*#*$/.exec(raw);
+    if (h) {
+      const cleaned = h[1]!
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/[*_`~]/g, "")
+        .trim();
+      if (cleaned) headings.push(cleaned);
+    }
+  }
+  return headings;
+}
+
+/** A long reply: outline chips from its own headings, a clamped body and a toggle.
+ * When `markdown` is supplied, initial clamp state and outline chips are derived synchronously
+ * on the first render to avoid a two-pass 2000px -> 230px layout collapse jump. */
+export function DocumentCard({ children, markdown, onExpand }: { children: ReactNode; markdown?: string; onExpand?: () => void }) {
   const root = useRef<HTMLDivElement>(null), body = useRef<HTMLDivElement>(null), bodyId = useId();
-  const [open, setOpen] = useState(false), [tall, setTall] = useState(false), [outline, setOutline] = useState<string[]>([]);
+  const initialEstimate = useMemo(() => {
+    if (!markdown) return { tall: false, outline: [] as string[] };
+    const layout = replyLayout(markdown);
+    return {
+      tall: layout.lines >= Math.max(8, DOCUMENT_LINES - 2),
+      outline: layout.headings ? extractOutlineFromMarkdown(markdown) : [],
+    };
+  }, [markdown]);
+  const [open, setOpen] = useState(false);
+  const [tall, setTall] = useState(initialEstimate.tall);
+  const [outline, setOutline] = useState<string[]>(initialEstimate.outline);
   useLayoutEffect(() => {
     const el = body.current;
     if (!el) return;
     const measure = () => {
-      setTall(el.scrollHeight > CLAMP + 8);
+      const isTall = el.scrollHeight > CLAMP + 8;
+      setTall((prev) => (prev === isTall ? prev : isTall));
       const next = [...el.querySelectorAll(HEADINGS)].map((heading) => (heading.textContent ?? "").trim());
       setOutline((current) => current.length === next.length && current.every((title, index) => title === next[index]) ? current : next);
     };
