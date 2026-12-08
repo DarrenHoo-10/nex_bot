@@ -3145,6 +3145,16 @@ private struct AgentComposer: View {
                         .frame(minHeight: 34, alignment: .topLeading)
                         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
                         .onSubmit { if canSend { Task { await send() } } }
+                        .dictationHoldField(
+                            controller: dictation,
+                            client: client,
+                            draft: $draft,
+                            focused: composerFocused,
+                            disabled: sending,
+                            onTapToType: { composerFocused = true },
+                            onSend: { Task { await send() } },
+                            onError: { error = $0 }
+                        )
                         #if os(macOS)
                         .agentImagePaste(active: composerFocused, images: $images, error: $error)
                         #endif

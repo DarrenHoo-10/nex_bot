@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -33,6 +34,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
@@ -161,7 +163,10 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     var fileCallback: ValueCallback<Array<Uri>>? = null
     var requestMicrophone: () -> Unit = {}
     private var microphoneRequest: PermissionRequest? = null
+    private var pendingGrantedMicrophone = false
     private var microphonePromptInFlight = false
+    private var microphoneRationaleBefore = false
+    private val microphoneActionIds = mutableListOf<String>()
     var pickFiles: () -> Unit = {}
     var chooseSave: (String) -> Unit = {}
     private val updater = AppUpdater(context, coreOrigin) { state ->
@@ -179,17 +184,21 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true)
         webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                if (!eligibleMicrophoneRequest(request) || microphonePromptInFlight) { request.deny(); return }
-                microphoneRequest = request
+                if (!eligibleMicrophoneRequest(request)) { request.deny(); return }
                 if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    microphonePermissionResult(true)
-                } else {
-                    microphonePromptInFlight = true
-                    try { requestMicrophone() } catch (_: Exception) { microphonePermissionResult(false) }
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    return
                 }
+                microphoneRequest?.deny()
+                microphoneRequest = request
+                pendingGrantedMicrophone = false
+                if (!microphonePromptInFlight) launchMicrophonePrompt()
             }
             override fun onPermissionRequestCanceled(request: PermissionRequest) {
-                if (microphoneRequest === request) microphoneRequest = null
+                if (microphoneRequest === request) {
+                    microphoneRequest = null
+                    pendingGrantedMicrophone = false
+                }
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -433,6 +442,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
+                    "ensureMicrophone" -> { ensureMicrophone(id); return@launch }
                     "updateState" -> { reply(id, JSONObject().put("value", updater.state)); return@launch }
                     "checkUpdate" -> { updater.check(); reply(id, JSONObject().put("value", updater.state)); return@launch }
                     "installUpdate" -> updater.install()
@@ -556,22 +566,106 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     private fun eligibleMicrophoneRequest(request: PermissionRequest): Boolean =
-        active && !closed && loaded && web.url == "$origin/index.html" && request.origin.toString().trimEnd('/') == origin &&
+        active && !closed && loaded && isEligibleWorkspaceUrl(web.url, origin) && request.origin.toString().trimEnd('/') == origin &&
             request.resources.contentEquals(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+
+    private fun shouldShowMicrophoneRationale(): Boolean =
+        (context as? ComponentActivity)?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO) } ?: false
+
+    private fun openAppPermissionSettings(): Boolean = runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    private fun ensureMicrophone(id: String) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            reply(id, JSONObject().put("value", "granted"))
+            return
+        }
+        microphoneActionIds += id
+        if (microphonePromptInFlight) return
+        launchMicrophonePrompt()
+    }
+
+    private fun launchMicrophonePrompt() {
+        microphonePromptInFlight = true
+        microphoneRationaleBefore = shouldShowMicrophoneRationale()
+        try { requestMicrophone() } catch (_: Exception) { microphonePermissionResult(false) }
+    }
 
     fun microphonePermissionResult(granted: Boolean) {
         microphonePromptInFlight = false
+        val allowed = granted || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val actionIds = microphoneActionIds.toList()
+        microphoneActionIds.clear()
+        val outcome = when {
+            allowed -> "granted"
+            actionIds.isNotEmpty() && !microphoneRationaleBefore && !shouldShowMicrophoneRationale() && openAppPermissionSettings() -> "settings"
+            else -> "denied"
+        }
+        for (actionId in actionIds) reply(actionId, JSONObject().put("value", outcome))
         val request = microphoneRequest ?: return
-        microphoneRequest = null
-        if (granted && eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
-        else request.deny()
+        if (allowed) {
+            if (active) {
+                microphoneRequest = null
+                pendingGrantedMicrophone = false
+                if (eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                else request.deny()
+            } else if (!closed) {
+                pendingGrantedMicrophone = true
+            } else {
+                microphoneRequest = null
+                pendingGrantedMicrophone = false
+                request.deny()
+            }
+        } else {
+            microphoneRequest = null
+            pendingGrantedMicrophone = false
+            request.deny()
+        }
     }
 
-    private fun discardMicrophoneRequest() { microphoneRequest?.deny(); microphoneRequest = null }
+    private fun discardMicrophoneRequest() {
+        microphoneRequest?.deny()
+        microphoneRequest = null
+        pendingGrantedMicrophone = false
+    }
 
-    fun pause() { active = false; discardMicrophoneRequest(); streams.values.forEach { it.cancel() }; streams.clear(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true); web.onPause(); web.pauseTimers() }
-    fun resume() { active = true; web.resumeTimers(); web.onResume(); subscriptions.keys.toList().forEach(::startStream); web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null) }
-    fun close() { closed = true; discardMicrophoneRequest(); setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun pause() {
+        active = false
+        if (!microphonePromptInFlight) discardMicrophoneRequest()
+        streams.values.forEach { it.cancel() }; streams.clear()
+        cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
+        web.onPause(); web.pauseTimers()
+    }
+    fun resume() {
+        active = true
+        web.resumeTimers(); web.onResume()
+        if (pendingGrantedMicrophone) {
+            val request = microphoneRequest
+            microphoneRequest = null
+            pendingGrantedMicrophone = false
+            if (request != null) {
+                if (eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                else request.deny()
+            }
+        } else if (microphonePromptInFlight && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            microphonePermissionResult(true)
+        }
+        subscriptions.keys.toList().forEach(::startStream)
+        web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
+    }
+    fun close() { closed = true; microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+}
+
+internal fun isEligibleWorkspaceUrl(url: String?, origin: String): Boolean {
+    if (url.isNullOrBlank()) return false
+    val parsed = Uri.parse(url)
+    val authority = parsed.encodedAuthority ?: return false
+    val path = parsed.path.orEmpty()
+    return parsed.scheme == "https" && "https://$authority" == origin && (path.isEmpty() || path == "/" || path == "/index.html")
 }
 
 internal enum class ClipboardCleanup { WAIT, CLEAR, FORGET }

@@ -23,6 +23,7 @@ struct NativeGroupPanel: View {
     @State private var messageSelection: Set<String>?
     @State private var editing: NativeGroup?
     @State private var draft = ""
+    @FocusState private var composerFocused: Bool
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
     @State private var targets: [String] = []
@@ -235,7 +236,18 @@ struct NativeGroupPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if assigning == nil {
                         TextField(page.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手", text: $draft, axis: .vertical)
+                            .focused($composerFocused)
                             .lineLimit(1...5).textFieldStyle(.roundedBorder)
+                            .dictationHoldField(
+                                controller: dictation,
+                                client: workspace.client,
+                                draft: $draft,
+                                focused: composerFocused,
+                                disabled: busy,
+                                onTapToType: { composerFocused = true },
+                                onSend: send,
+                                onError: { errorText = $0 }
+                            )
                     }
                     if discussion {
                         Picker("汇总人", selection: $summarizer) {

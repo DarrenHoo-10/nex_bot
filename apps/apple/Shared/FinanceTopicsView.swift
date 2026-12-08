@@ -129,6 +129,7 @@ struct FinanceTopicsView: View {
     @State private var drafts: [String: String] = [:]
     @State private var pending: TopicInput?
     @StateObject private var dictation = DictationController()
+    @FocusState private var composerFocused: Bool
     private var dictating: Bool { dictation.isActive }
     @State private var sending = false
     @State private var errorText: String?
@@ -617,11 +618,22 @@ struct FinanceTopicsView: View {
                         text: draft,
                         axis: .vertical
                     )
+                    .focused($composerFocused)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .disabled(sending || pending != nil)
                     .padding(.horizontal, 10).padding(.vertical, 8)
+                    .dictationHoldField(
+                        controller: dictation,
+                        client: workspace.client,
+                        draft: draft,
+                        focused: composerFocused,
+                        disabled: sending || pending != nil || workspace.connection != .connected,
+                        onTapToType: { composerFocused = true },
+                        onSend: { Task { await send() } },
+                        onError: { errorText = $0 }
+                    )
                     .onSubmit {
                         #if os(macOS)
                         if canSend { Task { await send() } }

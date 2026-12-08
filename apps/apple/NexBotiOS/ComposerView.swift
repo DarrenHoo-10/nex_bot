@@ -101,6 +101,16 @@ struct ComposerView: View {
                             .padding(.horizontal, 7).padding(.top, 7)
                             .accessibilityLabel("发送给 Agent 的消息")
                             .onChange(of: conversation.draft) { showMentionsDismissed = false; menu = nil }
+                            .dictationHoldField(
+                                controller: dictation,
+                                client: workspace.client,
+                                draft: $conversation.draft,
+                                focused: composerFocused,
+                                disabled: workspace.connection != .connected || conversation.isSending,
+                                onTapToType: { composerFocused = true },
+                                onSend: { Task { await send() } },
+                                onError: { actionError = $0 }
+                            )
                         HStack(spacing: 5) {
                             Button { toggle(.add) } label: {
                                 Image(systemName: "plus").font(.system(size: 17, weight: .medium))

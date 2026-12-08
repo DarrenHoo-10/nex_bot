@@ -220,6 +220,7 @@ struct JobDetailView: View {
     @State private var loading = false
     @State private var stopping = false
     @State private var draft = ""
+    @FocusState private var composerFocused: Bool
     @State private var pendingSend: (text: String, clientID: String)?
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -617,10 +618,21 @@ struct JobDetailView: View {
                     text: $draft,
                     axis: .vertical
                 )
+                .focused($composerFocused)
                 .lineLimit(1...5)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .disabled(job == nil || stopped)
+                .dictationHoldField(
+                    controller: dictation,
+                    client: workspace.client,
+                    draft: $draft,
+                    focused: composerFocused,
+                    disabled: sending || job == nil || stopped,
+                    onTapToType: { composerFocused = true },
+                    onSend: { Task { await send() } },
+                    onError: { error = $0 }
+                )
                 .onSubmit {
                     #if os(macOS)
                     if canSend { Task { await send() } }
