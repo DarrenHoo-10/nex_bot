@@ -23,6 +23,7 @@ import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
 import { Composer } from "./Composer";
+import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
@@ -88,8 +89,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [worktreeCreateBranch, setWorktreeCreateBranch] = useState(false);
   const [worktreeDirtyAction, setWorktreeDirtyAction] = useState<"discard" | "keep">();
   const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
-  // each CLI keeps its own choice: full access by default, Antigravity asking (its full access is answered by the executor)
-  const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>({});
+  // each CLI keeps its own choice across new sessions: full access by default, Antigravity asking
+  const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>(() => getNewSessionPermissions());
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
 
@@ -239,6 +240,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
 
   const start = (message: string, files: File[]) => {
     if (!dir || !ready) return;
+    if (canChoosePermissions && selectedPermissions) saveNewSessionPermission(engine, selectedPermissions);
     const trimmedWorktreeName = newWorktreeName.trim();
     onLaunch({
       deviceId, engine, cwd: launchCwd, message, files, attach: features.includes("attach"),
@@ -381,7 +383,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               engine={engine}
               modes={permissionModes}
               permissions={canChoosePermissions ? selectedPermissions : undefined}
-              onPermissions={(mode) => setModeOf((current) => ({ ...current, [engine]: mode }))}
+              onPermissions={(mode) => {
+                saveNewSessionPermission(engine, mode);
+                setModeOf((current) => ({ ...current, [engine]: mode }));
+              }}
             />
           </div>
           {/* only what needs attention; the folder's full path is on its chip */}

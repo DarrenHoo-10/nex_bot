@@ -227,6 +227,33 @@ describe("queue delivery", () => {
     expect(device.ops("send")[0].args.text).toBe("排队");
   });
 
+  it("does not leave a stale stopped pause behind when stopping with an empty queue or after withdrawing the last queued entry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "empty-stop");
+    const key = await sessionOn(f, device, "s2", "running");
+
+    // stop while nothing is queued: once interrupt settles, queue is not left paused
+    expect((await f.call("cli-agents/interrupt", { key, requestId: ids.request() })).status).toBe(200);
+    const afterEmptyStop = await f.get("cli-agents/queue?key=" + encodeURIComponent(key));
+    expect(afterEmptyStop.data.queue.paused).toBe(false);
+
+    // queuing on a later running turn does not show "队列已暂停（已停止）" and dispatches when idle
+    const queued = await f.call("cli-agents/send", { key, text: "下一条", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(queued.data.queued).toBe(true);
+    const duringRun = await f.get("cli-agents/queue?key=" + encodeURIComponent(key));
+    expect(duringRun.data.queue.paused).toBe(false);
+
+    // stop while an entry IS queued pauses it, and withdrawing the last entry clears the stopped pause
+    expect((await f.call("cli-agents/interrupt", { key, requestId: ids.request() })).status).toBe(200);
+    const pausedQueue = await f.get("cli-agents/queue?key=" + encodeURIComponent(key));
+    expect(pausedQueue.data.queue.paused).toBe(true);
+    expect(pausedQueue.data.queue.pauseReason).toBe("stopped");
+
+    expect((await f.call("cli-agents/queue/withdraw", { entryId: queued.data.messageId, expectedVersion: queued.data.version })).status).toBe(200);
+    const afterWithdraw = await f.get("cli-agents/queue?key=" + encodeURIComponent(key));
+    expect(afterWithdraw.data.queue.paused).toBe(false);
+  });
+
   it("tells the page whether a session outside nex_bot's terminals showed the message arrive", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "outside");

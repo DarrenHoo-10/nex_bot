@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CliEngine, CliErrorCode, CliPermissionMode, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { CliApiError, cliErrorText, sendMessage, startSession, uploadAttachment } from "./api";
 import type { LaunchChoice } from "./CliModelMenu";
-import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, type PickedFile } from "./composer-additions";
+import { attachmentPreview, attachmentReferences, saveApplied, saveLaunch, savePermission, type PickedFile } from "./composer-additions";
 import { useReview } from "./WorkbenchReview";
 import { isLaunchKey, LAUNCH_PREFIX } from "./launch-key";
 
@@ -77,6 +77,7 @@ export function launchRow(launch: Launch): CliSessionView {
     repoRoot: launch.cwd,
     title: title || "新会话",
     ...(launch.branch || launch.switchBranch ? { gitBranch: launch.branch || launch.switchBranch } : {}),
+    ...(launch.permissions ? { permissions: launch.permissions } : {}),
     state: launch.phase === "failed" ? "stopped" : "running",
     lastActivityAt: launch.createdAt,
     hidden: false,
@@ -165,10 +166,11 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
                 },
           )).key;
         }
-        // the composer of the new session keeps the model and effort it started with
+        // the composer of the new session keeps the model, effort and permission mode it started with
         saveLaunch(target, launch.choice);
         // ...and its CLI already runs with them: the first message must not type them again
         saveApplied(target, launch.choice);
+        if (launch.permissions) savePermission(target, { mode: launch.permissions, pending: false });
         patch(launch.id, { target });
         settled.current?.();
       }

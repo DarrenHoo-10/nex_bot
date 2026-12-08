@@ -1,4 +1,4 @@
-import {CLI_PERMISSION_MODES, MAX_SEND_TEXT, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
+import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
@@ -89,6 +89,25 @@ export function getPermission(key:string):PermissionChoice|null{
 }
 export function savePermission(key:string,value:PermissionChoice|null){
   try{if(value)localStorage.setItem(permissionKey(key),JSON.stringify(value));else localStorage.removeItem(permissionKey(key))}catch{/* lasts for the page */}
+}
+const newSessionPermissionsKey="nexagent.new-session.permissions";
+export function getNewSessionPermissions():Partial<Record<CliEngine,CliPermissionMode>>{
+  try{
+    const raw=JSON.parse(localStorage.getItem(newSessionPermissionsKey)||"{}") as Record<string,unknown>;
+    if(!raw||typeof raw!=="object")return {};
+    const out:Partial<Record<CliEngine,CliPermissionMode>>={};
+    for(const engine of CLI_ENGINES){
+      const mode=CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
+      if(mode&&cliPermissionModes(engine).includes(mode))out[engine]=mode;
+    }
+    return out;
+  }catch{return {}}
+}
+export function saveNewSessionPermission(engine:CliEngine,mode:CliPermissionMode){
+  try{
+    const next={...getNewSessionPermissions(),[engine]:mode};
+    localStorage.setItem(newSessionPermissionsKey,JSON.stringify(next));
+  }catch{/* lasts for the page */}
 }
 export function transferGoal(from:string,to:string){
   const goal=getExtras(from).goal;

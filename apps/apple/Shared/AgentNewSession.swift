@@ -287,7 +287,28 @@ struct AgentNewSessionPage: View {
     @State private var message = ""
     @State private var chosenModel = ""
     @State private var effort = ""
-    @State private var modeOf: [CliEngine: CliPermissionMode] = [:]
+    private static let savedPermissionsKey = "nexagent.new-session.permissions"
+
+    private static func loadSavedPermissions() -> [CliEngine: CliPermissionMode] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String] else { return [:] }
+        var out: [CliEngine: CliPermissionMode] = [:]
+        for engine in CliEngine.allCases {
+            if let value = raw[engine.rawValue],
+               let mode = CliPermissionMode(rawValue: value),
+               CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
+                out[engine] = mode
+            }
+        }
+        return out
+    }
+
+    private static func savePermission(_ mode: CliPermissionMode, for engine: CliEngine) {
+        var raw = (UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String]) ?? [:]
+        raw[engine.rawValue] = mode.rawValue
+        UserDefaults.standard.set(raw, forKey: savedPermissionsKey)
+    }
+
+    @State private var modeOf: [CliEngine: CliPermissionMode] = AgentNewSessionPage.loadSavedPermissions()
     @State private var images: [CliImageUpload] = []
     @State private var imageError = ""
     #if os(iOS)
@@ -929,7 +950,10 @@ struct AgentNewSessionPage: View {
                     VStack(spacing: 4) {
                         ForEach(permissionModes, id: \.self) { mode in
                             let chosen = selectedPermissions == mode
-                            Button { modeOf[engine] = mode } label: {
+                            Button {
+                                modeOf[engine] = mode
+                                Self.savePermission(mode, for: engine)
+                            } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: mode == .full ? "shield.lefthalf.filled" : "shield")
                                         .font(.system(size: 12.5))
@@ -1330,15 +1354,20 @@ struct AgentNewSessionPage: View {
             ? (worktreeDirtySwitch ? worktreeDirtyAction : nil)
             : (wtBranch == nil && switchingInPlace ? dirtyAction : nil)
         let targetSwitchCreate = selectedNamed != nil && worktreeSwitching && worktreeCreateBranch
+        let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
+        if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 branch: wtBranch,
                                                 message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
-                                                permissions: canChoosePermissions ? selectedPermissions : nil, images: images,
+                                                permissions: chosenPermissions, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate))
+        if let chosenPermissions {
+            AgentDrafts.permissions[key] = (chosenPermissions, false)
+        }
         started(key)
     }
 }
