@@ -256,8 +256,8 @@ function maskPayload(body: unknown, entries: readonly MaskEntry[]): { value: unk
   return { value, count };
 }
 
-/** How far back the every-second reply recovery looks after its first full pass. */
-export const RECOVER_PUBLISHED_MS = 24 * 60 * 60_000;
+/** Messages per agent the every-second reply recovery reads in one pass; a backlog is worked through over later passes. */
+export const RECOVER_BATCH = 200;
 const groupCacheMs = 5 * 60_000;
 const maxGroupAvatarBytes = 512 * 1024;
 type GroupAvatar = { bytes: Buffer; mime: string };
@@ -329,8 +329,6 @@ export class FeishuModule {
   private readonly drainWaiters = new Set<()=>void>();
   private readonly recoverWaiters = new Set<()=>void>();
   private readonly recovery: ReturnType<typeof setInterval>;
-  /** Whether the reply recovery has read the whole history once since start. */
-  private recoveredAll = false;
   private readonly connecting = new Set<string>();
   private syncingProfiles = false;
   private readonly memberSyncAt = new Map<string, number>();
@@ -1762,28 +1760,46 @@ export class FeishuModule {
     this.progressPatches.set(targetId, next);
   }
 
-  /** Explicit publication ids avoid racing simultaneous topic completions. Recovery enumerates all unsent publications. */
-  /**
-   * The every-second recovery of replies whose publication was missed. Queueing is idempotent, so the first pass after
-   * start reads the whole history and later passes only the last RECOVER_PUBLISHED_MS: reading every reply ever written,
-   * each with a lookup of its Feishu message, every second kept Core's main thread busy for seconds (2026-12-08).
-   */
-  private recoverPublished() {
-    const since = this.recoveredAll ? now() - RECOVER_PUBLISHED_MS : 0;
-    this.recoveredAll = true;
-    this.onPublished(undefined, undefined, since);
+  /** A message the agent just published, by id so simultaneous topic completions cannot race. */
+  onPublished(_botId: string, publication: { messageId: string }) {
+    if (this.closed) return;
+    const message = this.store.get("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId);
+    if (message) this.deliverOrWait(message);
+    void this.flushOutbox();
   }
 
-  onPublished(botId?: string, publication?: { messageId: string }, since = 0) {
-    if (this.closed) return;
-    const rows = publication ? this.store.all("SELECT * FROM visible_agent_messages WHERE id=?", publication.messageId) : this.store.all("SELECT * FROM visible_agent_messages WHERE role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') AND source_key NOT LIKE 'routine-report:%'" + (botId ? " AND bot_id=?" : "") + (since ? " AND created_at>=?" : ""), ...(botId ? [botId] : []), ...(since ? [since] : []));
-    for (const message of rows) {
-      if(!["assistant","system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || String(message.source_key).startsWith("job-report:")) || String(message.source_key).startsWith("routine-report:") || String(message.source_key).startsWith("secret:"))continue;
-      const mapping = this.replyMappingFor(String(message.task_id ?? ""));
-      if (!mapping || this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", mapping.conversation_id)) continue;
-      this.queueReply(mapping, message);
+  /**
+   * Every second: replies whose publication was missed (Core stopped before it ran) and replies waiting for their
+   * placeholder card. A cursor per agent means each message is read once; re-reading every reply ever written, each
+   * with a lookup of its Feishu message, every second kept Core's main thread busy for seconds (2026-12-08).
+   */
+  private recoverPublished() {
+    for (const { message_id } of this.store.all("SELECT message_id FROM feishu_reply_waiting ORDER BY created_at LIMIT ?", RECOVER_BATCH)) {
+      const message = this.store.get("SELECT * FROM visible_agent_messages WHERE id=?", message_id);
+      if (!message || this.deliverReply(message) !== "wait") this.store.run("DELETE FROM feishu_reply_waiting WHERE message_id=?", message_id);
     }
-    void this.flushOutbox();
+    const inboxes = this.store.all("SELECT i.bot_id,COALESCE(c.seq,0) seq,(SELECT MAX(m.seq) FROM agent_messages m WHERE m.bot_id=i.bot_id) last FROM agent_inboxes i LEFT JOIN feishu_reply_cursors c ON c.bot_id=i.bot_id");
+    for (const inbox of inboxes) {
+      if (inbox.last == null || Number(inbox.last) <= Number(inbox.seq)) continue;
+      const rows = this.store.all("SELECT * FROM visible_agent_messages WHERE bot_id=? AND seq>? AND role IN ('assistant','system') AND (kind IN ('message','error') OR source_key LIKE 'job-report:%') ORDER BY seq LIMIT ?", inbox.bot_id, inbox.seq, RECOVER_BATCH);
+      for (const message of rows) this.deliverOrWait(message);
+      // A short batch reached the end, including messages the filter or the visible view skipped.
+      const reached = rows.length < RECOVER_BATCH ? Number(inbox.last) : Number(rows.at(-1)!.seq);
+      this.store.run("INSERT INTO feishu_reply_cursors(bot_id,seq) VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET seq=excluded.seq", inbox.bot_id, reached);
+    }
+  }
+
+  private deliverOrWait(message: Row) {
+    if (this.deliverReply(message) === "wait") this.store.run("INSERT OR IGNORE INTO feishu_reply_waiting(message_id,created_at) VALUES(?,?)", message.id, now());
+  }
+
+  /** Queues a published reply for Feishu; "wait" while the placeholder card of the message it answers is still being sent. */
+  private deliverReply(message: Row): "wait" | undefined {
+    const source = String(message.source_key);
+    if (!message.task_id || !["assistant", "system"].includes(String(message.role)) || !(message.kind === "message" || message.kind === "error" || source.startsWith("job-report:")) || source.startsWith("routine-report:") || source.startsWith("secret:")) return;
+    const mapping = this.replyMappingFor(String(message.task_id));
+    if (!mapping || this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", mapping.conversation_id)) return;
+    return this.queueReply(mapping, message);
   }
 
   private enqueuePart(input: { source: string; appId: string; chatId: string; conversationId: string; rootId?: string; content: string; msgType?: "text" | "post" | "interactive" | "image" | "sticker"; actor: string; audience: string; part: number; jobId?: string; targetId?: string; subscriptionId?: string; subscriptionVersion?: number; contentKind?: string; scenario?:string; inline?: boolean }) {
@@ -1792,7 +1808,7 @@ export class FeishuModule {
     this.store.run("INSERT OR IGNORE INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,msg_type,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)", key, input.source, input.appId, input.chatId, input.conversationId, input.rootId ?? null, input.jobId ?? null, content, input.msgType ?? "interactive", input.part, input.targetId ? "patch" : "send", input.targetId ?? null, key.slice(0,32), input.actor, input.audience, input.subscriptionId ?? null, input.subscriptionVersion ?? null, input.contentKind ?? null, input.scenario ?? (input.subscriptionId ? "proactive" : "conversation"), now(), input.inline ? 1 : 0);
   }
 
-  private queueReply(mapping: Row, message: Row) {
+  private queueReply(mapping: Row, message: Row): "wait" | undefined {
     if (mapping.chat_type === "group" && message.role === "system") {
       // Never leak internal system errors into public Feishu groups, and never spawn
       // standalone "通道通知" topics in NexBot (the error already lives in the originating
@@ -1831,7 +1847,7 @@ export class FeishuModule {
     if (this.store.get("SELECT id FROM feishu_delivery_parts WHERE source_key=? AND app_id=? AND chat_id=?", source, appId, chatId)) return;
     const conversationId = String(mapping.conversation_id ?? this.store.get("SELECT conversation_id FROM tasks WHERE id=?", message.task_id)?.conversation_id ?? "");
     const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE source_key=?", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
-    if (pendingPlaceholder && pendingPlaceholder.state !== "sent" && pendingPlaceholder.state !== "cancelled") return;
+    if (pendingPlaceholder && pendingPlaceholder.state !== "sent" && pendingPlaceholder.state !== "cancelled") return "wait";
     const jobId = report ? this.store.get("SELECT job_id FROM agent_job_reports WHERE id=?", String(message.source_key).slice(11))?.job_id : null;
     const rawText = report ? String(message.content) : message.role === "system" ? `出错了：${message.content}` : String(message.content);
     const safeText = this.redactOutboundText(appId, rawText);

@@ -60,6 +60,9 @@ export function ensureFeishuDeliverySchema(store: CoreStore) {
     add("personal_feishu_messages", "inline", "INTEGER NOT NULL DEFAULT 0");
     // Which Feishu message a task answers is looked up for every published reply; without it each lookup read the whole table.
     store.db.exec("CREATE INDEX IF NOT EXISTS personal_feishu_messages_task ON personal_feishu_messages(task_id, created_at DESC)");
+    // Reply recovery: the last message seq checked per agent, and replies held back until their placeholder card settles.
+    store.db.exec(`CREATE TABLE IF NOT EXISTS feishu_reply_cursors(bot_id TEXT PRIMARY KEY,seq INTEGER NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS feishu_reply_waiting(message_id TEXT PRIMARY KEY,created_at INTEGER NOT NULL) STRICT;`);
     add("personal_feishu_messages", "trigger_reason", "TEXT");
     if (store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='personal_feishu_apps'")) {
       add("personal_feishu_apps", "bot_name", "TEXT");

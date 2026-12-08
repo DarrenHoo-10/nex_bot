@@ -5,7 +5,7 @@ import os from 'node:os';
 import { describe,it,expect,afterEach,vi } from 'vitest';
 import { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import { CoreStore } from '../store.ts';
-import { FeishuModule, RECOVER_PUBLISHED_MS } from './module.ts';
+import { FeishuModule } from './module.ts';
 import { FeishuApi } from './api.ts';
 import { ensureFeishuDeliverySchema } from './delivery.ts';
 import { normalizeFeishuEvent } from './transport.ts';
@@ -321,29 +321,50 @@ describe('Feishu durable routing and SDK boundary',()=>{
 });
 
 describe('Feishu reply recovery cost', () => {
-  it('finds the Feishu message of a reply through an index, and after one full pass recovers missed replies from the last day only', async () => {
+  const recover = (f: ReturnType<typeof fixture>) => (f.channel as unknown as { recoverPublished(): void }).recoverPublished();
+  const queued = (f: ReturnType<typeof fixture>, id: string) => Number(f.store.get("SELECT COUNT(*) n FROM feishu_delivery_parts WHERE source_key LIKE ?", `%${id}%`)!.n);
+
+  it('reads each published message once through a cursor per agent, and finds its Feishu message through an index', async () => {
     const f = fixture();
     const plan = f.store.all("EXPLAIN QUERY PLAN SELECT m.* FROM personal_feishu_messages m WHERE m.task_id=? ORDER BY m.created_at DESC LIMIT 1", 'task-x').map((row) => String(row.detail)).join(' | ');
     expect(plan).toContain('personal_feishu_messages_task');
     f.channel.receiveMessage('cli_fake', f.event('a')); await settle();
     f.publishReply('task-1', 'first answer'); await settle();
-    const row = f.store.get("SELECT bot_id FROM agent_messages WHERE task_id='task-1'")!;
-    // A reply whose publication was missed (Core restarted, say), written two days ago.
-    const missed = (id: string, seq: number) => f.store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES(?,?,?,?,?,'assistant','message',?,?,?,?)",
-      id, row.bot_id, f.store.workspace, f.store.owner, seq, 'late answer ' + id, 'task-1', `answer:${id}`, Date.now() - 2 * 24 * 60 * 60_000);
-    const queued = (id: string) => Number(f.store.get("SELECT COUNT(*) n FROM feishu_delivery_parts WHERE source_key LIKE ?", `%${id}%`)!.n);
+    const bot = String(f.store.get("SELECT bot_id FROM agent_messages WHERE task_id='task-1'")!.bot_id);
     const sweeps: unknown[][] = [];
     const all = f.store.all.bind(f.store);
-    vi.spyOn(f.store, 'all').mockImplementation(((sql: string, ...args: unknown[]) => { if (sql.includes('FROM visible_agent_messages WHERE role IN')) sweeps.push(args); return all(sql, ...args as never[]); }) as typeof f.store.all);
-    const recover = () => (f.channel as unknown as { recoverPublished(): void }).recoverPublished();
-    missed('old-1', 100);
-    recover();
-    expect(sweeps[0]).toEqual([]);
-    expect(queued('old-1')).toBeGreaterThan(0);
-    missed('old-2', 101);
-    recover();
-    expect(sweeps).toHaveLength(2);
-    expect(Math.abs(Number(sweeps[1][0]) - (Date.now() - RECOVER_PUBLISHED_MS))).toBeLessThan(60_000);
-    expect(queued('old-2')).toBe(0);
+    vi.spyOn(f.store, 'all').mockImplementation(((sql: string, ...args: unknown[]) => { if (sql.includes('FROM visible_agent_messages WHERE bot_id=? AND seq>?')) sweeps.push(args); return all(sql, ...args as never[]); }) as typeof f.store.all);
+    recover(f);
+    const caughtUp = sweeps.length;
+    recover(f);
+    expect(sweeps).toHaveLength(caughtUp);
+    // A reply whose publication was missed (Core stopped before it ran).
+    f.store.run("INSERT INTO agent_messages(id,bot_id,workspace_id,owner_user_id,seq,role,kind,content,task_id,source_key,created_at) VALUES(?,?,?,?,100,'assistant','message','late answer','task-1','answer:missed-1',?)",
+      'missed-1', bot, f.store.workspace, f.store.owner, Date.now());
+    recover(f);
+    expect(sweeps).toHaveLength(caughtUp + 1);
+    expect(Number(sweeps.at(-1)![1])).toBeLessThan(100);
+    expect(queued(f, 'missed-1')).toBeGreaterThan(0);
+    expect(f.store.get('SELECT seq FROM feishu_reply_cursors WHERE bot_id=?', bot)?.seq).toBe(100);
+    recover(f);
+    expect(sweeps).toHaveLength(caughtUp + 1);
+  });
+
+  it('holds a reply back while its placeholder card is being sent, and delivers it into the card once that is out', async () => {
+    const f = fixture();
+    f.channel.receiveMessage('cli_fake', f.event('a')); await settle();
+    const conversation = String(f.store.get("SELECT conversation_id FROM personal_feishu_messages WHERE message_id='a'")?.conversation_id ?? '');
+    f.store.run("INSERT INTO feishu_delivery_parts(id,source_key,app_id,chat_id,conversation_id,content,part,operation,state,next_at,uuid,actor_open_id,audience,created_at,post_tracking_version,inline) VALUES('ph','placeholder:cli_fake:chat:a','cli_fake','chat',?,'{}',0,'send','pending',?,'ph-uuid','ou_owner','private',?,1,0)",
+      conversation, Date.now() + 60 * 60_000, Date.now());
+    f.publishReply('task-1', 'answer'); await settle();
+    const waiting = () => f.store.all('SELECT message_id FROM feishu_reply_waiting').map((row) => row.message_id);
+    expect(queued(f, 'pub-1')).toBe(0);
+    expect(waiting()).toEqual(['pub-1']);
+    recover(f);
+    expect(waiting()).toEqual(['pub-1']);
+    f.store.run("UPDATE feishu_delivery_parts SET state='sent',message_id='om_placeholder' WHERE id='ph'");
+    recover(f);
+    expect(waiting()).toEqual([]);
+    expect(f.store.get("SELECT operation,target_id FROM feishu_delivery_parts WHERE source_key='reply:answer:pub-1' AND part=0")).toMatchObject({ operation: 'patch', target_id: 'om_placeholder' });
   });
 });
