@@ -10,7 +10,7 @@ struct ChatMarkdown: View, Equatable {
     var hug = false
     var pending = false
 
-    static func == (lhs: Self, rhs: Self) -> Bool {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.source == rhs.source && lhs.fontSize == rhs.fontSize && lhs.hug == rhs.hug && lhs.pending == rhs.pending
     }
 
