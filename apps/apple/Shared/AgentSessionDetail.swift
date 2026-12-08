@@ -2063,7 +2063,7 @@ private struct AgentReplyText: View {
         } else if currentStatus == .empty {
             Text("无需翻译")
                 .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-        } else if translate != nil && !debounceTranslate && resolvedOfferManual {
+        } else if translate != nil && resolvedOfferManual {
             Button {
                 triggerManual()
             } label: {

@@ -487,12 +487,12 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
           </span>
         </div>
       ) : (
-        <div className="na-queued" key={entry.id}>
+        <div className="na-queued" key={entry.id} data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
           <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span>
           <span className="na-queued-text" title={entry.text}>{entry.text}</span>
           {entry.status==="uncertain" ? <small className="na-queued-state" role="status">待确认</small> : null}
           {entry.status==="failed" ? <small className="na-queued-state" data-tone="error" role="alert">{session.engine === "codex" && entry.errorCode === "read_only" ? "消息未发送，请检查 Codex 终端" : "发送失败"}</small> : null}
-          {!entry.id.startsWith("optimistic:") && (entry.status==="pending" || entry.status==="failed") ? <span className="na-queued-actions">
+          {entry.version > 0 && (entry.status==="pending" || entry.status==="failed") ? <span className="na-queued-actions">
             {entry.status==="pending" && onQueueSteer && canSteer ? <button type="button" onClick={()=>{steered.current=entry.id;void run(()=>onQueueSteer(entry.id, entry.version)).then(done=>{if(done)steered.current=null})}}><CornerUpRight size={14} aria-hidden="true"/>{steerLabel}</button> : null}
             {onQueueEdit ? <button type="button" className="is-icon" aria-label={"编辑排队消息 "+(i+1)} data-tip="编辑" onClick={()=>setEditingQueue({id:entry.id,version:entry.version,text:entry.text})}><Pencil size={13}/></button> : null}
             {onQueueWithdraw ? <button type="button" className="is-icon" aria-label="撤销" data-tip="撤销" onClick={()=>void run(()=>onQueueWithdraw(entry.id, entry.version))}><Undo2 size={14}/></button> : null}

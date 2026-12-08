@@ -341,7 +341,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     : persistedVerdict !== undefined
       ? persistedVerdict.offerManual
       : canOfferManualCliTranslation(source);
-  const offerManual = !!core && !core.debounce && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
+  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
