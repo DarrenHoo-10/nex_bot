@@ -4163,11 +4163,9 @@
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-island-summary {
-    display: block;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
     font-family: var(--font-mono);
     font-size: 12.5px;
     line-height: 1.45;
@@ -4290,21 +4288,28 @@
     color: var(--na-ink);
     overflow-wrap: anywhere;
   }
-  .na-stage .cli-app .na-island-q-text[data-clamped] {
+  /* long content ends in an ellipsis; the card stays answerable without scrolling through it */
+  .na-stage .cli-app .na-island-q-text,
+  .na-stage .cli-app .na-island-opt-label,
+  .na-stage .cli-app .na-island-opt-copy small,
+  .na-stage .cli-app .na-island-summary {
     display: -webkit-box;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: var(--na-q-lines);
     overflow: hidden;
   }
-  .na-stage .cli-app .na-island-q-more {
-    padding: 0 2px;
-    border: 0;
-    background: none;
-    color: var(--na-accent);
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
+  .na-stage .cli-app .na-island-q-text {
+    -webkit-line-clamp: var(--na-q-lines);
+  }
+  .na-stage .cli-app .na-island-opt-label {
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+  }
+  .na-stage .cli-app .na-island-opt-copy small {
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+  }
+  .na-stage .cli-app .na-island-summary {
+    -webkit-line-clamp: 2;
   }
 
   /* Another pending card: one line that opens it */
@@ -4547,9 +4552,41 @@
     justify-content: flex-end;
     background: var(--na-island-glass);
   }
+  /* phones: smaller type so more of a long request fits */
   @media (max-width: 720px) {
     .na-stage .cli-app .cli-request.na-island {
       --na-q-lines: 4;
+    }
+    .na-stage .cli-app .cli-request.na-island.is-question {
+      padding: 13px 13px 10px;
+      gap: 10px;
+    }
+    .na-stage .cli-app .na-island-q-foot {
+      margin: 0 -13px -10px;
+      padding: 6px 13px 10px;
+    }
+    .na-stage .cli-app .na-island-q-text {
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+    .na-stage .cli-app .na-island-q-tag,
+    .na-stage .cli-app .na-island-q-step {
+      font-size: 10.5px;
+    }
+    .na-stage .cli-app .cli-choice.na-island-opt,
+    .na-stage .cli-app button.na-island-opt {
+      padding: 7px 10px;
+      gap: 8px;
+    }
+    .na-stage .cli-app .na-island-opt-label {
+      font-size: 12px;
+    }
+    .na-stage .cli-app .na-island-opt-copy small {
+      font-size: 11px;
+      line-height: 1.35;
+    }
+    .na-stage .cli-app .na-island-summary {
+      font-size: 11.5px;
     }
   }
   @media (max-width: 520px) {

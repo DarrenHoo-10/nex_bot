@@ -2467,32 +2467,19 @@ private struct AgentToolRow: View {
 
 // MARK: Requests — Floating Island
 
-/// A long question shows a few lines until it is opened, so the options and the answer buttons stay in view.
-private struct AgentQuestionText: View {
-    let text: String
-    @State private var open = false
-
+/// Request card type: long content ends in an ellipsis, and the phone uses a smaller size so more of it fits.
+private enum AgentRequestType {
     #if os(iOS)
-    private static let lines = 4
+    static let questionLines = 4
+    static let question: CGFloat = 12.5
+    static let option: CGFloat = 12
+    static let optionDetail: CGFloat = 11
     #else
-    private static let lines = 6
+    static let questionLines = 6
+    static let question: CGFloat = 13.5
+    static let option: CGFloat = 13
+    static let optionDetail: CGFloat = 12
     #endif
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(text)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(Theme.nexAgentInk)
-                .lineLimit(open ? nil : Self.lines)
-                .fixedSize(horizontal: false, vertical: true)
-            if open || text.count > Self.lines * 30 {
-                Button(open ? "收起" : "展开") { open.toggle() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentAccent)
-            }
-        }
-    }
 }
 
 struct AgentRequestCard: View {
@@ -2655,7 +2642,11 @@ struct AgentRequestCard: View {
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Theme.nexAgentSoft, in: Capsule())
                 }
-                AgentQuestionText(text: question.question)
+                Text(question.question)
+                    .font(.system(size: AgentRequestType.question, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(AgentRequestType.questionLines)
+                    .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if question.multiSelect { Text("可多选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
             }
@@ -2670,9 +2661,15 @@ struct AgentRequestCard: View {
                         HStack(alignment: .center, spacing: 10) {
                             optionBadge(selected: on, multi: question.multiSelect, marker: letter)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(option.label).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                                Text(option.label)
+                                    .font(.system(size: AgentRequestType.option, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                    .lineLimit(2)
                                 if let description = option.description, !description.isEmpty {
-                                    Text(description).font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                                    Text(description)
+                                        .font(.system(size: AgentRequestType.optionDetail))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .lineLimit(2)
                                 }
                             }
                             Spacer(minLength: 0)

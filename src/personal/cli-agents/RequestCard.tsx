@@ -1,7 +1,7 @@
 // One permission or question request of a session rendered as a Floating Glass Island.
 // Pending islands can be answered (including custom "其他" text for questions);
 // closed islands collapse into a compact centered status pill.
-import { useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
 import type { CliAnswerDecision } from "../../../shared/cli-agents";
@@ -42,33 +42,6 @@ function toolVerb(tool: string): string {
   if (/^(edit|write|multiedit|patch|replace|create|edit_file|write_file)/.test(name)) return "修改文件";
   if (/^(read|view|cat|ls|list|glob|file_read|read_file)/.test(name)) return "读取文件";
   return "请求操作";
-}
-
-/** A long question shows a few lines until it is opened. */
-function QuestionText({ text }: { text: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const [open, setOpen] = useState(false);
-  const [long, setLong] = useState(false);
-  useLayoutEffect(() => {
-    const node = ref.current;
-    if (!node || open) return;
-    const check = () => setLong(node.scrollHeight > node.clientHeight + 1);
-    check();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(check);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [text, open]);
-  return (
-    <>
-      <span ref={ref} className="na-island-q-text" data-clamped={open ? undefined : "1"}>{text}</span>
-      {long ? (
-        <button type="button" className="na-island-q-more" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-          {open ? "收起" : "展开"}
-        </button>
-      ) : null}
-    </>
-  );
 }
 
 export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: RequestCardProps) {
@@ -198,7 +171,7 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
                 <span className="na-island-q-title">
                   {multiQ ? <span className="na-island-q-step">{index + 1} / {questions.length}</span> : null}
                   {!multiQ && entry.header ? <span className="na-island-q-tag">{entry.header}</span> : null}
-                  <QuestionText text={entry.question} />
+                  <span className="na-island-q-text" title={entry.question}>{entry.question}</span>
                 </span>
                 {multi ? <small className="na-island-q-hint">可多选</small> : null}
               </legend>
@@ -220,8 +193,8 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
                         {checked ? "✓" : multi ? (multiQ ? "+" : "") : letter}
                       </span>
                       <span className="na-island-opt-copy">
-                        <span className="na-island-opt-label">{option.label}</span>
-                        {!multiQ && option.description ? <small>{option.description}</small> : null}
+                        <span className="na-island-opt-label" title={option.label}>{option.label}</span>
+                        {!multiQ && option.description ? <small title={option.description}>{option.description}</small> : null}
                       </span>
                     </label>
                   );
