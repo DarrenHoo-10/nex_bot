@@ -157,6 +157,16 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   // handled cards show their outcome for a moment, then leave the space above the box
   const cards = shownCards(requests, now);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
+  // one pending card is open at a time; the others wait as single lines
+  const [chosenRequest, setChosenRequest] = useState<string | null>(null);
+  const activeRequest = pendingRequests.find((record) => record.view.id === chosenRequest)?.view.id ?? pendingRequests[0]?.view.id;
+  // on a phone the Git workspace card would cover a new request, so it gives way
+  const seenRequests = useRef(new Set<string>());
+  useEffect(() => {
+    const fresh = pendingRequests.some((record) => !seenRequests.current.has(record.view.id));
+    for (const record of pendingRequests) seenRequests.current.add(record.view.id);
+    if (fresh && narrowScreen()) setWorkspaceOpen(false);
+  });
   const shown = askedSession(session, pendingRequests.length);
   const managedClaude = session.engine === "claude" && session.liveIn === "nexbot" && !!session.terminal;
   const steerQuestionId = managedClaude && (session.state === "running" || session.state === "waiting")
@@ -466,6 +476,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       ) : null}
       {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
+      <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
         <TranscriptView key={session.key} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} guides={guides} queueEntries={queue?.entries} pending={[...visibleEchoes.filter(row => !guides.some(guide => guide.id === row.queueId)), ...(uploadPreview ? [{ id: "upload", ...uploadPreview }] : [])]} deliveryLabel={deliveryLabel} working={working} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
@@ -491,10 +502,6 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
             />
           </div>
         ) : null}
-        {!compact && <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
-          onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-          <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
-        </div>}
       </div>
       {startFailure ? (
         <div className="cli-requests" role="region" aria-label="会话没有启动">
@@ -510,9 +517,24 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       ) : null}
       {cards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
-          {cards.map((record) => <RequestCard key={record.view.id} record={record} now={now} onAnswer={onAnswer} />)}
+          {cards.map((record) => (
+            <RequestCard
+              key={record.view.id}
+              record={record}
+              now={now}
+              onAnswer={onAnswer}
+              collapsed={!record.closed && record.view.id !== activeRequest}
+              onExpand={() => setChosenRequest(record.view.id)}
+            />
+          ))}
         </div>
       ) : null}
+      {/* measured against the conversation and the request cards together, so a request does not squeeze it */}
+      {!compact && <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
+        onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
+        <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
+      </div>}
+      </div>
       <Composer
         session={shown} notes={notes} onNotes={updateNotes}
         features={features} launch={launch} onLaunch={chooseLaunch}
@@ -536,6 +558,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>
   );
+}
+
+/** The phone layout of the session pane (session-info.css uses the same width). */
+function narrowScreen(): boolean {
+  try { return typeof window !== "undefined" && window.matchMedia("(max-width: 720px)").matches; }
+  catch { return false; }
 }
 
 const hiddenKey = (key: string) => "nexagent.hidden." + key;

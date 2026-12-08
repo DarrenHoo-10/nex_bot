@@ -204,6 +204,62 @@ describe("permission requests", () => {
     expect(await conn.reply).toEqual({ v: 1, decision: "allow", answers: { "Which database?": "Postgres" } });
   });
 
+  it("keeps one card when Claude asks the same question again through PermissionRequest", async () => {
+    const r = await started();
+    const token = r.server.tokenFor(REF);
+    const pre = talk(r.server.pipe, { v: 1, token, event: "question", input: { ...QUESTION, hook_event_name: "PreToolUse" } });
+    const request = await until(() => r.requests()[0], "cli.request");
+    const later = talk(r.server.pipe, permission(token, QUESTION));
+    await wait(100);
+    expect(r.requests()).toHaveLength(1);
+
+    // the hook Claude stopped waiting for goes away; the card stays for the one it still waits on
+    pre.socket.destroy();
+    await wait(50);
+    expect(r.messages.filter((m) => m.type === "cli.request.resolved")).toHaveLength(0);
+    r.server.answer({ id: request.id, decision: "allow", answers: { "Which database?": "SQLite" } });
+    expect(await later.reply).toEqual({ v: 1, decision: "allow", answers: { "Which database?": "SQLite" } });
+    expect(r.server.pendingCount).toBe(0);
+  });
+
+  it("gives every hook waiting on a merged question the answer, and closes the card when the last one leaves", async () => {
+    const r = await started();
+    const token = r.server.tokenFor(REF);
+    const { tool_use_id: _drop, ...noId } = QUESTION;
+    const first = talk(r.server.pipe, { v: 1, token, event: "question", input: { ...QUESTION, hook_event_name: "PreToolUse" } });
+    const request = await until(() => r.requests()[0], "cli.request");
+    // a PermissionRequest without tool_use_id pairs by its questions
+    const second = talk(r.server.pipe, permission(token, noId));
+    await wait(50);
+    expect(r.requests()).toHaveLength(1);
+    r.server.answer({ id: request.id, decision: "deny" });
+    expect(await first.reply).toEqual({ v: 1, decision: "deny" });
+    expect(await second.reply).toEqual({ v: 1, decision: "deny" });
+
+    const third = talk(r.server.pipe, permission(token, QUESTION));
+    const next = await until(() => r.requests()[1], "a new card for a new prompt");
+    const fourth = talk(r.server.pipe, { v: 1, token, event: "question", input: { ...QUESTION, hook_event_name: "PreToolUse" } });
+    await wait(50);
+    expect(r.requests()).toHaveLength(2);
+    third.socket.destroy();
+    await wait(50);
+    expect(r.messages.filter((m) => m.type === "cli.request.resolved")).toHaveLength(0);
+    fourth.socket.destroy();
+    await until(() => r.messages.find((m) => m.type === "cli.request.resolved"), "resolved");
+    expect(r.messages.at(-1)).toEqual({ type: "cli.request.resolved", id: next.id, by: "terminal" });
+  });
+
+  it("does not merge a question with another tool call of the same session or another session", async () => {
+    const r = await started();
+    r.state.live.add(OTHER);
+    const other = { ...QUESTION, tool_use_id: "toolu_q2", tool_input: { questions: [{ question: "Which cache?", options: [{ label: "Redis" }, { label: "None" }] }] } };
+    const a = talk(r.server.pipe, permission(r.server.tokenFor(REF), QUESTION));
+    const b = talk(r.server.pipe, permission(r.server.tokenFor(REF), other));
+    const c = talk(r.server.pipe, permission(r.server.tokenFor(OTHER), QUESTION));
+    await until(() => r.requests().length === 3, "three cards");
+    for (const conn of [a, b, c]) conn.socket.destroy();
+  });
+
   it("leaves a question that Core cannot hold to the terminal", async () => {
     const r = await started();
     const input = { ...QUESTION, tool_input: { questions: [] } };
@@ -460,7 +516,8 @@ describe("the plugin files", () => {
       expect(entry).toMatchObject({ type: "command", shell: "powershell", timeout: original.timeout });
       expect(entry.async).toBe(original.async);
       expect(windows[event][0].matcher).toBe(shipped[event][0].matcher);
-      expect(entry.command).toBe(`if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${mode} }; exit 0`);
+      // the pipe makes Windows PowerShell wait for the GUI-subsystem client executable
+      expect(entry.command).toBe(`if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${mode} | Write-Output }; exit 0`);
     }
   });
 
@@ -584,6 +641,17 @@ describe("hook.mjs", () => {
         decision: { behavior: "allow", updatedInput: { ...QUESTION.tool_input, answers: { "Which database?": "SQLite" } } },
       },
     });
+  });
+
+  it("prints ASCII only, so PowerShell's console code page cannot garble a Chinese answer", async () => {
+    const r = await started();
+    const input = { ...QUESTION, tool_input: { questions: [{ question: "用哪个数据库？", options: [{ label: "本地 SQLite" }, { label: "Postgres" }] }] } };
+    const run = runHook("permission", input, hookEnv(r.server));
+    const request = await until(() => r.requests()[0], "cli.request");
+    r.server.answer({ id: request.id, decision: "allow", answers: { "用哪个数据库？": "本地 SQLite" } });
+    const stdout = await run.stdout;
+    expect(stdout).toMatch(/^[\x20-\x7e]*$/);
+    expect(JSON.parse(stdout).hookSpecificOutput.decision.updatedInput.answers).toEqual({ "用哪个数据库？": "本地 SQLite" });
   });
 
   it("prints nothing and exits 0 when the variables are missing, the bridge is not there, the token is wrong or the input is not JSON", async () => {

@@ -1,7 +1,7 @@
 // One permission or question request of a session rendered as a Floating Glass Island.
 // Pending islands can be answered (including custom "其他" text for questions);
 // closed islands collapse into a compact centered status pill.
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
 import type { CliAnswerDecision } from "../../../shared/cli-agents";
@@ -23,6 +23,9 @@ export interface RequestCardProps {
   now: number;
   /** Rejects with the error to show. `always` allows such calls for the rest of the session. */
   onAnswer(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
+  /** Another pending card is open: this one shows as a single line that opens it. */
+  collapsed?: boolean;
+  onExpand?(): void;
 }
 
 const OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -41,7 +44,34 @@ function toolVerb(tool: string): string {
   return "请求操作";
 }
 
-export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
+/** A long question shows a few lines until it is opened. */
+function QuestionText({ text }: { text: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node || open) return;
+    const check = () => setLong(node.scrollHeight > node.clientHeight + 1);
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(check);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [text, open]);
+  return (
+    <>
+      <span ref={ref} className="na-island-q-text" data-clamped={open ? undefined : "1"}>{text}</span>
+      {long ? (
+        <button type="button" className="na-island-q-more" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+          {open ? "收起" : "展开"}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: RequestCardProps) {
   const { view } = record;
   const state = cardState(record, now);
   if ((view.kind === "secret-fill" || view.kind === "secret-reveal") && view.secret) {
@@ -76,6 +106,20 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
       setBusy(null);
     }
   };
+
+  if (pending && collapsed) {
+    const first = view.questions?.[0];
+    const label = question ? (first?.header || first?.question || view.summary || "提问") : view.tool;
+    return (
+      <article className="cli-request na-island is-collapsed" data-kind={view.kind} data-state={state} aria-label={question ? "Agent 的提问" : `${view.tool} 的权限请求`}>
+        <button type="button" className="na-island-collapsed" onClick={onExpand}>
+          <span className="na-island-dot" aria-hidden="true" />
+          <strong className="na-island-resolved-name">{label}</strong>
+          <span className="na-island-resolved-state">· {question ? CARD_STATE_TEXT.pending : toolVerb(view.tool)}</span>
+        </button>
+      </article>
+    );
+  }
 
   if (!pending) {
     const tone = state === "denied" ? "deny" : state === "allowed" || state === "always" || state === "answered" ? "ok" : "idle";
@@ -154,7 +198,7 @@ export function RequestCard({ record, now, onAnswer }: RequestCardProps) {
                 <span className="na-island-q-title">
                   {multiQ ? <span className="na-island-q-step">{index + 1} / {questions.length}</span> : null}
                   {!multiQ && entry.header ? <span className="na-island-q-tag">{entry.header}</span> : null}
-                  <span className="na-island-q-text">{entry.question}</span>
+                  <QuestionText text={entry.question} />
                 </span>
                 {multi ? <small className="na-island-q-hint">可多选</small> : null}
               </legend>

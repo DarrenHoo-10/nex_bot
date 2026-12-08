@@ -71,11 +71,17 @@ const HOOK_EVENTS = [
  * finds one and in PowerShell otherwise, where the POSIX command of plugin/hooks/hooks.json does not
  * parse (and a failing PermissionRequest hook then denies the call). `shell: "powershell"` runs it in
  * PowerShell either way; it always exits 0, so a hook that cannot reach nex_bot leaves the prompt to the
- * terminal. Checked with Claude Code 2.1.331 on Windows 11, with and without Git Bash. */
+ * terminal. Checked with Claude Code 2.1.331 on Windows 11, with and without Git Bash.
+ *
+ * NEXBOT_HOOK_NODE is the client executable, a GUI-subsystem program, and Windows PowerShell does not wait
+ * for one: without the pipe it exited before hook.mjs started, Claude Code took the silent exit as "no
+ * decision", and an AskUserQuestion then reached nex_bot twice (PreToolUse and PermissionRequest).
+ * Piping the output makes PowerShell wait for the hook and pass its answer on; stdin still reaches it.
+ * hook.mjs writes ASCII only, so PowerShell's console encoding cannot change the answer. */
 export function windowsHooksJson(): string {
   const hooks: Record<string, unknown[]> = {};
   for (const entry of HOOK_EVENTS) {
-    const command = `if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${entry.mode} }; exit 0`;
+    const command = `if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${entry.mode} | Write-Output }; exit 0`;
     (hooks[entry.event] ??= []).push({
       ...(entry.matcher ? { matcher: entry.matcher } : {}),
       hooks: [{ type: "command", shell: "powershell", command, ...(entry.async ? { async: true } : {}), timeout: entry.timeout }],
@@ -223,7 +229,9 @@ interface Pending {
   /** Claude Code offered session rules for this prompt (permission_suggestions), so "always" can be answered */
   always: boolean;
   message: Extract<DeviceCliMessage, { type: "cli.request" }>;
-  socket: net.Socket;
+  /** The hooks waiting on this card. Claude can ask about one AskUserQuestion twice (PreToolUse, then
+   * PermissionRequest once it stopped waiting for the first), and both share the one card. */
+  sockets: net.Socket[];
   timer: NodeJS.Timeout;
   done: boolean;
 }
@@ -798,6 +806,17 @@ export class HookServer {
       this.reply(socket, { decision: "pass" });
       return;
     }
+    const toolUseId = typeof input.tool_use_id === "string" ? input.tool_use_id : "";
+    const inputKey = canonical(input.tool_input);
+    if (isQuestion) {
+      const open = this.openQuestion(ref, toolUseId, inputKey);
+      if (open) {
+        // keep a tool_use_id the later hook brings, so PostToolUse still finds the card
+        if (toolUseId && !open.toolUseId) open.toolUseId = toolUseId;
+        this.attach(open, socket);
+        return;
+      }
+    }
     const now = (this.options.now ?? Date.now)();
     const id = randomUUID();
     const summary = questions ? questions[0].question : summarizeInput(input.tool_input);
@@ -819,22 +838,46 @@ export class HookServer {
       id,
       ref,
       tool,
-      ...(typeof input.tool_use_id === "string" && input.tool_use_id ? { toolUseId: input.tool_use_id } : {}),
-      canonical: canonical(input.tool_input),
+      ...(toolUseId ? { toolUseId } : {}),
+      canonical: inputKey,
       ...(questions ? { questions } : {}),
       isQuestion,
       always,
       message,
-      socket,
+      sockets: [],
       timer: setTimeout(() => this.finish(pending, "timeout", { decision: "pass" }), this.options.ttlMs ?? REQUEST_TTL_MS),
       done: false,
     };
     pending.timer.unref?.();
     this.pending.set(id, pending);
-    // Claude Code ends the hook when the prompt is answered in the terminal.
-    socket.on("close", () => this.finish(pending, "terminal", null));
+    this.attach(pending, socket);
     // Without a link the request waits for relink(); the terminal shows the prompt meanwhile.
     if (this.linked()) this.options.emit(message);
+  }
+
+  /** The open card for the same AskUserQuestion: the same tool_use_id, or the same questions when either hook did not say. */
+  private openQuestion(ref: CliSessionRef, toolUseId: string, inputKey: string): Pending | undefined {
+    for (const pending of this.pending.values()) {
+      if (pending.done || pending.ref !== ref || !pending.isQuestion) continue;
+      if (toolUseId && pending.toolUseId) {
+        if (pending.toolUseId === toolUseId) return pending;
+      } else if (pending.canonical === inputKey) return pending;
+    }
+    return undefined;
+  }
+
+  /** A hook waits on the card. Claude Code ends the hook when the prompt is answered in the terminal;
+   * the card closes when the last hook waiting on it is gone. */
+  private attach(pending: Pending, socket: net.Socket): void {
+    if (socket.destroyed) {
+      if (!pending.sockets.length) this.finish(pending, "terminal", null);
+      return;
+    }
+    pending.sockets.push(socket);
+    socket.on("close", () => {
+      pending.sockets = pending.sockets.filter((entry) => entry !== socket);
+      if (!pending.sockets.length) this.finish(pending, "terminal", null);
+    });
   }
 
   /** PostToolUse: the tool ran, so a prompt for it was answered in the terminal. */
@@ -860,8 +903,11 @@ export class HookServer {
     clearTimeout(pending.timer);
     this.pending.delete(pending.id);
     if (by && !this.options.emit({ type: "cli.request.resolved", id: pending.id, by }) && this.unsent.length < 200) this.unsent.push({ id: pending.id, by });
-    if (reply) this.reply(pending.socket, reply);
-    else pending.socket.destroy();
+    const sockets = pending.sockets.splice(0);
+    for (const socket of sockets) {
+      if (reply) this.reply(socket, reply);
+      else socket.destroy();
+    }
     return true;
   }
 
@@ -869,7 +915,7 @@ export class HookServer {
   answer(args: CliOpArgs["answer"]): string {
     const pending = this.pending.get(args.id);
     if (!pending || pending.done) throw new HookError("not_found", "request is closed");
-    if (pending.socket.destroyed || !pending.socket.writable) {
+    if (!pending.sockets.some((socket) => !socket.destroyed && socket.writable)) {
       this.finish(pending, "terminal", null);
       throw new HookError("not_found", "request is closed");
     }

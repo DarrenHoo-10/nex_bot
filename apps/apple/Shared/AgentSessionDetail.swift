@@ -251,6 +251,8 @@ struct AgentSessionDetail: View {
     @State private var noteDraft: AgentNoteDraft?
     @State private var notes: [CliNote] = []
     @State private var teamPanelOpen = false
+    /// The pending request card the person opened; the first pending one otherwise.
+    @State private var chosenRequest: String?
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -436,8 +438,16 @@ struct AgentSessionDetail: View {
             if !cards.isEmpty {
                 ScrollView {
                     VStack(spacing: 8) {
+                        // one pending card is open at a time; the others wait as single lines
+                        let pendingIds = cards.filter { model.cardState($0) == .pending }.map(\.view.id)
+                        let active = pendingIds.first { $0 == chosenRequest } ?? pendingIds.first
                         ForEach(cards) { record in
-                            AgentRequestCard(model: model, record: record)
+                            AgentRequestCard(
+                                model: model,
+                                record: record,
+                                collapsed: !record.closed && record.view.id != active,
+                                onExpand: { chosenRequest = record.view.id }
+                            )
                         }
                     }
                     .frame(maxWidth: 740)
@@ -2457,9 +2467,40 @@ private struct AgentToolRow: View {
 
 // MARK: Requests — Floating Island
 
+/// A long question shows a few lines until it is opened, so the options and the answer buttons stay in view.
+private struct AgentQuestionText: View {
+    let text: String
+    @State private var open = false
+
+    #if os(iOS)
+    private static let lines = 4
+    #else
+    private static let lines = 6
+    #endif
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(open ? nil : Self.lines)
+                .fixedSize(horizontal: false, vertical: true)
+            if open || text.count > Self.lines * 30 {
+                Button(open ? "收起" : "展开") { open.toggle() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentAccent)
+            }
+        }
+    }
+}
+
 struct AgentRequestCard: View {
     let model: CliAgentsModel
     let record: CliRequestRecord
+    /// Another pending card is open: this one shows as a single line that opens it.
+    var collapsed = false
+    var onExpand: () -> Void = {}
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
     @State private var busy: CliDecision?
@@ -2476,6 +2517,8 @@ struct AgentRequestCard: View {
             SecretCardPanel(card: card, client: model.currentClient, compact: true)
         } else if !open {
             resolvedPill(state)
+        } else if collapsed {
+            collapsedPill
         } else if request.kind == .question {
             questionIsland
         } else {
@@ -2500,6 +2543,27 @@ struct AgentRequestCard: View {
         .padding(.horizontal, 14).padding(.vertical, 6)
         .background(Theme.nexAgentSurface, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+    }
+
+    private var collapsedPill: some View {
+        let first = request.questions?.first
+        let label = request.kind == .question
+            ? (first?.header.flatMap { $0.isEmpty ? nil : $0 } ?? first?.question ?? (request.summary.isEmpty ? "提问" : request.summary))
+            : request.tool
+        let state = request.kind == .question ? CliCardState.pending.text : AgentToolKind.classify(request.tool).requestVerb
+        return Button(action: onExpand) {
+            HStack(spacing: 7) {
+                Circle().fill(Theme.nexAgentWarn).frame(width: 7, height: 7)
+                Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                Text("· \(state)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Theme.nexAgentSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var permissionIsland: some View {
@@ -2591,7 +2655,7 @@ struct AgentRequestCard: View {
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Theme.nexAgentSoft, in: Capsule())
                 }
-                Text(question.question).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                AgentQuestionText(text: question.question)
                 Spacer(minLength: 4)
                 if question.multiSelect { Text("可多选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
             }

@@ -84,6 +84,8 @@
 .cli-app .cli-tabs button { padding: 5px 12px; font-size: 12px; border: 0; border-radius: 8px; background: transparent; color: var(--muted-foreground); }
 .cli-app .cli-tabs button[aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
 .cli-app .cli-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* the conversation, the request cards and the layers that float over both */
+.cli-app .cli-pane-main { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cli-app .cli-pane > .cli-notice { margin: 8px 14px 0; }
 
 /* terminal */

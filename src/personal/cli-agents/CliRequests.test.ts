@@ -141,6 +141,22 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".na-workspace-status")).toBeNull();
   });
 
+  it("opens one pending card at a time and shows the others as lines that open them", async () => {
+    await open({ devices: [device()], sessions: [session()], requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts" })] });
+    const [first, second] = [...container.querySelectorAll(".cli-request")];
+    expect(first.classList.contains("is-collapsed")).toBe(false);
+    expect(first.textContent).toContain("rm -rf build");
+    expect(second.classList.contains("is-collapsed")).toBe(true);
+    expect(second.textContent).toContain("Edit");
+    expect(second.querySelector(".conversation-action")).toBeNull();
+
+    await click(second.querySelector(".na-island-collapsed"));
+    const [a, b] = [...container.querySelectorAll(".cli-request")];
+    expect(a.classList.contains("is-collapsed")).toBe(true);
+    expect(b.classList.contains("is-collapsed")).toBe(false);
+    expect([...b.querySelectorAll(".conversation-action")].map((button) => button.textContent)).toEqual(["拒绝", "允许"]);
+  });
+
   it("replaces the pending list of a session without touching the others", async () => {
     const other = session({ nativeId: "s2", title: "写测试" });
     await open({ devices: [device()], sessions: [session(), other] });
