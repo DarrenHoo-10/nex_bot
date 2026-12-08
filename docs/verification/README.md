@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [全端流式流畅度重构、后台保活防误断与 30 天登录态 · 0.9.85 四端发布记录（2026-12-09）](ui-jitter-keepalive-0985-release-20261209.md)
 - [Core 卡顿：飞书回复补投改为游标 · 仅 Core 部署（2026-12-08）](core-feishu-reply-cursor-20261208.md)
 - [Core 记忆索引空转、Android 白屏与 Windows 更新后重启 · 0.9.84 四端发布记录（2026-12-08）](core-loop-android-blank-0984-release-20261208.md)
 - [Core 卡顿：记忆主题索引空转修复 · 仅 Core 部署（2026-12-08）](core-topic-index-loop-20261208.md)
