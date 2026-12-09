@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.86 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.9.86-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.85 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/nexbot-0.2.85-debug.apk) | 可覆盖安装 0.2.84 |
-| Mac（Apple 芯片）· 0.2.79 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.2.79-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.71 / 0.2.79 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) | 非中国大陆区可在 App Store 安装 0.2.71 正式版；中国大陆区通过 TestFlight 安装预览版（以邀请页为准） |
-| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
+| Windows x64 · 0.9.87 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.9.87-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.86 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/nexbot-0.2.86-debug.apk) | 可覆盖安装 0.2.85 |
+| Mac（Apple 芯片）· 0.2.80 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.2.80-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.71 / 0.2.80 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) | 非中国大陆区可在 App Store 安装 0.2.71 正式版；中国大陆区通过 TestFlight 安装预览版（以邀请页为准） |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-全端语音交互重构与安卓权限修复：重做 Web / Windows / Android / Mac / iOS 按住语音听写全屏深色面板（呼吸光球转实时文字气泡、底部弧形按压区、左滑取消与右滑编辑、默认松手直接发送），移动端空闲输入框支持「可按住 转文字」，桌面端统一右侧麦克风入口，并修复 Android 端未主动唤起系统麦克风权限与永久拒绝跳转设置的问题；修复 NexAgent 会话权限模式未保存回显、会话中途恢复/分叉掉回询问模式的问题，新建会话按运行工具记住上次选择的权限模式；修复空队列点击停止或撤回最后一条排队消息后残留「队列已暂停（已停止）」的问题。Windows 安装包尚无发布者签名。[0.9.86 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.86-preview.1)
+NexAgent 消息同步架构彻底重构与全端审批卡重做：引入规范 `(epoch, seq, removeIds)` 事件流协议与 Core SQLite Migration 88，Claude / Codex / ZCode / Antigravity 四套运行工具全部按原生单调序号 `seq` 排序，Device Bridge 采用水位线账本与增量 `SessionStreamDiff`（实时态收敛到落盘态通过原子 `removeIds + items` 完成，不再误发 `reset: true`、不再出现旧消息瞬移到末尾或后续轮次被截断，AGY 中断状态准确落盘并结束 `...`），Web / Windows / Android 与 Mac / iOS 全部接入规范 `(epoch, seq)` 归约器并兼容旧客户端自动降级；重做四端审批与提问卡片，合并 Antigravity 伴随自由文本输入、修复跨运行工具重复弹卡、改为待审队列一次只出一张（带 `待审 1 / N` 进度）及多题单选自动下一题并支持「上一题」回改。Windows 安装包尚无发布者签名。[0.9.87 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.87-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -88,7 +88,7 @@ Android 当前为测试版，尚未上架应用商店。
 - **App Store（非中国大陆区，当前正式版 `0.2.71`）**：直接使用非中国大陆区 Apple ID 在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装与自动更新。
 - **TestFlight（中国大陆区与预览版）**：先在 App Store 安装 Apple 官方的 **TestFlight**，然后在 iPhone 上打开邀请链接安装并自动接收后续预览版更新。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.86-preview.1/NexBot-0.2.79-ios-unsigned.ipa)
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.2.80-ios-unsigned.ipa)
 
 ## 第一次使用
 
