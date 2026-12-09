@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 规范 (epoch, seq, removeIds) 消息同步重构与串行逐步审批 · 0.9.87 四端发布记录（2026-12-10）](transcript-sync-approvals-0987-release-20261210.md)
 - [全端语音交互重构、安卓麦克风权限、会话权限持久化与空队列误暂停修复 · 0.9.86 四端发布记录（2026-12-09）](dictation-permissions-0986-release-20261209.md)
 - [全端流式流畅度重构、后台保活防误断与 30 天登录态 · 0.9.85 四端发布记录（2026-12-09）](ui-jitter-keepalive-0985-release-20261209.md)
 - [Core 卡顿：飞书回复补投改为游标 · 仅 Core 部署（2026-12-08）](core-feishu-reply-cursor-20261208.md)

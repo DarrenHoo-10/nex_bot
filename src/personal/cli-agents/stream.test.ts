@@ -71,7 +71,7 @@ describe("connection", () => {
     stream.subscribeSession("dev1:claude:s1");
     expect(last().json()).toEqual([]);
     last().open();
-    expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1" }]);
+    expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1", sync: 2 }]);
   });
 
   it("reconnects with backoff and sends the subscriptions again", () => {
@@ -87,7 +87,7 @@ describe("connection", () => {
     vi.advanceTimersByTime(1);
     expect(sockets).toHaveLength(2);
     last().open();
-    expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1" }]);
+    expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1", sync: 2 }]);
   });
 
   it("backs off further while nothing gets through and starts over after a message", () => {
@@ -112,7 +112,7 @@ describe("connection", () => {
     const release = stream.subscribeSession("dev1:claude:s1");
     release();
     release();
-    expect(last().json()).toEqual([{ type: "sub.session", key: "dev1:claude:s1" }, { type: "unsub.session", key: "dev1:claude:s1" }]);
+    expect(last().json()).toEqual([{ type: "sub.session", key: "dev1:claude:s1", sync: 2 }, { type: "unsub.session", key: "dev1:claude:s1" }]);
     last().drop();
     vi.advanceTimersByTime(1000);
     last().open();
