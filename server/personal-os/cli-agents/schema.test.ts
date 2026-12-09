@@ -116,7 +116,7 @@ describe("cli_agent_items seq & epoch (migration 88)", () => {
     const legacy = db.prepare("SELECT item_id,seq,epoch FROM cli_agent_items WHERE session_key=?").get("d:agy:s1");
     expect(legacy).toEqual({ item_id: "legacy-1", seq: 0, epoch: 1 });
     db.prepare("INSERT INTO cli_agent_items (session_key,item_id,ts,seq,epoch,body) VALUES (?,?,?,?,?,?)").run("d:agy:s1", "agy:1", 500, 2000, 2, "{}");
-    const ordered = db.prepare("SELECT item_id,seq,epoch FROM cli_agent_items WHERE session_key=? ORDER BY seq,ts,rowid").all();
+    const ordered = db.prepare("SELECT item_id,seq,epoch FROM cli_agent_items WHERE session_key=? ORDER BY seq,ts,rowid").all("d:agy:s1");
     expect(ordered).toEqual([
       { item_id: "legacy-1", seq: 0, epoch: 1 },
       { item_id: "agy:1", seq: 2000, epoch: 2 },

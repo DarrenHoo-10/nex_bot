@@ -70,8 +70,8 @@ describe("AGY user input", () => {
       ],
     });
     expect(items).toEqual([
-      { id: "agy:244:0", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245000, kind: "tool", name: "update_steps", input: expect.any(String), status: "error" },
-      { id: "agy:244:1", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245001, kind: "tool", name: "edit_file", input: "App.tsx", status: "error" },
+      { id: "agy:244:tool:0", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245002, kind: "tool", name: "update_steps", input: expect.any(String), status: "error" },
+      { id: "agy:244:tool:1", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245003, kind: "tool", name: "edit_file", input: "App.tsx", status: "error" },
       { id: "agy:244:aborted", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245099, kind: "turn", phase: "aborted" },
     ]);
   });

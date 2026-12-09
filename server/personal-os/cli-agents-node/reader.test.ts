@@ -328,6 +328,7 @@ describe("TranscriptReader paging", () => {
     expect(seqs.every((seq) => seq > 0)).toBe(true);
     expect(seqs[0]!).toBeLessThan(seqs[1]!);
     expect(seqs[1]!).toBeLessThan(seqs[2]!);
+    const toolId = first.items[1]!.id;
     const toolSeq = seqs[1]!;
 
     // Appending a tool_result keeps the original tool_use seq instead of moving it to the tail
@@ -341,7 +342,7 @@ describe("TranscriptReader paging", () => {
       }) + "\n",
     );
     await reader.poll();
-    const updatedTool = items.flat().find((item) => item.id === "toolu_seq");
+    const updatedTool = items.flat().find((item) => item.id === toolId);
     expect(updatedTool).toMatchObject({ kind: "tool", status: "ok", seq: toolSeq });
 
     // Truncating the file bumps epoch and fires onReset

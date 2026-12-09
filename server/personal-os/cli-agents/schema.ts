@@ -421,5 +421,5 @@ export const cliItemsSeqSchema = `
 ALTER TABLE cli_agent_items ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE cli_agent_items ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS cli_agent_items_order
-  ON cli_agent_items(session_key, seq, ts, rowid);
+  ON cli_agent_items(session_key, seq, ts);
 `;

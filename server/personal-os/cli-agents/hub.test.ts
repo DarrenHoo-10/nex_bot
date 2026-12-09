@@ -1438,7 +1438,7 @@ describe("search, launch options and attachments", () => {
 
   it("remembers each session's started or continued permission mode on the session view across restarts", async () => {
     const f = await fixture();
-    const device = await connectDevice(f, "perm-echo", { cap: { ...FULL, features: [...FULL.features, "permissions", "permissionModes"] } });
+    const device = await connectDevice(f, "perm-echo", { cap: { ...FULL, forkEngines: ["claude"], features: [...FULL.features, "permissions", "permissionModes"] } });
     const deltas: Array<{ key: string; permissions?: string }> = [];
     const unsubscribe = f.app.cliHub.onList((delta) => {
       for (const s of delta.upserts) deltas.push({ key: s.key, permissions: s.permissions });

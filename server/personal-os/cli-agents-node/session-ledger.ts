@@ -167,10 +167,9 @@ export function reconcileOverlayTurns<T extends OverlayTurn>(
         !turn.error &&
         (persistedReply.length > 0 || hasLaterPersistedUser || hasLaterOverlay || graceElapsed);
 
-      // A completed non-error turn is always superseded once a later persisted user turn exists.
-      // An errored turn that actually persisted onto disk (`inSpan.length > 0`) also yields once superseded;
-      // an errored turn that NEVER hit disk stays pinned at its exact `baseUnit` overlay seq.
-      const superseded = (hasLaterPersistedUser || hasLaterOverlay) && (!turn.error || inSpan.length > 0);
+      // A completed non-error turn is always superseded once a later persisted user turn or overlay exists.
+      // An unpersisted errored turn stays pinned at its exact `baseUnit` overlay seq until it slides off the page.
+      const superseded = (hasLaterPersistedUser || hasLaterOverlay) && !turn.error;
 
       if (normalCaughtUp || stoppingCaughtUp || superseded) {
         settled.add(turn);
@@ -178,9 +177,10 @@ export function reconcileOverlayTurns<T extends OverlayTurn>(
       }
     }
 
-    // Turn stays live: suppress any partial persisted records within its own unit span
-    // so the user never sees duplicate live+persisted entries simultaneously.
-    if (hasPersistedPastBase && (!turn.error || inSpan.length > 0)) {
+    // Active / non-error live turn: suppress any partial persisted records within its own unit span
+    // so the user never sees duplicate live+persisted entries simultaneously. Errored unpersisted
+    // turns never suppress later persisted turns.
+    if (hasPersistedPastBase && !turn.error) {
       suppressedRanges.push({ fromExclusive: turn.baseUnit, toInclusive: effectiveUpper });
     }
     activeOverlays.push(turn);

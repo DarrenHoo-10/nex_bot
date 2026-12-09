@@ -367,22 +367,25 @@ describe("transcript", () => {
   });
 
   it("assigns deterministic sequence-based seq, exposes lastSequence/readAfter, and honors limit > 40", async () => {
-    const messages = Array.from({ length: 50 }, (_, idx) => user(`m_${idx}`, `msg-${idx}`, idx));
+    const messages = Array.from({ length: 50 }, (_, idx) => ({ ...user(`m_${idx}`, `msg-${idx}`, idx), sessionId: "sess_seq" }));
     const home = tempHome([{ id: "sess_seq", timeUpdated: stamp(100), messages }]);
     const db = new ZcodeDb(home);
-    expect(db.lastSequence("sess_seq")).toBe(49);
-    const wide = await db.page("sess_seq", { limit: 60 });
-    expect(wide.items).toHaveLength(50);
-    expect(wide.more).toBe(false);
-    expect(wide.items[0]?.seq).toBe(1000);
-    expect(wide.items[49]?.seq).toBe(50_000);
-    const after = db.readAfter("sess_seq", 47);
-    expect(after.maxSequence).toBe(49);
-    expect(after.items.map((item) => [item.id, item.seq])).toEqual([
-      ["m_48", 49_000],
-      ["m_49", 50_000],
-    ]);
-    db.close();
+    try {
+      expect(db.lastSequence("sess_seq")).toBe(49);
+      const wide = await db.page("sess_seq", { limit: 60 });
+      expect(wide.items).toHaveLength(50);
+      expect(wide.more).toBe(false);
+      expect(wide.items[0]?.seq).toBe(1000);
+      expect(wide.items[49]?.seq).toBe(50_000);
+      const after = db.readAfter("sess_seq", 47);
+      expect(after.maxSequence).toBe(49);
+      expect(after.items.map((item) => [item.id, item.seq])).toEqual([
+        ["m_48", 49_000],
+        ["m_49", 50_000],
+      ]);
+    } finally {
+      db.close();
+    }
   });
 });
 
