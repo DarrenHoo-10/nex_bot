@@ -160,17 +160,20 @@ function parseTranslationVerdicts(value: unknown): Record<string, CliTranslation
 export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   items: CliItem[];
   more: boolean;
+  epoch?: number;
   translationEnabled?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
   const query = `?key=${encodeURIComponent(key)}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<{ items?: unknown; more?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
+  const data = await call<{ items?: unknown; more?: unknown; epoch?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
   const items = parseCliItems(data.items);
   if (!items) throw new CliApiError("记录格式不对");
   const translationVerdicts = parseTranslationVerdicts(data.translationVerdicts);
+  const epoch = typeof data.epoch === "number" && Number.isSafeInteger(data.epoch) && data.epoch >= 1 ? data.epoch : undefined;
   return {
     items,
     more: data.more === true,
+    ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
     ...(translationVerdicts ? { translationVerdicts } : {}),
   };

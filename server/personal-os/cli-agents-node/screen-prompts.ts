@@ -274,7 +274,7 @@ export function promptQuestionCard(prompt: ScreenPrompt, engine: CliEngine): { t
   return {
     tool: TERMINAL_PROMPT_TOOL,
     summary: clipUnits(prompt.question, SUMMARY_MAX),
-    questions: [{ header: clipUnits(header, CLI_LIMITS.requestOption), question: clippedQuestion, options, multiSelect: false }],
+    questions: [{ header: clipUnits(header, CLI_LIMITS.requestOption), question: clippedQuestion, options, multiSelect: false, allowOther: false }],
   };
 }
 
@@ -319,6 +319,7 @@ export class ScreenPromptError extends Error {
 }
 
 const SCREEN_TTL_MS = 30 * 60_000;
+const ANSWERED_COOLDOWN_MS = 2500;
 
 export class ScreenPrompts {
   private readonly open = new Map<CliSessionRef, Open>();
@@ -326,12 +327,22 @@ export class ScreenPrompts {
   private readonly unsent: Array<{ id: string; by: "terminal" | "gone" | "timeout" }> = [];
   /** when each dialog was first seen, by session */
   private readonly seen = new Map<CliSessionRef, { fingerprint: string; at: number }>();
+  /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
+  private readonly cooldownUntil = new Map<CliSessionRef, number>();
   private scanning = false;
 
   constructor(private readonly options: ScreenPromptsOptions) {}
 
   private now(): number {
     return (this.options.now ?? Date.now)();
+  }
+
+  /** Suppresses terminal scraping briefly after a hook/daemon/question card was answered on `ref`. */
+  noteAnswered(ref: CliSessionRef, ms = ANSWERED_COOLDOWN_MS): void {
+    this.cooldownUntil.set(ref, this.now() + ms);
+    this.seen.delete(ref);
+    const open = this.open.get(ref);
+    if (open) this.close(open, "terminal");
   }
 
   owns(id: string): boolean {
@@ -352,6 +363,7 @@ export class ScreenPrompts {
       const live = new Set(terminals.map((terminal) => terminal.ref));
       for (const [ref, open] of Array.from(this.open)) if (!live.has(ref)) this.close(open, "gone");
       for (const ref of Array.from(this.seen.keys())) if (!live.has(ref)) this.seen.delete(ref);
+      for (const ref of Array.from(this.cooldownUntil.keys())) if (!live.has(ref)) this.cooldownUntil.delete(ref);
       for (const terminal of terminals) {
         try {
           await this.look(terminal);
@@ -371,6 +383,15 @@ export class ScreenPrompts {
       if (open) this.close(open, "terminal");
       this.seen.delete(terminal.ref);
       return;
+    }
+    const until = this.cooldownUntil.get(terminal.ref);
+    if (until !== undefined) {
+      if (this.now() < until) {
+        if (open) this.close(open, "terminal");
+        this.seen.delete(terminal.ref);
+        return;
+      }
+      this.cooldownUntil.delete(terminal.ref);
     }
     const waiting = await this.options.maybeWaiting(terminal);
     const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal.address)) : null;

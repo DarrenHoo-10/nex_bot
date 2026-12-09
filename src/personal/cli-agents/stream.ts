@@ -166,7 +166,7 @@ export class CliStream {
     this.sessions.set(key, count + 1);
     if (count === 0) {
       if (known) this.sessionKnown.set(key, known);
-      this.send({ type: "sub.session", key, known });
+      this.send({ type: "sub.session", key, known, sync: 2 });
     }
     let done = false;
     return () => {
@@ -249,7 +249,7 @@ export class CliStream {
       this.startPing();
       // what the page wants survives a drop: ask for all of it again
       if (this.wantList > 0) this.send({ type: "sub.list" });
-      for (const key of this.sessions.keys()) this.send({ type: "sub.session", key, known: this.sessionKnown.get(key) });
+      for (const key of this.sessions.keys()) this.send({ type: "sub.session", key, known: this.sessionKnown.get(key), sync: 2 });
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;

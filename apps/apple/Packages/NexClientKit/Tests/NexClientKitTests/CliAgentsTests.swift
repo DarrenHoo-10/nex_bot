@@ -209,8 +209,8 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(devices.count, 1); XCTAssertEqual(sessions.count, 1)
         guard case .listDelta(let up, let rm, let dev, _)? = parse(["type": "list.delta", "upserts": [cliSessionJSON()], "removes": ["x"]]) else { return XCTFail("delta") }
         XCTAssertEqual(up.count, 1); XCTAssertEqual(rm, ["x"]); XCTAssertNil(dev)
-        guard case .items(let key, _, let reset, let more)? = parse(["type": "items", "key": "k", "items": [], "reset": true]) else { return XCTFail("items") }
-        XCTAssertEqual(key, "k"); XCTAssertTrue(reset); XCTAssertNil(more)
+        guard case .items(let key, let parsedItems, let reset, let more, let epoch, let removeIds)? = parse(["type": "items", "key": "k", "items": [["id": "u1", "ts": 10, "seq": 2000, "kind": "user", "text": "hi"]], "reset": true, "epoch": 3, "removeIds": ["live-1"]]) else { return XCTFail("items") }
+        XCTAssertEqual(key, "k"); XCTAssertTrue(reset); XCTAssertNil(more); XCTAssertEqual(epoch, 3); XCTAssertEqual(removeIds, ["live-1"]); XCTAssertEqual(parsedItems.first?.seq, 2000)
         guard case .termOpened(let req, let sid, let cols, let rows, let observe)? = parse(["type": "term.opened", "req": "q", "sid": 7, "cols": 100, "rows": 30, "observe": true]) else { return XCTFail("opened") }
         XCTAssertEqual([req, "\(sid)", "\(cols)", "\(rows)", "\(observe)"], ["q", "7", "100", "30", "true"])
         guard case .termClosed(_, let reason)? = parse(["type": "term.closed", "sid": 7, "reason": "exited"]) else { return XCTFail("closed") }
@@ -420,7 +420,53 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertTrue(kept.kept)
         let replaced = CliTranscript.reset([item("a", 1)], [item("z", 9)])
         XCTAssertEqual(replaced.items.map(\.id), ["z"]); XCTAssertFalse(replaced.kept)
+        let t0 = 1_796_826_000_000
+        let guarded = CliTranscript.reset(
+            [item("u0", t0, .user, text: "旧消息"), item("t1", t0 + 60_000, .tool), item("u2", t0 + 300_000, .user, text: "新消息")],
+            [item("t1", t0 + 60_000, .tool)]
+        )
+        XCTAssertTrue(guarded.kept)
+        XCTAssertEqual(guarded.items.map(\.id), ["u0", "t1", "u2"], "stale mid-history reset does not drop newer user turns")
         XCTAssertEqual(CliTranscript.prepend([item("c", 3, text: "shown")], [item("a", 1), item("c", 3, text: "old")]).map(\.text), ["", "shown"])
+    }
+
+    func testEpochSeqSync() {
+        func seqItem(_ id: String, _ ts: Int, _ seq: Int, _ kind: CliItemKind = .assistant, text: String = "") -> CliItem {
+            CliItem(id: id, ts: ts, kind: kind, text: text, seq: seq)
+        }
+        let s0 = CliTranscript.SyncState(
+            epoch: 2,
+            items: [seqItem("u1", 5000, 1000, .user), seqItem("live-u2", 6000, 1500, .user), seqItem("live-a2", 6100, 1501)],
+            more: true
+        )
+        // Stale epoch is dropped
+        XCTAssertEqual(CliTranscript.applyDelta(s0, items: [seqItem("stale", 9999, 9000)], epoch: 1), s0)
+        // Atomic removeIds + seq-ordered upsert ignores inverted ts
+        let s1 = CliTranscript.applyDelta(s0, items: [seqItem("p-u2", 1000, 2000, .user), seqItem("p-a2", 1100, 3000)], removeIds: ["live-u2", "live-a2"], epoch: 2)
+        XCTAssertEqual(s1.items.map(\.id), ["u1", "p-u2", "p-a2"])
+        let s2 = CliTranscript.applyDelta(s1, items: [seqItem("mid", 9999, 2500)], epoch: 2)
+        XCTAssertEqual(s2.items.map(\.id), ["u1", "p-u2", "mid", "p-a2"])
+
+        // Same-epoch overlapping snapshot keeps older (< minP) and newer live (> maxP), preserving more=false
+        let base = CliTranscript.SyncState(
+            epoch: 1,
+            items: [seqItem("u1", 10, 1000, .user), seqItem("u2", 20, 2000, .user), seqItem("a2", 30, 3000, text: "old"), seqItem("live", 40, 3500, .user)],
+            more: false
+        )
+        let overlap = CliTranscript.applySnapshot(base, items: [seqItem("u2", 20, 2000, .user), seqItem("a2", 30, 3000, text: "fresh")], more: true, epoch: 1)
+        XCTAssertEqual(overlap.items.map(\.id), ["u1", "u2", "a2", "live"])
+        XCTAssertEqual(overlap.items[2].text, "fresh")
+        XCTAssertFalse(overlap.more)
+
+        // Disjoint newer window replaces cleanly (no middle gap)
+        let gapped = CliTranscript.applySnapshot(base, items: [seqItem("u20", 200, 20_000, .user)], more: true, epoch: 1)
+        XCTAssertEqual(gapped.items.map(\.id), ["u20"])
+        XCTAssertTrue(gapped.more)
+
+        // Higher epoch triggers full rewind replace
+        let rewound = CliTranscript.applySnapshot(base, items: [seqItem("u1", 10, 1000, .user)], more: false, epoch: 2)
+        XCTAssertEqual(rewound.epoch, 2)
+        XCTAssertEqual(rewound.items.map(\.id), ["u1"])
     }
 
     func testGroupItems() {
@@ -575,6 +621,14 @@ final class CliAgentsTests: XCTestCase {
         selection = CliRequestStore.toggle(selection, index: 0, label: CliRequestStore.otherChoice, multi: true)
         XCTAssertEqual(CliRequestStore.answers(questions, selection, other: [0: "补充项", 1: "自定义回复"]), ["选哪个": "甲, 补充项", "确认吗": "自定义回复"])
         XCTAssertFalse(CliRequestStore.answersComplete(nil, [:]))
+
+        let freeform = [
+            CliQuestion(question: "版本名", options: []),
+            CliQuestion(question: "可选备注", options: [], optional: true),
+        ]
+        XCTAssertFalse(CliRequestStore.answersComplete(freeform, [:]))
+        XCTAssertTrue(CliRequestStore.answersComplete(freeform, [:], other: [0: "v2.0"]))
+        XCTAssertEqual(CliRequestStore.answers(freeform, [:], other: [0: " v2.0 "]), ["版本名": "v2.0"])
     }
 
     // MARK: Notifications

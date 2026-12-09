@@ -260,6 +260,24 @@ describe("permission requests", () => {
     for (const conn of [a, b, c]) conn.socket.destroy();
   });
 
+  it("deduplicates repeated permission hooks for the same tool call and delivers the answer to both", async () => {
+    const r = await started();
+    const token = r.server.tokenFor(REF);
+    const first = talk(r.server.pipe, permission(token, BASH));
+    const card = await until(() => r.requests()[0], "first Bash card");
+    expect(card.always).toBeUndefined();
+    const second = talk(r.server.pipe, permission(token, { ...BASH, permission_suggestions: [{ type: "addRules" }] }));
+    await wait(50);
+    expect(r.server.pendingCount).toBe(1);
+    expect(r.server.refOf(card.id)).toBe(REF);
+    // the second hook promoted `always` on the same card id rather than creating a second card
+    expect(r.requests().every((entry) => entry.id === card.id)).toBe(true);
+    expect(r.requests().at(-1)?.always).toBe(true);
+    r.server.answer({ id: card.id, decision: "allow", always: true });
+    expect(await first.reply).toMatchObject({ decision: "allow", always: true });
+    expect(await second.reply).toMatchObject({ decision: "allow", always: true });
+  });
+
   it("leaves a question that Core cannot hold to the terminal", async () => {
     const r = await started();
     const input = { ...QUESTION, tool_input: { questions: [] } };

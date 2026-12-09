@@ -270,6 +270,15 @@ export class CodexQuestions {
     return this.open.has(id);
   }
 
+  hasPendingFor(ref: CliSessionRef): boolean {
+    for (const card of this.open.values()) if (card.ref === ref) return true;
+    return false;
+  }
+
+  refOf(id: string): CliSessionRef | undefined {
+    return this.open.get(id)?.ref;
+  }
+
   get openCount(): number {
     return this.open.size;
   }

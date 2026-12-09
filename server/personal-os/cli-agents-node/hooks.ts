@@ -794,12 +794,6 @@ export class HookServer {
       this.reply(socket, { decision: "pass" });
       return;
     }
-    let count = 0;
-    for (const pending of this.pending.values()) if (pending.ref === ref) count += 1;
-    if (count >= CLI_LIMITS.requestsPerSession) {
-      this.reply(socket, { decision: "pass" });
-      return;
-    }
     const isQuestion = tool === "AskUserQuestion";
     const questions = isQuestion ? questionsOf(input.tool_input) : undefined;
     if (isQuestion && !questions) {
@@ -808,19 +802,28 @@ export class HookServer {
     }
     const toolUseId = typeof input.tool_use_id === "string" ? input.tool_use_id : "";
     const inputKey = canonical(input.tool_input);
-    if (isQuestion) {
-      const open = this.openQuestion(ref, toolUseId, inputKey);
-      if (open) {
-        // keep a tool_use_id the later hook brings, so PostToolUse still finds the card
-        if (toolUseId && !open.toolUseId) open.toolUseId = toolUseId;
-        this.attach(open, socket);
-        return;
+    const always = !isQuestion && Array.isArray(input.permission_suggestions) && input.permission_suggestions.some(isRec);
+    const open = this.openDuplicate(ref, tool, toolUseId, inputKey);
+    if (open) {
+      // keep a tool_use_id the later hook brings, so PostToolUse still finds the card
+      if (toolUseId && !open.toolUseId) open.toolUseId = toolUseId;
+      if (!isQuestion && always && !open.always) {
+        open.always = true;
+        open.message = { ...open.message, always: true };
+        if (this.linked()) this.options.emit(open.message);
       }
+      this.attach(open, socket);
+      return;
+    }
+    let count = 0;
+    for (const pending of this.pending.values()) if (pending.ref === ref) count += 1;
+    if (count >= CLI_LIMITS.requestsPerSession) {
+      this.reply(socket, { decision: "pass" });
+      return;
     }
     const now = (this.options.now ?? Date.now)();
     const id = randomUUID();
     const summary = questions ? questions[0].question : summarizeInput(input.tool_input);
-    const always = !isQuestion && Array.isArray(input.permission_suggestions) && input.permission_suggestions.some(isRec);
     const detail = isQuestion ? undefined : requestDetail(input.tool_input);
     const message: Extract<DeviceCliMessage, { type: "cli.request" }> = {
       type: "cli.request",
@@ -855,10 +858,10 @@ export class HookServer {
     if (this.linked()) this.options.emit(message);
   }
 
-  /** The open card for the same AskUserQuestion: the same tool_use_id, or the same questions when either hook did not say. */
-  private openQuestion(ref: CliSessionRef, toolUseId: string, inputKey: string): Pending | undefined {
+  /** The open card for the same tool prompt: matching tool_use_id, or matching canonical tool input when either hook omitted tool_use_id. */
+  private openDuplicate(ref: CliSessionRef, tool: string, toolUseId: string, inputKey: string): Pending | undefined {
     for (const pending of this.pending.values()) {
-      if (pending.done || pending.ref !== ref || !pending.isQuestion) continue;
+      if (pending.done || pending.ref !== ref || pending.tool !== tool) continue;
       if (toolUseId && pending.toolUseId) {
         if (pending.toolUseId === toolUseId) return pending;
       } else if (pending.canonical === inputKey) return pending;
@@ -909,6 +912,12 @@ export class HookServer {
       else socket.destroy();
     }
     return true;
+  }
+
+  /** Session ref owning an open request, if any. */
+  refOf(id: string): CliSessionRef | undefined {
+    const pending = this.pending.get(id);
+    return pending && !pending.done ? pending.ref : undefined;
   }
 
   /** Core relays an answer (op `answer`). Throws HookError when the request is no longer open. */

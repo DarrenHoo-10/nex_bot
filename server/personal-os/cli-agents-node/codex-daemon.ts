@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
-import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
 import { parseCodexAsyncQuestions, type CodexQuestionEntry } from "./codex-questions.ts";
 
@@ -659,6 +659,9 @@ export class CodexDaemons {
     if (!kind) return;
     const threadId = str(params.threadId);
     if (!threadId || !isCliNativeId(threadId) || this.closed) return;
+    for (const existing of this.requests.values()) {
+      if (existing.home === home && existing.rpcId === rpcId) return;
+    }
     const id = randomUUID();
     const ttl = this.options.ttlMs ?? REQUEST_TTL_MS;
     const timer = setTimeout(() => this.resolve(tracked, "timeout"), ttl);
@@ -718,6 +721,12 @@ export class CodexDaemons {
   /** Whether the request belongs to a daemon thread. */
   owns(requestId: string): boolean {
     return this.requests.has(requestId);
+  }
+
+  /** Session ref owning an open daemon request, if any. */
+  refOf(requestId: string): CliSessionRef | undefined {
+    const tracked = this.requests.get(requestId);
+    return tracked ? cliRef("codex", tracked.threadId) : undefined;
   }
 
   /** Answers an approval: allow accepts it (for the rest of the session with `always`), deny declines it.

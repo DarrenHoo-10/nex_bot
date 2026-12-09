@@ -175,12 +175,26 @@ struct AgentPendingSend: Identifiable, Equatable {
     /// the items the transcript held when it was sent
     let known: Set<String>
 
+    private static let staleToleranceMs = 5_000
+
+    private func tailSlice(in items: [CliItem]) -> ArraySlice<CliItem> {
+        guard let lastKnown = items.lastIndex(where: { known.contains($0.id) }) else { return items[...] }
+        return items[(lastKnown + 1)...]
+    }
+
+    private func isFreshItem(_ item: CliItem) -> Bool {
+        guard !item.id.hasPrefix("pending:"), !known.contains(item.id) else { return false }
+        let floor = at > Self.staleToleranceMs ? at - Self.staleToleranceMs : 0
+        if floor > 0, item.ts > 0, item.ts < floor { return false }
+        return true
+    }
+
     /// Still waiting: no new user item with its text, and nothing of the agent after it.
     func waiting(in items: [CliItem]) -> Bool {
         if uploading { return true }
         let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !items.contains { item in
-            guard !known.contains(item.id) else { return false }
+        return !tailSlice(in: items).contains { item in
+            guard isFreshItem(item) else { return false }
             if item.kind == .user { return item.text.trimmingCharacters(in: .whitespacesAndNewlines) == plain }
             return Self.isAgentRecord(item)
         }
@@ -191,11 +205,20 @@ struct AgentPendingSend: Identifiable, Equatable {
         guard !uploading, localImages.isEmpty else { return false }
         var hasNewUser = false
         var hasNewAgent = false
-        for item in items where !known.contains(item.id) {
+        for item in tailSlice(in: items) where isFreshItem(item) {
             if item.kind == .user { hasNewUser = true; break }
             if Self.isAgentRecord(item) { hasNewAgent = true }
         }
         return !hasNewUser && hasNewAgent
+    }
+
+    func insertIndex(in merged: [CliItem]) -> Int? {
+        let start = merged.lastIndex(where: { known.contains($0.id) }).map { $0 + 1 } ?? 0
+        guard start < merged.count else { return nil }
+        for index in start..<merged.count where isFreshItem(merged[index]) {
+            return index
+        }
+        return nil
     }
 
     fileprivate static func isAgentRecord(_ item: CliItem) -> Bool {
@@ -251,8 +274,6 @@ struct AgentSessionDetail: View {
     @State private var noteDraft: AgentNoteDraft?
     @State private var notes: [CliNote] = []
     @State private var teamPanelOpen = false
-    /// The pending request card the person opened; the first pending one otherwise.
-    @State private var chosenRequest: String?
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -436,17 +457,17 @@ struct AgentSessionDetail: View {
             }
 
             if !cards.isEmpty {
+                let pendingCards = cards.filter { model.cardState($0) == .pending }
+                let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
+                    ? cards
+                    : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
                 ScrollView {
                     VStack(spacing: 8) {
-                        // one pending card is open at a time; the others wait as single lines
-                        let pendingIds = cards.filter { model.cardState($0) == .pending }.map(\.view.id)
-                        let active = pendingIds.first { $0 == chosenRequest } ?? pendingIds.first
-                        ForEach(cards) { record in
+                        ForEach(visibleCards) { record in
                             AgentRequestCard(
                                 model: model,
                                 record: record,
-                                collapsed: !record.closed && record.view.id != active,
-                                onExpand: { chosenRequest = record.view.id }
+                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1
                             )
                         }
                     }
@@ -1502,7 +1523,7 @@ private struct AgentTranscript: View {
             var merged = t.items
             for entry in inline {
                 let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
-                if let index = merged.firstIndex(where: { !$0.id.hasPrefix("pending:") && !entry.known.contains($0.id) }) {
+                if let index = entry.insertIndex(in: merged) {
                     merged.insert(synthetic, at: index)
                 } else {
                     merged.append(synthetic)
@@ -2481,11 +2502,11 @@ private enum AgentRequestType {
 struct AgentRequestCard: View {
     let model: CliAgentsModel
     let record: CliRequestRecord
-    /// Another pending card is open: this one shows as a single line that opens it.
-    var collapsed = false
-    var onExpand: () -> Void = {}
+    /// Total pending requests currently queued in this session (shows `待审 1 / N` when > 1).
+    var queueCount = 1
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
+    @State private var step = 0
     @State private var busy: CliDecision?
     @State private var busyAlways = false
     @State private var error = ""
@@ -2496,16 +2517,22 @@ struct AgentRequestCard: View {
     var body: some View {
         let state = model.cardState(record)
         let open = state == .pending
-        if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
-            SecretCardPanel(card: card, client: model.currentClient, compact: true)
-        } else if !open {
-            resolvedPill(state)
-        } else if collapsed {
-            collapsedPill
-        } else if request.kind == .question {
-            questionIsland
-        } else {
-            permissionIsland
+        Group {
+            if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
+                SecretCardPanel(card: card, client: model.currentClient, compact: true)
+            } else if !open {
+                resolvedPill(state)
+            } else if request.kind == .question {
+                questionIsland
+            } else {
+                permissionIsland
+            }
+        }
+        .onChange(of: request.id) { _, _ in
+            step = 0
+            selection = [:]
+            other = [:]
+            error = ""
         }
     }
 
@@ -2528,25 +2555,16 @@ struct AgentRequestCard: View {
         .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
     }
 
-    private var collapsedPill: some View {
-        let first = request.questions?.first
-        let label = request.kind == .question
-            ? (first?.header.flatMap { $0.isEmpty ? nil : $0 } ?? first?.question ?? (request.summary.isEmpty ? "提问" : request.summary))
-            : request.tool
-        let state = request.kind == .question ? CliCardState.pending.text : AgentToolKind.classify(request.tool).requestVerb
-        return Button(action: onExpand) {
-            HStack(spacing: 7) {
-                Circle().fill(Theme.nexAgentWarn).frame(width: 7, height: 7)
-                Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                Text("· \(state)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Theme.nexAgentSurface, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
-            .contentShape(Capsule())
+    @ViewBuilder
+    private var queueBadge: some View {
+        if queueCount > 1 {
+            Text("待审 1 / \(queueCount)")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Theme.nexAgentInset, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
         }
-        .buttonStyle(.plain)
     }
 
     private var permissionIsland: some View {
@@ -2556,6 +2574,7 @@ struct AgentRequestCard: View {
                     HStack(spacing: 4) {
                         Text(request.tool).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
                         Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
+                        queueBadge
                     }
                     if !request.summary.isEmpty {
                         Text(request.summary)
@@ -2591,23 +2610,47 @@ struct AgentRequestCard: View {
     private var questionIsland: some View {
         let questions = request.questions ?? []
         let multiQ = questions.count > 1
+        let currentStep = min(step, max(0, questions.count - 1))
+        let isFirst = currentStep == 0
+        let isLast = currentStep >= questions.count - 1
+        let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
+        let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
+        let canAdvance = currentAnswered || (entry?.optional ?? false)
         let complete = CliRequestStore.answersComplete(questions, selection, other: other)
         return VStack(alignment: .leading, spacing: 12) {
-            if !questions.isEmpty {
-                ForEach(Array(questions.enumerated()), id: \.offset) { index, question in
-                    if index > 0 { Divider().overlay(Theme.nexAgentBorder) }
-                    questionSection(index, question, multiQ: multiQ, total: questions.count)
-                }
+            if let entry {
+                questionSection(
+                    currentStep,
+                    entry,
+                    multiQ: multiQ,
+                    total: questions.count,
+                    isLast: isLast,
+                    canAdvance: canAdvance,
+                    complete: complete
+                )
             } else if !request.summary.isEmpty {
                 Text(request.summary).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Theme.nexAgentInk)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
             HStack {
+                if multiQ && !isFirst {
+                    islandButton("上一题", role: .deny) { step = max(0, currentStep - 1) }
+                        .padding(4)
+                        .background(Theme.nexAgentInset, in: Capsule())
+                        .disabled(busy != nil)
+                }
                 Spacer()
                 HStack(spacing: 3) {
                     islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
-                    islandButton(busy == .allow ? "提交中…" : "提交", role: .primary, disabled: !complete) { submit(.allow) }
-                        .disabled(!complete)
+                    if multiQ && !isLast {
+                        islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance) {
+                            step = min(questions.count - 1, currentStep + 1)
+                        }
+                        .disabled(!canAdvance)
+                    } else {
+                        islandButton(busy == .allow ? "提交中…" : "提交", role: .primary, disabled: !complete) { submit(.allow) }
+                            .disabled(!complete)
+                    }
                 }
                 .padding(4)
                 .background(Theme.nexAgentInset, in: Capsule())
@@ -2620,9 +2663,26 @@ struct AgentRequestCard: View {
         .shadow(color: Theme.shadowInk.opacity(0.08), radius: 10, y: 3)
     }
 
-    private func questionSection(_ index: Int, _ question: CliQuestion, multiQ: Bool, total: Int) -> some View {
+    private func questionSection(
+        _ index: Int,
+        _ question: CliQuestion,
+        multiQ: Bool,
+        total: Int,
+        isLast: Bool,
+        canAdvance: Bool,
+        complete: Bool
+    ) -> some View {
         let chosen = selection[index] ?? []
         let otherOn = chosen.contains(CliRequestStore.otherChoice)
+        let allowOther = request.tool != "TerminalPrompt" && question.allowOther
+        let onTextSubmit = {
+            guard busy == nil else { return }
+            if multiQ && !isLast {
+                if canAdvance { step = min(total - 1, index + 1) }
+            } else if complete {
+                submit(.allow)
+            }
+        }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 if multiQ {
@@ -2631,7 +2691,8 @@ struct AgentRequestCard: View {
                         .foregroundStyle(Theme.nexAgentAccent)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                } else if let header = question.header, !header.isEmpty {
+                }
+                if let header = question.header, !header.isEmpty {
                     Text(header)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentAccent)
@@ -2644,72 +2705,89 @@ struct AgentRequestCard: View {
                     .lineLimit(AgentRequestType.questionLines)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
+                if question.optional { Text("可选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                 if question.multiSelect { Text("可多选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
+                queueBadge
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(question.options.enumerated()), id: \.element.label) { optIndex, option in
-                    let on = chosen.contains(option.label)
-                    let letter = optIndex < Self.optionLetters.count ? String(Self.optionLetters[optIndex]) : "\(optIndex + 1)"
-                    Button {
-                        selection = CliRequestStore.toggle(selection, index: index, label: option.label, multi: question.multiSelect)
-                    } label: {
-                        HStack(alignment: .center, spacing: 10) {
-                            optionBadge(selected: on, multi: question.multiSelect, marker: letter)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(option.label)
-                                    .font(.system(size: AgentRequestType.option, weight: .medium))
-                                    .foregroundStyle(Theme.nexAgentInk)
-                                    .lineLimit(2)
-                                if let description = option.description, !description.isEmpty {
-                                    Text(description)
-                                        .font(.system(size: AgentRequestType.optionDetail))
-                                        .foregroundStyle(Theme.nexAgentMuted)
-                                        .lineLimit(2)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+            if question.options.isEmpty {
+                TextField(question.optional ? "输入回复（可选）…" : "输入回复…", text: otherBinding(index))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
                     .disabled(busy != nil)
-                }
-
-                if request.tool != "TerminalPrompt" {
-                    VStack(alignment: .leading, spacing: 8) {
+                    .onSubmit(onTextSubmit)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(question.options.enumerated()), id: \.element.label) { optIndex, option in
+                        let on = chosen.contains(option.label)
+                        let letter = optIndex < Self.optionLetters.count ? String(Self.optionLetters[optIndex]) : "\(optIndex + 1)"
                         Button {
-                            selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
+                            selection = CliRequestStore.toggle(selection, index: index, label: option.label, multi: question.multiSelect)
+                            if !question.multiSelect && multiQ && !isLast {
+                                step = min(total - 1, index + 1)
+                            }
                         } label: {
-                            HStack(spacing: 10) {
-                                optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
-                                Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(Theme.nexAgentInk)
+                            HStack(alignment: .center, spacing: 10) {
+                                optionBadge(selected: on, multi: question.multiSelect, marker: letter)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(option.label)
+                                        .font(.system(size: AgentRequestType.option, weight: .medium))
+                                        .foregroundStyle(Theme.nexAgentInk)
+                                        .lineLimit(2)
+                                    if let description = option.description, !description.isEmpty {
+                                        Text(description)
+                                            .font(.system(size: AgentRequestType.optionDetail))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                            .lineLimit(2)
+                                    }
+                                }
                                 Spacer(minLength: 0)
                             }
-                            .contentShape(Rectangle())
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                            .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(busy != nil)
-
-                        if otherOn {
-                            TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                                .padding(.leading, question.multiSelect ? 27 : 34)
-                                .disabled(busy != nil)
-                        }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+
+                    if allowOther {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
+                                    Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(Theme.nexAgentInk)
+                                    Spacer(minLength: 0)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy != nil)
+
+                            if otherOn {
+                                TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13))
+                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                                    .padding(.leading, question.multiSelect ? 27 : 34)
+                                    .disabled(busy != nil)
+                                    .onSubmit(onTextSubmit)
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                    }
                 }
             }
         }

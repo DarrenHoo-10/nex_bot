@@ -20,7 +20,7 @@ import { RequestCard } from "./RequestCard";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
-import { isNewAgentItem, settlePending, type GuideMessage, type PendingSend } from "./transcript";
+import { hasNewAgentItem, settlePending, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
@@ -144,12 +144,14 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     [compact, workspaceTelemetry, turnMetrics, telemetrySession, now],
   );
   const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
-  // handled cards show their outcome for a moment, then leave the space above the box
+  // handled cards show their outcome for a moment, then leave the space above the box;
+  // pending requests are presented strictly one at a time in FIFO order
   const cards = shownCards(requests, now);
+  const pendingCards = cards.filter((record) => cardState(record, now) === "pending");
+  const visibleCards = pendingCards.length > 0
+    ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
+    : cards;
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
-  // one pending card is open at a time; the others wait as single lines
-  const [chosenRequest, setChosenRequest] = useState<string | null>(null);
-  const activeRequest = pendingRequests.find((record) => record.view.id === chosenRequest)?.view.id ?? pendingRequests[0]?.view.id;
   // on a phone the Git workspace card would cover a new request, so it gives way
   const seenRequests = useRef(new Set<string>());
   const pendingRequestIdsKey = pendingRequests.map((record) => record.view.id).join("\n");
@@ -308,7 +310,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     !startFailure &&
     session.state !== "waiting" &&
     session.online &&
-    !items.some((item) => isNewAgentItem(item, awaiting.known)),
+    !hasNewAgentItem(items, awaiting.known),
   );
   useEffect(() => {
     if (awaiting && !awaitingActive) setAwaiting(null);
@@ -587,16 +589,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           </div>
         </div>
       ) : null}
-      {cards.length && onAnswer ? (
+      {visibleCards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
-          {cards.map((record) => (
+          {visibleCards.map((record) => (
             <RequestCard
               key={record.view.id}
               record={record}
               now={now}
               onAnswer={onAnswer}
-              collapsed={!record.closed && record.view.id !== activeRequest}
-              onExpand={() => setChosenRequest(record.view.id)}
+              queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
             />
           ))}
         </div>

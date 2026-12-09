@@ -21,7 +21,7 @@ describe("AGY user input", () => {
   it("keeps only what the user typed", () => {
     expect(agyUserText(WRAPPED)).toBe("hi，测试一下新建会话");
     expect(agyRecordItems({ type: "USER_INPUT", step_index: 3, created_at: "2026-11-26T01:10:07Z", content: WRAPPED }))
-      .toEqual([{ id: "agy:3", ts: Date.parse("2026-11-26T01:10:07Z"), kind: "user", text: "hi，测试一下新建会话" }]);
+      .toEqual([{ id: "agy:3", ts: Date.parse("2026-11-26T01:10:07Z"), seq: 4000, kind: "user", text: "hi，测试一下新建会话" }]);
   });
 
   it("drops input that is only AGY's own blocks and keeps plain text as it is", () => {
@@ -56,6 +56,24 @@ describe("AGY user input", () => {
     expect(parsed[3]).toMatchObject({ kind: "tool", name: "custom_blob_tool" });
     expect(parsed[0].kind === "thinking" && parsed[0].text.length).toBeLessThanOrEqual(SUMMARY_MAX);
     expect(parsed[3].kind === "tool" && parsed[3].input.length).toBeLessThanOrEqual(SUMMARY_MAX);
+  });
+
+  it("maps CANCELED planner responses to error tools and an aborted turn marker with monotonic seq", () => {
+    const items = agyRecordItems({
+      type: "PLANNER_RESPONSE",
+      step_index: 244,
+      status: "CANCELED",
+      created_at: "2026-12-09T14:37:00Z",
+      tool_calls: [
+        { name: "update_steps", args: { steps: [] } },
+        { name: "edit_file", args: { Path: "App.tsx" } },
+      ],
+    });
+    expect(items).toEqual([
+      { id: "agy:244:0", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245000, kind: "tool", name: "update_steps", input: expect.any(String), status: "error" },
+      { id: "agy:244:1", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245001, kind: "tool", name: "edit_file", input: "App.tsx", status: "error" },
+      { id: "agy:244:aborted", ts: Date.parse("2026-12-09T14:37:00Z"), seq: 245099, kind: "turn", phase: "aborted" },
+    ]);
   });
 
   it("skips empty 0-step ghost summaries with zero timestamp and no transcript", async () => {

@@ -318,7 +318,7 @@ public actor CliAgentStream {
     }
 
     private func sendSessionSubscription(_ key: CliSessionKey) {
-        var message: [String: Any] = ["type": "sub.session", "key": key]
+        var message: [String: Any] = ["type": "sub.session", "key": key, "sync": 2]
         if let known = sessionKnown[key] { message["known"] = known }
         send(message)
     }

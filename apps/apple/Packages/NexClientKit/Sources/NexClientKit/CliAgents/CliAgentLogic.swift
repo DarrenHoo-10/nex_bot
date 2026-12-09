@@ -661,6 +661,8 @@ public enum CliTranscript {
         return out
     }
 
+    private static let staleResetToleranceMs: Int = 5_000
+
     /// A reset page (the newest page sent again). When it starts at an item already shown, everything before
     /// that item stays, so earlier pages the reader loaded survive; `kept` says so. A page that shares nothing
     /// with the list replaces it.
@@ -668,7 +670,135 @@ public enum CliTranscript {
         let page = dedupe(incoming)
         guard let first = page.first, let at = existing.firstIndex(where: { $0.id == first.id }), at > 0 else { return (page, false) }
         let fresh = Set(page.map(\.id))
+        let tailAfter = existing[at...].filter { !fresh.contains($0.id) }
+        let maxPageTs = page.map(\.ts).max() ?? 0
+        if maxPageTs > 0, tailAfter.contains(where: { $0.kind == .user && $0.ts > maxPageTs + staleResetToleranceMs }) {
+            let byId = Dictionary(uniqueKeysWithValues: page.map { ($0.id, $0) })
+            return (existing.map { byId[$0.id] ?? $0 }, true)
+        }
         return (existing[..<at].filter { !fresh.contains($0.id) } + page, true)
+    }
+
+    /// Canonical transcript state governed by `(epoch, seq)`.
+    public struct SyncState: Sendable, Equatable {
+        public var epoch: Int
+        public var items: [CliItem]
+        public var more: Bool
+        public init(epoch: Int = 0, items: [CliItem] = [], more: Bool = false) {
+            self.epoch = epoch; self.items = items; self.more = more
+        }
+    }
+
+    private static func seqBounds(_ items: [CliItem]) -> (min: Int, max: Int)? {
+        var minSeq = Int.max
+        var maxSeq = 0
+        for item in items {
+            if let seq = item.seq, seq > 0 {
+                if seq < minSeq { minSeq = seq }
+                if seq > maxSeq { maxSeq = seq }
+            }
+        }
+        return maxSeq > 0 ? (minSeq, maxSeq) : nil
+    }
+
+    /// Applies an incremental `(epoch, seq, removeIds)` update atomically.
+    /// Stale epochs are dropped; `removeIds` are deleted before `items` are upserted;
+    /// items with positive `seq` are positioned strictly by `seq` (never wall-clock `ts`).
+    public static func applyDelta(
+        _ state: SyncState,
+        items: [CliItem],
+        removeIds: [String]? = nil,
+        epoch: Int? = nil,
+        more: Bool? = nil
+    ) -> SyncState {
+        if let epoch, state.epoch > 0, epoch < state.epoch { return state }
+        let nextEpoch = epoch.map { max(state.epoch, $0) } ?? state.epoch
+        let nextMore = more ?? state.more
+
+        var out = state.items
+        if let removeIds, !removeIds.isEmpty {
+            let removed = Set(removeIds)
+            out.removeAll { removed.contains($0.id) }
+        }
+        if !items.isEmpty {
+            var index = Dictionary(out.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            for item in items {
+                if let at = index[item.id] {
+                    let existing = out[at]
+                    if existing == item { continue }
+                    let prevSeq = existing.seq ?? 0
+                    let nextSeq = item.seq ?? 0
+                    if prevSeq > 0, nextSeq > 0, prevSeq != nextSeq {
+                        out.remove(at: at)
+                        var pos = out.count
+                        while pos > 0 && (out[pos - 1].seq ?? 0) > nextSeq { pos -= 1 }
+                        out.insert(item, at: pos)
+                        index = Dictionary(out.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+                    } else {
+                        out[at] = item
+                    }
+                    continue
+                }
+                let itemSeq = item.seq ?? 0
+                var position = out.count
+                if itemSeq > 0 {
+                    while position > 0 && (out[position - 1].seq ?? 0) > itemSeq { position -= 1 }
+                }
+                if position == out.count {
+                    out.append(item)
+                    index[item.id] = position
+                } else {
+                    out.insert(item, at: position)
+                    index = Dictionary(out.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+                }
+            }
+        }
+        return SyncState(epoch: nextEpoch, items: out, more: nextMore)
+    }
+
+    /// Applies an authoritative newest-page snapshot (HTTP `cliItems`, WS `cachedItems`, or WS `reset`).
+    /// - Stale `epoch` (< `state.epoch`): dropped.
+    /// - Strictly newer `epoch` (> `state.epoch` when `state.epoch > 0`): genuine rewind/truncation, clean replace.
+    /// - Same `epoch` with positive `seq`: interval reconciliation preserving older pages `< minP`
+    ///   and newer live deltas `> maxP` when intervals overlap, or clean replace on a disjoint gap.
+    /// - Legacy unsequenced payloads fall back to `reset(_:_:)`.
+    public static func applySnapshot(
+        _ state: SyncState,
+        items: [CliItem],
+        more: Bool,
+        epoch: Int? = nil
+    ) -> SyncState {
+        if let epoch, state.epoch > 0, epoch < state.epoch { return state }
+        let nextEpoch = epoch.map { max(state.epoch, $0) } ?? state.epoch
+        let page = dedupe(items)
+
+        if let epoch, state.epoch > 0, epoch > state.epoch {
+            return SyncState(epoch: epoch, items: page, more: more)
+        }
+        if page.isEmpty {
+            return state.items.isEmpty
+                ? SyncState(epoch: nextEpoch, items: state.items, more: more)
+                : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+        }
+        if let pageBounds = seqBounds(page) {
+            guard let existingBounds = seqBounds(state.items) else {
+                return SyncState(epoch: nextEpoch, items: page, more: more)
+            }
+            if pageBounds.max < existingBounds.min {
+                return SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+            }
+            if existingBounds.max < pageBounds.min {
+                return SyncState(epoch: nextEpoch, items: page, more: more)
+            }
+            let freshIds = Set(page.map(\.id))
+            let before = state.items.filter { ($0.seq ?? 0) > 0 && ($0.seq ?? 0) < pageBounds.min && !freshIds.contains($0.id) }
+            let after = state.items.filter { ($0.seq ?? 0) > pageBounds.max && !freshIds.contains($0.id) }
+            let nextMore = before.isEmpty ? more : state.more
+            return SyncState(epoch: nextEpoch, items: before + page + after, more: nextMore)
+        }
+        let next = reset(state.items, page)
+        let nextMore = next.kept ? state.more : more
+        return SyncState(epoch: nextEpoch, items: next.items, more: nextMore)
     }
 
     /// User messages in the list, to tell whether earlier turns are in view.
@@ -1245,16 +1375,21 @@ public struct CliRequestStore: Sendable, Equatable {
         return next
     }
 
+    public static func questionAnswered(_ question: CliQuestion, index: Int, selection: Selection, other: OtherAnswers = [:]) -> Bool {
+        let custom = (other[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if question.options.isEmpty { return !custom.isEmpty }
+        let chosen = selection[index] ?? []
+        guard !chosen.isEmpty else { return false }
+        let hasPreset = chosen.contains { $0 != otherChoice }
+        let hasOther = chosen.contains(otherChoice)
+        if hasOther && custom.isEmpty { return hasPreset }
+        return hasPreset || (hasOther && !custom.isEmpty)
+    }
+
     public static func answersComplete(_ questions: [CliQuestion]?, _ selection: Selection, other: OtherAnswers = [:]) -> Bool {
         guard let questions, !questions.isEmpty else { return false }
-        return questions.indices.allSatisfy { index in
-            let chosen = selection[index] ?? []
-            guard !chosen.isEmpty else { return false }
-            let hasPreset = chosen.contains { $0 != otherChoice }
-            let hasOther = chosen.contains(otherChoice)
-            let custom = (other[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if hasOther && custom.isEmpty { return hasPreset }
-            return hasPreset || (hasOther && !custom.isEmpty)
+        return questions.enumerated().allSatisfy { index, question in
+            question.optional || questionAnswered(question, index: index, selection: selection, other: other)
         }
     }
 
@@ -1262,13 +1397,19 @@ public struct CliRequestStore: Sendable, Equatable {
     public static func answers(_ questions: [CliQuestion], _ selection: Selection, other: OtherAnswers = [:]) -> [String: String] {
         var out: [String: String] = [:]
         for (index, q) in questions.enumerated() {
+            if q.options.isEmpty {
+                let custom = (other[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !custom.isEmpty || !q.optional { out[q.question] = custom }
+                continue
+            }
             let chosen = selection[index] ?? []
             var labels = q.options.map(\.label).filter { chosen.contains($0) }
             if chosen.contains(otherChoice) {
                 let custom = (other[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !custom.isEmpty { labels.append(custom) }
             }
-            out[q.question] = labels.joined(separator: ", ")
+            let joined = labels.joined(separator: ", ")
+            if !joined.isEmpty || !q.optional { out[q.question] = joined }
         }
         return out
     }

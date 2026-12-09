@@ -106,8 +106,11 @@ describe("CodexQuestions cards", () => {
     expect(parseCodexQuestionReply(reply!.text)?.[0]?.answer).toBe("Android 客户端");
     // a failed send keeps the card; a delivered one is settled and never raised again
     expect(questions.owns(card.id)).toBe(true);
+    expect(questions.hasPendingFor(REF)).toBe(true);
+    expect(questions.refOf(card.id)).toBe(REF);
     questions.settle(card.id);
     expect(questions.owns(card.id)).toBe(false);
+    expect(questions.hasPendingFor(REF)).toBe(false);
     await questions.check(REF, "rollout.jsonl");
     expect(requests(emitted)).toHaveLength(1);
   });

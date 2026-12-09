@@ -11,6 +11,7 @@ public protocol CliNotifying: AnyObject {
 @MainActor @Observable
 public final class CliAgentsModel {
     public struct Transcript: Sendable, Equatable {
+        public var epoch = 0
         public var items: [CliItem] = []
         public var more = false
         public var loaded = false
@@ -35,7 +36,7 @@ public final class CliAgentsModel {
     public private(set) var teamIndex: CliTeamIndex = .empty
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     public private(set) var requests = CliRequestStore()
-    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], more: Bool?)] = [:]
+    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], more: Bool?, epoch: Int?, removeIds: [String]?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
     public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
@@ -81,11 +82,12 @@ public final class CliAgentsModel {
     private struct StoredTail: Codable, Sendable {
         var marks: [String]
         var items: [CliItem]
+        var epoch: Int?
         var translationEnabled: Bool?
 
         var persistable: StoredTail {
             let saved = zip(marks, items).filter { $0.1.kind != .tool && $0.1.kind != .thinking }
-            return StoredTail(marks: saved.map { $0.0 }, items: saved.map { $0.1 }, translationEnabled: translationEnabled)
+            return StoredTail(marks: saved.map { $0.0 }, items: saved.map { $0.1 }, epoch: epoch, translationEnabled: translationEnabled)
         }
     }
     @ObservationIgnored private var cachedTails: [CliSessionKey: StoredTail] = [:]
@@ -412,13 +414,26 @@ public final class CliAgentsModel {
             let page = try await clientProvider().cliItems(key: key)
             guard subscribed[key] != nil, !awaitingCacheAuthorization else { return }
             var t = transcript(key)
-            // a push that arrived first is newer than this answer
-            if !t.loaded { t.items = CliTranscript.merge(t.items, page.items); t.more = page.more; t.loaded = true }
+            // Sequenced responses reconcile safely by (epoch, seq); legacy unsequenced responses
+            // defer to a WS push that already arrived first.
+            if !t.loaded || page.epoch != nil {
+                let synced = CliTranscript.applySnapshot(
+                    CliTranscript.SyncState(epoch: t.epoch, items: t.items, more: t.more),
+                    items: page.items,
+                    more: page.more,
+                    epoch: page.epoch
+                )
+                t.epoch = synced.epoch
+                t.items = synced.items
+                t.more = synced.more
+                t.loaded = true
+            }
             t.translationEnabled = page.translationEnabled
             if !page.translationVerdicts.isEmpty {
                 t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
             }
             if var tail = cachedTails[key], let scope = cacheScope() {
+                if let epoch = page.epoch { tail.epoch = epoch }
                 tail.translationEnabled = page.translationEnabled
                 cachedTails[key] = tail
                 Task { [tail] in await LocalContentCache.shared.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key) }
@@ -1189,7 +1204,7 @@ public final class CliAgentsModel {
             if let newDevices, devices != newDevices { devices = newDevices }
             settleLaunches()
             evaluateNotifications()
-        case .cachedItems(let key, let items, let more, let snapshot):
+        case .cachedItems(let key, let items, let more, let snapshot, let epoch):
             guard subscribed[key] != nil, !awaitingCacheAuthorization, let scope = cacheScope() else { return }
             let prior = cachedTails[key]
             let cached = Dictionary(zip(prior?.marks ?? [], prior?.items ?? []), uniquingKeysWith: { _, last in last })
@@ -1197,40 +1212,46 @@ public final class CliAgentsModel {
             let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
             guard combined.count == snapshot.count else { Task { await loadTranscript(key) }; return }
             var t = transcript(key)
-            let next = CliTranscript.reset(t.items, combined)
-            t.items = next.items
-            if !next.kept { t.more = more }
+            let synced = CliTranscript.applySnapshot(
+                CliTranscript.SyncState(epoch: t.epoch, items: t.items, more: t.more),
+                items: combined,
+                more: more,
+                epoch: epoch
+            )
+            t.epoch = synced.epoch
+            t.items = synced.items
+            t.more = synced.more
             t.loaded = true
             t.error = nil
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
             if transcripts[key] != t { transcripts[key] = t }
-            let tail = StoredTail(marks: snapshot, items: combined, translationEnabled: t.translationEnabled)
+            let tail = StoredTail(marks: snapshot, items: combined, epoch: epoch, translationEnabled: t.translationEnabled)
             cachedTails[key] = tail
             Task {
                 await stream?.updateSessionKnown(key, known: snapshot)
                 await LocalContentCache.shared.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
                 await refreshTranslationEnabled(key)
             }
-        case .itemFragment(let key, let items, let reset, let more):
+        case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds):
             guard subscribed[key] != nil else { return }
-            if reset || fragments[key] == nil { fragments[key] = ([], more) }
+            if reset || fragments[key] == nil { fragments[key] = ([], more, epoch, removeIds) }
             fragments[key]?.items.append(contentsOf: items)
-        case .items(let key, let tail, let startsPage, let tailMore):
+        case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds):
             let batch = fragments.removeValue(forKey: key)
             let reset = startsPage || batch != nil
             let items = startsPage ? tail : (batch?.items ?? []) + tail
             let more = startsPage ? tailMore : batch?.more ?? tailMore
+            let epoch = startsPage ? tailEpoch : batch?.epoch ?? tailEpoch
+            let removeIds = startsPage ? tailRemoveIds : batch?.removeIds ?? tailRemoveIds
             guard subscribed[key] != nil, !awaitingCacheAuthorization else { return }
             var t = transcript(key)
-            if reset {
-                // the newest page again (a reconnect, a rewritten file): earlier pages stay
-                let next = CliTranscript.reset(t.items, items)
-                t.items = next.items
-                if !next.kept { t.more = more ?? false }
-            } else {
-                t.items = CliTranscript.merge(t.items, items, appendInRecordOrder: true)
-                if let more { t.more = more }
-            }
+            let current = CliTranscript.SyncState(epoch: t.epoch, items: t.items, more: t.more)
+            let synced = reset
+                ? CliTranscript.applySnapshot(current, items: items, more: more ?? false, epoch: epoch)
+                : CliTranscript.applyDelta(current, items: items, removeIds: removeIds, epoch: epoch, more: more)
+            t.epoch = synced.epoch
+            t.items = synced.items
+            t.more = synced.more
             t.loaded = true; t.error = nil
             if transcripts[key] != t { transcripts[key] = t }
         case .requests(let key, let list):

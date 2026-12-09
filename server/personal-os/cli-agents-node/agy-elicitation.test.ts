@@ -12,7 +12,7 @@ describe("Antigravity ask_question forms", () => {
     };
     const fields = elicitationFields(schema, "选一下")!;
     expect(elicitationQuestions(fields)).toEqual([
-      { question: "用哪个数据库？", header: "数据库", options: [{ label: "Postgres", description: "推荐" }, { label: "SQLite" }] },
+      { question: "用哪个数据库？", header: "数据库", options: [{ label: "Postgres", description: "推荐" }, { label: "SQLite" }], allowOther: false },
     ]);
     expect(elicitationContent(fields, { "用哪个数据库？": "SQLite" })).toEqual({ db: "lite" });
     expect(() => elicitationContent(fields, { "用哪个数据库？": "MySQL" })).toThrow(ElicitationAnswerError);
@@ -68,5 +68,89 @@ describe("Antigravity ask_question forms", () => {
     // two questions with the same title stay apart by their keys
     const same = elicitationFields({ type: "object", properties: { a: { type: "string", title: "原因？" }, b: { type: "string", title: "原因？" } } })!;
     expect(same.map((field) => field.label)).toEqual(["原因？", "原因？ (b)"]);
+  });
+
+  it("merges Antigravity Optional free-form answer pairs into one question and routes custom answers to the companion key", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          description: "这次重构的范围希望怎么定？",
+          enum: ["all", "nexagent", "nexbot"],
+          enumNames: ["全站统一重构", "先重构 NexAgent", "先重构 NexBot"],
+        },
+        q0_freeform: {
+          type: "string",
+          description: "Optional free-form answer to: 这次重构的范围希望怎么定？",
+        },
+        q1: {
+          type: "string",
+          description: "目标视觉风格更偏向哪一种？",
+          oneOf: [{ const: "warm", title: "极简暖中性" }, { const: "cold", title: "极净黑白冷灰" }],
+        },
+        q1_freeform: {
+          type: "string",
+          description: "Optional free-form answer to: 目标视觉风格更偏向哪一种？",
+        },
+        q2: {
+          type: "array",
+          description: "你提到的「时间线没啥用」具体指哪一块？",
+          items: { type: "string", enum: ["gantt", "rail"], enumNames: ["独立甘特图视图", "会话内跳转轨"] },
+        },
+        q2_freeform: {
+          type: "string",
+          description: "Optional free-form answer to: 你提到的「时间线没啥用」具体指哪一块？",
+        },
+      },
+    };
+    const fields = elicitationFields(schema)!;
+    expect(fields).toHaveLength(3);
+    expect(fields.map((f) => [f.key, f.freeformKey])).toEqual([
+      ["q0", "q0_freeform"],
+      ["q1", "q1_freeform"],
+      ["q2", "q2_freeform"],
+    ]);
+    const questions = elicitationQuestions(fields);
+    expect(questions).toHaveLength(3);
+    expect(questions.every((q) => q.allowOther === undefined)).toBe(true);
+    expect(
+      elicitationContent(fields, {
+        "这次重构的范围希望怎么定？": "先重构 NexAgent",
+        "目标视觉风格更偏向哪一种？": "保持当前配色只优化间距",
+        "你提到的「时间线没啥用」具体指哪一块？": "独立甘特图视图, 右侧时间轴也没必要显示",
+      }),
+    ).toEqual({
+      q0: "nexagent",
+      q1_freeform: "保持当前配色只优化间距",
+      q2: ["gantt"],
+      q2_freeform: "右侧时间轴也没必要显示",
+    });
+    expect(
+      elicitationContent(fields, {
+        "这次重构的范围希望怎么定？": "先重构 NexAgent",
+        "目标视觉风格更偏向哪一种？": "极简暖中性",
+        "你提到的「时间线没啥用」具体指哪一块？": "只保留会话列表，其它全部去掉",
+      }),
+    ).toEqual({
+      q0: "nexagent",
+      q1: "warm",
+      q2_freeform: "只保留会话列表，其它全部去掉",
+    });
+  });
+
+  it("accepts up to 8 paired questions (16 raw schema properties) and respects optional unmerged fields", () => {
+    const properties: Record<string, unknown> = {};
+    for (let i = 0; i < 5; i++) {
+      properties[`q${i}`] = { type: "string", description: `问题 ${i + 1}`, enum: ["a", "b"] };
+      properties[`q${i}_other`] = { type: "string", description: `Optional free-form answer to: 问题 ${i + 1}` };
+    }
+    properties.notes = { type: "string", title: "补充说明" };
+    const fields = elicitationFields({ type: "object", properties, required: ["q0", "q1", "q2", "q3", "q4"] })!;
+    expect(fields).toHaveLength(6);
+    expect(elicitationQuestions(fields)[5]).toMatchObject({ question: "补充说明", optional: true, options: [] });
+    expect(
+      elicitationContent(fields, { "问题 1": "a", "问题 2": "b", "问题 3": "自定义", "问题 4": "a", "问题 5": "b" }),
+    ).toEqual({ q0: "a", q1: "b", q2_other: "自定义", q3: "a", q4: "b" });
   });
 });

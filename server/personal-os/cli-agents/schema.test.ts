@@ -4,7 +4,7 @@
 // what is under test — not just a fresh install.
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { cliAgentNotesSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentWorkbenchSchema } from "./schema.ts";
+import { cliAgentNotesSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentWorkbenchSchema, cliItemsSeqSchema } from "./schema.ts";
 
 describe("engine CHECK migration", () => {
   it("copies every row and accepts a third engine afterwards", () => {
@@ -99,6 +99,28 @@ describe("notes table (migration 56)", () => {
     expect(db.prepare("SELECT num,sel_start,version FROM cli_agent_notes WHERE id='n2'").get()).toMatchObject({ num: 1, sel_start: null, version: 1 });
     db.exec("PRAGMA foreign_keys=ON");
     expect(() => db.prepare("INSERT INTO cli_agent_notes (id,workbench_id,message_id,content,created_at,updated_at) VALUES (?,?,?,?,?,?)").run("n3", "missing", "m", "enc", 1, 1)).toThrow();
+    db.close();
+  });
+});
+
+describe("cli_agent_items seq & epoch (migration 88)", () => {
+  it("adds seq and epoch columns with defaults and preserves existing rows", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(cliAgentSchema);
+    db.exec(cliAgentSessionsRebuild);
+    db.prepare(
+      "INSERT INTO cli_agent_sessions (key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    ).run("d:agy:s1", "d", "agy", "s1", "c", "w", "t", "idle", 1, 0, 1, 1);
+    db.prepare("INSERT INTO cli_agent_items (session_key,item_id,ts,body) VALUES (?,?,?,?)").run("d:agy:s1", "legacy-1", 1000, "{}");
+    db.exec(cliItemsSeqSchema);
+    const legacy = db.prepare("SELECT item_id,seq,epoch FROM cli_agent_items WHERE session_key=?").get("d:agy:s1");
+    expect(legacy).toEqual({ item_id: "legacy-1", seq: 0, epoch: 1 });
+    db.prepare("INSERT INTO cli_agent_items (session_key,item_id,ts,seq,epoch,body) VALUES (?,?,?,?,?,?)").run("d:agy:s1", "agy:1", 500, 2000, 2, "{}");
+    const ordered = db.prepare("SELECT item_id,seq,epoch FROM cli_agent_items WHERE session_key=? ORDER BY seq,ts,rowid").all();
+    expect(ordered).toEqual([
+      { item_id: "legacy-1", seq: 0, epoch: 1 },
+      { item_id: "agy:1", seq: 2000, epoch: 2 },
+    ]);
     db.close();
   });
 });

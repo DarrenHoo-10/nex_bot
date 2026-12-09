@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CliItem } from "../../../shared/cli-agents";
 import { formatWorkDuration } from "../components/MoreContent";
 import { assistantItem, toolItem, userItem } from "./fixtures";
-import { guideTimeline, activityStats, groupItems, transcriptRows, replyTails, mergeItems, oldestId, prependItems, resetItems, toolSummary, userTurns, type ActivityItem } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, hasNewAgentItem, activityStats, groupItems, transcriptRows, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, toolSummary, userTurns, type ActivityItem } from "./transcript";
 
 const ids = (items: readonly CliItem[]) => items.map((item) => item.id);
 const thinking = (id: string, ts: number): CliItem => ({ kind: "thinking", id, ts, text: "想一想" });
@@ -66,6 +66,49 @@ describe("resetItems", () => {
   it("replaces everything when the page shares nothing with the list", () => {
     expect(resetItems([userItem("old", 1)], [userItem("u1", 2)])).toEqual({ items: [userItem("u1", 2)], kept: false });
     expect(resetItems([userItem("old", 1)], [])).toEqual({ items: [], kept: false });
+  });
+
+  it("refuses to drop newer user turns when a stale mid-history reset page arrives", () => {
+    const t0 = 1_796_826_000_000;
+    const shown = [
+      userItem("u0", t0, "旧消息"),
+      assistantItem("a0", t0 + 10_000, "旧回复"),
+      toolItem("t1", t0 + 60_000, "running"),
+      userItem("u2", t0 + 300_000, "后来发的新消息"),
+      assistantItem("a2", t0 + 320_000, "新回复"),
+    ];
+    const stalePage = [toolItem("t1", t0 + 60_000, "ok")];
+    const { items, kept } = resetItems(shown, stalePage);
+    expect(kept).toBe(true);
+    expect(ids(items)).toEqual(["u0", "a0", "t1", "u2", "a2"]);
+    expect(items[2]).toMatchObject({ id: "t1", status: "ok" });
+  });
+});
+
+describe("pending send placement and settling", () => {
+  it("ignores older prepended history or rewritten older ids when locating or settling a newly sent message", () => {
+    const t0 = 1_796_820_000_000;
+    const known = new Set(["u1", "a1"]);
+    const withOlderPrepended = [
+      userItem("u0", t0 - 60_000, "更早的消息"),
+      assistantItem("a0", t0 - 50_000, "更早的回复"),
+      userItem("u1", t0, "上一条"),
+      assistantItem("a1", t0 + 5_000, "上一条回复"),
+    ];
+    expect(findPendingInsertIndex(withOlderPrepended, known, t0 + 30_000)).toBe(-1);
+    expect(hasNewAgentItem(withOlderPrepended, known)).toBe(false);
+    expect(settlePending([{ text: "更早的消息", known }], withOlderPrepended)).toHaveLength(1);
+
+    const withRewrittenOlder = [
+      userItem("u1", t0, "上一条"),
+      assistantItem("a1", t0 + 5_000, "上一条回复"),
+      userItem("agy:10", t0 + 10_000, "历史重编"),
+    ];
+    expect(findPendingInsertIndex(withRewrittenOlder, known, t0 + 30_000)).toBe(-1);
+
+    const withNewReply = [...withOlderPrepended, assistantItem("a2", t0 + 31_000, "正在处理")];
+    expect(findPendingInsertIndex(withNewReply, known, t0 + 30_000)).toBe(4);
+    expect(hasNewAgentItem(withNewReply, known)).toBe(true);
   });
 });
 
@@ -239,5 +282,82 @@ describe("progress duration", () => {
     expect(formatWorkDuration(500)).toBeUndefined();
     expect(formatWorkDuration(12_000)).toBe("用时 12秒");
     expect(formatWorkDuration(90 * 60_000)).toBe("用时 1小时30分钟");
+  });
+});
+
+describe("canonical (epoch, seq, removeIds) reducers", () => {
+  const seqUser = (id: string, ts: number, seq: number, text = id): CliItem => ({ kind: "user", id, ts, seq, text });
+  const seqAssistant = (id: string, ts: number, seq: number, text = id): CliItem => ({ kind: "assistant", id, ts, seq, text });
+
+  it("applies atomic removeIds and seq-ordered upserts regardless of timestamps, and drops stale epochs", () => {
+    const s0 = {
+      epoch: 2,
+      more: true,
+      items: [seqUser("u1", 5000, 1000), seqUser("live-u2", 6000, 1500), seqAssistant("live-a2", 6100, 1501)],
+    };
+
+    // Stale epoch is ignored completely
+    const stale = applyTranscriptDelta(s0, { epoch: 1, items: [seqUser("stale", 9999, 9000)] });
+    expect(stale).toBe(s0);
+
+    // Atomic convergence removes live-u2/live-a2 and inserts persisted u2/a2 in seq order even with earlier ts
+    const s1 = applyTranscriptDelta(s0, {
+      epoch: 2,
+      removeIds: ["live-u2", "live-a2"],
+      items: [seqUser("p-u2", 1000, 2000), seqAssistant("p-a2", 1100, 3000)],
+    });
+    expect(ids(s1.items)).toEqual(["u1", "p-u2", "p-a2"]);
+    expect(s1.epoch).toBe(2);
+
+    // Out-of-order backfill by seq slots cleanly between p-u2 (2000) and p-a2 (3000)
+    const s2 = applyTranscriptDelta(s1, { epoch: 2, items: [seqAssistant("mid", 9999, 2500)] });
+    expect(ids(s2.items)).toEqual(["u1", "p-u2", "mid", "p-a2"]);
+  });
+
+  it("reconciles overlapping same-epoch snapshots preserving older pages and newer live deltas, and replaces cleanly on gap or higher epoch", () => {
+    const s0 = {
+      epoch: 1,
+      more: false,
+      items: [
+        seqUser("u1", 10, 1000),
+        seqAssistant("a1", 20, 2000),
+        seqUser("u2", 30, 3000),
+        seqAssistant("a2", 40, 4000, "old"),
+        seqUser("live-u3", 50, 4500),
+      ],
+    };
+
+    // Same-epoch overlap covering [3000..4000]: keeps older (< 3000), updates [3000..4000], keeps newer live (> 4000) and preserves more=false
+    const merged = applyTranscriptSnapshot(s0, {
+      epoch: 1,
+      more: true,
+      items: [seqUser("u2", 30, 3000), seqAssistant("a2", 40, 4000, "fresh")],
+    });
+    expect(ids(merged.items)).toEqual(["u1", "a1", "u2", "a2", "live-u3"]);
+    expect(merged.items[3]).toMatchObject({ text: "fresh" });
+    expect(merged.more).toBe(false);
+
+    // Strictly older stale snapshot (maxP < minE) is ignored
+    const currentTail = { epoch: 1, more: true, items: [seqUser("u10", 100, 10_000), seqAssistant("a10", 110, 11_000)] };
+    expect(applyTranscriptSnapshot(currentTail, { epoch: 1, more: false, items: [seqUser("u1", 10, 1000)] })).toBe(currentTail);
+
+    // Disjoint newer window (maxE < minP) replaces cleanly so there is no silent middle gap
+    const gapped = applyTranscriptSnapshot(s0, {
+      epoch: 1,
+      more: true,
+      items: [seqUser("u20", 200, 20_000), seqAssistant("a20", 210, 21_000)],
+    });
+    expect(ids(gapped.items)).toEqual(["u20", "a20"]);
+    expect(gapped.more).toBe(true);
+
+    // Strictly higher epoch triggers full rewind replace
+    const rewound = applyTranscriptSnapshot(s0, {
+      epoch: 2,
+      more: false,
+      items: [seqUser("u1", 10, 1000)],
+    });
+    expect(rewound.epoch).toBe(2);
+    expect(ids(rewound.items)).toEqual(["u1"]);
+    expect(rewound.more).toBe(false);
   });
 });

@@ -305,6 +305,51 @@ describe("TranscriptReader paging", () => {
     const older = await reader.page({ before: first.items[0].id, limit: 100 });
     expect(older.items.find((item) => item.kind === "tool")).toMatchObject({ status: "ok" });
   });
+
+  it("assigns strictly monotonic byte-offset seq, preserves tool_use seq on tool_result, and bumps epoch on reset", async () => {
+    const file = path.join(dir, "seq.jsonl");
+    writeFileSync(
+      file,
+      [
+        userLine(1, "first"),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-1",
+          timestamp: "2026-11-15T10:00:01.000Z",
+          message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_seq", name: "Bash", input: { command: "pwd" } }] },
+        }),
+        userLine(2, "second"),
+      ].join("\n") + "\n",
+    );
+    const { reader, items, resets } = make(file, "claude");
+    const first = await reader.start();
+    expect(reader.epoch).toBe(1);
+    const seqs = first.items.map((item) => item.seq ?? 0);
+    expect(seqs.every((seq) => seq > 0)).toBe(true);
+    expect(seqs[0]!).toBeLessThan(seqs[1]!);
+    expect(seqs[1]!).toBeLessThan(seqs[2]!);
+    const toolSeq = seqs[1]!;
+
+    // Appending a tool_result keeps the original tool_use seq instead of moving it to the tail
+    appendFileSync(
+      file,
+      JSON.stringify({
+        type: "user",
+        uuid: "r-1",
+        timestamp: "2026-11-15T10:00:05.000Z",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_seq", content: "/work" }] },
+      }) + "\n",
+    );
+    await reader.poll();
+    const updatedTool = items.flat().find((item) => item.id === "toolu_seq");
+    expect(updatedTool).toMatchObject({ kind: "tool", status: "ok", seq: toolSeq });
+
+    // Truncating the file bumps epoch and fires onReset
+    writeFileSync(file, `${userLine(1, "rewound")}\n`);
+    await reader.poll();
+    expect(resets).toHaveLength(1);
+    expect(reader.epoch).toBe(2);
+  });
 });
 
 describe("TranscriptReader Codex", () => {

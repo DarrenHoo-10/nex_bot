@@ -1,6 +1,6 @@
 // One permission or question request of a session rendered as a Floating Glass Island.
-// Pending islands can be answered (including custom "其他" text for questions);
-// closed islands collapse into a compact centered status pill.
+// Pending islands are handled strictly one at a time, and multi-question forms step through
+// one question at a time (auto-advancing on single-choice picks, with "上一题" to go back).
 import { useState } from "react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
@@ -12,6 +12,7 @@ import {
   CARD_STATE_TEXT,
   cardState,
   OTHER_CHOICE,
+  questionAnswered,
   toggleChoice,
   type OtherAnswers,
   type RequestRecord,
@@ -23,9 +24,8 @@ export interface RequestCardProps {
   now: number;
   /** Rejects with the error to show. `always` allows such calls for the rest of the session. */
   onAnswer(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
-  /** Another pending card is open: this one shows as a single line that opens it. */
-  collapsed?: boolean;
-  onExpand?(): void;
+  /** Total pending requests currently queued in this session (shows `待审 1 / N` when > 1). */
+  queueCount?: number;
 }
 
 const OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -44,7 +44,7 @@ function toolVerb(tool: string): string {
   return "请求操作";
 }
 
-export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: RequestCardProps) {
+export function RequestCard({ record, now, onAnswer, queueCount = 1 }: RequestCardProps) {
   const { view } = record;
   const state = cardState(record, now);
   if ((view.kind === "secret-fill" || view.kind === "secret-reveal") && view.secret) {
@@ -58,6 +58,7 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
   const question = view.kind === "question";
   const [selection, setSelection] = useState<Selection>({});
   const [other, setOther] = useState<OtherAnswers>({});
+  const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: 0 });
   const [busy, setBusy] = useState<CliAnswerDecision | "always" | null>(null);
   const [error, setError] = useState("");
   const canAlways = !question && view.always === true;
@@ -80,20 +81,6 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
     }
   };
 
-  if (pending && collapsed) {
-    const first = view.questions?.[0];
-    const label = question ? (first?.header || first?.question || view.summary || "提问") : view.tool;
-    return (
-      <article className="cli-request na-island is-collapsed" data-kind={view.kind} data-state={state} aria-label={question ? "Agent 的提问" : `${view.tool} 的权限请求`}>
-        <button type="button" className="na-island-collapsed" onClick={onExpand}>
-          <span className="na-island-dot" aria-hidden="true" />
-          <strong className="na-island-resolved-name">{label}</strong>
-          <span className="na-island-resolved-state">· {question ? CARD_STATE_TEXT.pending : toolVerb(view.tool)}</span>
-        </button>
-      </article>
-    );
-  }
-
   if (!pending) {
     const tone = state === "denied" ? "deny" : state === "allowed" || state === "always" || state === "answered" ? "ok" : "idle";
     const resolvedLabel = question ? (view.questions?.map((entry) => entry.question).join(" / ") || view.summary || "提问") : view.tool;
@@ -114,8 +101,17 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
 
   const questions = view.questions ?? [];
   const multiQ = question && questions.length > 1;
-  const allowOther = view.tool !== "TerminalPrompt";
+  const rawStep = stepState.id === view.id ? stepState.index : 0;
+  const currentStep = Math.min(rawStep, Math.max(0, questions.length - 1));
+  const setStep = (next: number | ((current: number) => number)) => {
+    setStepState((prev) => {
+      const base = prev.id === view.id ? prev.index : 0;
+      const value = typeof next === "function" ? next(base) : next;
+      return { id: view.id, index: Math.max(0, Math.min(value, Math.max(0, questions.length - 1))) };
+    });
+  };
   const complete = !question || answersComplete(questions, selection, other);
+  const showQueue = queueCount > 1;
 
   if (!question) {
     return (
@@ -125,6 +121,7 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
             <div className="na-island-meta">
               <strong>{view.tool}</strong>
               <span>· {toolVerb(view.tool)}</span>
+              {showQueue ? <span className="na-island-queue-badge">待审 1 / {queueCount}</span> : null}
             </div>
             {view.summary ? <code className="na-island-summary" title={view.summary}>{view.summary}</code> : null}
           </div>
@@ -152,6 +149,26 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
     );
   }
 
+  const entry = questions[currentStep];
+  const isFirst = currentStep === 0;
+  const isLast = currentStep >= questions.length - 1;
+  const multi = entry?.multiSelect === true;
+  const chosen = selection[currentStep] ?? [];
+  const otherChecked = chosen.includes(OTHER_CHOICE);
+  const allowOther = Boolean(entry) && view.tool !== "TerminalPrompt" && entry.allowOther !== false;
+  const currentAnswered = entry ? questionAnswered(entry, currentStep, selection, other) : false;
+  const canAdvance = currentAnswered || entry?.optional === true;
+
+  const onTextEnter = (event: import("react").KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing || busy) return;
+    event.preventDefault();
+    if (multiQ && !isLast) {
+      if (canAdvance) setStep(currentStep + 1);
+    } else if (complete) {
+      void run("allow");
+    }
+  };
+
   return (
     <article
       className="cli-request na-island is-question"
@@ -161,112 +178,119 @@ export function RequestCard({ record, now, onAnswer, collapsed, onExpand }: Requ
       aria-label="Agent 的提问"
     >
       <div className="na-island-questions">
-        {questions.length ? questions.map((entry, index) => {
-          const multi = entry.multiSelect === true;
-          const chosen = selection[index] ?? [];
-          const otherChecked = chosen.includes(OTHER_CHOICE);
-          return (
-            <fieldset key={index} className="cli-ask na-island-q" disabled={!!busy}>
-              <legend className="na-island-q-head">
-                <span className="na-island-q-title">
-                  {multiQ ? <span className="na-island-q-step">{index + 1} / {questions.length}</span> : null}
-                  {!multiQ && entry.header ? <span className="na-island-q-tag">{entry.header}</span> : null}
-                  <span className="na-island-q-text" title={entry.question}>{entry.question}</span>
-                </span>
+        {entry ? (
+          <fieldset key={currentStep} className="cli-ask na-island-q" disabled={!!busy}>
+            <legend className="na-island-q-head">
+              <span className="na-island-q-title">
+                {multiQ ? <span className="na-island-q-step">{currentStep + 1} / {questions.length}</span> : null}
+                {entry.header ? <span className="na-island-q-tag">{entry.header}</span> : null}
+                <span className="na-island-q-text" title={entry.question}>{entry.question}</span>
+              </span>
+              <span className="na-island-q-meta">
+                {entry.optional ? <small className="na-island-q-hint">可选</small> : null}
                 {multi ? <small className="na-island-q-hint">可多选</small> : null}
-              </legend>
+                {showQueue ? <span className="na-island-queue-badge">待审 1 / {queueCount}</span> : null}
+              </span>
+            </legend>
 
-              <div className={multiQ ? "na-island-chips" : multi ? "na-island-grid" : "na-island-stack"}>
-                {entry.options.map((option, optIndex) => {
-                  const checked = chosen.includes(option.label);
-                  const letter = OPTION_LETTERS[optIndex] ?? String(optIndex + 1);
-                  return (
-                    <label key={option.label} className="cli-choice na-island-opt" data-checked={checked ? "1" : "0"} data-multi={multi ? "1" : "0"}>
-                      <input
-                        type={multi ? "checkbox" : "radio"}
-                        className="na-sr"
-                        name={`${view.id}:${index}`}
-                        checked={checked}
-                        onChange={() => setSelection((current) => toggleChoice(current, index, option.label, multi))}
-                      />
-                      <span className="na-island-mark" aria-hidden="true">
-                        {checked ? "✓" : multi ? (multiQ ? "+" : "") : letter}
-                      </span>
-                      <span className="na-island-opt-copy">
-                        <span className="na-island-opt-label" title={option.label}>{option.label}</span>
-                        {!multiQ && option.description ? <small title={option.description}>{option.description}</small> : null}
-                      </span>
-                    </label>
-                  );
-                })}
-
-                {allowOther && multiQ ? (
-                  <button
-                    type="button"
-                    className="na-island-opt na-island-other-chip"
-                    data-checked={otherChecked ? "1" : "0"}
-                    aria-pressed={otherChecked}
-                    disabled={!!busy}
-                    onClick={() => setSelection((current) => toggleChoice(current, index, OTHER_CHOICE, multi))}
-                  >
-                    <span className="na-island-mark" aria-hidden="true">{otherChecked ? "✓" : "…"}</span>
-                    <span className="na-island-opt-label">其他…</span>
-                  </button>
-                ) : null}
-              </div>
-
-              {allowOther && !multiQ ? (
-                <div className="na-island-other-box" data-checked={otherChecked ? "1" : "0"}>
-                  <button
-                    type="button"
-                    className="na-island-other-trigger"
-                    aria-pressed={otherChecked}
-                    disabled={!!busy}
-                    onClick={() => setSelection((current) => toggleChoice(current, index, OTHER_CHOICE, multi))}
-                  >
-                    <span className="na-island-mark" data-multi={multi ? "1" : "0"} aria-hidden="true">{otherChecked ? "✓" : multi ? "" : "…"}</span>
-                    <span className="na-island-opt-label">{multi ? "其他补充" : "其他（自定义输入）"}</span>
-                  </button>
-                  {otherChecked ? (
-                    <div className="na-island-other-field">
-                      <input
-                        type="text"
-                        autoFocus
-                        className="na-island-other-input"
-                        aria-label={`${entry.question} 其他内容`}
-                        placeholder={multi ? "输入补充内容…" : "输入自定义回复…"}
-                        value={other[index] ?? ""}
-                        onChange={(event) => setOther((current) => ({ ...current, [index]: event.target.value }))}
-                      />
-                    </div>
-                  ) : null}
+            {entry.options.length > 0 ? (
+              <>
+                <div className={multi ? "na-island-grid" : "na-island-stack"}>
+                  {entry.options.map((option, optIndex) => {
+                    const checked = chosen.includes(option.label);
+                    const letter = OPTION_LETTERS[optIndex] ?? String(optIndex + 1);
+                    return (
+                      <label key={option.label} className="cli-choice na-island-opt" data-checked={checked ? "1" : "0"} data-multi={multi ? "1" : "0"}>
+                        <input
+                          type={multi ? "checkbox" : "radio"}
+                          className="na-sr"
+                          name={`${view.id}:${currentStep}`}
+                          checked={checked}
+                          onChange={() => {
+                            setSelection((current) => toggleChoice(current, currentStep, option.label, multi));
+                            if (!multi && multiQ && !isLast) setStep(currentStep + 1);
+                          }}
+                        />
+                        <span className="na-island-mark" aria-hidden="true">
+                          {checked ? "✓" : multi ? "" : letter}
+                        </span>
+                        <span className="na-island-opt-copy">
+                          <span className="na-island-opt-label" title={option.label}>{option.label}</span>
+                          {option.description ? <small title={option.description}>{option.description}</small> : null}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
-              ) : allowOther && otherChecked ? (
-                <input
-                  type="text"
-                  autoFocus
-                  className="na-island-other-input"
-                  aria-label={`${entry.question} 其他内容`}
-                  placeholder="输入自定义内容…"
-                  value={other[index] ?? ""}
-                  onChange={(event) => setOther((current) => ({ ...current, [index]: event.target.value }))}
-                />
-              ) : null}
-            </fieldset>
-          );
-        }) : view.summary ? <pre className="cli-request-summary">{view.summary}</pre> : null}
+
+                {allowOther ? (
+                  <div className="na-island-other-box" data-checked={otherChecked ? "1" : "0"}>
+                    <button
+                      type="button"
+                      className="na-island-other-trigger"
+                      aria-pressed={otherChecked}
+                      disabled={!!busy}
+                      onClick={() => setSelection((current) => toggleChoice(current, currentStep, OTHER_CHOICE, multi))}
+                    >
+                      <span className="na-island-mark" data-multi={multi ? "1" : "0"} aria-hidden="true">{otherChecked ? "✓" : multi ? "" : "…"}</span>
+                      <span className="na-island-opt-label">{multi ? "其他补充" : "其他（自定义输入）"}</span>
+                    </button>
+                    {otherChecked ? (
+                      <div className="na-island-other-field">
+                        <input
+                          type="text"
+                          autoFocus
+                          className="na-island-other-input"
+                          aria-label={`${entry.question} 其他内容`}
+                          placeholder={multi ? "输入补充内容…" : "输入自定义回复…"}
+                          value={other[currentStep] ?? ""}
+                          onChange={(event) => setOther((current) => ({ ...current, [currentStep]: event.target.value }))}
+                          onKeyDown={onTextEnter}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <input
+                type="text"
+                autoFocus
+                className="na-island-other-input"
+                aria-label={entry.question}
+                placeholder={entry.optional ? "输入回复（可选）…" : "输入回复…"}
+                value={other[currentStep] ?? ""}
+                onChange={(event) => setOther((current) => ({ ...current, [currentStep]: event.target.value }))}
+                onKeyDown={onTextEnter}
+              />
+            )}
+          </fieldset>
+        ) : view.summary ? <pre className="cli-request-summary">{view.summary}</pre> : null}
       </div>
 
       {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
 
       <div className="na-island-q-foot">
+        <div className="na-island-q-nav">
+          {multiQ && !isFirst ? (
+            <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => setStep((s) => s - 1)}>
+              上一题
+            </ConversationActionButton>
+          ) : null}
+        </div>
         <div className="cli-request-actions na-island-pill">
           <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("deny")}>
             {busy === "deny" ? "拒绝中…" : "拒绝"}
           </ConversationActionButton>
-          <ConversationActionButton disabled={!!busy || !complete} onClick={() => void run("allow")}>
-            {busy === "allow" ? "提交中…" : "提交"}
-          </ConversationActionButton>
+          {multiQ && !isLast ? (
+            <ConversationActionButton disabled={!!busy || !canAdvance} onClick={() => setStep((s) => s + 1)}>
+              {entry?.optional && !currentAnswered ? "跳过" : "下一题"}
+            </ConversationActionButton>
+          ) : (
+            <ConversationActionButton disabled={!!busy || !complete} onClick={() => void run("allow")}>
+              {busy === "allow" ? "提交中…" : "提交"}
+            </ConversationActionButton>
+          )}
         </div>
       </div>
     </article>

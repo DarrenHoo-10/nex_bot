@@ -665,6 +665,46 @@ describe("transcript cache", () => {
     const older = await f.call("cli-agents/items?" + new URLSearchParams({ key, before: item(1).id }));
     expect(older.data).toMatchObject({ code: "device_offline", error: "会话所在电脑离线，暂时无法加载更早的记录" });
   });
+
+  it("orders cached items strictly by seq, drops stale epochs, applies removeIds atomically, and keeps older items on same-epoch spanReset", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "seq-cache");
+    device.sessions([wire("a")], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 1, "listed");
+    const key = keyOf(device, "a");
+
+    // Deliberately inverted timestamps: s2 has an EARLIER ts than s1, s3 has seq % 1000 >= 500 (like Claude/Codex)
+    const s1 = { ...item(1, "first"), ts: 9000, seq: 1600 };
+    const s2 = { ...item(2, "second"), ts: 1000, seq: 2000 };
+    const live = { ...item(3, "live-overlay"), ts: 9500, seq: 2500 };
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 2, reset: true, items: [s1, s2, live] });
+    await until(() => f.app.cliHub.cachedPage(key).items.length === 3, "initial epoch 2");
+    expect(f.app.cliHub.cachedPage(key).items.map((x) => x.id)).toEqual([s1.id, s2.id, live.id]);
+    expect(f.app.cliHub.cachedPage(key).epoch).toBe(2);
+
+    // Stale epoch (1 < 2) must be dropped without touching the cache
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 1, reset: true, items: [{ ...item(99, "stale"), seq: 99_000 }] });
+    await wait(50);
+    expect(f.app.cliHub.cachedPage(key).items.map((x) => x.id)).toEqual([s1.id, s2.id, live.id]);
+
+    // Atomic removeIds replaces live overlay with persisted s3 at the same epoch
+    const s3 = { ...item(4, "persisted"), ts: 9600, seq: 3000 };
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 2, removeIds: [live.id], items: [s3] });
+    await until(() => f.app.cliHub.cachedPage(key).items.some((x) => x.id === s3.id), "converged");
+    expect(f.app.cliHub.cachedPage(key).items.map((x) => x.id)).toEqual([s1.id, s2.id, s3.id]);
+
+    // Same-epoch spanReset covering [2000..3000] must preserve older item s1 (seq 1600, %1000 >= 500!) AND newer live s4 (seq 4000)
+    const s4 = { ...item(5, "newer-live"), ts: 9700, seq: 4000 };
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 2, items: [s4] });
+    await until(() => f.app.cliHub.cachedPage(key).items.length === 4, "s4 added");
+    const s3Updated = { ...item(4, "persisted-v2"), ts: 9600, seq: 3000 };
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 2, reset: true, items: [s2, s3Updated] });
+    await until(() => {
+      const found = f.app.cliHub.cachedPage(key).items.find((x) => x.id === s3.id);
+      return found?.kind === "assistant" && found.text === "persisted-v2";
+    }, "spanReset applied");
+    expect(f.app.cliHub.cachedPage(key).items.map((x) => x.id)).toEqual([s1.id, s2.id, s3.id, s4.id]);
+  });
 });
 
 describe("operations", () => {

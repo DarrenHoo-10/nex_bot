@@ -543,11 +543,59 @@ export class ZcodeDb {
     }
   }
 
+  /** Last persisted `message.sequence` for `sessionId`, or -1 when none exist. */
+  lastSequence(sessionId: string): number {
+    const db = this.open();
+    if (!db) return -1;
+    try {
+      const row = db
+        .prepare("SELECT MAX(sequence) AS m FROM message WHERE session_id=?")
+        .get(sessionId) as { m: number | null } | undefined;
+      return row?.m !== null && row?.m !== undefined && Number.isSafeInteger(Number(row.m)) ? Number(row.m) : -1;
+    } catch {
+      return -1;
+    }
+  }
+
+  /** Incrementally reads persisted messages with `sequence > afterSequence` in ascending order. */
+  readAfter(sessionId: string, afterSequence: number, limit = 200): { items: CliItem[]; maxSequence: number } {
+    const db = this.open();
+    if (!db) return { items: [], maxSequence: afterSequence };
+    try {
+      const rows = db
+        .prepare("SELECT id, time_created, data, sequence FROM message WHERE session_id=? AND sequence>? ORDER BY sequence ASC LIMIT ?")
+        .all(sessionId, afterSequence, limit) as Array<Rec>;
+      if (!rows.length) return { items: [], maxSequence: afterSequence };
+      const parts = this.partsOf(rows.map((row) => String(row.id)));
+      const collected: CliItem[] = [];
+      let maxSequence = afterSequence;
+      for (const row of rows) {
+        const seqNum = Number(row.sequence);
+        if (Number.isSafeInteger(seqNum) && seqNum > maxSequence) maxSequence = seqNum;
+        const msgId = String(row.id);
+        const data = isRec(row.data) ? row.data : safeJson(row.data);
+        if (!data) continue;
+        const role = data.role === "assistant" ? "assistant" : data.role === "user" ? "user" : null;
+        if (!role || isHiddenMessage(data)) continue;
+        const messageParts = parts.get(msgId) ?? [];
+        const ts = Number((isRec(data.time) ? data.time : {}).created) || Number(row.time_created) || 0;
+        const baseSeq = Number.isSafeInteger(seqNum) && seqNum >= 0 ? (seqNum + 1) * 1000 : undefined;
+        const items = zcodeMessageItems(role, msgId, ts, data, messageParts, this.home, imageLocator);
+        items.forEach((entry, idx) => {
+          collected.push(baseSeq !== undefined ? { ...entry, seq: baseSeq + Math.min(idx, 499) } : entry);
+        });
+      }
+      return { items: collected, maxSequence };
+    } catch {
+      return { items: [], maxSequence: afterSequence };
+    }
+  }
+
   /** One transcript page, oldest first. `before` is the item id the page ends
    * right before. Hidden/model-only messages are skipped; reasoning, tools,
    * compaction notices and images are mapped to wire-safe CliItems. */
   async page(sessionId: string, options: { before?: string; limit?: number; rawTools?: LedgerToolInputs } = {}): Promise<ZcodePage> {
-    const limit = Math.min(Math.max(1, options.limit ?? PAGE_SIZE), PAGE_SIZE);
+    const limit = Math.min(Math.max(1, options.limit ?? PAGE_SIZE), 200);
     const db = this.open();
     if (!db) return { items: [], more: false };
     try {
@@ -579,7 +627,11 @@ export class ZcodeDb {
           if (!role || isHiddenMessage(data)) continue;
           const messageParts = parts.get(msgId) ?? [];
           const ts = Number((isRec(data.time) ? data.time : {}).created) || Number(row.time_created) || 0;
-          let items = zcodeMessageItems(role, msgId, ts, data, messageParts, this.home, imageLocator, options.rawTools);
+          const seqNum = Number(row.sequence);
+          const baseSeq = Number.isSafeInteger(seqNum) && seqNum >= 0 ? (seqNum + 1) * 1000 : undefined;
+          let items = zcodeMessageItems(role, msgId, ts, data, messageParts, this.home, imageLocator, options.rawTools).map(
+            (entry, idx) => (baseSeq !== undefined ? { ...entry, seq: baseSeq + Math.min(idx, 499) } : entry),
+          );
           if (boundaryMsgId && msgId === boundaryMsgId && options.before) {
             const cut = items.findIndex((item) => item.id === options.before);
             items = cut >= 0 ? items.slice(0, cut) : [];

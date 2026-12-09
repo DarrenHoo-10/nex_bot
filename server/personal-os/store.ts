@@ -23,7 +23,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -833,6 +833,10 @@ CREATE TABLE personal_connector_deliveries (
         CREATE UNIQUE INDEX IF NOT EXISTS devices_machine ON devices(workspace_id, owner_user_id, machine_id) WHERE machine_id IS NOT NULL;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 87, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=88")) this.transaction(() => {
+      this.db.exec(cliItemsSeqSchema);
+      this.insert("schema_migrations", { version: 88, checksum: hash(cliItemsSeqSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

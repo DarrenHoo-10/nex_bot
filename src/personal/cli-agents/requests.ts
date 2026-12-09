@@ -195,21 +195,29 @@ export function toggleChoice(selection: Selection, index: number, label: string,
   return { ...selection, [index]: chosen.includes(label) ? chosen.filter((entry) => entry !== label) : [...chosen, label] };
 }
 
+export function questionAnswered(
+  question: CliRequestQuestion,
+  index: number,
+  selection: Selection,
+  other: OtherAnswers = {},
+): boolean {
+  const otherText = (other[index] ?? "").trim();
+  if (!question.options.length) return otherText.length > 0;
+  const chosen = selection[index] ?? [];
+  if (!chosen.length) return false;
+  const hasPreset = chosen.some((entry) => entry !== OTHER_CHOICE);
+  const hasOther = chosen.includes(OTHER_CHOICE);
+  if (hasOther && !otherText) return hasPreset;
+  return hasPreset || (hasOther && otherText.length > 0);
+}
+
 export function answersComplete(
   questions: readonly CliRequestQuestion[] | undefined,
   selection: Selection,
   other: OtherAnswers = {},
 ): boolean {
   if (!questions?.length) return false;
-  return questions.every((_, index) => {
-    const chosen = selection[index] ?? [];
-    if (!chosen.length) return false;
-    const hasPreset = chosen.some((entry) => entry !== OTHER_CHOICE);
-    const hasOther = chosen.includes(OTHER_CHOICE);
-    const otherText = (other[index] ?? "").trim();
-    if (hasOther && !otherText) return hasPreset;
-    return hasPreset || (hasOther && otherText.length > 0);
-  });
+  return questions.every((question, index) => question.optional === true || questionAnswered(question, index, selection, other));
 }
 
 /** The `answers` Core takes: the question text to the chosen label, several labels joined by ", ". */
@@ -220,13 +228,19 @@ export function answersFor(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   questions.forEach((question, index) => {
+    if (!question.options.length) {
+      const custom = (other[index] ?? "").trim();
+      if (custom || !question.optional) out[question.question] = custom;
+      return;
+    }
     const chosen = selection[index] ?? [];
     const labels = question.options.map((option) => option.label).filter((label) => chosen.includes(label));
     if (chosen.includes(OTHER_CHOICE)) {
       const custom = (other[index] ?? "").trim();
       if (custom) labels.push(custom);
     }
-    out[question.question] = labels.join(", ");
+    const joined = labels.join(", ");
+    if (joined || !question.optional) out[question.question] = joined;
   });
   return out;
 }

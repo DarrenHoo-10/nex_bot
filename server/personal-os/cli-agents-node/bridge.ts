@@ -105,6 +105,7 @@ import { LaunchError, PENDING_NATIVE_ID, clearCliCache, cliVersion, codexHasNoDa
 import { CliLocalStore, type StoredReply } from "./local-store.ts";
 import { compressImagePreview, maxImageSourceBytes } from "../image-preview.ts";
 import { TranscriptReader } from "./reader.ts";
+import { SessionStreamDiff } from "./session-ledger.ts";
 import { searchSessions, type SearchSource } from "./search.ts";
 import { cliModels } from "./models.ts";
 import { ensureDir, listDirs } from "./dirs.ts";
@@ -276,8 +277,8 @@ interface Watch {
   ref: CliSessionRef;
   engine: CliEngine;
   reader: TranscriptReader | null;
-  /** a Codex App / ZCode / AGY chat that is polled instead of file-tailed */
-  app?: { timer: NodeJS.Timeout | null; marker: string; busy: boolean; lastItems?: Map<string, string>; lastOrder?: string[] };
+  /** a Codex App / ZCode / AGY chat that is diffed via canonical (epoch, seq, removeIds) */
+  app?: { timer: NodeJS.Timeout | null; marker: string; busy: boolean; diff: SessionStreamDiff };
 }
 
 const HC_LABELS = { nexbot: "1" } as const;
@@ -470,7 +471,10 @@ export class CliAgentBridge {
     });
     this.screens = new ScreenPrompts({
       terminals: () => this.screenTerminals(),
-      reported: (ref) => (this.hooks?.pendingFor(ref) ?? 0) > 0 || (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
+      reported: (ref) =>
+        (this.hooks?.pendingFor(ref) ?? 0) > 0 ||
+        this.codexQuestions.hasPendingFor(ref) ||
+        (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
       maybeWaiting: (terminal) => this.maybeWaiting(terminal),
       read: async (address) => (await this.requireHc()).read(address, { lines: 60 }).then((result) => result.text),
       press: async (address, keys) => {
@@ -1563,7 +1567,11 @@ export class CliAgentBridge {
     this.watches.clear();
   }
 
-  private sendItems(ref: CliSessionRef, items: CliItem[], options: { reset?: boolean; more?: boolean } = {}): void {
+  private sendItems(
+    ref: CliSessionRef,
+    items: CliItem[],
+    options: { epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean } = {},
+  ): void {
     if (!this.link_) return;
     const messages: CliItem[][] = [];
     let batch: CliItem[] = [];
@@ -1578,12 +1586,15 @@ export class CliAgentBridge {
       batch.push(item);
       bytes += size;
     }
-    if (batch.length > 0 || options.reset) messages.push(batch);
+    const removeIds = options.removeIds?.length ? options.removeIds.slice(0, MAX_ITEMS_PER_MESSAGE) : undefined;
+    if (batch.length > 0 || options.reset || removeIds) messages.push(batch);
     messages.forEach((chunk, index) => {
       this.sendJson({
         type: "cli.items",
         ref,
         items: chunk,
+        ...(options.epoch !== undefined ? { epoch: options.epoch } : {}),
+        ...(removeIds && index === 0 ? { removeIds } : {}),
         ...(options.reset && index === 0 ? { reset: true } : {}),
         ...(options.reset && index + 1 < messages.length ? { continues: true } : {}),
         ...(options.more && index === 0 ? { more: true } : {}),
@@ -1591,27 +1602,17 @@ export class CliAgentBridge {
     });
   }
 
-  /** A chat that exists only in the Codex App's database has no file to tail: its newest page is diffed whenever the database says it changed, sending incremental updates when possible. */
+  /** Polls a DB/managed chat and emits canonical `(epoch, items, removeIds)` updates without spurious `reset: true` frames. */
   private async startAppWatch(watch: Watch, source: { chat: { threadId: string }; db: { marker(id: string): Promise<string>; page(id: string, o?: { before?: string; limit?: number }): Promise<{ items: CliItem[]; more: boolean }> } }): Promise<void> {
-    const state: NonNullable<Watch["app"]> = { timer: null, marker: "", busy: false };
+    const hasOverlays = watch.engine === "agy" || watch.engine === "zcode";
+    const state: NonNullable<Watch["app"]> = { timer: null, marker: "", busy: false, diff: new SessionStreamDiff({ hasOverlays }) };
     watch.app = state;
     const { chat, db } = source;
-    const recordSnapshot = (items: readonly CliItem[]) => {
-      const map = new Map<string, string>();
-      const order: string[] = [];
-      for (const item of items) {
-        if (map.has(item.id)) continue;
-        map.set(item.id, JSON.stringify(item));
-        order.push(item.id);
-      }
-      state.lastItems = map;
-      state.lastOrder = order;
-    };
     state.marker = await db.marker(chat.threadId);
     const page = await db.page(chat.threadId, { limit: PAGE_SIZE });
     if (watch.app !== state || this.watches.get(watch.ref) !== watch) return;
-    recordSnapshot(page.items);
-    this.sendItems(watch.ref, page.items, { reset: true, more: page.more });
+    const initial = state.diff.advance(page.items, page.more);
+    if (initial) this.sendItems(watch.ref, initial.items, initial);
     state.timer = setInterval(() => {
       if (state.busy) return;
       state.busy = true;
@@ -1623,36 +1624,8 @@ export class CliAgentBridge {
             state.marker = marker;
             const latest = await db.page(chat.threadId, { limit: PAGE_SIZE });
             if (watch.app !== state) return;
-            const prevItems = state.lastItems;
-            const prevOrder = state.lastOrder;
-            const nextOrder: string[] = [];
-            const nextMap = new Map<string, string>();
-            const deduped: CliItem[] = [];
-            for (const item of latest.items) {
-              if (nextMap.has(item.id)) continue;
-              nextMap.set(item.id, JSON.stringify(item));
-              nextOrder.push(item.id);
-              deduped.push(item);
-            }
-            state.lastItems = nextMap;
-            state.lastOrder = nextOrder;
-
-            // Check whether latest is an append/in-place-update of prevOrder (possibly sliding the
-            // oldest items off the front of the 40-item page window) without reorders or mid-list deletions.
-            if (prevItems && prevOrder && prevOrder.length > 0 && nextOrder.length > 0) {
-              const firstOverlap = prevOrder.indexOf(nextOrder[0]!);
-              if (firstOverlap >= 0) {
-                const expectedPrefix = prevOrder.slice(firstOverlap);
-                const matchesPrefix = expectedPrefix.length <= nextOrder.length &&
-                  expectedPrefix.every((id, index) => nextOrder[index] === id);
-                if (matchesPrefix) {
-                  const changed = deduped.filter((item) => prevItems.get(item.id) !== nextMap.get(item.id));
-                  if (changed.length > 0) this.sendItems(watch.ref, changed);
-                  return;
-                }
-              }
-            }
-            this.sendItems(watch.ref, latest.items, { reset: true, more: latest.more });
+            const update = state.diff.advance(latest.items, latest.more);
+            if (update) this.sendItems(watch.ref, update.items, update);
           } catch (error) {
             this.log("debug", `reading the App chat failed: ${String(error)}`);
           } finally {
@@ -1688,8 +1661,8 @@ export class CliAgentBridge {
     const reader = new TranscriptReader({
       path: file,
       engine: watch.engine,
-      onItems: (items) => this.sendItems(watch.ref, items),
-      onReset: (page) => this.sendItems(watch.ref, page.items, { reset: true, more: page.more }),
+      onItems: (items, epoch) => this.sendItems(watch.ref, items, { epoch }),
+      onReset: (page, epoch) => this.sendItems(watch.ref, page.items, { epoch, reset: true, more: page.more }),
       ...(this.options.readerPollMs === undefined ? {} : { pollMs: this.options.readerPollMs }),
     });
     watch.reader = reader;
@@ -1698,7 +1671,7 @@ export class CliAgentBridge {
       reader.close();
       return;
     }
-    this.sendItems(watch.ref, page.items, { reset: true, more: page.more });
+    this.sendItems(watch.ref, page.items, { epoch: reader.epoch, reset: true, more: page.more });
   }
 
   private async startWaitingWatches(): Promise<void> {
@@ -2206,22 +2179,28 @@ export class CliAgentBridge {
     } finally { if (reader && reader !== live) reader.close(); }
   }
 
-  private async opRead(args: CliOpArgs["read"]): Promise<{ items: CliItem[]; more: boolean }> {
+  private watchEpoch(ref: CliSessionRef): number {
+    const watch = this.watches.get(ref);
+    return watch?.reader?.epoch ?? watch?.app?.diff.currentEpoch ?? 1;
+  }
+
+  private async opRead(args: CliOpArgs["read"]): Promise<{ items: CliItem[]; more: boolean; epoch: number }> {
     const row = this.session(args.ref);
     const limit = args.limit ?? PAGE_SIZE;
+    const epoch = this.watchEpoch(args.ref);
     const custom = await this.driver(row.engine)?.read?.(args.ref, row, args.before, limit);
-    if (custom) return custom;
+    if (custom) return { ...custom, epoch };
     const file = this.discovery.transcriptFor(args.ref);
     if (!file) {
       const source = this.watchSourceFor(args.ref, row);
-      if (source) return source.db.page(source.chat.threadId, { ...(args.before ? { before: args.before } : {}), limit });
-      return { items: [], more: false };
+      if (source) return { ...(await source.db.page(source.chat.threadId, { ...(args.before ? { before: args.before } : {}), limit })), epoch };
+      return { items: [], more: false, epoch };
     }
     const live = this.watches.get(args.ref)?.reader;
-    if (live) return live.page({ before: args.before, limit });
+    if (live) return { ...(await live.page({ before: args.before, limit })), epoch: live.epoch };
     const reader = new TranscriptReader({ path: file, engine: row.engine, watch: false });
     try {
-      return await reader.page({ before: args.before, limit });
+      return { ...(await reader.page({ before: args.before, limit })), epoch: reader.epoch };
     } finally {
       reader.close();
     }
@@ -2231,10 +2210,10 @@ export class CliAgentBridge {
     const row = this.session(args.ref);
     const existing = this.watches.get(args.ref);
     if (existing?.reader || existing?.app) {
-      // Core asks again after a reconnect: send the newest page once more
+      // Core asks again after a reconnect: send the newest page once more with its authoritative epoch
       const page = await this.opRead({ ref: args.ref, limit: PAGE_SIZE });
       if (this.watches.get(args.ref) !== existing) return {};
-      this.sendItems(args.ref, page.items, { reset: true, more: page.more });
+      this.sendItems(args.ref, page.items, { epoch: page.epoch, reset: true, more: page.more });
       return {};
     }
     const watch: Watch = existing ?? { ref: args.ref, engine: row.engine, reader: null };
@@ -3090,8 +3069,13 @@ export class CliAgentBridge {
 
   /** Core relays the answer to a pending request; delegates to the owning harness driver, screen prompt, or hook server. */
   private async opAnswer(args: CliOpArgs["answer"], budget: number): Promise<{ outcome: string }> {
+    const codexRef = this.codexDaemons.refOf(args.id);
     for (const driver of this.drivers.values()) {
-      if (driver.hasRequest?.(args.id) && driver.answerRequest) return driver.answerRequest(args);
+      if (driver.hasRequest?.(args.id) && driver.answerRequest) {
+        const result = await driver.answerRequest(args);
+        if (codexRef) this.screens.noteAnswered(codexRef);
+        return result;
+      }
     }
     if (this.codexQuestions.owns(args.id)) return this.answerCodexQuestion(args, Date.now() + budget);
     if (this.screens.owns(args.id)) {
@@ -3104,8 +3088,11 @@ export class CliAgentBridge {
     }
     const server = this.hooks ?? (await this.ensureHooks());
     if (!server) throw new OpFailure("not_found");
+    const hookRef = server.refOf(args.id);
     try {
-      return { outcome: server.answer(args) };
+      const outcome = server.answer(args);
+      if (hookRef) this.screens.noteAnswered(hookRef);
+      return { outcome };
     } catch (error) {
       if (error instanceof HookError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
       throw error;
@@ -3115,6 +3102,7 @@ export class CliAgentBridge {
   /** Sends the answer to a Codex question the way the Codex app does: as the person's next message, into the running
    * turn when there is one. Dismissing the card sends nothing. */
   private async answerCodexQuestion(args: CliOpArgs["answer"], deadline: number): Promise<{ outcome: string }> {
+    const cardRef = this.codexQuestions.refOf(args.id);
     let reply: { ref: CliSessionRef; text: string } | null;
     try {
       reply = this.codexQuestions.reply(args.id, args.decision, args.answers);
@@ -3122,7 +3110,10 @@ export class CliAgentBridge {
       if (error instanceof CodexQuestionError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
       throw error;
     }
-    if (!reply) return { outcome: "ok" };
+    if (!reply) {
+      if (cardRef) this.screens.noteAnswered(cardRef);
+      return { outcome: "ok" };
+    }
     const { ref, text } = reply;
     await this.exclusive(ref, async () => {
       const state = this.discovery.get(ref)?.state;
@@ -3138,6 +3129,7 @@ export class CliAgentBridge {
       await this.opSend({ ref, text }, deadline);
     });
     this.codexQuestions.settle(args.id);
+    this.screens.noteAnswered(ref);
     return { outcome: "ok" };
   }
 

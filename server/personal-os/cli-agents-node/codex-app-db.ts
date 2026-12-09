@@ -326,9 +326,12 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
   if (!itemCols.has("item_json") || !itemCols.has("item_id")) return;
   const optional = (cols: Set<string>, name: string) => cols.has(name) ? name : `NULL AS ${name}`;
   const order = (cols: Set<string>, key: "turn_id" | "item_id") => cols.has("rollout_ordinal") ? `rollout_ordinal DESC, ${key} DESC` : "rowid DESC";
-  const itemQuery = `SELECT item_id, item_json, ${["item_type", "rollout_ordinal", "created_at_ms"].map(k => optional(itemCols, k)).join(", ")} FROM thread_items WHERE thread_id=?`;
-  function* mapped(rows: Iterable<Row>, fallbackTs: number) {
-    for (const row of rows) {
+  const itemQuery = `SELECT rowid AS _rowid, item_id, item_json, ${["item_type", "rollout_ordinal", "created_at_ms"].map(k => optional(itemCols, k)).join(", ")} FROM thread_items WHERE thread_id=?`;
+  function* mapped(rows: Iterable<Row>, fallbackTs: number, baseSeq: number) {
+    const list = [...rows];
+    const total = list.length;
+    for (let revIdx = 0; revIdx < total; revIdx++) {
+      const row = list[revIdx]!;
       let item: Row;
       try { item = JSON.parse(String(row.item_json)); } catch { continue; }
       if (!item || typeof item !== "object") continue;
@@ -338,7 +341,11 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
         input: item.arguments ?? item.input ?? item.params ?? { command: item.command },
         output: item.aggregated_output ?? item.aggregatedOutput ?? item.output ?? item.stdout,
       });
-      yield* codexThreadItemToItems(item, { imageRef: imageLocator, segment: threadId, offset: num(row.rollout_ordinal) ?? 0 }, epochMs(row.created_at_ms) ?? fallbackTs).reverse();
+      const forwardIdx = total - 1 - revIdx;
+      const produced = codexThreadItemToItems(item, { imageRef: imageLocator, segment: threadId, offset: num(row.rollout_ordinal) ?? 0 }, epochMs(row.created_at_ms) ?? fallbackTs);
+      for (let sub = produced.length - 1; sub >= 0; sub--) {
+        yield { ...produced[sub]!, seq: baseSeq + 1 + forwardIdx * 16 + Math.min(sub, 15) };
+      }
     }
   }
   if (turnCols.has("turn_id")) {
@@ -348,18 +355,21 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
     const anchorTurn = before && (text(perTurn && db.prepare("SELECT turn_id FROM thread_items WHERE thread_id=? AND item_id=?").get(threadId, before)?.turn_id) ?? /^(.*):(?:started|ended|aborted)$/.exec(before)?.[1]);
     const ordinal = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,-1)" : "rowid";
     const boundary = anchorTurn && db.prepare(`SELECT ${ordinal} AS ord,turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?`).get(threadId, anchorTurn);
-    const turns = db.prepare(`SELECT turn_id, ${["status", "started_at", "completed_at"].map(k => optional(turnCols, k)).join(", ")} FROM thread_turns WHERE thread_id=? ${boundary ? `AND (${ordinal},turn_id)<=(?,?)` : ""} ORDER BY ${order(turnCols, "turn_id")}`);
+    const seqOrd = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,rowid)" : "rowid";
+    const turns = db.prepare(`SELECT ${seqOrd} AS _ord, turn_id, ${["status", "started_at", "completed_at"].map(k => optional(turnCols, k)).join(", ")} FROM thread_turns WHERE thread_id=? ${boundary ? `AND (${ordinal},turn_id)<=(?,?)` : ""} ORDER BY ${order(turnCols, "turn_id")}`);
     for (const turn of turns.iterate(threadId, ...(boundary ? [boundary.ord, boundary.turn_id] : []))) {
       const turnId = text(turn.turn_id);
       if (!turnId) continue;
+      const turnOrd = Math.max(0, num(turn._ord) ?? 0);
+      const turnBase = (turnOrd + 1) * 1_000_000;
       const start = epochMs(turn.started_at) ?? 0;
       const phase = turn.status === "interrupted" ? "aborted" : turn.status === "completed" || turn.status === "failed" ? "ended" : null;
-      if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: epochMs(turn.completed_at) ?? start, phase };
-      if (perTurn) yield* mapped(perTurn.iterate(threadId, turnId), start);
-      yield { kind: "turn", id: `${turnId}:started`, ts: start, phase: "started" };
+      if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: epochMs(turn.completed_at) ?? start, phase, seq: turnBase + 999_999 };
+      if (perTurn) yield* mapped(perTurn.iterate(threadId, turnId), start, turnBase);
+      yield { kind: "turn", id: `${turnId}:started`, ts: start, phase: "started", seq: turnBase };
     }
   }
   // Items without a turn precede all turns in the forward timeline.
   const loose = db.prepare(`${itemQuery} ${itemCols.has("turn_id") ? "AND (turn_id IS NULL OR turn_id='')" : ""} ORDER BY ${order(itemCols, "item_id")}`);
-  yield* mapped(loose.iterate(threadId), 0);
+  yield* mapped(loose.iterate(threadId), 0, 1);
 }

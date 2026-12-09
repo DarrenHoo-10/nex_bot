@@ -4348,6 +4348,26 @@
   .na-stage .cli-app .na-island.is-collapsed .na-island-dot {
     background: #d99a2b;
   }
+  .na-stage .cli-app .na-island-q-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .na-stage .cli-app .na-island-queue-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    background: var(--na-inset);
+    border: 1px solid var(--na-line);
+    color: var(--na-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
   .na-stage .cli-app .na-island-q-hint {
     flex: none;
     font-size: 11px;
@@ -4559,8 +4579,15 @@
     padding: 8px 16px 12px;
     display: flex;
     align-items: center;
-    justify-content: flex-end;
+    justify-content: space-between;
+    gap: 10px;
     background: var(--na-island-glass);
+  }
+  .na-stage .cli-app .na-island-q-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 1px;
   }
   /* phones: smaller type so more of a long request fits */
   @media (max-width: 720px) {

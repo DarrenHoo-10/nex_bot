@@ -134,27 +134,30 @@ describe("request cards in the workspace", () => {
     expect(otherRow.querySelector(".cli-waiting-tag")).toBeNull();
   });
 
-  it("takes the pending requests of the first HTTP read", async () => {
+  it("takes the pending requests of the first HTTP read and shows strictly one pending card at a time", async () => {
     await open({ devices: [device()], sessions: [session()], requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts" })] });
-    expect(container.querySelectorAll(".cli-request")).toHaveLength(2);
+    expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
+    expect(container.querySelector(".cli-request")?.textContent).toContain("rm -rf build");
+    expect(container.querySelector(".na-island-queue-badge")?.textContent).toBe("待审 1 / 2");
     expect(container.querySelector(".cli-row .cli-waiting-tag")?.textContent).toBe("等你处理 2");
     expect(container.querySelector(".na-workspace-status")).toBeNull();
   });
 
-  it("opens one pending card at a time and shows the others as lines that open them", async () => {
+  it("advances serially to the next queued card once the first is answered", async () => {
     await open({ devices: [device()], sessions: [session()], requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts" })] });
-    const [first, second] = [...container.querySelectorAll(".cli-request")];
-    expect(first.classList.contains("is-collapsed")).toBe(false);
-    expect(first.textContent).toContain("rm -rf build");
-    expect(second.classList.contains("is-collapsed")).toBe(true);
-    expect(second.textContent).toContain("Edit");
-    expect(second.querySelector(".conversation-action")).toBeNull();
+    expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
+    expect(container.querySelector(".cli-request")?.textContent).toContain("rm -rf build");
 
-    await click(second.querySelector(".na-island-collapsed"));
-    const [a, b] = [...container.querySelectorAll(".cli-request")];
-    expect(a.classList.contains("is-collapsed")).toBe(true);
-    expect(b.classList.contains("is-collapsed")).toBe(false);
-    expect([...b.querySelectorAll(".conversation-action")].map((button) => button.textContent)).toEqual(["拒绝", "允许"]);
+    await click(button("允许"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("r1", "allow", undefined, undefined);
+
+    const cards = [...container.querySelectorAll(".cli-request")];
+    expect(cards).toHaveLength(1);
+    expect(cards[0].textContent).toContain("Edit");
+    expect(cards[0].textContent).toContain("a.ts");
+    expect(cards[0].querySelector(".na-island-queue-badge")).toBeNull();
+    expect([...cards[0].querySelectorAll(".conversation-action")].map((b) => b.textContent)).toEqual(["拒绝", "允许"]);
   });
 
   it("replaces the pending list of a session without touching the others", async () => {
@@ -242,18 +245,79 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".cli-request [role=alert]")?.textContent).toContain("电脑离线");
   });
 
-  it("sends the chosen options of a question", async () => {
+  it("steps through multi-question cards one at a time, auto-advances on single choice, and lets the user go back", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [questionRequest({ id: "q1" })] });
+    // Step 1 of 2: only the first question is rendered; "下一题" is disabled until chosen
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
+    expect(container.querySelector(".na-island-q-text")?.textContent).toBe("用哪个框架？");
+    expect(button("上一题")).toBeNull();
+    expect(button("提交")).toBeNull();
+    expect(button("下一题")!.hasAttribute("disabled")).toBe(true);
+
+    // Picking a single-choice preset auto-advances to Step 2 of 2
+    const step1Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
+    await click(step1Inputs[1]); // Vue
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
+    expect(container.querySelector(".na-island-q-text")?.textContent).toBe("要哪些功能？");
+    expect(button("上一题")).not.toBeNull();
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
-    const inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
-    await click(inputs[1]);
-    await click(inputs[2]);
-    await click(inputs[3]);
+
+    // Going back preserves the previous answer and changing it auto-advances again
+    await click(button("上一题"));
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
+    const backInputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
+    expect(backInputs[1].checked).toBe(true);
+    await click(backInputs[0]); // React -> auto-advances back to step 2
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
+
+    // Step 2 is multi-select: select both checkboxes and submit
+    const step2Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
+    await click(step2Inputs[0]); // 路由
+    await click(step2Inputs[1]); // 测试
+    expect(button("提交")!.hasAttribute("disabled")).toBe(false);
     await click(button("提交"));
     await flush();
-    expect(fixture.answerRequest).toHaveBeenCalledWith("q1", "allow", { "用哪个框架？": "Vue", "要哪些功能？": "路由, 测试" }, undefined);
+    expect(fixture.answerRequest).toHaveBeenCalledWith("q1", "allow", { "用哪个框架？": "React", "要哪些功能？": "路由, 测试" }, undefined);
     expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("answered");
+  });
+
+  it("hides '其他' when allowOther is false, renders direct input for 0-option questions, and allows skipping optional steps", async () => {
+    await open();
+    await push({
+      type: "requests",
+      key: KEY,
+      requests: [
+        questionRequest({
+          id: "q-strict",
+          questions: [
+            { question: "严格单选？", options: [{ label: "是" }, { label: "否" }], allowOther: false },
+            { question: "可选备注？", options: [], optional: true },
+            { question: "必填文本？", options: [] },
+          ],
+        }),
+      ],
+    });
+    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
+    await click(container.querySelectorAll<HTMLInputElement>(".cli-request input")[0]);
+    // Step 2: optional 0-option question shows direct text input and "跳过"
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 3");
+    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
+    expect(container.querySelector<HTMLInputElement>(".na-island-other-input")).not.toBeNull();
+    expect(button("跳过")!.hasAttribute("disabled")).toBe(false);
+    await click(button("跳过"));
+    // Step 3: required 0-option question
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("3 / 3");
+    expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    const freeInput = container.querySelector<HTMLInputElement>(".na-island-other-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(freeInput, "完成");
+      freeInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(button("提交")!.hasAttribute("disabled")).toBe(false);
+    await click(button("提交"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("q-strict", "allow", { "严格单选？": "是", "必填文本？": "完成" }, undefined);
   });
 
   it("supports custom '其他' input for single-choice and multi-choice questions", async () => {

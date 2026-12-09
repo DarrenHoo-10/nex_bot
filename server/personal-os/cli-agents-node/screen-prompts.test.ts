@@ -380,5 +380,33 @@ describe("ScreenPrompts", () => {
     const card2 = emitted.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")[1]!;
     expect(await prompts.answer({ id: card2.id, decision: "allow", answers: { [questionKey]: "No, quit" } })).toBe("ok");
     expect(keysSent).toEqual([["enter"], ["down", "enter"]]);
+    expect(qCard.questions[0]?.allowOther).toBe(false);
+  });
+
+  it("suppresses stale terminal dialogs briefly after noteAnswered", async () => {
+    const ref = "claude:01a24e52-9c92-77b1-8231-310183ef07a9" as CliSessionRef;
+    let clock = 10_000;
+    const emitted: DeviceCliMessage[] = [];
+    const prompts = new ScreenPrompts({
+      terminals: () => [{ ref, engine: "claude", address: "t3" }],
+      reported: () => false,
+      maybeWaiting: async () => true,
+      read: async () => "Do you want to proceed?\n❯ 1. Yes\n  2. No",
+      press: async () => {},
+      emit: (m) => { emitted.push(m); return true; },
+      linked: () => true,
+      now: () => clock,
+      graceMs: () => 0,
+    });
+
+    prompts.noteAnswered(ref, 2500);
+    await prompts.scan();
+    expect(emitted).toHaveLength(0);
+    clock += 2400;
+    await prompts.scan();
+    expect(emitted).toHaveLength(0);
+    clock += 200;
+    await prompts.scan();
+    expect(emitted.filter((m) => m.type === "cli.request")).toHaveLength(1);
   });
 });

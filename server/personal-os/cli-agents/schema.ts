@@ -413,3 +413,13 @@ CREATE TABLE IF NOT EXISTS cli_worktree_aliases (
 CREATE INDEX IF NOT EXISTS cli_worktree_aliases_repo
   ON cli_worktree_aliases(device_id, repo_root_key, last_used_at DESC, updated_at DESC);
 `;
+
+/** Canonical (epoch, seq) ordering for cached transcript items, migration 88.
+ * Additive columns keep legacy rows (seq=0, epoch=1) valid while letting new
+ * harness records sort strictly by native sequence instead of clock timestamps. */
+export const cliItemsSeqSchema = `
+ALTER TABLE cli_agent_items ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cli_agent_items ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS cli_agent_items_order
+  ON cli_agent_items(session_key, seq, ts, rowid);
+`;

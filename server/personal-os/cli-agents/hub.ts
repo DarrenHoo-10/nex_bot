@@ -304,6 +304,7 @@ export class CliAgentHub {
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
   private readonly opSettledListeners = new Set<(event: CliOpSettledEvent) => void>();
+  private readonly itemEpochs = new Map<string, number>();
   private readonly lastTurns = new Map<string, CliTurnEvent>();
   private readonly sweepTimer: NodeJS.Timeout;
   private readonly byBrowser = new Map<number, StreamEntry>();
@@ -894,12 +895,39 @@ export class CliAgentHub {
     };
   }
 
+  private itemEpoch(key: string): number {
+    const cached = this.itemEpochs.get(key);
+    if (cached !== undefined) return cached;
+    const row = this.store.get("SELECT MAX(epoch) AS m FROM cli_agent_items WHERE session_key=?", key);
+    const val = Number(row?.m ?? 0);
+    const epoch = Number.isSafeInteger(val) && val >= 1 ? val : 0;
+    if (epoch > 0) this.itemEpochs.set(key, epoch);
+    return epoch;
+  }
+
   private onItems(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.items" }>) {
     const key = cliKey(deviceId, message.ref);
     if (!this.sessionRow(key)) return;
+    const incomingEpoch = message.epoch;
+    const prevEpoch = this.itemEpoch(key);
+    if (incomingEpoch !== undefined && prevEpoch > 0 && incomingEpoch < prevEpoch) return;
+    if (incomingEpoch !== undefined && incomingEpoch > prevEpoch) this.itemEpochs.set(key, incomingEpoch);
+    const epoch = incomingEpoch ?? (prevEpoch || 1);
     const items = message.items.map(item => this.transcriptItem(key, item));
-    this.cacheItems(key, items, message.reset === true);
-    this.notify(key, { type: "items", key: asKey(key), items, ...(message.reset ? { reset: true } : {}), ...(message.continues ? { continues: true } : {}), ...(message.more ? { more: true } : {}) });
+    const removeIds = message.removeIds?.length ? message.removeIds : undefined;
+    const wipeCache = message.reset === true && (incomingEpoch === undefined || prevEpoch === 0 || incomingEpoch > prevEpoch);
+    const spanReset = message.reset === true && !wipeCache;
+    this.cacheItems(key, items, { reset: wipeCache, spanReset, removeIds, epoch });
+    this.notify(key, {
+      type: "items",
+      key: asKey(key),
+      items,
+      ...(incomingEpoch !== undefined ? { epoch: incomingEpoch } : {}),
+      ...(removeIds ? { removeIds } : {}),
+      ...(message.reset ? { reset: true } : {}),
+      ...(message.continues ? { continues: true } : {}),
+      ...(message.more ? { more: true } : {}),
+    });
   }
 
   private transcriptItem(key: string, raw: CliItem): CliItem {
@@ -918,18 +946,63 @@ export class CliAgentHub {
     return text === item.text ? item : { ...item, text };
   }
 
-  /** Items are encrypted at rest; the cache keeps the newest CORE_ITEM_CACHE per session. */
-  private cacheItems(key: string, items: CliItem[], reset: boolean) {
+  /** Items are encrypted at rest; the cache keeps the newest CORE_ITEM_CACHE per session ordered by (seq, ts, rowid). */
+  private cacheItems(
+    key: string,
+    items: CliItem[],
+    options: { reset?: boolean; spanReset?: boolean; removeIds?: readonly string[]; epoch?: number } = {},
+  ) {
+    const epoch = options.epoch ?? (this.itemEpoch(key) || 1);
     this.store.transaction(() => {
-      if (reset) this.store.run("DELETE FROM cli_agent_items WHERE session_key=?", key);
+      if (options.reset) {
+        this.store.run("DELETE FROM cli_agent_items WHERE session_key=?", key);
+      } else if (options.spanReset && items.length > 0) {
+        let minSeq = Number.POSITIVE_INFINITY;
+        let maxSeq = 0;
+        for (const item of items) {
+          if (item.seq !== undefined && item.seq > 0) {
+            if (item.seq < minSeq) minSeq = item.seq;
+            if (item.seq > maxSeq) maxSeq = item.seq;
+          }
+        }
+        if (minSeq < Number.POSITIVE_INFINITY && maxSeq > 0) {
+          const bounds = this.store.get(
+            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM cli_agent_items WHERE session_key=? AND seq>0",
+            key,
+          );
+          const minExisting = Number(bounds?.min_seq ?? 0);
+          const maxExisting = Number(bounds?.max_seq ?? 0);
+          if (maxExisting > 0 && maxSeq < minExisting) {
+            // Stale snapshot strictly older than everything cached; keep current cache intact.
+            return;
+          }
+          if (maxExisting > 0 && maxExisting < minSeq) {
+            // Disjoint newer window (reconnect after a long gap): replace cache to avoid a silent middle hole.
+            this.store.run("DELETE FROM cli_agent_items WHERE session_key=?", key);
+          } else {
+            // Contiguous overlap: clear legacy unsequenced rows and replace only [minSeq, maxSeq],
+            // preserving both older cached items (< minSeq) and any newer live items (> maxSeq).
+            this.store.run(
+              "DELETE FROM cli_agent_items WHERE session_key=? AND (seq=0 OR (seq>=? AND seq<=?))",
+              key, minSeq, maxSeq,
+            );
+          }
+        }
+      }
+      if (options.removeIds?.length) {
+        for (const itemId of options.removeIds) {
+          this.store.run("DELETE FROM cli_agent_items WHERE session_key=? AND item_id=?", key, itemId);
+        }
+      }
       for (const item of items) {
+        const seq = item.seq ?? 0;
         this.store.run(
-          "INSERT INTO cli_agent_items(session_key,item_id,ts,body) VALUES(?,?,?,?) ON CONFLICT(session_key,item_id) DO UPDATE SET ts=excluded.ts,body=excluded.body",
-          key, item.id, item.ts, this.store.encrypt(JSON.stringify(item)),
+          "INSERT INTO cli_agent_items(session_key,item_id,ts,seq,epoch,body) VALUES(?,?,?,?,?,?) ON CONFLICT(session_key,item_id) DO UPDATE SET ts=excluded.ts,seq=CASE WHEN excluded.seq>0 THEN excluded.seq ELSE cli_agent_items.seq END,epoch=MAX(cli_agent_items.epoch,excluded.epoch),body=excluded.body",
+          key, item.id, item.ts, seq, epoch, this.store.encrypt(JSON.stringify(item)),
         );
       }
       this.store.run(
-        "DELETE FROM cli_agent_items WHERE session_key=? AND rowid NOT IN (SELECT rowid FROM cli_agent_items WHERE session_key=? ORDER BY ts DESC,rowid DESC LIMIT ?)",
+        "DELETE FROM cli_agent_items WHERE session_key=? AND rowid NOT IN (SELECT rowid FROM cli_agent_items WHERE session_key=? ORDER BY seq DESC,ts DESC,rowid DESC LIMIT ?)",
         key, key, CORE_ITEM_CACHE,
       );
     });
@@ -939,19 +1012,26 @@ export class CliAgentHub {
     return normalizeCliTaskItem(JSON.parse(this.store.decrypt(String(body))) as CliItem);
   }
 
-  private cachedPage(key: string, before?: string): { items: CliItem[]; more: boolean } {
-    let boundary: { ts: number; rowid: number } | null = null;
+  /** Newest cached page (oldest first), for offline fallback and legacy stream downgrade. */
+  cachedPage(key: string, before?: string): { items: CliItem[]; more: boolean; epoch?: number } {
+    let boundary: { seq: number; ts: number; rowid: number } | null = null;
     if (before !== undefined) {
-      const row = this.store.get("SELECT ts,rowid FROM cli_agent_items WHERE session_key=? AND item_id=?", key, before);
+      const row = this.store.get("SELECT seq,ts,rowid FROM cli_agent_items WHERE session_key=? AND item_id=?", key, before);
       if (!row) return { items: [], more: false };
-      boundary = { ts: Number(row.ts), rowid: Number(row.rowid) };
+      boundary = { seq: Number(row.seq ?? 0), ts: Number(row.ts), rowid: Number(row.rowid) };
     }
-    const where = boundary ? "AND (ts<? OR (ts=? AND rowid<?))" : "";
-    const args = boundary ? [boundary.ts, boundary.ts, boundary.rowid] : [];
-    const rows = this.store.all(`SELECT body FROM cli_agent_items WHERE session_key=? ${where} ORDER BY ts DESC,rowid DESC LIMIT ?`, key, ...args, PAGE_SIZE + 1);
+    const where = boundary
+      ? "AND (seq<? OR (seq=? AND (ts<? OR (ts=? AND rowid<?))))"
+      : "";
+    const args = boundary ? [boundary.seq, boundary.seq, boundary.ts, boundary.ts, boundary.rowid] : [];
+    const rows = this.store.all(
+      `SELECT body FROM cli_agent_items WHERE session_key=? ${where} ORDER BY seq DESC,ts DESC,rowid DESC LIMIT ?`,
+      key, ...args, PAGE_SIZE + 1,
+    );
     const more = rows.length > PAGE_SIZE;
     const items = rows.slice(0, PAGE_SIZE).reverse().map((row) => this.decodeCachedItem(row.body));
-    return { items, more };
+    const epoch = this.itemEpoch(key);
+    return { items, more, ...(epoch > 0 ? { epoch } : {}) };
   }
 
   // -------------------------------------------------------------------------
@@ -1082,8 +1162,14 @@ export class CliAgentHub {
     let chosen: Record<string, string> | undefined;
     if (view.kind === "question" && decision === "allow") {
       chosen = answers;
-      if (!chosen || !Object.keys(chosen).length) throw new CliOpError("invalid");
-      for (const question of view.questions ?? []) if (typeof chosen[question.question] !== "string") throw new CliOpError("invalid");
+      const questions = view.questions ?? [];
+      const allOptional = questions.length > 0 && questions.every((question) => question.optional === true);
+      if (!allOptional && (!chosen || !Object.keys(chosen).length)) throw new CliOpError("invalid");
+      for (const question of questions) {
+        if (question.optional) continue;
+        if (!chosen || typeof chosen[question.question] !== "string") throw new CliOpError("invalid");
+      }
+      if (!chosen && allOptional) chosen = {};
     }
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=? WHERE id=? AND status='pending'",
@@ -1278,7 +1364,7 @@ export class CliAgentHub {
 
   /** Newest first. Reads the encrypted cache only; the device is not asked. */
   recentItems(key: string, limit = PAGE_SIZE): CliItem[] {
-    const rows = this.store.all("SELECT body FROM cli_agent_items WHERE session_key=? ORDER BY ts DESC,rowid DESC LIMIT ?", key, limit);
+    const rows = this.store.all("SELECT body FROM cli_agent_items WHERE session_key=? ORDER BY seq DESC,ts DESC,rowid DESC LIMIT ?", key, limit);
     return rows.map((row) => this.decodeCachedItem(row.body));
   }
 
@@ -1614,6 +1700,7 @@ export class CliAgentHub {
     this.archivedKeys.delete(key);
     this.sessionPermissions.delete(key);
     this.liveNexbotSessions.delete(key);
+    this.itemEpochs.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
     if (existed) this.emitList({ upserts: [], removes: [asKey(key)] });
@@ -1695,15 +1782,20 @@ export class CliAgentHub {
   }
 
   /** Read-only transcript requests can shrink to fit the executor's reply limit. */
-  async items(actor: string, key: string, before?: string): Promise<{ items: CliItem[]; more: boolean }> {
+  async items(actor: string, key: string, before?: string): Promise<{ items: CliItem[]; more: boolean; epoch?: number }> {
     const parsed = this.requireKey(key);
     for (let limit = PAGE_SIZE; ; limit = Math.floor(limit / 2)) {
       try {
         const result = await this.op(actor, parsed.deviceId, key, "read", { ref: parsed.ref, ...(before ? { before } : {}), limit });
         if (!this.sessionRow(key)) return { ...result, items: result.items.map(privateImageItem) };
         const items = result.items.map(item => this.transcriptItem(key, item));
-        if (this.sessionRow(key)) this.cacheItems(key, items, false);
-        return { ...result, items };
+        const epoch = result.epoch;
+        const prevEpoch = this.itemEpoch(key);
+        if (epoch !== undefined && epoch > prevEpoch) this.itemEpochs.set(key, epoch);
+        if (this.sessionRow(key) && (epoch === undefined || prevEpoch === 0 || epoch >= prevEpoch)) {
+          this.cacheItems(key, items, { epoch: epoch ?? (prevEpoch || 1) });
+        }
+        return { ...result, items, ...(epoch !== undefined ? { epoch } : prevEpoch > 0 ? { epoch: prevEpoch } : {}) };
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;
         if (error.code === "too_large" && limit > 1) continue;
@@ -1732,14 +1824,17 @@ export class CliAgentHub {
     this.requireKey(key);
     const session = this.sessionRow(key);
     if (!session) return null;
-    const row = this.store.get("SELECT body,ts,rowid FROM cli_agent_items WHERE session_key=? AND item_id=?", key, itemId);
+    const row = this.store.get("SELECT body,seq,ts,rowid FROM cli_agent_items WHERE session_key=? AND item_id=?", key, itemId);
     if (!row) return null;
     const item = this.decodeCachedItem(row.body);
     if (item.kind !== "assistant" || item.text !== source) return null;
     if (options.manual || options.settled) return item.text;
+    const seq = Number(row.seq ?? 0);
+    const ts = Number(row.ts);
+    const rowid = Number(row.rowid);
     const following = this.store.all(
-      "SELECT body FROM cli_agent_items WHERE session_key=? AND (ts>? OR (ts=? AND rowid>?)) ORDER BY ts,rowid",
-      key, Number(row.ts), Number(row.ts), Number(row.rowid),
+      "SELECT body FROM cli_agent_items WHERE session_key=? AND (seq>? OR (seq=? AND (ts>? OR (ts=? AND rowid>?)))) ORDER BY seq,ts,rowid",
+      key, seq, seq, ts, ts, rowid,
     ).map(entry => this.decodeCachedItem(entry.body));
     const running = session.state === "running";
     return translatableCliReplies([item, ...following], running).has(item.id) ? item.text : null;
