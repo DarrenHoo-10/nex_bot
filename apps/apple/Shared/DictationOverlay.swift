@@ -154,7 +154,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                         locationX: value.location.x,
                                         screenWidth: currentWindowWidth()
                                     )
-                                } else if hypot(value.translation.width, value.translation.height) > 10 {
+                                } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
                                     cancelledByMove = true
                                     armTask?.cancel()
                                     armTask = nil
@@ -169,7 +169,8 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     controller.endHold(
                                         translation: value.translation,
                                         locationX: value.location.x,
-                                        screenWidth: currentWindowWidth()
+                                        screenWidth: currentWindowWidth(),
+                                        onShortTap: onTapToType
                                     )
                                 } else if !cancelledByMove {
                                     onTapToType()
@@ -178,6 +179,8 @@ private struct DictationHoldFieldModifier: ViewModifier {
                             }
                     )
                     .accessibilityLabel("按住转文字，轻点输入文字")
+                    .accessibilityAction { onTapToType() }
+                    .accessibilityHidden(!showBar)
                 }
             }
             .onChange(of: gestureActive) { _, active in
