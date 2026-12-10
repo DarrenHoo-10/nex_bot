@@ -127,7 +127,7 @@ public final class AppModel {
         phase = .loggedOut(error: nil)
     }
 
-    /// iOS: pass `scenePhase == .active`. Backgrounding closes the stream; returning does a full refresh.
+    /// iOS: pass `scenePhase == .active`. Returning reopens the stream and checks its sync revision.
     public func setForeground(_ active: Bool) {
         if active {
             workspace?.start()

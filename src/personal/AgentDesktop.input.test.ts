@@ -24,6 +24,8 @@ const sources: FakeEventSource[] = [];
 const observers: FakeResizeObserver[] = [];
 class FakeEventSource {
   onerror: ((event: Event) => void) | null = null;
+  onopen: ((event: Event) => void) | null = null;
+  readyState = 0;
   private listeners = new Map<string, (event: Event) => void>();
   constructor(public url: string) { sources.push(this); }
   addEventListener(type: string, listener: (event: Event) => void) { this.listeners.set(type, listener); }
@@ -827,6 +829,31 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   expect(mainCall?.conversationId).toBeUndefined();
   await act(async () => { bubble!.click(); });
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 12, conversationId: topic.conversationId });
+});
+
+it("keeps the loaded workspace on foreground and refetches only when the sync revision advances", async () => {
+  const version = { ...sync, revision: 1 };
+  state = { ...state, sync: version };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "warm-workspace" })); });
+  const events = sources.at(-1)!;
+  events.readyState = 1;
+  await act(async () => { events.onopen?.(new Event("open")); events.emit("change", version); });
+  fixture.api.mockClear();
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    events.onopen?.(new Event("open"));
+    events.emit("change", version);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.some(([route]) => route.startsWith("state?view=workspace"))).toBe(false);
+  expect(container.querySelector(".boot")).toBeNull();
+
+  state = { ...state, sync: { ...version, revision: 2 } };
+  await act(async () => {
+    events.emit("change", state.sync);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace"))).toHaveLength(1);
 });
 
 it("marks loaded messages read as soon as the window regains focus", async () => {

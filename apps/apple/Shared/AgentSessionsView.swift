@@ -91,10 +91,9 @@ struct AgentSessionsView: View {
 
     private var linkText: String {
         switch model.link {
-        case .connecting: "正在连接"
-        case .reconnecting: "正在重新连接"
+        case .connecting where !model.loaded: "正在连接"
         case .closed: "连接已断开"
-        case .idle, .open: ""
+        case .idle, .connecting, .open, .reconnecting: ""
         }
     }
 

@@ -416,7 +416,7 @@ public final class WorkspaceStore {
 
     // MARK: Lifecycle
 
-    /// Opens the event stream and the fallback timer and does a full refresh. Call again after ``stop()`` (iOS foreground).
+    /// Opens the event stream and the fallback timer. A warm start waits for the stream's sync revision.
     public func start() {
         guard !ended, !started else { return }
         started = true
@@ -450,16 +450,15 @@ public final class WorkspaceStore {
                 }
             }
         }
-        scheduleRefresh(after: 0)
+        if state == nil { scheduleRefresh(after: 0) }
         if account == nil { Task { await loadAccount() } }
         Task { await refreshSessionIfNeeded() }
     }
 
-    /// Reopens the event stream and refreshes immediately (e.g. after macOS sleep/wake).
+    /// Reopens the event stream immediately (e.g. after macOS sleep/wake).
     public func recoverAfterWake() {
         guard started, !ended else { return }
         openStream()
-        scheduleRefresh(after: 0)
         Task { await refreshSessionIfNeeded() }
     }
 
@@ -595,7 +594,10 @@ public final class WorkspaceStore {
         switch event {
         case .connected:
             needsLiveCatchUp = true
-            if activeTopic?.id.isEmpty == false { topicCatchUpRequired = true; topicRecovery += 1 }
+            if let topic = activeTopic, !topic.id.isEmpty {
+                topicCatchUpRequired = true
+                if state?.unfinishedTask(botID: topic.bot) != nil || !topicLiveReplies.isEmpty { topicRecovery += 1 }
+            }
         case .event(let e):
             lastFrame = Date()
             if let id = e.id { lastEventID = id }
@@ -629,7 +631,14 @@ public final class WorkspaceStore {
         scopeTodoDrafts(to: change.sync)
         if (change.reset && change.sync.revision == nil)
             || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
-        if needsLiveCatchUp || change.sync.revision == nil || sync != change.sync { scheduleRefresh() }
+        let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
+        let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
+        if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
+            scheduleRefresh()
+        } else {
+            needsLiveCatchUp = false
+            if connection != .connected { connection = .connected; notice = nil }
+        }
     }
 
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.

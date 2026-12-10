@@ -156,6 +156,28 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
 });
 
 describe("session list", () => {
+  it("keeps automatic reconnects out of the conversation header", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1", { sidebarList: false, onSwitchMode: () => {} });
+    await act(async () => socket.open());
+    const notice = () => container.querySelector(".cli-link-state");
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        socket.onclose?.({ code: 1001 });
+        window.dispatchEvent(new Event("online"));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(stream.status).toBe("reconnecting");
+      expect(notice()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(stream.status).toBe("reconnecting");
+      expect(notice()).toBeNull();
+      await act(async () => socket.open());
+      expect(stream.status).toBe("open");
+      expect(notice()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
     const onSwitchMode = vi.fn();
     await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });

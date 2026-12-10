@@ -24,18 +24,12 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     /**
-     * A phone that was dark while Core finished a turn must resync the moment
-     * the screen comes back, not wait for the next poll: backgrounding closes
-     * the stream on purpose (no closed-app push in v1), so waking is the first
-     * chance to catch up.
+     * Restore the live stream on screen wake so a phone can catch up right away.
      */
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    repository.setForeground(true)
-                    repository.retry()
-                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> repository.setForeground(true)
             }
         }
     }
