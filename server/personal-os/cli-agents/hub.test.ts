@@ -1481,6 +1481,27 @@ describe("search, launch options and attachments", () => {
     }
   });
 
+  it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-permissions", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const key = keyOf(device, nativeId, "agy");
+    const ref = `agy:${nativeId}`;
+    const session = wire(nativeId, { engine: "agy", state: "stopped" });
+    device.onOp = (message) => message.op === "continue" ? { ok: true, result: { ref } } : defaultOp(message);
+    device.sessions([session], { full: true });
+    await until(() => f.app.cliHub.session(key), "Antigravity listed");
+    expect((await f.call("cli-agents/continue", { key, permissions: "full" })).status).toBe(200);
+
+    device.sessions([], inventory === "snapshot" ? { full: true } : { removes: [ref] });
+    await until(() => f.app.cliHub.session(key) === null, "Antigravity removed from the list");
+    device.sessions([session]);
+    const rediscovered = await until(() => f.app.cliHub.session(key), "Antigravity listed again");
+    expect(rediscovered.permissions).toBe("full");
+    expect((await f.call("cli-agents/continue", { key })).status).toBe(200);
+    expect(device.ops("continue").at(-1)!.args).toEqual({ ref, permissions: "full" });
+  });
+
   it("passes each session's context usage to the page, and a change of usage alone", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "context", { cap: FULL });

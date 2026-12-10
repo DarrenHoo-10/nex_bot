@@ -262,7 +262,7 @@ export class CliAgentHub {
   private readonly telemetries = new Map<string, CliSessionTelemetry>();
   /** sessions reported as natively archived by their harness; kept across brief disconnects and cleared on revoke/remove */
   private readonly archivedKeys = new Set<string>();
-  /** Last permission mode Core started or continued each session with, hydrated from `cli_agent_ops`. */
+  /** Last permission mode Core applied, hydrated from `cli_agent_ops` and kept across discovery gaps. */
   private readonly sessionPermissions = new Map<string, CliPermissionMode>();
   /** NexBot-launched sessions reported live on their device's connection, with that connection's generation; cleared on disconnect/stop/remove. */
   private readonly liveNexbotSessions = new Map<string, number>();
@@ -860,7 +860,7 @@ export class CliAgentHub {
         this.liveNexbotSessions.delete(key);
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.sessionPermissions.delete(key); this.liveNexbotSessions.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); }
     });
     for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
