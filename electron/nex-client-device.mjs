@@ -21,9 +21,9 @@ export class ClientDevice {
   // `sessionRefreshed` opts in to refreshing the login here; it must save the
   // rotated token, because the old one stops working. Hosts that refresh the
   // login themselves leave it out so two refreshers never rotate each other out.
-  constructor({ directory, safeStorage, request, createNode, changed = () => {}, interval = 15_000, sessionRefreshed }) {
-    Object.assign(this, { directory, safeStorage, request, createNode, changed, interval, sessionRefreshed });
-    this.generation = 0; this.queue = Promise.resolve(); this.status = "未连接"; this.refreshAfter = 0;
+  constructor({ directory, safeStorage, request, createNode, changed = () => {}, interval = 15_000, sessionRefreshed, machineId }) {
+    Object.assign(this, { directory, safeStorage, request, createNode, changed, interval, sessionRefreshed, machineId });
+    this.generation = 0; this.queue = Promise.resolve(); this.status = "未连接"; this.refreshAfter = 0; this.refreshCeiling = 0;
   }
   enqueue(work) {
     const result = this.queue.then(work);
@@ -52,12 +52,16 @@ export class ClientDevice {
   }
   async refreshSession(epoch) {
     const session = this.session, at = Date.now();
-    if (!this.sessionRefreshed || !this.valid(epoch) || session.expiresAt - at > REFRESH_LEAD_MS || at < this.refreshAfter) return;
+    if (!this.sessionRefreshed || !this.valid(epoch) || session.expiresAt - at > REFRESH_LEAD_MS || session.expiresAt <= this.refreshCeiling || at < this.refreshAfter) return;
     // A failed refresh keeps the current token; retry at most once a minute until it expires.
     this.refreshAfter = at + 60_000;
     let next;
     try { next = await this.request(session.origin, "/api/auth/refresh", {}, session.token); } catch { return; }
     if (typeof next?.token !== "string" || !next.token || next.sessionId !== session.sessionId || next.coreId !== session.coreId || !(next.expiresAt > Date.now())) return;
+    // If Core cannot extend past the refresh window (e.g. hard upstream expiry ceiling),
+    // stop polling refresh every minute so we do not hammer the endpoint or race with cookies.
+    if (next.expiresAt - Date.now() <= REFRESH_LEAD_MS) this.refreshCeiling = next.expiresAt;
+    if (next.token === session.token && next.expiresAt === session.expiresAt) return;
     if (this.session === session) this.session = { ...session, token: next.token, expiresAt: next.expiresAt };
     // Save the rotated token even if this login stopped meanwhile: the old one is already dead.
     try { await this.sessionRefreshed(next); } catch {}
@@ -65,7 +69,7 @@ export class ClientDevice {
   start(session) {
     const epoch = ++this.generation;
     clearTimeout(this.timer);
-    this.session = { ...session }; this.error = ""; this.status = "正在连接此电脑";
+    this.session = { ...session }; this.error = ""; this.status = "正在连接此电脑"; this.refreshAfter = 0; this.refreshCeiling = 0;
     return this.enqueue(async () => {
       await this.closeRuntime();
       if (!this.valid(epoch)) return;
@@ -92,7 +96,8 @@ export class ClientDevice {
       this.record = undefined;
     }
     if (!this.record) {
-      const pair = await this.request(session.origin, "/api/devices", { name: session.name }, session.token);
+      const platform = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : "windows";
+      const pair = await this.request(session.origin, "/api/devices", { name: session.name, platform, ...(this.machineId ? { machineId: this.machineId } : {}) }, session.token);
       if (!this.valid(epoch)) {
         await this.request(session.origin, "/api/devices/revoke", { id: pair.deviceId }, session.token).catch(() => {}); return;
       }

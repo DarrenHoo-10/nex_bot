@@ -161,7 +161,7 @@ final class SyncTests: XCTestCase {
         await store.refresh()
         core.handle { _ in StubResponse(status: 502, headers: ["Content-Type": "application/json"], body: Data(#"{"error":"bad gateway"}"#.utf8)) }
         await store.refresh()
-        XCTAssertEqual(store.connection, .resyncing); XCTAssertEqual(store.notice, "正在重新同步…"); XCTAssertNil(store.state)
+        XCTAssertEqual(store.connection, .resyncing); XCTAssertEqual(store.notice, "正在重新同步…"); XCTAssertNotNil(store.state); XCTAssertEqual(store.conversation(for: "b1").messages.count, 3)
         core.handle(fake.handler)
         await store.refresh()
         XCTAssertEqual(store.connection, .connected); XCTAssertNil(store.notice); XCTAssertEqual(store.conversation(for: "b1").messages.count, 3)

@@ -1,6 +1,8 @@
 // NexAgent read-only `nex todo` Core service.
 // Bridges device-forwarded `cli.todo.call` RPCs from live NexBot-launched CLI
-// sessions to the user's workspace TodoModule (`list` / `show`).
+// sessions to the user's workspace TodoModule (`list` / `show`). The same
+// channel answers `nex linux command` (`linux.command`): a one-time install
+// command that pairs a Linux server, which the session then runs over SSH.
 import { ITEM_TEXT_MAX } from "../../../shared/cli-agents.ts";
 import type { TodoItem, TodoStatus } from "../../../shared/personal-todos.ts";
 import type { CoreStore } from "../store.ts";
@@ -85,14 +87,16 @@ function compareTodos(a: EnrichedTodo, b: EnrichedTodo): number {
 export class CliTodoService {
   private readonly unsubCall: () => void;
   private readonly today: () => string;
+  private readonly linuxCommand?: () => { command: string; expiresAt: number };
 
   constructor(
     hub: CliAgentHub,
     private readonly store: CoreStore,
     private readonly todos: TodoModule,
-    options: { today?: () => string } = {},
+    options: { today?: () => string; linuxCommand?: () => { command: string; expiresAt: number } } = {},
   ) {
     this.today = options.today ?? todayForTodos;
+    this.linuxCommand = options.linuxCommand;
     this.unsubCall = hub.onTodoCall((deviceId, ref, command, args) => this.handle(deviceId, ref, command, args));
   }
 
@@ -124,6 +128,11 @@ export class CliTodoService {
         case "show":
         case "get":
           return this.handleShow(args);
+        case "linux.command": {
+          if (!this.linuxCommand) return { ok: false, error: "Core 暂不支持接入 Linux 机器" };
+          const pairing = this.linuxCommand();
+          return { ok: true, text: pairing.command, data: { command: pairing.command, expiresAt: pairing.expiresAt } };
+        }
         default:
           return { ok: false, error: `未知待办子命令: ${command}` };
       }

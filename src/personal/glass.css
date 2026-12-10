@@ -115,10 +115,8 @@
 /* ---------- Transcript ---------- */
 .rk-workspace .transcript {
   flex: 1; min-height: 0; max-width: 100%; padding: 12px 10px 20px; overflow-x: hidden; overflow-y: auto; overscroll-behavior-x: none; overflow-anchor: none; scroll-behavior: auto; scrollbar-width: thin;
-  -webkit-mask-image: linear-gradient(transparent 0, #000 22px, #000 calc(100% - 26px), transparent);
-  mask-image: linear-gradient(transparent 0, #000 22px, #000 calc(100% - 26px), transparent);
 }
-.rk-workspace .transcript-inner { display: flow-root; width: 100%; min-width: 0; max-width: min(700px, 100%); min-height: 100%; margin: 0 auto; box-sizing: border-box; }
+.rk-workspace .transcript-inner { display: flow-root; width: 100%; min-width: 0; max-width: min(1200px, 100%); min-height: 100%; margin: 0 auto; box-sizing: border-box; }
 .rk-workspace .day-divider { display: flex; justify-content: center; margin: 18px 0 4px; font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .rk-workspace .day-divider span { padding: 0; border: 0; background: none; font-size: inherit; font-weight: 500; color: inherit; }
 .rk-workspace .older { margin: 0 auto 8px; padding: 4px 12px; border-radius: 999px; }
@@ -162,7 +160,6 @@
    whole column widens proportionally to the chat area, so the card's left edge
    stays aligned with every message; a preview-only message drops its bubble
    chrome, and the card scrolls horizontally when content needs more room. */
-.rk-workspace .transcript-inner:has(.html-preview) { max-width: min(1200px, 100%); }
 .rk-workspace .message.assistant:has(.markdown > .html-preview:only-child) .message-body { width: 100%; }
 .rk-workspace .message.assistant:has(.markdown > .html-preview:only-child) .bubble { width: 100%; padding: 0; background: transparent; box-shadow: none; border-radius: 0; }
 .rk-workspace .processing-caption, .rk-workspace .message-body > .muted { margin: 2px 0 0 6px; font-size: 11px; }

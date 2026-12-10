@@ -1,5 +1,11 @@
 # Verifying OpenMausBot
 
+- [NexAgent 规范 (epoch, seq, removeIds) 消息同步重构与串行逐步审批 · 0.9.87 四端发布记录（2026-12-10）](transcript-sync-approvals-0987-release-20261210.md)
+- [全端语音交互重构、安卓麦克风权限、会话权限持久化与空队列误暂停修复 · 0.9.86 四端发布记录（2026-12-09）](dictation-permissions-0986-release-20261209.md)
+- [全端流式流畅度重构、后台保活防误断与 30 天登录态 · 0.9.85 四端发布记录（2026-12-09）](ui-jitter-keepalive-0985-release-20261209.md)
+- [Core 卡顿：飞书回复补投改为游标 · 仅 Core 部署（2026-12-08）](core-feishu-reply-cursor-20261208.md)
+- [Core 记忆索引空转、Android 白屏与 Windows 更新后重启 · 0.9.84 四端发布记录（2026-12-08）](core-loop-android-blank-0984-release-20261208.md)
+- [Core 卡顿：记忆主题索引空转修复 · 仅 Core 部署（2026-12-08）](core-topic-index-loop-20261208.md)
 - [Codex 分叉接管与目录信任卡片、iOS 发送可靠性及近期优化 · 0.9.83 四端发布记录（2026-12-07）](codex-takeover-trust-ios-send-0983-release-20261207.md)
 - [NexAgent 设置侧栏、工作树命名、设备/配额优化与记忆 v2 · 0.9.82 四端发布记录（2026-12-07）](nexagent-settings-0982-release-20261207.md)
 - [NexAgent 文件预览与 HTML 原型 · 0.9.81 四端发布记录（2026-12-06）](nexagent-file-preview-0981-release-20261206.md)

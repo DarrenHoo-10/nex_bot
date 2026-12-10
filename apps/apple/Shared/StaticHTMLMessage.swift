@@ -11,6 +11,7 @@ import AppKit
 struct StaticHTMLMessage: View {
     let fragment: String
     let fontSize: CGFloat
+    var pending: Bool = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @State private var height: CGFloat = 40
@@ -20,6 +21,7 @@ struct StaticHTMLMessage: View {
             StaticHTMLWebView(
                 html: StaticHTML.document(fragment: fragment, fontSize: Double(fontSize), dark: colorScheme == .dark),
                 width: geometry.size.width,
+                pending: pending,
                 height: $height,
                 openLink: { url in if StaticHTML.safeLink(url.absoluteString) { openURL(url) } }
             )
@@ -91,6 +93,7 @@ final class StaticHTMLWKWebView: WKWebView {
 @MainActor struct StaticHTMLWebView {
     let html: String
     let width: CGFloat
+    var pending: Bool = false
     @Binding var height: CGFloat
     let openLink: (URL) -> Void
 
@@ -129,9 +132,7 @@ final class StaticHTMLWKWebView: WKWebView {
         coordinator.openLink = openLink
         coordinator.webView = view
         if coordinator.html != html {
-            coordinator.html = html
-            coordinator.lastMeasuredWidth = width
-            coordinator.navigation = view.loadHTMLString(html, baseURL: nil)
+            coordinator.scheduleLoad(html, width: width, pending: pending, into: view)
         } else if abs(coordinator.lastMeasuredWidth - width) > 0.5 {
             coordinator.lastMeasuredWidth = width
             coordinator.scheduleMeasure(view)
@@ -145,6 +146,7 @@ extension StaticHTMLWebView: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) { update(view, coordinator: context.coordinator) }
     static func dismantleNSView(_ view: WKWebView, coordinator: StaticHTMLCoordinator) {
         (view as? StaticHTMLWKWebView)?.onWidthChange = nil
+        coordinator.cancelPendingLoad()
         coordinator.webView = nil
         view.stopLoading()
         view.navigationDelegate = nil
@@ -156,6 +158,7 @@ extension StaticHTMLWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView { makeWebView(context.coordinator) }
     func updateUIView(_ view: WKWebView, context: Context) { update(view, coordinator: context.coordinator) }
     static func dismantleUIView(_ view: WKWebView, coordinator: StaticHTMLCoordinator) {
+        coordinator.cancelPendingLoad()
         coordinator.webView = nil
         view.stopLoading()
         view.navigationDelegate = nil
@@ -173,8 +176,42 @@ extension StaticHTMLWebView: UIViewRepresentable {
     var height: Binding<CGFloat>
     var openLink: (URL) -> Void
     private var measureScheduled = false
+    private var pendingLoadTask: Task<Void, Never>?
+    private var queuedHTML: String?
+    private var lastLoadAt: Date = .distantPast
 
     init(height: Binding<CGFloat>, openLink: @escaping (URL) -> Void) { self.height = height; self.openLink = openLink }
+
+    func cancelPendingLoad() {
+        pendingLoadTask?.cancel()
+        pendingLoadTask = nil
+        queuedHTML = nil
+    }
+
+    func scheduleLoad(_ nextHTML: String, width: CGFloat, pending: Bool, into view: WKWebView) {
+        lastMeasuredWidth = width
+        if !pending || html.isEmpty || Date().timeIntervalSince(lastLoadAt) >= 0.32 {
+            pendingLoadTask?.cancel()
+            pendingLoadTask = nil
+            queuedHTML = nil
+            html = nextHTML
+            lastLoadAt = Date()
+            navigation = view.loadHTMLString(nextHTML, baseURL: nil)
+            return
+        }
+        queuedHTML = nextHTML
+        guard pendingLoadTask == nil else { return }
+        pendingLoadTask = Task { @MainActor [weak self, weak view] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, let view, let latest = self.queuedHTML else { return }
+            self.pendingLoadTask = nil
+            self.queuedHTML = nil
+            guard self.html != latest else { return }
+            self.html = latest
+            self.lastLoadAt = Date()
+            self.navigation = view.loadHTMLString(latest, baseURL: nil)
+        }
+    }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "nexChartHeight", message.frameInfo.isMainFrame,

@@ -1,6 +1,6 @@
 import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight, GitBranch } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
@@ -40,6 +40,8 @@ export function transferComposerDraft(from:string,to:string){
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
+/** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
+export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
 export const NATIVE_QUEUED_NOTE = "已加入 Codex 队列";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
 
@@ -47,6 +49,7 @@ export const WAITING_NOTE = "将在电脑上回答问题后读取";
 export function deliveryNote(result: unknown): string {
   const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
   if (sent.nativeQueued) return NATIVE_QUEUED_NOTE;
+  if (sent.held) return HELD_NOTE;
   return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
@@ -428,6 +431,15 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
     setNote(deliveryNote(result));
   };
 
+  useLayoutEffect(() => {
+    const el = draftRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    }
+  }, [text]);
+
   return (
     <form ref={formRef} className="cli-composer na-message-box" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && companionsEnabled !== false ? (
@@ -475,12 +487,12 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
           </span>
         </div>
       ) : (
-        <div className="na-queued" key={entry.id}>
+        <div className="na-queued" key={entry.id} data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
           <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span>
           <span className="na-queued-text" title={entry.text}>{entry.text}</span>
           {entry.status==="uncertain" ? <small className="na-queued-state" role="status">待确认</small> : null}
           {entry.status==="failed" ? <small className="na-queued-state" data-tone="error" role="alert">{session.engine === "codex" && entry.errorCode === "read_only" ? "消息未发送，请检查 Codex 终端" : "发送失败"}</small> : null}
-          {entry.status==="pending" || entry.status==="failed" ? <span className="na-queued-actions">
+          {entry.version > 0 && (entry.status==="pending" || entry.status==="failed") ? <span className="na-queued-actions">
             {entry.status==="pending" && onQueueSteer && canSteer ? <button type="button" onClick={()=>{steered.current=entry.id;void run(()=>onQueueSteer(entry.id, entry.version)).then(done=>{if(done)steered.current=null})}}><CornerUpRight size={14} aria-hidden="true"/>{steerLabel}</button> : null}
             {onQueueEdit ? <button type="button" className="is-icon" aria-label={"编辑排队消息 "+(i+1)} data-tip="编辑" onClick={()=>setEditingQueue({id:entry.id,version:entry.version,text:entry.text})}><Pencil size={13}/></button> : null}
             {onQueueWithdraw ? <button type="button" className="is-icon" aria-label="撤销" data-tip="撤销" onClick={()=>void run(()=>onQueueWithdraw(entry.id, entry.version))}><Undo2 size={14}/></button> : null}
@@ -508,7 +520,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
         placeholder={starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
-        rows={Math.min(5, Math.max(1, text.split("\n").length))}
+        rows={1}
         value={text}
         onChange={(event) => {change(event.target.value);const slash = !!canListSkills && /^\/\S*$/.test(event.target.value); setSlashSearch(slash); setPanel(slash ? "skill" : null)}}
         onCompositionEnd={() => { imeEndedAt.current = Date.now(); }}

@@ -23,9 +23,9 @@ export interface TranscriptReaderOptions {
   transcript?: HarnessTranscriptStrategy;
   /** id prefix for records without a native id; defaults to the file name */
   segment?: string;
-  onItems?: (items: CliItem[]) => void;
+  onItems?: (items: CliItem[], epoch: number) => void;
   /** the file shrank, was replaced, or turned out to be a v2 Codex file */
-  onReset?: (page: ReaderPage) => void;
+  onReset?: (page: ReaderPage, epoch: number) => void;
   onRow?: (update: RowUpdate) => void;
   /** stat fallback interval, default 1000 */
   pollMs?: number;
@@ -40,6 +40,7 @@ type ReaderContext = ItemContext & { compact?: { ts: number; sources: Set<string
 const DEFAULT_CHUNK = 1024 * 1024;
 const LOOKAHEAD_LINES = 200;
 const ID_CACHE_MAX = 20_000;
+const LINE_SEQ_STRIDE = 64;
 
 function yieldLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -85,6 +86,11 @@ export class TranscriptReader {
     this.transcript = options.transcript ?? harnessFor(options.engine)?.transcript;
     this.segment = options.segment ?? path.basename(options.path).replace(/\.jsonl$/i, "");
     this.chunk = Math.max(64, options.chunkBytes ?? DEFAULT_CHUNK);
+  }
+
+  /** Monotonic generation of this file reader (>= 1); increments only on truncation/rotation/format reset. */
+  get epoch(): number {
+    return this.generation + 1;
   }
 
   /** Loads the newest page, then follows the file. */
@@ -236,7 +242,7 @@ export class TranscriptReader {
   private async reset(): Promise<void> {
     this.generation += 1;
     const page = await this.load();
-    if (!this.closed) this.opts.onReset?.(page);
+    if (!this.closed) this.opts.onReset?.(page, this.epoch);
   }
 
   // -------------------------------------------------------------------------
@@ -367,14 +373,21 @@ export class TranscriptReader {
     return { imageRef: imageLocator, segment: this.segment, offset: 0, codexV2: this.alternateFormat, tools, shareTools: share };
   }
 
-  /** Maps lines in order. Items are returned with their line offsets. */
+  /** Maps lines in order. Assigns deterministic byte-offset `seq` when the harness didn't supply a native `seq`. */
   private mapLines(lines: { text: string; offset: number }[], ctx: ReaderContext, onRow?: (u: RowUpdate) => void): { item: CliItem; offset: number }[] {
     const out: { item: CliItem; offset: number }[] = [];
     for (const line of lines) {
       const mapped = this.mapLine(line.text, line.offset, ctx);
       if (!mapped) continue;
       if (mapped.row) onRow?.(mapped.row);
-      for (const item of mapped.items) out.push({ item, offset: line.offset });
+      for (let i = 0; i < mapped.items.length; i++) {
+        const item = mapped.items[i]!;
+        // Shared tool items already carry the seq from their initial tool_use line; preserve it on tool_result updates.
+        if (item.seq === undefined) {
+          item.seq = line.offset * LINE_SEQ_STRIDE + Math.min(i, LINE_SEQ_STRIDE - 1) + 1;
+        }
+        out.push({ item, offset: line.offset });
+      }
     }
     return out;
   }
@@ -517,7 +530,7 @@ export class TranscriptReader {
         this.tailCompact = ctx.compact;
         for (const entry of mapped) this.remember(entry.item.id, entry.offset);
         for (let i = 0; i < mapped.length; i += MAX_ITEMS_PER_MESSAGE) {
-          this.opts.onItems?.(mapped.slice(i, i + MAX_ITEMS_PER_MESSAGE).map((entry) => entry.item));
+          this.opts.onItems?.(mapped.slice(i, i + MAX_ITEMS_PER_MESSAGE).map((entry) => entry.item), this.epoch);
         }
         if (bytesRead < buf.length) break;
         await yieldLoop();

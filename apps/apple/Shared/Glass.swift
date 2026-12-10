@@ -159,14 +159,16 @@ private struct DocumentHeightKey: PreferenceKey {
 }
 
 /// A long reply: outline chips from its own headings, a body clamped to about 230pt that fades out, and 展开全文 / 收起.
+/// Starts clamped on the first frame so long replies never flash at full 2000pt height before collapsing.
 struct DocumentCard<Content: View>: View {
     let outline: [String]
     var tail = true
+    var initiallyTall = true
     @ViewBuilder let content: () -> Content
     @State private var open = false
-    @State private var natural: CGFloat = 0
+    @State private var measuredTall: Bool?
     private let clamp: CGFloat = 230
-    private var tall: Bool { natural > clamp + 8 }
+    private var tall: Bool { measuredTall ?? initiallyTall }
     private var clamped: Bool { tall && !open }
 
     var body: some View {
@@ -214,7 +216,11 @@ struct DocumentCard<Content: View>: View {
                 .accessibilityLabel(open ? "收起" : "展开全文")
             }
         }
-        .onPreferenceChange(DocumentHeightKey.self) { natural = $0 }
+        .onPreferenceChange(DocumentHeightKey.self) { height in
+            guard height > 0 else { return }
+            let next = height > clamp + 8
+            if measuredTall != next { measuredTall = next }
+        }
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface(shape)
         .clipShape(shape)

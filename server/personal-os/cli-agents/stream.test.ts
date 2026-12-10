@@ -375,6 +375,39 @@ describe("list and transcript", () => {
     browser.send({ type: "sub.session", key });
     expect(await browser.find("error")).toMatchObject({ code: "not_found", message: key });
   });
+
+  it("delivers atomic removeIds deltas to sync: 2 subscribers while downgrading legacy subscribers to reset snapshots", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f.origin, f.call, undefined, "mac");
+    device.sessions([wire("a")], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 1, "listed");
+    const key = `${device.id}:claude:a`;
+    const initial = [{ ...item(1, "hello"), seq: 1000 }, { ...item(2, "live-draft"), seq: 1500 }];
+    device.onOp = (message) => message.op === "read" ? { ok: true, result: { items: initial, more: false, epoch: 1 } } : defaultOp(message);
+
+    const v2 = await connectBrowser(f.origin, { cookie: OWNER });
+    const legacy = await connectBrowser(f.origin, { cookie: OWNER });
+    v2.send({ type: "sub.session", key, sync: 2 });
+    legacy.send({ type: "sub.session", key });
+    await v2.find("items", (m) => m.reset === true);
+    await legacy.find("items", (m) => m.reset === true);
+    await until(() => device.ops("watch").length === 1, "watch started");
+
+    // Seed cache so legacy downgrade has authoritative state
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 1, reset: true, items: initial });
+    await until(() => f.app.cliHub.cachedPage(key).items.length === 2, "cached initial");
+
+    const persisted = { ...item(3, "persisted-final"), seq: 2000 };
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 1, removeIds: [initial[1]!.id], items: [persisted] });
+
+    const v2Delta = await v2.find("items", (m) => Array.isArray(m.removeIds));
+    expect(v2Delta).toMatchObject({ key, epoch: 1, removeIds: [initial[1]!.id], items: [persisted] });
+    expect(v2Delta.reset).toBeUndefined();
+
+    const legacyDowngrade = await legacy.find("items", (m) => m.reset === true && m.items.some((x: { id: string }) => x.id === persisted.id));
+    expect(legacyDowngrade.removeIds).toBeUndefined();
+    expect(legacyDowngrade.items.map((x: { id: string }) => x.id)).toEqual([initial[0]!.id, persisted.id]);
+  });
 });
 
 describe("terminal", () => {

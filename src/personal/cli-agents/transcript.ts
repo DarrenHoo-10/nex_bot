@@ -1,21 +1,63 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { isCliCommandRecord, modelFailureReason, normalizeCliTaskItem, type CliItem } from "../../../shared/cli-agents";
+import { isCliCommandRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem } from "../../../shared/cli-agents";
+import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
 type ThinkingItem = Extract<CliItem, { kind: "thinking" }>;
 export type ActivityItem = ToolItem | ThinkingItem;
 
+function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** Fast structural check so unchanged items keep their object identity across resets and polls. */
+export function sameCliItem(a: CliItem, b: CliItem): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id || a.ts !== b.ts || a.seq !== b.seq) return false;
+  switch (a.kind) {
+    case "user":
+      return b.kind === "user" && a.text === b.text && a.queued === b.queued && a.queuedByUser === b.queuedByUser && sameStringList(a.images, b.images);
+    case "assistant":
+      return b.kind === "assistant" && a.text === b.text && a.replyPhase === b.replyPhase;
+    case "thinking":
+      return b.kind === "thinking" && a.text === b.text;
+    case "tool":
+      return b.kind === "tool" && a.name === b.name && a.input === b.input && a.status === b.status && a.output === b.output;
+    case "notice":
+      return b.kind === "notice" && a.level === b.level && a.text === b.text && a.taskEnd?.id === b.taskEnd?.id && a.taskEnd?.state === b.taskEnd?.state;
+    case "turn":
+      return b.kind === "turn" && a.phase === b.phase;
+  }
+}
+
 /** Adds pushed items. An id already shown is replaced in place (a tool call
  * gains its output and status); a new id goes after the last item that is not
  * newer than it. `reset` swaps the whole list for the pushed one. */
 export function mergeItems(existing: readonly CliItem[], incoming: readonly CliItem[], reset = false, appendInRecordOrder = false): CliItem[] {
-  if (reset) return dedupe(incoming);
-  const out = [...existing];
-  const index = new Map(out.map((item, at) => [item.id, at]));
+  if (reset) {
+    const page = dedupe(incoming);
+    if (page.length === existing.length && page.every((item, i) => sameCliItem(existing[i]!, item))) {
+      return existing as CliItem[];
+    }
+    return page;
+  }
+  if (!incoming.length) return existing as CliItem[];
+  let out: CliItem[] | null = null;
+  const index = new Map(existing.map((item, at) => [item.id, at]));
   for (const item of incoming) {
+    const target = out ?? existing;
     const at = index.get(item.id);
-    if (at !== undefined) { out[at] = item; continue; }
+    if (at !== undefined) {
+      if (sameCliItem(target[at]!, item)) continue;
+      if (!out) out = [...existing];
+      out[at] = item;
+      continue;
+    }
+    if (!out) out = [...existing];
     let position = out.length;
     while (!appendInRecordOrder && position > 0 && out[position - 1].ts > item.ts) position--;
     if (position === out.length) {
@@ -28,19 +70,198 @@ export function mergeItems(existing: readonly CliItem[], incoming: readonly CliI
     index.clear();
     out.forEach((entry, i) => index.set(entry.id, i));
   }
-  return out;
+  return out ?? (existing as CliItem[]);
 }
+
+const STALE_RESET_TOLERANCE_MS = 5_000;
 
 /** Applies a reset page (the newest page sent again). When the page starts at an item already shown,
  * everything before that item stays, so earlier pages the reader loaded survive; the page replaces the
  * rest. A page that shares nothing with what is shown replaces it all. `kept` says whether older
  * items were kept, in which case the page's own `more` no longer describes the list. */
 export function resetItems(existing: readonly CliItem[], incoming: readonly CliItem[]): { items: CliItem[]; kept: boolean } {
-  const page = dedupe(incoming);
+  const existingById = new Map(existing.map((item) => [item.id, item]));
+  const page = dedupe(incoming).map((item) => {
+    const prev = existingById.get(item.id);
+    return prev && sameCliItem(prev, item) ? prev : item;
+  });
   const at = page.length ? existing.findIndex((item) => item.id === page[0].id) : -1;
-  if (at <= 0) return { items: page, kept: false };
+  if (at <= 0) {
+    if (page.length === existing.length && page.every((item, i) => item === existing[i])) {
+      return { items: existing as CliItem[], kept: false };
+    }
+    return { items: page, kept: false };
+  }
   const fresh = new Set(page.map((item) => item.id));
-  return { items: [...existing.slice(0, at).filter((item) => !fresh.has(item.id)), ...page], kept: true };
+  const tailAfter = existing.slice(at).filter((item) => !fresh.has(item.id));
+  let maxPageTs = 0;
+  for (const item of page) if (item.ts > maxPageTs) maxPageTs = item.ts;
+  // Guard against a stale mid-history reset page silently slicing off newer user turns already shown.
+  if (maxPageTs > 0 && tailAfter.some((item) => item.kind === "user" && item.ts > maxPageTs + STALE_RESET_TOLERANCE_MS)) {
+    const pageById = new Map(page.map((item) => [item.id, item]));
+    const updated = existing.map((item) => pageById.get(item.id) ?? item);
+    if (updated.every((item, i) => item === existing[i])) {
+      return { items: existing as CliItem[], kept: true };
+    }
+    return { items: updated, kept: true };
+  }
+  const merged = [...existing.slice(0, at).filter((item) => !fresh.has(item.id)), ...page];
+  if (merged.length === existing.length && merged.every((item, i) => item === existing[i])) {
+    return { items: existing as CliItem[], kept: true };
+  }
+  return { items: merged, kept: true };
+}
+
+/** Canonical transcript state governed by `(epoch, seq)`. */
+export interface TranscriptSyncState {
+  epoch: number;
+  items: CliItem[];
+  more: boolean;
+}
+
+export interface TranscriptDelta {
+  items: readonly CliItem[];
+  removeIds?: readonly string[];
+  epoch?: number;
+  more?: boolean;
+}
+
+export interface TranscriptSnapshot {
+  items: readonly CliItem[];
+  more: boolean;
+  epoch?: number;
+}
+
+function seqBounds(items: readonly CliItem[]): { min: number; max: number } | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = 0;
+  for (const item of items) {
+    if (item.seq !== undefined && item.seq > 0) {
+      if (item.seq < min) min = item.seq;
+      if (item.seq > max) max = item.seq;
+    }
+  }
+  return max > 0 ? { min, max } : null;
+}
+
+/** Applies an incremental `(epoch, seq, removeIds)` update atomically.
+ * Stale epochs are dropped; `removeIds` are deleted before `items` are upserted;
+ * items with positive `seq` are positioned strictly by `seq` (never wall-clock `ts`). */
+export function applyTranscriptDelta(state: TranscriptSyncState, delta: TranscriptDelta): TranscriptSyncState {
+  if (delta.epoch !== undefined && state.epoch > 0 && delta.epoch < state.epoch) return state;
+  const nextEpoch = delta.epoch !== undefined ? Math.max(state.epoch, delta.epoch) : state.epoch;
+  const nextMore = delta.more !== undefined ? delta.more : state.more;
+
+  const removed = delta.removeIds?.length ? new Set(delta.removeIds) : null;
+  let out: CliItem[] | null = null;
+  if (removed) {
+    const filtered = state.items.filter((item) => !removed.has(item.id));
+    if (filtered.length !== state.items.length) out = filtered;
+  }
+
+  if (delta.items.length) {
+    const base = out ?? state.items;
+    const index = new Map(base.map((item, at) => [item.id, at]));
+    for (const item of delta.items) {
+      const target = out ?? state.items;
+      const at = index.get(item.id);
+      if (at !== undefined) {
+        const existing = target[at]!;
+        if (sameCliItem(existing, item)) continue;
+        if (!out) out = [...state.items];
+        const prevSeq = existing.seq ?? 0;
+        const nextSeq = item.seq ?? 0;
+        if (prevSeq > 0 && nextSeq > 0 && prevSeq !== nextSeq) {
+          out.splice(at, 1);
+          let pos = out.length;
+          while (pos > 0 && (out[pos - 1]!.seq ?? 0) > nextSeq) pos--;
+          out.splice(pos, 0, item);
+          index.clear();
+          out.forEach((entry, i) => index.set(entry.id, i));
+        } else {
+          out[at] = item;
+        }
+        continue;
+      }
+      if (!out) out = [...state.items];
+      const itemSeq = item.seq ?? 0;
+      let position = out.length;
+      if (itemSeq > 0) {
+        while (position > 0 && (out[position - 1]!.seq ?? 0) > itemSeq) position--;
+      }
+      if (position === out.length) {
+        out.push(item);
+        index.set(item.id, position);
+      } else {
+        out.splice(position, 0, item);
+        index.clear();
+        out.forEach((entry, i) => index.set(entry.id, i));
+      }
+    }
+  }
+
+  if (!out && nextEpoch === state.epoch && nextMore === state.more) return state;
+  return { epoch: nextEpoch, items: out ?? state.items, more: nextMore };
+}
+
+/** Applies an authoritative newest-page snapshot (HTTP `fetchItems`, WS `snapshot`, or WS `reset`).
+ * - Stale `epoch` (< `state.epoch`): dropped.
+ * - Strictly newer `epoch` (> `state.epoch` when `state.epoch > 0`): genuine rewind/truncation, clean replace.
+ * - Same `epoch` with positive `seq`: interval reconciliation:
+ *   - Strictly older (`maxP < minE`): stale snapshot, ignored.
+ *   - Disjoint newer (`maxE < minP`): clean replace (avoids silent middle gaps).
+ *   - Overlapping (`minE <= maxP && minP <= maxE`): keeps older loaded pages `< minP`,
+ *     replaces `[minP, maxP]` with the snapshot, and preserves newer live items `> maxP`.
+ * - Legacy unsequenced payloads fall back to `resetItems`. */
+export function applyTranscriptSnapshot(state: TranscriptSyncState, snapshot: TranscriptSnapshot): TranscriptSyncState {
+  if (snapshot.epoch !== undefined && state.epoch > 0 && snapshot.epoch < state.epoch) return state;
+  const nextEpoch = snapshot.epoch !== undefined ? Math.max(state.epoch, snapshot.epoch) : state.epoch;
+  const existingById = new Map(state.items.map((item) => [item.id, item]));
+  const page = dedupe(snapshot.items).map((item) => {
+    const prev = existingById.get(item.id);
+    return prev && sameCliItem(prev, item) ? prev : item;
+  });
+
+  if (snapshot.epoch !== undefined && state.epoch > 0 && snapshot.epoch > state.epoch) {
+    return { epoch: snapshot.epoch, items: page, more: snapshot.more };
+  }
+
+  if (!page.length) {
+    if (state.items.length) {
+      return nextEpoch === state.epoch ? state : { ...state, epoch: nextEpoch };
+    }
+    if (nextEpoch === state.epoch && snapshot.more === state.more) return state;
+    return { epoch: nextEpoch, items: state.items, more: snapshot.more };
+  }
+
+  const pageBounds = seqBounds(page);
+  const existingBounds = seqBounds(state.items);
+  if (pageBounds) {
+    if (!existingBounds) {
+      const sameList = page.length === state.items.length && page.every((item, i) => item === state.items[i]);
+      if (sameList && nextEpoch === state.epoch && snapshot.more === state.more) return state;
+      return { epoch: nextEpoch, items: sameList ? state.items : page, more: snapshot.more };
+    }
+    if (pageBounds.max < existingBounds.min) {
+      return nextEpoch === state.epoch ? state : { ...state, epoch: nextEpoch };
+    }
+    if (existingBounds.max < pageBounds.min) {
+      return { epoch: nextEpoch, items: page, more: snapshot.more };
+    }
+    const freshIds = new Set(page.map((item) => item.id));
+    const before = state.items.filter((item) => (item.seq ?? 0) > 0 && (item.seq ?? 0) < pageBounds.min && !freshIds.has(item.id));
+    const after = state.items.filter((item) => (item.seq ?? 0) > pageBounds.max && !freshIds.has(item.id));
+    const merged = [...before, ...page, ...after];
+    const nextMore = before.length > 0 ? state.more : snapshot.more;
+    const sameList = merged.length === state.items.length && merged.every((item, i) => item === state.items[i]);
+    if (sameList && nextEpoch === state.epoch && nextMore === state.more) return state;
+    return { epoch: nextEpoch, items: sameList ? state.items : merged, more: nextMore };
+  }
+
+  const next = resetItems(state.items, page);
+  const nextMore = next.kept ? state.more : snapshot.more;
+  if (next.items === state.items && nextEpoch === state.epoch && nextMore === state.more) return state;
+  return { epoch: nextEpoch, items: next.items, more: nextMore };
 }
 
 /** User messages in the list, to tell whether earlier turns are in view. */
@@ -274,4 +495,68 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
   }
   if (last) tails.add(last);
   return tails;
+}
+
+/** A message sent from this page that the session's records do not hold yet. */
+export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string; nativeQueued?: boolean }
+
+const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
+
+/** Index of the last item in `items` already present in `known`, or -1. */
+export function lastKnownIndex(items: readonly CliItem[], known: ReadonlySet<string>): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (known.has(items[i].id)) return i;
+  }
+  return -1;
+}
+
+/** First index after `lastKnownIndex` holding a fresh (non-synthetic, non-stale) item, or -1. */
+export function findPendingInsertIndex(
+  items: readonly CliItem[],
+  known: ReadonlySet<string>,
+  sentAt?: number,
+): number {
+  const start = lastKnownIndex(items, known) + 1;
+  const floor = sentAt !== undefined && sentAt > STALE_RESET_TOLERANCE_MS ? sentAt - STALE_RESET_TOLERANCE_MS : 0;
+  for (let i = start; i < items.length; i++) {
+    const item = items[i];
+    if (item.id.startsWith("pending:") || known.has(item.id)) continue;
+    if (floor > 0 && item.ts > 0 && item.ts < floor) continue;
+    return i;
+  }
+  return -1;
+}
+
+export function isNewAgentItem(item: CliItem, known: ReadonlySet<string>): boolean {
+  return item.kind !== "user" && item.kind !== "turn" && (item.kind !== "notice" || !!item.text) && !known.has(item.id);
+}
+
+/** Whether a new agent reply/activity appeared after the snapshot captured in `known`. */
+export function hasNewAgentItem(items: readonly CliItem[], known: ReadonlySet<string>): boolean {
+  const start = lastKnownIndex(items, known) + 1;
+  for (let i = start; i < items.length; i++) {
+    if (isNewAgentItem(items[i], known)) return true;
+  }
+  return false;
+}
+
+/** Drops each pending message once the records hold it: a user item that was not there at its
+ * send with the same text, or (once the agent has answered after it) the earliest such item.
+ * The same list when nothing settled. */
+export function settlePending<T extends { text: string; known?: ReadonlySet<string> }>(list: readonly T[], items: readonly CliItem[]): T[] {
+  if (!list.length) return list as T[];
+  const claimed = new Set<string>();
+  const next = list.filter((entry) => {
+    if (!entry.known) return true;
+    const known = entry.known;
+    const tail = items.slice(lastKnownIndex(items, known) + 1);
+    const fresh = tail.filter((item): item is Extract<CliItem, { kind: "user" }> => item.kind === "user" && !known.has(item.id) && !claimed.has(item.id));
+    const text = plainPendingText(entry.text);
+    const answered = tail.some((item) => isNewAgentItem(item, known));
+    const hit = fresh.find((item) => plainPendingText(item.text) === text) ?? (answered ? fresh[0] : undefined);
+    if (!hit) return true;
+    claimed.add(hit.id);
+    return false;
+  });
+  return next.length === list.length ? (list as T[]) : next;
 }

@@ -824,11 +824,19 @@ private struct AgentSideChatBody: View {
             }
 
             if !cards.isEmpty {
+                let pendingCards = cards.filter { model.cardState($0) == .pending }
+                let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
+                    ? cards
+                    : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
                 Divider().overlay(Theme.nexAgentBorder)
                 ScrollView {
                     VStack(spacing: 6) {
-                        ForEach(cards) { record in
-                            AgentRequestCard(model: model, record: record)
+                        ForEach(visibleCards) { record in
+                            AgentRequestCard(
+                                model: model,
+                                record: record,
+                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1
+                            )
                         }
                     }
                     .padding(10)

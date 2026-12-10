@@ -99,6 +99,8 @@ class Repository(
     private var backgroundJob: Job? = null
     private var started = false
     private var foreground = true
+    private var refreshInFlight = false
+    private var refreshCeiling = 0L
     private var cursor: String? = null
     private var loadedSync: SyncState? = null
     private data class History(val messages: List<MessageRow>, val hasMore: Boolean)
@@ -697,10 +699,18 @@ class Repository(
 
     private fun refreshSessionIfNeeded() {
         val connection = _state.value.connection ?: return
+        if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
         if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
+        refreshInFlight = true
         scope.launch {
             try {
                 val session = client?.refresh() ?: return@launch
+                if (SyncPolicy.shouldRefresh(clock(), session.expiresAt)) {
+                    refreshCeiling = session.expiresAt
+                } else {
+                    refreshCeiling = 0L
+                }
+                if (session.token == connection.token && session.expiresAt == connection.expiresAt) return@launch
                 val updated = connection.copy(
                     token = session.token,
                     sessionId = session.sessionId,
@@ -712,6 +722,8 @@ class Repository(
                 if (failure.status == 401) expire(connection, "登录已过期，请重新登录")
             } catch (_: Exception) {
                 // Keep the existing session; the stream will report a real loss.
+            } finally {
+                refreshInFlight = false
             }
         }
     }
@@ -724,6 +736,8 @@ class Repository(
         streamJob = null
         nativeChatVisible = false
         lastStreamFrameAt = null
+        refreshInFlight = false
+        refreshCeiling = 0L
         pollJob = null
         reloadJob = null
         backgroundJob = null

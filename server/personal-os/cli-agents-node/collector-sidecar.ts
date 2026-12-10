@@ -92,7 +92,7 @@ export interface ResolveCollectorBinaryOptions {
 }
 
 /**
- * Locate the bundled `tokendance-collector` binary (Windows & macOS desktop clients only).
+ * Locate the bundled `tokendance-collector` binary (Windows and macOS clients, and the Linux node).
  * Mirrors `locateHerdrCore` (`hc.ts`):
  *  1. Explicit override / env (`NEX_TOKENDANCE_COLLECTOR_BIN`, `TOKENDANCE_COLLECTOR_BIN`)
  *  2. Packaged `../tokendance-collector/<exe>` relative to `client-node/client-node.js`
@@ -122,8 +122,8 @@ export function resolveCollectorBinary(
     if (existsSync(candidate)) return path.resolve(candidate);
   }
 
-  // Only Windows and macOS desktop clients integrate the bundled collector sidecar.
-  if (platform !== "win32" && platform !== "darwin") return undefined;
+  // The desktop clients and the Linux node bundle the collector sidecar.
+  if (platform !== "win32" && platform !== "darwin" && platform !== "linux") return undefined;
 
   const exeName = platform === "win32" ? "tokendance-collector.exe" : "tokendance-collector";
   const here = path.dirname(fileURLToPath(opts.moduleUrl ?? import.meta.url));

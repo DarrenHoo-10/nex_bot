@@ -9,7 +9,7 @@ import { isLaunchKey } from "./launch-key";
 
 export const isVisibleQueueEntry = (entry: CliQueueEntry) => entry.status === "pending" || entry.status === "uncertain" || entry.status === "failed";
 
-export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey) {
+export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey, subscribe = true) {
   const [queue, setQueue] = useState<CliQueue | null>(null);
   const refresh = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
@@ -29,14 +29,14 @@ export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey) {
       revision++;
       setQueue(event.message.queue);
     });
-    const release = stream.subscribeSession(sessionKey);
+    const release = subscribe ? stream.subscribeSession(sessionKey) : undefined;
     void refresh.current();
     return () => {
       live = false;
       off();
-      release();
+      release?.();
     };
-  }, [stream, sessionKey]);
+  }, [stream, sessionKey, subscribe]);
   const refreshQueue = useCallback(() => refresh.current(), []);
   return { queue, refreshQueue };
 }

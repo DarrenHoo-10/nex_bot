@@ -18,9 +18,11 @@
 // transcript, until someone releases it on that computer. A prompting session
 // queues an undeclared message, and holds a `bypass` one. So the class sent is
 // the receiving session's own, read from the permission mode its transcript last
-// recorded: the user who owns the session is the one sending.
+// recorded: the user who owns the session is the one sending. Claude Code records
+// one with every user message and mode switch, so after a long turn the last one
+// can lie megabytes back: the transcript is searched backwards until it turns up.
 import { createHash, randomUUID } from "node:crypto";
-import { open, stat } from "node:fs/promises";
+import { type FileHandle, open, stat } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import type { CliDelivery, CliErrorCode, CliSessionState } from "../../../shared/cli-agents.ts";
@@ -79,6 +81,9 @@ export interface InboxResult {
   delivery: CliDelivery;
   /** The session waits for an answer on the computer; the message is read after that. */
   waiting: boolean;
+  /** An idle session did not take the message in: Claude Code is most likely holding it
+   * until someone allows it on that computer. Only ever with `unconfirmed`. */
+  held?: boolean;
 }
 
 /** Tells the session who is talking and how to ask back. The desktop app shows it in its
@@ -124,8 +129,27 @@ export function unwrapInboxWords(raw: string): { text: string } | { stop: true }
 /** Claude Code's permission class: `bypass` for a session that runs tools without asking. */
 export type InboxPermissionClass = "bypass" | "prompting";
 
-const MODE_TAIL = 2 * 1024 * 1024;
 const MODE_RE = /"permissionMode":"([A-Za-z]+)"/g;
+/** A transcript is read in pieces this big, backwards from its end. */
+const MODE_CHUNK = 1024 * 1024;
+/** Pieces overlap by more than any `"permissionMode":"…"` record, so one cut by an edge is still seen whole. */
+const MODE_OVERLAP = 64;
+/** A transcript with no mode in its last this-many bytes is taken to record none. */
+const MODE_SCAN_MAX = 256 * 1024 * 1024;
+/** Its first bytes tell an appended transcript from a rewritten one. */
+const MODE_HEAD = 256;
+const MODE_CACHE_MAX = 200;
+
+/** What a transcript had recorded up to `size`: its newest mode other than plan, and whether it recorded any. */
+interface ModeScan {
+  size: number;
+  head: string;
+  latest: string | null;
+  any: boolean;
+}
+
+/** Per transcript, so the next send reads only what was appended since. */
+const modeScans = new Map<string, ModeScan>();
 
 /** The class Claude Code gives the modes a transcript recorded, oldest first; null when it recorded none.
  * Plan mode keeps the class of the mode it was entered from (Claude Code counts plan as bypass when
@@ -138,23 +162,71 @@ export function permissionClassOf(modes: readonly string[]): InboxPermissionClas
   return modes.length ? "prompting" : null;
 }
 
-/** The receiving session's class, from the permission modes the end of its transcript recorded. */
+/** The receiving session's class, from the last permission mode its transcript recorded, however far
+ * back. The first look searches backwards from the end; later ones read only what was appended. */
 export async function transcriptPermissionClass(file: string | null | undefined): Promise<InboxPermissionClass | null> {
   if (!file) return null;
-  let handle;
+  let handle: FileHandle | undefined;
   try {
     handle = await open(file, "r");
     const size = (await handle.stat()).size;
-    const length = Math.min(size, MODE_TAIL);
-    const buf = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buf, 0, length, size - length);
-    const modes = Array.from(buf.toString("utf8", 0, bytesRead).matchAll(MODE_RE), (match) => match[1]);
-    return permissionClassOf(modes);
+    const head = (await readRange(handle, 0, Math.min(size, MODE_HEAD))).toString("latin1");
+    const known = modeScans.get(file);
+    let scan: ModeScan;
+    if (known && known.head === head.slice(0, known.head.length) && size >= known.size) {
+      const appended = await modesBetween(handle, Math.max(0, known.size - MODE_OVERLAP), size);
+      const latest = appended.filter((mode) => mode !== "plan").at(-1);
+      scan = { size, head, latest: latest ?? known.latest, any: known.any || appended.length > 0 };
+    } else {
+      scan = { size, head, ...(await lastModeBackwards(handle, size)) };
+    }
+    modeScans.delete(file);
+    modeScans.set(file, scan);
+    if (modeScans.size > MODE_CACHE_MAX) modeScans.delete(modeScans.keys().next().value as string);
+    if (scan.latest) return scan.latest === "bypassPermissions" ? "bypass" : "prompting";
+    // plan alone keeps the class of a mode the transcript never recorded: the default, which prompts
+    return scan.any ? "prompting" : null;
   } catch {
     return null;
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+async function readRange(handle: FileHandle, start: number, end: number): Promise<Buffer> {
+  const buf = Buffer.alloc(Math.max(0, end - start));
+  const { bytesRead } = await handle.read(buf, 0, buf.length, start);
+  return buf.subarray(0, bytesRead);
+}
+
+/** The modes recorded between two byte offsets, oldest first. */
+async function modesBetween(handle: FileHandle, from: number, to: number): Promise<string[]> {
+  const found = new Map<number, string>();
+  for (let start = from; start < to; start += MODE_CHUNK) {
+    const end = Math.min(to, start + MODE_CHUNK + MODE_OVERLAP);
+    // latin1 keeps one character per byte, so a match's index is its offset in the piece
+    for (const match of (await readRange(handle, start, end)).toString("latin1").matchAll(MODE_RE)) {
+      found.set(start + (match.index ?? 0), match[1] as string);
+    }
+  }
+  return [...found.entries()].sort((a, b) => a[0] - b[0]).map(([, mode]) => mode);
+}
+
+/** Searches backwards from `size` for the newest mode other than plan. */
+async function lastModeBackwards(handle: FileHandle, size: number): Promise<{ latest: string | null; any: boolean }> {
+  let any = false;
+  for (let end = size; end > 0 && size - end < MODE_SCAN_MAX; ) {
+    const start = Math.max(0, end - MODE_CHUNK);
+    const piece = (await readRange(handle, start, Math.min(size, end + MODE_OVERLAP))).toString("latin1");
+    // a match starting at or after `end` was in the piece read before this one
+    const modes = Array.from(piece.matchAll(MODE_RE)).filter((match) => start + (match.index ?? 0) < end).map((match) => match[1] as string);
+    for (let i = modes.length - 1; i >= 0; i--) {
+      any = true;
+      if (modes[i] !== "plan") return { latest: modes[i] as string, any };
+    }
+    end = start;
+  }
+  return { latest: null, any };
 }
 
 const ENVELOPE_TAG = "cross-session-message";
@@ -334,7 +406,8 @@ export async function sendToInbox(target: InboxTarget, text: string, options: In
     if (result.seen) return { delivery: "confirmed", waiting };
     from = result.next;
     const left = deadline - Date.now();
-    if (left <= 0) return { delivery: "unconfirmed", waiting };
+    // a running turn queues the message and a waiting one reads it after the answer; an idle one takes it at once
+    if (left <= 0) return { delivery: "unconfirmed", waiting, ...(options.state === "idle" ? { held: true } : {}) };
     await sleep(Math.min(options.pollMs ?? CONFIRM_POLL_MS, left));
   }
 }

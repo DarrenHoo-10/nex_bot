@@ -2,6 +2,8 @@ import type { RecordRow } from "./api";
 
 /** Distance (px) scrolled above the bottom before offering the floating "回到底部" pill. */
 export const SCROLL_TO_BOTTOM_THRESHOLD = 220;
+/** Hysteresis hide distance (px) so the pill does not flicker right at the threshold. */
+export const SCROLL_TO_BOTTOM_HIDE_THRESHOLD = 120;
 
 export interface UnreadJumpTarget {
   kind: "message" | "topic";
@@ -56,15 +58,19 @@ export function shouldShowScrollToBottom({
   distanceFromBottom,
   hasMessages,
   focused = false,
+  currentlyShowing = false,
 }: {
   following: boolean;
   distanceFromBottom: number;
   hasMessages: boolean;
   focused?: boolean;
+  currentlyShowing?: boolean;
 }): boolean {
   if (!hasMessages) return false;
   if (focused) return true;
-  return !following && distanceFromBottom >= SCROLL_TO_BOTTOM_THRESHOLD;
+  if (following) return false;
+  const threshold = currentlyShowing ? SCROLL_TO_BOTTOM_HIDE_THRESHOLD : SCROLL_TO_BOTTOM_THRESHOLD;
+  return distanceFromBottom >= threshold;
 }
 
 /** A local row shown until the server copy of this send arrives. */
@@ -80,13 +86,48 @@ export function transcriptMessageKey(message: RecordRow): string {
     : String(message.id);
 }
 
+function sameRecordRow(a: RecordRow, b: RecordRow): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.seq !== b.seq ||
+    a.role !== b.role ||
+    a.kind !== b.kind ||
+    a.content !== b.content ||
+    a.stream_progress !== b.stream_progress ||
+    a.updated_at !== b.updated_at ||
+    a.input_status !== b.input_status ||
+    a.job_state !== b.job_state ||
+    a.task_id !== b.task_id
+  ) {
+    return false;
+  }
+  const aSteps = Array.isArray(a.tool_steps) ? a.tool_steps : null;
+  const bSteps = Array.isArray(b.tool_steps) ? b.tool_steps : null;
+  if ((aSteps?.length ?? 0) !== (bSteps?.length ?? 0)) return false;
+  if (aSteps && bSteps) {
+    for (let i = 0; i < aSteps.length; i++) {
+      const s1 = aSteps[i] as Record<string, unknown>;
+      const s2 = bSteps[i] as Record<string, unknown>;
+      if (s1?.id !== s2?.id || s1?.status !== s2?.status || s1?.summary !== s2?.summary) return false;
+    }
+  }
+  return a.secret === b.secret && a.todo === b.todo && a.todos === b.todos;
+}
+
 /**
  * Keep unsent local rows when a refetch replaces the list. The server copy is
  * the row whose source key ends with this send's client id (attachment links
  * can change the text). Text is only a fallback when the row has no key, so a
  * second send of the same sentence stays visible.
+ * Reuses unchanged row references and returns `shown` when nothing changed.
  */
 export function withPendingOptimistic(server: readonly RecordRow[], shown: readonly RecordRow[]): RecordRow[] {
+  const shownById = new Map(shown.map((row) => [String(row.id ?? ""), row]));
+  const reusedServer = server.map((row) => {
+    const prev = shownById.get(String(row.id ?? ""));
+    return prev && sameRecordRow(prev, row) ? prev : row;
+  });
   const pending = shown.filter((message) => {
     const id = String(message.id ?? "");
     if (!id.startsWith("optimistic:")) return false;
@@ -98,15 +139,35 @@ export function withPendingOptimistic(server: readonly RecordRow[], shown: reado
       return key === "" && String(row.content) === String(message.content);
     });
   });
-  return [...server, ...pending];
+  const next = [...reusedServer, ...pending];
+  if (next.length === shown.length && next.every((row, i) => row === shown[i])) {
+    return shown as RecordRow[];
+  }
+  return next;
 }
 
 /**
  * A live bubble whose text is already the committed assistant row would vanish
  * again when the worker drops it. Keep the committed row only.
+ * When `completedTaskIds` is provided, any terminal task that already has a
+ * committed assistant message also drops its live bubble (preventing double
+ * bubbles on multi-tool replies whose final text differs from streamed text).
  */
-export function withoutCommittedStreaming<T extends { taskId: string; text: string }>(messages: readonly RecordRow[], streaming: readonly T[]): T[] {
-  return streaming.filter((item) => item.text && !messages.some((message) => message.role === "assistant" && String(message.task_id ?? "") === item.taskId && String(message.content ?? "") === item.text));
+export function withoutCommittedStreaming<T extends { taskId: string; text: string }>(
+  messages: readonly RecordRow[],
+  streaming: readonly T[],
+  completedTaskIds?: ReadonlySet<string>,
+): T[] {
+  return streaming.filter((item) => {
+    if (!item.text) return false;
+    const trimmed = item.text.trim();
+    return !messages.some((message) => {
+      if (message.role !== "assistant" || String(message.task_id ?? "") !== item.taskId) return false;
+      if (completedTaskIds?.has(item.taskId)) return true;
+      const content = String(message.content ?? "");
+      return content === item.text || (trimmed !== "" && content.trim() === trimmed);
+    });
+  });
 }
 
 interface ClipboardFileItem {

@@ -13,7 +13,7 @@ const fetchSkills = vi.hoisted(() => vi.fn(async () => [
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills }));
 const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
-import { Composer, deliveryNote, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
+import { Composer, deliveryNote, HELD_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
 
 let root: Root;
@@ -100,6 +100,8 @@ describe("what a send says about a session on the computer", () => {
     expect(deliveryNote({ turn: 0, delivery: "unconfirmed", waiting: true })).toBe(`${UNCONFIRMED_NOTE}，${WAITING_NOTE}`);
     expect(deliveryNote({ turn: 0, waiting: true })).toBe(WAITING_NOTE);
     expect(deliveryNote({ turn: 0, delivery: "confirmed" })).toBe("");
+    // an idle Claude on the computer that did not take it in is holding it for approval there
+    expect(deliveryNote({ turn: 0, delivery: "unconfirmed", held: true })).toBe(HELD_NOTE);
     expect(deliveryNote(undefined)).toBe("");
   });
 });

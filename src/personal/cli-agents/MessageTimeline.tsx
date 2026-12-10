@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type TouchEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type TouchEvent } from "react";
 import { isInterruptRecord, summarizeUserMessage, unwrapPastedContent, type CliSessionKey } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { parseTeamCard } from "./team";
@@ -50,7 +50,7 @@ export function extractTimelineTurns(blocks: readonly Block[]): TimelineTurn[] {
   return turns;
 }
 
-export function MessageTimeline({
+export const MessageTimeline = memo(function MessageTimeline({
   sessionKey,
   turns,
   activeTurnId,
@@ -78,12 +78,16 @@ export function MessageTimeline({
     if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
   }, []);
 
-  // Keep active dot scrolled into view when the dot rail itself overflows on very long sessions.
+  // Keep active dot scrolled into view inside the dot rail only (never scroll ancestor panes).
   useEffect(() => {
-    if (!activeTurnId || !listRef.current) return;
-    for (const el of listRef.current.querySelectorAll<HTMLElement>("[data-timeline-dot]")) {
+    const list = listRef.current;
+    if (!activeTurnId || !list || list.scrollHeight <= list.clientHeight + 1) return;
+    for (const el of list.querySelectorAll<HTMLElement>("[data-timeline-dot]")) {
       if (el.dataset.timelineDot === activeTurnId) {
-        el.scrollIntoView?.({ block: "nearest" });
+        const top = el.offsetTop;
+        const bottom = top + el.offsetHeight;
+        if (top < list.scrollTop) list.scrollTop = top;
+        else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
         break;
       }
     }
@@ -236,4 +240,4 @@ export function MessageTimeline({
       ) : null}
     </nav>
   );
-}
+});

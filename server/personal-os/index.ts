@@ -12,7 +12,7 @@ import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview } from "./file-preview.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
-import { DeviceGateway } from "./devices.ts";
+import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
@@ -74,6 +74,7 @@ import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-dow
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
+import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
@@ -294,7 +295,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
-  const cliTodos = new CliTodoService(cliHub, store, todos);
+  const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -452,6 +453,9 @@ export async function createPersonalApp(options: AppOptions) {
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
   runtime.onCancel = (taskId) => { gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
   runtime.deviceDirectory = () => gateway.inventory();
+  /** Install commands an assistant or a NexAgent session runs over SSH; the server reaches Core at its public address. */
+  const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
+  runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
   function json(response: ServerResponse, status: number, value: unknown) {
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
@@ -709,7 +713,23 @@ export async function createPersonalApp(options: AppOptions) {
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
     if (url.pathname === "/api/client/downloads" && request.method === "GET") { json(response, 200, { ...await downloads.current(), ...await updates.downloads(requestOrigin) }); return; }
     if (url.pathname === "/api/client/update" && request.method === "GET") { json(response, 200, await updates.check(url.searchParams.get("platform") ?? "", url.searchParams.get("version") ?? "", requestOrigin, url.searchParams.get("format"))); return; }
-    const installer = /^\/api\/client\/installer\/(android|ios)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
+    if (url.pathname === LINUX_INSTALL_PATH && (request.method === "GET" || request.method === "HEAD")) {
+      const script = linuxInstallScript(requestOrigin);
+      response.writeHead(200, { "Content-Type": "text/x-shellscript; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(request.method === "HEAD" ? undefined : script);
+      return;
+    }
+    if (url.pathname === "/api/devices/claim" && request.method === "POST") {
+      // A Linux node exchanges the one-time code from the 设备 page for its own device credential.
+      if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      throttleLogin(remoteAddress);
+      const data = await body(request);
+      const name = typeof data.name === "string" ? Array.from(data.name).filter((char) => char >= " ").join("").trim().slice(0, 80) : "";
+      const pair = gateway.claimPairingCode(data.code, name, normalizeMachineId(data.machineId));
+      if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
+      json(response, 200, { ...pair, coreId: clients.coreId() }); return;
+    }
+    const installer = /^\/api\/client\/installer\/(android|ios|linux-x64|linux-arm64)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     if (installer && request.method === "GET") {
       let found: Awaited<ReturnType<typeof updates.installer>>;
       try { found = await updates.installer(installer[1], installer[2]); } catch { json(response, 502, { error: "安装包暂时无法下载" }); return; }
@@ -1416,7 +1436,17 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/publish") { json(response, 200, runtime.memory.publish(text(data.botId, 100), text(data.ref, 100), text(data.sourceHash, 100), text(data.intent, 200))); changed(); return; }
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
-      if (url.pathname === "/api/devices") { json(response, 200, gateway.pair(text(data.name, 80), String(session.id))); return; }
+      if (url.pathname === "/api/devices") {
+        const explicitMachine = normalizeMachineId(data.machineId);
+        const sessionClient = !explicitMachine
+          ? store.get("SELECT client_instance_hash FROM client_sessions WHERE session_id=?", String(session.id))
+          : undefined;
+        const machineKey = explicitMachine
+          ?? (typeof sessionClient?.client_instance_hash === "string" && sessionClient.client_instance_hash ? sessionClient.client_instance_hash : undefined);
+        const platform = data.platform === "macos" || data.platform === "linux" || data.platform === "windows" ? data.platform : "windows";
+        json(response, 200, gateway.pair(text(data.name, 80), String(session.id), platform, machineKey));
+        return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);

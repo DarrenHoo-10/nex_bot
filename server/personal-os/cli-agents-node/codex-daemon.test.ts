@@ -335,6 +335,14 @@ describe("approvals", () => {
     expect(request.ref).toContain(THREAD);
     expect(request.expiresAt).toBeGreaterThan(Date.now());
     expect(daemons.owns(request.id)).toBe(true);
+    expect(daemons.refOf(request.id)).toBe(request.ref);
+    // repeating the same (home, rpcId) does not open a duplicate card
+    server.push({
+      id: "srv-1",
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: THREAD, turnId: "t", itemId: "i", command: "rm -rf build", cwd: "/work", reason: "clean" },
+    });
+    expect(requests(emitted)).toHaveLength(1);
     expect(daemons.answer({ id: request.id, decision: "allow" })).toBe("ok");
     expect(server.received.at(-1)).toEqual({ id: "srv-1", result: { decision: "accept" } });
     expect(daemons.owns(request.id)).toBe(false);

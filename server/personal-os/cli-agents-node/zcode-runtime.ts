@@ -50,6 +50,7 @@ import {
   type TranscriptImage,
 } from "./items.ts";
 import type { ReaderPage } from "./reader.ts";
+import { allocateOverlaySeq, reconcileOverlayTurns } from "./session-ledger.ts";
 import {
   ZcodeAppServer,
   ZcodeProtocolError,
@@ -77,7 +78,6 @@ const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
 const MAX_TAIL = 160;
 const MAX_RECENT_TURNS = 8;
-const HISTORY_LOOKBACK = 200;
 const MODEL_TTL = 60_000;
 const MAX_IMAGE = 5 * 1024 * 1024;
 const V4_ATTACHMENT_CHUNK_BYTES = 512 * 1024;
@@ -147,7 +147,10 @@ interface Session {
 }
 
 interface Turn {
+  baseUnit: number;
+  nextSlot: number;
   startedAt: number;
+  endedAt?: number;
   stopping: boolean;
   cancelTimer?: NodeJS.Timeout;
   completed: boolean;
@@ -1180,7 +1183,8 @@ export class ZcodeRuntime {
     clearTimeout(session.idle);
     if (!turn) {
       if (session.active) throw new ZcodeError("busy", "当前轮次还在运行");
-      turn = { startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
+      const baseUnit = this.dbFor(id).lastSequence(id);
+      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), stopping: false, completed: false, version: 0, items: [], calls: new Map() };
       session.active = turn;
       session.tails.push(turn);
       if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
@@ -1193,7 +1197,7 @@ export class ZcodeRuntime {
     session.title ||= clipUnits(content.text.trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
     session.at = ts;
     active.lastText = undefined;
-    const optimistic = buildUserItem({ id: randomUUID(), ts, text: content.text });
+    const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
     active.items.push(optimistic);
     active.version += 1;
 
@@ -1315,15 +1319,18 @@ export class ZcodeRuntime {
       if (request.session === session) this.finishRequest(request, "gone");
     }
     if (turn.error) {
-      turn.items.push(buildNoticeItem({ id: randomUUID(), ts: Date.now(), level: "error", text: turn.error }));
+      turn.items.push({ ...buildNoticeItem({ id: randomUUID(), ts: Date.now(), level: "error", text: turn.error }), seq: allocateOverlaySeq(turn, session.tails) });
+    } else if (turn.stopping) {
+      turn.items.push({ kind: "turn", id: randomUUID(), ts: Date.now(), phase: "aborted", seq: allocateOverlaySeq(turn, session.tails) });
     }
     for (const tool of turn.calls.values()) {
       if (tool.status === "running") tool.status = turn.stopping || turn.error ? "error" : "ok";
     }
     turn.version += 1;
     turn.completed = true;
+    turn.endedAt = Date.now();
     session.active = undefined;
-    session.at = Date.now();
+    session.at = turn.endedAt;
     this.armSessionIdle(session);
     this.options.changed();
     this.options.ended(session.id, session.count, turn.stopping ? "interrupted" : turn.error ? "error" : "end", turn.error);
@@ -1395,8 +1402,8 @@ export class ZcodeRuntime {
         } else {
           const next: NonNullable<Turn["lastText"]> =
             itemKind === "thinking"
-              ? buildThinkingItem({ id: randomUUID(), ts: Date.now(), text: delta })
-              : buildAssistantItem({ id: randomUUID(), ts: Date.now(), text: delta });
+              ? { ...buildThinkingItem({ id: randomUUID(), ts: Date.now(), text: delta }), seq: allocateOverlaySeq(turn, session.tails) }
+              : { ...buildAssistantItem({ id: randomUUID(), ts: Date.now(), text: delta }), seq: allocateOverlaySeq(turn, session.tails) };
           turn.lastText = next;
           turn.items.push(next);
         }
@@ -1415,13 +1422,16 @@ export class ZcodeRuntime {
       turn.lastText = undefined;
       let item = turn.calls.get(callId);
       if (!item) {
-        item = buildToolItem({
-          id: randomUUID(),
-          ts: Date.now(),
-          name: asZcodeString(payload.toolName) || "ZCode",
-          input: payload.input,
-          status: "running",
-        });
+        item = {
+          ...buildToolItem({
+            id: randomUUID(),
+            ts: Date.now(),
+            name: asZcodeString(payload.toolName) || "ZCode",
+            input: payload.input,
+            status: "running",
+          }),
+          seq: allocateOverlaySeq(turn, session.tails),
+        };
         turn.calls.set(callId, item);
         turn.items.push(item);
       }
@@ -1462,7 +1472,7 @@ export class ZcodeRuntime {
       const response = asZcodeString(payload.response).trim();
       const hasAssistant = turn.items.some((item) => item.kind === "assistant");
       if (response && !hasAssistant) {
-        turn.items.push(buildAssistantItem({ id: randomUUID(), ts: Date.now(), text: response }));
+        turn.items.push({ ...buildAssistantItem({ id: randomUUID(), ts: Date.now(), text: response }), seq: allocateOverlaySeq(turn, session.tails) });
       }
       this.endTurn(session, turn);
       return;
@@ -1701,43 +1711,16 @@ export class ZcodeRuntime {
     const session = this.sessions.get(id);
     const tails = session?.tails;
     if (!tails?.length) return db.page(id, { ...options, limit });
-
-    const persisted = await db.page(id, { limit: HISTORY_LOOKBACK });
-    let items = persisted.items;
-    const settled = new Set<Turn>();
-
-    for (const turn of tails) {
-      const sent = turn.items[0];
-      if (!sent || sent.kind !== "user") continue;
-      // Match the persisted user message from the end so repeated phrases match the newest turn.
-      let at = -1;
-      for (let i = items.length - 1; i >= 0; i--) {
-        const candidate = items[i]!;
-        if (candidate.kind === "user" && candidate.text.trim() === sent.text.trim() && candidate.ts >= turn.startedAt - 10_000) {
-          at = i;
-          break;
-        }
-      }
-      const lastReply = turn.items.findLast((item) => item.kind === "assistant");
-      const tailSlice = at >= 0 ? items.slice(at + 1) : [];
-      const exported =
-        at >= 0 &&
-        turn.completed &&
-        !turn.error &&
-        !turn.stopping &&
-        (lastReply?.kind === "assistant"
-          ? tailSlice.some((item) => item.kind === "assistant" && item.text.trim() === lastReply.text.trim())
-          : turn.items.length === 1 || tailSlice.some((item) => item.kind === "assistant"));
-      if (exported) {
-        settled.add(turn);
-        continue;
-      }
-      if (at >= 0) {
-        items = [...items.slice(0, at), ...turn.items];
-      } else {
-        items = [...items, ...turn.items];
-      }
+    if (options.before !== undefined && !tails.some((turn) => turn.items.some((item) => item.id === options.before))) {
+      return db.page(id, { ...options, limit });
     }
+
+    const persisted = await db.page(id, { limit });
+    const lastSequence = db.lastSequence(id);
+    const { items, settled } = reconcileOverlayTurns(persisted.items, tails, {
+      persistedWatermark: lastSequence,
+      hasOlderPersisted: persisted.more,
+    });
 
     if (session && settled.size) {
       session.tails = session.tails.filter((turn) => !settled.has(turn));

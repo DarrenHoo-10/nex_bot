@@ -691,7 +691,8 @@ export class DeviceNode {
               // Videos are published to the chat for playback & download; Core strips raw bytes before storing tool results.
               result = { path: args.path, mime: videoType, size: buffer.length, videos: [{ type: "video", mimeType: videoType, data: buffer.toString("base64") }] };
             } else if (/\.pdf$/i.test(file)) {
-              const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+              // The Linux node ships without the PDF reader.
+              const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs").catch(() => { throw new Error("这台设备不支持读取 PDF"); });
               const loading = pdfjs.getDocument({ data: new Uint8Array(buffer), useSystemFonts: false });
               const pdf = await loading.promise;
               let extracted = "";

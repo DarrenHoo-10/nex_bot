@@ -32,9 +32,34 @@ export const HERDR_CORE_VERSION_OUTPUT = `hc ${HERDR_CORE_VERSION}`;
 
 // Archive layout (0.1.21): Windows ships herdr-core.exe, conpty/ and a
 // THIRD-PARTY-NOTICES/ directory; macOS ships herdr-core, LICENSE, a single
-// THIRD-PARTY-NOTICES file and a signed "Herdr Core.app" that we do not use.
+// THIRD-PARTY-NOTICES file and a signed "Herdr Core.app" that we do not use;
+// Linux ships a static herdr-core, LICENSE and THIRD-PARTY-NOTICES.
 // `files` maps archive path -> staged path; each entry is pinned by digest.
 export const HERDR_CORE_ASSETS = Object.freeze({
+  "linux-x64": Object.freeze({
+    name: "herdr-core-linux-x86_64.tar.gz",
+    sha256: "78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1",
+    executable: "herdr-core",
+    binarySha256: "373f1ac70bf78c14e898c3682caafd3fb8b07d39c7f21637a57922e064c7bcba",
+    notices: "THIRD-PARTY-NOTICES",
+    files: Object.freeze({
+      "herdr-core": "373f1ac70bf78c14e898c3682caafd3fb8b07d39c7f21637a57922e064c7bcba",
+      LICENSE: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "THIRD-PARTY-NOTICES": "3f47db789d2ca84bba20126be453f76e6d06c3901655645a98bb353721b0aa44",
+    }),
+  }),
+  "linux-arm64": Object.freeze({
+    name: "herdr-core-linux-aarch64.tar.gz",
+    sha256: "e844a2bfab48a226097679d076bc83042fe57fccef5387ef802e5b24e78b529a",
+    executable: "herdr-core",
+    binarySha256: "47ef4e308c9f9e879fae948701c3b0dc36927e9fef9a283c2c7b6b9450779a64",
+    notices: "THIRD-PARTY-NOTICES",
+    files: Object.freeze({
+      "herdr-core": "47ef4e308c9f9e879fae948701c3b0dc36927e9fef9a283c2c7b6b9450779a64",
+      LICENSE: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "THIRD-PARTY-NOTICES": "3f47db789d2ca84bba20126be453f76e6d06c3901655645a98bb353721b0aa44",
+    }),
+  }),
   "darwin-arm64": Object.freeze({
     name: "herdr-core-macos-aarch64.tar.gz",
     sha256: "1ab38dd9270f63a8f794d6d60e8702eb0d1c85a72bda85d735e5eea43f05ffed",
@@ -80,9 +105,10 @@ export const HERDR_CORE_ASSETS = Object.freeze({
 });
 
 export function targetsForHost(platform) {
-  // Desktop package targets only; the client has no Linux desktop build.
+  // Package targets: the desktop clients, and the headless Linux node (scripts/build-linux-node.mjs).
   if (platform === "darwin") return ["darwin-arm64", "darwin-x64"];
   if (platform === "win32") return ["win32-x64"];
+  if (platform === "linux") return ["linux-x64", "linux-arm64"];
   throw new Error(`herdr-core packaging is unsupported on ${platform}`);
 }
 
@@ -142,6 +168,15 @@ export function executableTarget(value) {
     if (cpu === 0x0100000c) return "darwin-arm64";
     if (cpu === 0x01000007) return "darwin-x64";
     throw new Error(`unsupported herdr-core Mach-O CPU type 0x${cpu.toString(16)}`);
+  }
+
+  // 64-bit little-endian ELF; e_machine at 0x12 is x86-64 (0x3e) or AArch64 (0xb7).
+  if (bytes.length >= 0x14 && bytes.readUInt32BE(0) === 0x7f454c46) {
+    if (bytes[4] !== 2 || bytes[5] !== 1) throw new Error("herdr-core ELF is not 64-bit little-endian");
+    const machine = bytes.readUInt16LE(0x12);
+    if (machine === 0x3e) return "linux-x64";
+    if (machine === 0xb7) return "linux-arm64";
+    throw new Error(`unsupported herdr-core ELF machine 0x${machine.toString(16)}`);
   }
 
   // PE32+ AMD64. e_lfanew points from the DOS header to PE\0\0.
@@ -377,8 +412,10 @@ export async function prepareHerdrCore({
   platform = process.platform,
   arch = process.arch,
   current = false,
+  // Explicit targets, e.g. the Linux node packaged on another machine. Only a target matching the host is executed.
+  targets,
 } = {}) {
-  for (const target of targetsForPreparation({ current, platform, arch })) {
+  for (const target of targets ?? targetsForPreparation({ current, platform, arch })) {
     await stageTarget(root, target);
   }
 }

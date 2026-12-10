@@ -1,4 +1,4 @@
-import {useRef,useState} from "react";
+import {useCallback,useRef,useState} from "react";
 import type {CliSessionKey,CliSessionView} from "../../../shared/cli-agents";
 import {useReview} from "./WorkbenchReview";
 import {CliApiError,branchSession,deleteWorkbenchSession,sendMessage,startSession} from "./api";
@@ -42,8 +42,12 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const terminalId="terminal:"+parent;
   const sending=useRef(new Set<string>());
   const attempts=useRef(new Map<string,Attempt>());
+  const parentRef=useRef(parent);
+  parentRef.current=parent;
   const local=drafts.filter(d=>d.parent===parent);
   const byKey=new Map(sessions.map(s=>[s.key,s]));
+  const byKeyRef=useRef(byKey);
+  byKeyRef.current=byKey;
   // a side chat NexAgent started (a workbench row), or one the desktop app recorded (a /btw question, Core's `sideOf`)
   const nativeSide=(key:CliSessionKey):CliSessionKey|undefined=>{const s=byKey.get(key);return s?.sideOf?`${s.deviceId}:${s.engine}:${s.sideOf}` as CliSessionKey:undefined};
   const sideOf=(key:CliSessionKey)=>review ? (review.records[key]?.kind==="side" && !review.records[key].deleted ? review.records[key].parent : undefined)
@@ -86,22 +90,23 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   }
   /** Opens a file `key`'s session named, or shows its tab again at the new line. `base` is the
    * folder a relative link inside a viewed Markdown file is relative to. */
-  function openFile(key:CliSessionKey,ref:FileRef,base?:string) {
-    if(!parent)return;
+  const openFile = useCallback((key:CliSessionKey,ref:FileRef,base?:string) => {
+    const currentParent = parentRef.current;
+    if(!currentParent)return;
     // relative to the Markdown file that links it, else to the session's folder: one tab per file
-    const resolved:FileRef={...ref,path:resolveFileRef(base ?? byKey.get(key)?.cwd,ref.path)};
+    const resolved:FileRef={...ref,path:resolveFileRef(base ?? byKeyRef.current.get(key)?.cwd,ref.path)};
     const windows=/^[a-z]:[\\/]/i.test(resolved.path);
-    const id="file:"+parent+"|"+key+"|"+(windows?resolved.path.replace(/\//g,"\\").toLowerCase():resolved.path);
+    const id="file:"+currentParent+"|"+key+"|"+(windows?resolved.path.replace(/\//g,"\\").toLowerCase():resolved.path);
     // at most MAX_FILE_TABS per session: the oldest file tab gives way, so tab titles stay readable
     setFiles(current=>{
       if(current.some(f=>f.id===id))return current.map(f=>f.id===id?{...f,ref:resolved,nonce:f.nonce+1}:f);
-      const mine=current.filter(f=>f.parent===parent);
+      const mine=current.filter(f=>f.parent===currentParent);
       const drop=new Set(mine.slice(0,Math.max(0,mine.length-MAX_FILE_TABS+1)).map(f=>f.id));
-      return [...current.filter(f=>!drop.has(f.id)),{id,parent,key,ref:resolved,nonce:0}];
+      return [...current.filter(f=>!drop.has(f.id)),{id,parent:currentParent,key,ref:resolved,nonce:0}];
     });
     setClosed(c=>c.filter(k=>k!==id));
     setActive(id);
-  }
+  }, []);
   function close(id:string) {
     if(files.some(f=>f.id===id)) {
       setFiles(current=>current.filter(f=>f.id!==id));

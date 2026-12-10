@@ -67,6 +67,10 @@ public final class ConversationStore {
     @ObservationIgnored var awaitingFreshUnread = false
     /// Same text keeps the same clientId, so a retry after a network error is never a duplicate.
     @ObservationIgnored private(set) var pending: (text: String, attachmentIDs: [String], clientID: String)?
+    @ObservationIgnored private var pendingDeltas: [(taskID: String, text: String)] = []
+    @ObservationIgnored private var deltaLengths: [String: Int] = [:]
+    @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastDeltaFlushAt: Date = .distantPast
     @ObservationIgnored private var uploads: [String: Task<ChatAttachment, Error>] = [:]
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
@@ -126,8 +130,11 @@ public final class ConversationStore {
     }
 
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
-        messages = history; loadedSync = sync; isLoaded = true
-        if let nextTopics { topics = nextTopics }
+        flushPendingDeltasNow()
+        if messages != history { messages = history }
+        loadedSync = sync
+        if !isLoaded { isLoaded = true }
+        if let nextTopics, topics != nextTopics { topics = nextTopics }
         if (pendingUnreadReadSeq != nil || pendingUnreadTopicCount > 0), focusedMessageID == nil {
             let readSeq = pendingUnreadReadSeq
             let topicUnread = pendingUnreadTopicCount
@@ -155,10 +162,17 @@ public final class ConversationStore {
             awaitingFreshUnread = false
         }
         let excludedTaskIDs = topicActiveTaskIDs
-        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content)" })
-        self.streaming = streaming.filter {
-            !$0.text.isEmpty && !excludedTaskIDs.contains($0.taskId) && !committed.contains("\($0.taskId)\u{1}\($0.text)")
+        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
+        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
+        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
+        let nextStreaming = streaming.filter { item in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
+            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
+            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
         }
+        if self.streaming != nextStreaming { self.streaming = nextStreaming }
+        deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
         if !optimisticMessages.isEmpty {
             let committedKeys = Set(history.compactMap { $0.row.string("source_key") })
             optimisticMessages.removeAll { item in
@@ -169,7 +183,7 @@ public final class ConversationStore {
             sendStatus = nil
             sendError = nil
         }
-        if let hasOlder { self.hasOlder = hasOlder }
+        if let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
     }
 
     static func applyDelta(to replies: inout [StreamingText], taskID: String, offset: Int, text: String) -> Bool {
@@ -185,8 +199,47 @@ public final class ConversationStore {
         return true
     }
 
+    /// Coalesces rapid SSE deltas (~30fps, leading + trailing edge) so SwiftUI does not re-parse Markdown on every token frame.
     func appendLiveReply(taskID: String, offset: Int, text: String) -> Bool {
-        Self.applyDelta(to: &streaming, taskID: taskID, offset: offset, text: text)
+        let currentLength = deltaLengths[taskID] ?? streaming.first(where: { $0.taskId == taskID })?.text.utf16.count
+        if let length = currentLength {
+            if offset < length { return offset + text.utf16.count <= length }
+            guard offset == length else { return false }
+            deltaLengths[taskID] = length + text.utf16.count
+        } else {
+            guard offset == 0 else { return false }
+            deltaLengths[taskID] = text.utf16.count
+        }
+        pendingDeltas.append((taskID: taskID, text: text))
+        if deltaFlushTask == nil && Date().timeIntervalSince(lastDeltaFlushAt) >= 0.033 {
+            flushPendingDeltasNow()
+            return true
+        }
+        if deltaFlushTask == nil {
+            deltaFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(33))
+                self?.flushPendingDeltasNow()
+            }
+        }
+        return true
+    }
+
+    private func flushPendingDeltasNow() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard !pendingDeltas.isEmpty else { return }
+        let batch = pendingDeltas
+        pendingDeltas.removeAll(keepingCapacity: true)
+        lastDeltaFlushAt = Date()
+        var next = streaming
+        for entry in batch {
+            if let idx = next.firstIndex(where: { $0.taskId == entry.taskID }) {
+                next[idx].text += entry.text
+            } else {
+                next.append(StreamingText(taskId: entry.taskID, text: entry.text))
+            }
+        }
+        if streaming != next { streaming = next }
     }
 
     func finishSending() {
@@ -196,6 +249,11 @@ public final class ConversationStore {
 
     func reset(keepAcceptedOptimistic: Bool = false) {
         generation += 1
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        pendingDeltas.removeAll()
+        deltaLengths.removeAll()
+        lastDeltaFlushAt = .distantPast
         messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
         optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
         loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false

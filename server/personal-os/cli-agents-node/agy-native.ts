@@ -467,33 +467,44 @@ export async function agyLastStep(dir: string, id: string): Promise<number | und
   }
 }
 
-/** Stable native step ids let pagination and external CLI changes use the same reader. */
+/** Stride per persisted step_index: persisted items occupy `[base, base+499]`; live overlays occupy `[base+500, base+999]`. */
+export const AGY_SEQ_STRIDE = 1000;
+
+/** Stable native step ids and deterministic monotonic `seq` let pagination and incremental sync share one ordering key. */
 export function agyRecordItems(value: unknown, fallbackTs = 0): CliItem[] {
   const row = agyRecord(value);
   if (typeof row.step_index !== "number" || !Number.isSafeInteger(row.step_index) || row.step_index < 0) return [];
   const id = `agy:${row.step_index}`;
+  const baseSeq = (row.step_index + 1) * AGY_SEQ_STRIDE;
   const ts = parseAgyTimestamp(row.created_at) || fallbackTs;
   const content = row.type === "USER_INPUT" ? agyUserText(agyString(row.content)) : agyString(row.content);
-  if (row.type === "USER_INPUT") return content ? [buildUserItem({ id, ts, text: content })] : [];
+  if (row.type === "USER_INPUT") return content ? [{ ...buildUserItem({ id, ts, text: content }), seq: baseSeq }] : [];
   if (row.type === "ERROR_MESSAGE") {
     const error = agyString(row.error) || content;
-    return error ? [buildNoticeItem({ id, ts, level: "error", text: error })] : [];
+    return error ? [{ ...buildNoticeItem({ id, ts, level: "error", text: error }), seq: baseSeq }] : [];
   }
+  const canceled = row.status === "CANCELED" || row.status === "CANCELLED";
   const items: CliItem[] = [];
   if (row.type === "PLANNER_RESPONSE") {
     const thinking = agyString(row.thinking);
-    if (thinking) items.push(buildThinkingItem({ id: `${id}:thought`, ts, text: thinking }));
-    if (content) items.push(buildAssistantItem({ id, ts, text: content }));
+    if (thinking) items.push({ ...buildThinkingItem({ id: `${id}:thought`, ts, text: thinking }), seq: baseSeq });
+    if (content) items.push({ ...buildAssistantItem({ id, ts, text: content }), seq: baseSeq + 1 });
   }
   for (const [index, raw] of agyArray(row.tool_calls).slice(0, 32).entries()) {
     const call = agyRecord(raw);
     const name = clipUnits(agyString(call.name), TOOL_NAME_LIMIT);
     if (!name) continue;
-    items.push(buildToolItem({
-      id: `${id}:tool:${index}`, ts, name,
-      input: call.args ?? {},
-      status: row.status === "ERROR" ? "error" : row.status === "RUNNING" ? "running" : "ok",
-    }));
+    items.push({
+      ...buildToolItem({
+        id: `${id}:tool:${index}`, ts, name,
+        input: call.args ?? {},
+        status: row.status === "ERROR" || canceled ? "error" : row.status === "RUNNING" ? "running" : "ok",
+      }),
+      seq: baseSeq + 2 + index,
+    });
+  }
+  if (canceled) {
+    items.push({ kind: "turn", id: `${id}:aborted`, ts, phase: "aborted", seq: baseSeq + 99 });
   }
   return items;
 }

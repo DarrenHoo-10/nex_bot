@@ -33,6 +33,9 @@ export interface ElicitationField {
   /** the choices; empty for free text and numbers */
   options: ElicitationOption[];
   multi?: boolean;
+  optional?: boolean;
+  /** Companion free-form property merged from Antigravity's `Optional free-form answer to: ...` pair. */
+  freeformKey?: string;
   minItems?: number;
   maxItems?: number;
 }
@@ -40,6 +43,19 @@ export interface ElicitationField {
 export class ElicitationAnswerError extends Error {}
 
 const BOOLEAN_OPTIONS: ElicitationOption[] = [{ label: "是", value: "true" }, { label: "否", value: "false" }];
+const FREEFORM_PREFIX = /^optional\s+free[- ]?form\s+answer\s+(?:to|for)\s*:\s*(.+)$/i;
+const OPTIONAL_PREFIX = /^optional(?:\s|:)/i;
+const COMPANION_SUFFIXES = ["_other", "_freeform", "_custom", "_text", "other", "freeform", "custom"];
+
+function normalizeMatch(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function isCompanionFreeformKey(parentKey: string, key: string): boolean {
+  const base = parentKey.toLowerCase();
+  const candidate = key.toLowerCase();
+  return COMPANION_SUFFIXES.some((suffix) => candidate === `${base}${suffix}`);
+}
 
 /** The choices a property (or an array's items) declares: undefined when it declares none, null when they are unusable. */
 function choicesOf(schema: Rec): ElicitationOption[] | null | undefined {
@@ -85,14 +101,18 @@ function count(value: unknown): number | undefined {
 export function elicitationFields(schema: unknown, message = ""): ElicitationField[] | null {
   const form = rec(schema);
   const entries = Object.entries(rec(form.properties));
-  if ((form.type !== undefined && form.type !== "object") || !entries.length || entries.length > CLI_LIMITS.requestQuestions) return null;
-  const fields: ElicitationField[] = [];
+  if ((form.type !== undefined && form.type !== "object") || !entries.length || entries.length > CLI_LIMITS.requestQuestions * 2) return null;
+  const rawRequired = Array.isArray(form.required)
+    ? form.required.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+    : [];
+  const requiredSet = rawRequired.length > 0 ? new Set(rawRequired) : undefined;
+  const fields: Array<ElicitationField & { asked: string; fellBackToKey: boolean }> = [];
   const used = new Set<string>();
   for (const [key, raw] of entries) {
     const property = rec(raw);
     const type = property.type;
     if (!key || key === "__proto__") return null;
-    let field: Omit<ElicitationField, "key" | "label" | "header">;
+    let field: Omit<ElicitationField, "key" | "label" | "header" | "optional" | "freeformKey">;
     if (type === "string") {
       const choices = choicesOf(property);
       if (choices === null) return null;
@@ -110,18 +130,58 @@ export function elicitationFields(schema: unknown, message = ""): ElicitationFie
     } else {
       return null;
     }
-    // Claude's split: a short title is the question's tag, the description the question itself
     const title = text(property.title);
     const description = text(property.description);
+    // Antigravity emits an optional companion string property (`Optional free-form answer to: <question>`)
+    // alongside each choice property. Merge it onto its parent so one question stays one question and
+    // custom "其他" answers write to the companion key instead of violating the enum constraint.
+    if (field.type === "string" && field.options.length === 0 && !requiredSet?.has(key)) {
+      const prefixMatch = FREEFORM_PREFIX.exec(description) ?? FREEFORM_PREFIX.exec(title);
+      if (prefixMatch) {
+        const target = normalizeMatch(prefixMatch[1]!);
+        let parent: (typeof fields)[number] | undefined;
+        for (let i = fields.length - 1; i >= 0; i--) {
+          const candidate = fields[i]!;
+          if (!candidate.options.length || candidate.freeformKey) continue;
+          const askedNorm = normalizeMatch(candidate.asked);
+          const labelNorm = normalizeMatch(candidate.label);
+          if (
+            askedNorm === target ||
+            labelNorm === target ||
+            (target.length >= 8 && (askedNorm.startsWith(target) || target.startsWith(labelNorm)))
+          ) {
+            parent = candidate;
+            break;
+          }
+        }
+        if (parent) {
+          parent.freeformKey = key;
+          continue;
+        }
+      }
+      const prev = fields.at(-1);
+      if (prev && prev.options.length > 0 && !prev.freeformKey && isCompanionFreeformKey(prev.key, key)) {
+        prev.freeformKey = key;
+        continue;
+      }
+    }
+    // Claude's split: a short title is the question's tag, the description the question itself
+    const fellBackToKey = !description && !title;
     const asked = description || title || (entries.length === 1 ? text(message) : "") || key;
     const header = description && title && title !== description ? clipUnits(title, CLI_LIMITS.requestOption) : "";
     let label = clipUnits(asked, CLI_LIMITS.requestQuestion);
     if (used.has(label)) label = clipUnits(`${clipUnits(asked, CLI_LIMITS.requestQuestion - key.length - 3)} (${key})`, CLI_LIMITS.requestQuestion);
     if (used.has(label) || label === "__proto__") return null;
     used.add(label);
-    fields.push({ key, label, ...(header ? { header } : {}), ...field });
+    const optional = requiredSet ? !requiredSet.has(key) : OPTIONAL_PREFIX.test(description || title);
+    fields.push({ key, label, asked, fellBackToKey, ...(header ? { header } : {}), ...(optional ? { optional: true } : {}), ...field });
   }
-  return fields;
+  if (!fields.length || fields.length > CLI_LIMITS.requestQuestions) return null;
+  if (fields.length === 1 && fields[0]!.fellBackToKey && text(message)) {
+    const label = clipUnits(text(message), CLI_LIMITS.requestQuestion);
+    if (label && label !== "__proto__") fields[0]!.label = label;
+  }
+  return fields.map(({ asked: _asked, fellBackToKey: _fellBackToKey, ...rest }) => rest);
 }
 
 /** The fields as card questions. */
@@ -131,14 +191,19 @@ export function elicitationQuestions(fields: readonly ElicitationField[]): CliRe
     ...(field.header ? { header: field.header } : {}),
     options: field.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
     ...(field.multi ? { multiSelect: true } : {}),
+    ...(field.optional ? { optional: true } : {}),
+    ...(field.options.length > 0 && !field.freeformKey ? { allowOther: false } : {}),
   }));
 }
 
-/** The options a several-choice answer names. The card joins labels with ", ", and a label may hold ", " itself, so
- * the longest label that fits is taken at each step. Null when some part names no option. */
-function pickedOptions(answer: string, options: readonly ElicitationOption[]): ElicitationOption[] | null {
+/** Splits a multi-choice answer into matched preset options and any unmatched free-form segments. */
+function splitPickedOptions(
+  answer: string,
+  options: readonly ElicitationOption[],
+): { picked: ElicitationOption[]; other: string[] } {
   const parts = answer.split(", ");
   const picked: ElicitationOption[] = [];
+  const other: string[] = [];
   let at = 0;
   while (at < parts.length) {
     let match: { option: ElicitationOption; end: number } | null = null;
@@ -147,11 +212,16 @@ function pickedOptions(answer: string, options: readonly ElicitationOption[]): E
       const option = options.find((entry) => entry.label === candidate || entry.value === candidate);
       if (option) match = { option, end };
     }
-    if (!match) return null;
-    if (!picked.includes(match.option)) picked.push(match.option);
-    at = match.end;
+    if (match) {
+      if (!picked.includes(match.option)) picked.push(match.option);
+      at = match.end;
+    } else {
+      const segment = parts[at]!.trim();
+      if (segment) other.push(segment);
+      at += 1;
+    }
   }
-  return picked;
+  return { picked, other };
 }
 
 /** The form's content for the card's answers (question text to answer). Throws ElicitationAnswerError when an answer
@@ -160,14 +230,26 @@ export function elicitationContent(fields: readonly ElicitationField[], answers:
   const content: Record<string, unknown> = Object.create(null);
   for (const field of fields) {
     const answer = (answers?.[field.label] ?? (fields.length === 1 ? fallback : undefined))?.trim();
-    if (!answer) throw new ElicitationAnswerError("请回答 Antigravity 的每个问题");
+    if (!answer) {
+      if (field.optional) continue;
+      throw new ElicitationAnswerError("请回答 Antigravity 的每个问题");
+    }
     if (field.type === "array") {
-      const picked = pickedOptions(answer, field.options);
-      if (!picked?.length) throw new ElicitationAnswerError("请从 Antigravity 给出的选项中选择");
-      if ((field.minItems !== undefined && picked.length < field.minItems) || (field.maxItems !== undefined && picked.length > field.maxItems)) {
-        throw new ElicitationAnswerError("选择的数量不符合 Antigravity 的要求");
+      const { picked, other } = splitPickedOptions(answer, field.options);
+      if (other.length > 0 && !field.freeformKey) {
+        throw new ElicitationAnswerError("请从 Antigravity 给出的选项中选择");
       }
-      content[field.key] = picked.map((option) => option.value);
+      if (picked.length > 0) {
+        if ((field.minItems !== undefined && picked.length < field.minItems) || (field.maxItems !== undefined && picked.length > field.maxItems)) {
+          throw new ElicitationAnswerError("选择的数量不符合 Antigravity 的要求");
+        }
+        content[field.key] = picked.map((option) => option.value);
+      } else if (!other.length) {
+        throw new ElicitationAnswerError("请从 Antigravity 给出的选项中选择");
+      }
+      if (other.length > 0 && field.freeformKey) {
+        content[field.freeformKey] = other.join(", ");
+      }
     } else if (field.type === "boolean") {
       const option = field.options.find((entry) => entry.label === answer || entry.value === answer);
       if (!option) throw new ElicitationAnswerError("请选择是或否");
@@ -178,8 +260,13 @@ export function elicitationContent(fields: readonly ElicitationField[], answers:
       content[field.key] = value;
     } else if (field.options.length) {
       const option = field.options.find((entry) => entry.label === answer || entry.value === answer);
-      if (!option) throw new ElicitationAnswerError("请从 Antigravity 给出的选项中选择");
-      content[field.key] = option.value;
+      if (option) {
+        content[field.key] = option.value;
+      } else if (field.freeformKey) {
+        content[field.freeformKey] = answer;
+      } else {
+        throw new ElicitationAnswerError("请从 Antigravity 给出的选项中选择");
+      }
     } else {
       content[field.key] = answer;
     }

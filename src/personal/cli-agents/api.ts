@@ -160,17 +160,20 @@ function parseTranslationVerdicts(value: unknown): Record<string, CliTranslation
 export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   items: CliItem[];
   more: boolean;
+  epoch?: number;
   translationEnabled?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
   const query = `?key=${encodeURIComponent(key)}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<{ items?: unknown; more?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
+  const data = await call<{ items?: unknown; more?: unknown; epoch?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
   const items = parseCliItems(data.items);
   if (!items) throw new CliApiError("记录格式不对");
   const translationVerdicts = parseTranslationVerdicts(data.translationVerdicts);
+  const epoch = typeof data.epoch === "number" && Number.isSafeInteger(data.epoch) && data.epoch >= 1 ? data.epoch : undefined;
   return {
     items,
     more: data.more === true,
+    ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
     ...(translationVerdicts ? { translationVerdicts } : {}),
   };
@@ -403,7 +406,7 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
 }
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
  * workbench contract answers with the outbox entry instead. */
-export interface SendResult { turn: number; started?: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean }
+export interface SendResult { turn: number; started?: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean }
 export interface WorkbenchSendResult { messageId: string; operationId?: string; status: string; version: number; queued: boolean }
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
@@ -432,6 +435,7 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
     ...(data.delivery === "confirmed" || data.delivery === "unconfirmed" ? { delivery: data.delivery } : {}),
     ...(data.waiting === true ? { waiting: true } : {}),
     ...(data.nativeQueued === true ? { nativeQueued: true } : {}),
+    ...(data.held === true ? { held: true } : {}),
     ...(typeof data.messageId === "string" ? { messageId: data.messageId } : {}),
     ...(typeof data.status === "string" ? { status: data.status } : {}),
     ...(typeof data.version === "number" ? { version: data.version } : {}),

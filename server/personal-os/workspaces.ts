@@ -138,6 +138,13 @@ export async function createWorkspaceService(options: AppOptions) {
         const target = apps().find((app) => app.store.get("SELECT id FROM cli_agent_images WHERE id=? AND published=1", fileId));
         if (target && target !== primary) { await target.handleRequest(request, response); return true; }
       }
+      if (route === "/api/devices/claim" && request.method === "POST") {
+        // A Linux pairing code is spent in the workspace that issued it; the claim carries no session.
+        const code = (await requestBody(request)).code;
+        const target = apps().find((app) => app.gateway.ownsPairingCode(code));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
       if (["/api/auth/start", "/api/auth/respond"].includes(route) || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");

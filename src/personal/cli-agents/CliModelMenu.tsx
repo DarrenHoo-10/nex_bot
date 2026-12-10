@@ -29,14 +29,41 @@ export function fallbackCatalog(engine: CliEngine): CliModelCatalog {
   return { models: CLI_MODELS[engine].map((row) => ({ ...row })) };
 }
 
+const MODEL_CATALOG_TTL_MS = 60_000;
+const modelCatalogCache = new Map<string, { catalog: CliModelCatalog; fetchedAt: number }>();
+const modelCatalogInflight = new Map<string, Promise<CliModelCatalog>>();
+
+function loadModelCatalogCached(deviceId: string, engine: CliEngine): Promise<CliModelCatalog> {
+  const id = `${deviceId}\n${engine}`;
+  const cached = modelCatalogCache.get(id);
+  if (cached && Date.now() - cached.fetchedAt < MODEL_CATALOG_TTL_MS) {
+    return Promise.resolve(cached.catalog);
+  }
+  const existing = modelCatalogInflight.get(id);
+  if (existing) return existing;
+  const promise = fetchModels(deviceId, engine)
+    .then((catalog) => {
+      modelCatalogCache.set(id, { catalog, fetchedAt: Date.now() });
+      return catalog;
+    })
+    .finally(() => {
+      modelCatalogInflight.delete(id);
+    });
+  modelCatalogInflight.set(id, promise);
+  return promise;
+}
+
 /** The catalog for a computer and CLI: read from the computer when it can list it, else the built-in one. */
 export function useModelCatalog(deviceId: string, engine: CliEngine, live: boolean, active = true): { catalog: CliModelCatalog; loading: boolean; error: string } {
-  const [state, setState] = useState<{ id: string; catalog?: CliModelCatalog; error?: string }>({ id: "" });
   const id = `${deviceId}\n${engine}`;
+  const [state, setState] = useState<{ id: string; catalog?: CliModelCatalog; error?: string }>(() => {
+    const cached = live && deviceId ? modelCatalogCache.get(id) : undefined;
+    return cached && Date.now() - cached.fetchedAt < MODEL_CATALOG_TTL_MS ? { id, catalog: cached.catalog } : { id: "" };
+  });
   useEffect(() => {
     if (!live || !active || !deviceId) return;
     let current = true;
-    fetchModels(deviceId, engine)
+    loadModelCatalogCached(deviceId, engine)
       .then((catalog) => { if (current) setState({ id, catalog }); })
       .catch((cause: unknown) => { if (current) setState({ id, error: cliErrorText(cause, "获取模型失败") }); });
     return () => { current = false; };

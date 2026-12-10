@@ -55,6 +55,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px clamp(12px, 4vw, 52px);
 }
 .group-history article {

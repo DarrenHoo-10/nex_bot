@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-struct NativeGroupRules: Codable, Sendable {
+struct NativeGroupRules: Codable, Equatable, Sendable {
     var instructions = ""
     var minimum = 0.7
     var margin = 0.1
@@ -13,7 +13,7 @@ struct NativeGroupRules: Codable, Sendable {
     }
 }
 
-struct NativeGroup: Decodable, Identifiable, Sendable {
+struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
     let id, name, preview: String
     let memberIds, managerIds: [String]
     let rules: NativeGroupRules
@@ -21,12 +21,12 @@ struct NativeGroup: Decodable, Identifiable, Sendable {
     let archived, inheritsRules: Bool
 }
 
-struct NativeGroupFile: Decodable, Identifiable, Sendable {
+struct NativeGroupFile: Decodable, Identifiable, Equatable, Sendable {
     let id, name: String
     let size: Int
 }
 
-struct NativeGroupMessage: Decodable, Identifiable, Sendable {
+struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
     let id, author, content, route, note: String
     let seq: Int
     let senderId, quoteId: String?
@@ -34,7 +34,7 @@ struct NativeGroupMessage: Decodable, Identifiable, Sendable {
     let files: [NativeGroupFile]
 }
 
-struct NativeGroupDelivery: Decodable, Identifiable, Sendable {
+struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
     let id, botId, messageId, status, stage, detail: String
     var label: String {
         ["queued": "排队中", "running": "处理中", "waiting": "等待汇总", "done": "已回复",
@@ -42,7 +42,7 @@ struct NativeGroupDelivery: Decodable, Identifiable, Sendable {
     }
 }
 
-struct NativeGroupHistory: Decodable, Sendable {
+struct NativeGroupHistory: Decodable, Equatable, Sendable {
     let group: NativeGroup
     var messages: [NativeGroupMessage]
     let deliveries: [NativeGroupDelivery]

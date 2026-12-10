@@ -47,11 +47,11 @@ export function ownerMayCall(_action: string, _args: Record<string, unknown>) {
 export function evaluateTool(store: CoreStore, botId: string, args: Record<string, unknown>) {
   const action = text(args.action, 40);
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic")) throw new Error("该 Agent 无权调用此能力");
+  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command")) throw new Error("该 Agent 无权调用此能力");
   let local: Row | undefined;
   let connectorTool: ConnectorTool | undefined;
   let resourceVersion = 0;
-  if (action.startsWith("device.") && action !== "device.inventory") {
+  if (action.startsWith("device.") && action !== "device.inventory" && action !== "device.linux_command") {
     const device = text(args.deviceId, 100);
     local = store.get("SELECT g.* FROM device_local_grants g JOIN devices d ON d.id=g.device_id WHERE d.id=? AND d.status='bound' AND d.workspace_id=? AND d.owner_user_id=? AND g.local_grant_id='shared' AND g.status='active'", device, store.workspace, store.owner);
     if (!local) throw new Error("设备未连接或未提供本地授权");

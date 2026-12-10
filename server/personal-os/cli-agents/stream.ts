@@ -38,6 +38,7 @@ const SOCKET_BUFFER_MAX = 16 * 1024 * 1024;
 
 interface Subscription {
   ready: boolean;
+  syncV2: boolean;
   queue: ServerMessage[];
   off: () => void;
 }
@@ -180,7 +181,7 @@ export class CliAgentStream {
     switch (message.type) {
       case "ping": this.send(connection, { type: "pong" }); break;
       case "sub.list": this.subscribeList(connection); break;
-      case "sub.session": void this.subscribeSession(connection, message.key, message.known); break;
+      case "sub.session": void this.subscribeSession(connection, message.key, message.known, message.sync === 2); break;
       case "unsub.session": {
         connection.subscriptions.get(message.key)?.off();
         connection.subscriptions.delete(message.key);
@@ -227,28 +228,53 @@ export class CliAgentStream {
     for (const [key, requests] of this.hub.requestsByKey()) this.send(connection, { type: "requests", key, requests });
   }
 
-  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean) {
+  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number) {
     let first = true;
     const parts = groups(items);
     parts.forEach((part, index) => {
       const last = index === parts.length - 1;
       this.send(connection, {
         type: "items", key: key as CliSessionKey, items: part,
+        ...(epoch !== undefined ? { epoch } : {}),
         ...(first ? { reset: true } : {}), ...(more ? { more: true } : {}), ...(!last ? { continues: true } : {}),
       });
       first = false;
     });
   }
 
-  private async subscribeSession(connection: Connection, key: string, known?: string[]) {
+  private forwardItems(connection: Connection, subscription: Subscription, key: string, message: ServerMessage) {
+    if (message.type === "items" && !subscription.syncV2 && message.removeIds?.length) {
+      // Legacy client does not understand `removeIds`: send an authoritative reset page from Core's updated cache.
+      const page = this.hub.cachedPage(key);
+      this.sendItems(connection, key, page.items, page.more, page.epoch);
+      return;
+    }
+    this.send(connection, message);
+  }
+
+  private async subscribeSession(connection: Connection, key: string, known?: string[], syncV2 = false) {
     connection.subscriptions.get(key)?.off();
     connection.subscriptions.delete(key);
     if (connection.subscriptions.size >= MAX_SUBSCRIPTIONS) { this.sendError(connection, "busy", undefined, key); return; }
-    const subscription: Subscription = { ready: false, queue: [], off: () => undefined };
+    const subscription: Subscription = { ready: false, syncV2, queue: [], off: () => undefined };
+    let guardSig: string | null = null;
+    const isDuplicateReset = (message: ServerMessage): boolean => {
+      if (!guardSig || message.type !== "items") return false;
+      const sigToMatch = guardSig;
+      guardSig = null;
+      if (!message.reset || message.continues || message.items.length > 200) return false;
+      const sig = message.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`).join("|");
+      return sig === sigToMatch;
+    };
     try {
       // Live items that arrive while the first page is being fetched wait behind it, so they never overwrite it.
       subscription.off = this.hub.subscribe(key, (message) => {
-        if (subscription.ready) this.send(connection, message); else subscription.queue.push(message);
+        if (subscription.ready) {
+          if (isDuplicateReset(message)) return;
+          this.forwardItems(connection, subscription, key, message);
+        } else {
+          subscription.queue.push(message);
+        }
       });
     } catch (error) { this.sendError(connection, errorCodeOf(error), undefined, key); return; }
     connection.subscriptions.set(key, subscription);
@@ -256,15 +282,26 @@ export class CliAgentStream {
       const page = await this.hub.items(connection.sessionId, key);
       if (connection.subscriptions.get(key) !== subscription) return;
       if (!subscription.queue.some(message => message.type === "items" && message.reset)) {
-        if (known && page.items.length <= 200) {
-          const snapshot = page.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`);
+        const snapshot = page.items.length <= 200
+          ? page.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
+          : null;
+        guardSig = snapshot ? snapshot.join("|") : null;
+        if (known && snapshot) {
           const have = new Set(known);
           const missing = page.items.filter((_, index) => !have.has(snapshot[index]));
-          const frame = { type: "items" as const, key: key as CliSessionKey, items: missing, reset: true, more: page.more, snapshot };
+          const frame = {
+            type: "items" as const,
+            key: key as CliSessionKey,
+            items: missing,
+            ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
+            reset: true,
+            more: page.more,
+            snapshot,
+          };
           if (snapshot.every(mark => mark.length <= 512) && Buffer.byteLength(JSON.stringify(frame)) <= MESSAGE_BYTES) {
             this.send(connection, frame);
-          } else this.sendItems(connection, key, page.items, page.more);
-        } else this.sendItems(connection, key, page.items, page.more);
+          } else this.sendItems(connection, key, page.items, page.more, page.epoch);
+        } else this.sendItems(connection, key, page.items, page.more, page.epoch);
       }
     } catch (error) {
       if (connection.subscriptions.get(key) !== subscription) return;
@@ -272,7 +309,10 @@ export class CliAgentStream {
     }
     subscription.ready = true;
     this.send(connection, { type: "requests", key: key as CliSessionKey, requests: this.hub.requests(key) });
-    for (const message of subscription.queue.splice(0)) this.send(connection, message);
+    for (const message of subscription.queue.splice(0)) {
+      if (isDuplicateReset(message)) continue;
+      this.forwardItems(connection, subscription, key, message);
+    }
   }
 
   private tick() {

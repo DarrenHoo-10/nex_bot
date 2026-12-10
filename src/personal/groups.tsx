@@ -1,6 +1,7 @@
 import { DictationButton } from "./dictation/DictationButton";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, AtSign, Menu, MoreHorizontal, Paperclip, Send } from "lucide-react";
+import { useTranscriptScroll } from "../lib/bottom-follow";
 import { api, desktop, str, type RecordRow, type State } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
 import {
@@ -31,21 +32,31 @@ async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal):
 function refreshGroups() {
   window.dispatchEvent(new Event("nex-group-change"));
 }
-function useGroupData<T>(op: string, input: Input) {
+function useGroupData<T>(op: string, input: Input, options?: { keepPreviousData?: boolean }) {
   const key = JSON.stringify(input);
-  const [result, setResult] = useState<{ key: string; data: T }>();
+  const keepPrevious = options?.keepPreviousData === true;
+  const [result, setResult] = useState<{ key: string; sig: string; data: T }>();
   const [error, setError] = useState("");
+  const lastSigRef = useRef<{ key: string; sig: string }>({ key: "", sig: "" });
   useEffect(() => {
-    let closed = false,
-      current: AbortController | undefined;
+    let closed = false;
+    let current: AbortController | undefined;
+    let queued = false;
     const load = () => {
-      if (current) return;
+      if (current) {
+        queued = true;
+        return;
+      }
       const controller = new AbortController();
       current = controller;
       void groupApi<T>(op, JSON.parse(key), controller.signal)
         .then((data) => {
           if (!closed && !controller.signal.aborted) {
-            setResult({ key, data });
+            const sig = JSON.stringify(data);
+            if (lastSigRef.current.key !== key || lastSigRef.current.sig !== sig) {
+              lastSigRef.current = { key, sig };
+              setResult({ key, sig, data });
+            }
             setError("");
           }
         })
@@ -57,6 +68,10 @@ function useGroupData<T>(op: string, input: Input) {
         })
         .finally(() => {
           current = undefined;
+          if (!closed && queued) {
+            queued = false;
+            load();
+          }
         });
     };
     const visible = () => {
@@ -74,7 +89,8 @@ function useGroupData<T>(op: string, input: Input) {
       document.removeEventListener("visibilitychange", visible);
     };
   }, [key, op]);
-  return { data: result?.key === key ? result.data : undefined, error };
+  const data = result && (result.key === key || keepPrevious) ? result.data : undefined;
+  return { data, error };
 }
 
 function GroupAvatar({
@@ -423,9 +439,19 @@ function GroupChat({
   leave(): void;
 }) {
   const [before, setBefore] = useState<number | undefined>(focus ? focus + 1 : undefined);
+  useEffect(() => {
+    setBefore(focus ? focus + 1 : undefined);
+    setOlderPages([]);
+    setOlderHasMore(null);
+  }, [focus]);
+  const [olderPages, setOlderPages] = useState<GroupMessage[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [optimisticMessages, setOptimisticMessages] = useState<Array<GroupMessage & { afterSeq: number }>>([]);
+  const [sendPinNonce, setSendPinNonce] = useState(0);
   const [selection,setSelection] = useState<Set<string> | null>(null);
   const [deleted,setDeleted] = useState<string[]>([]);
-  const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before });
+  const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before }, { keepPreviousData: true });
   const field = useRef<HTMLTextAreaElement>(null);
   const [dictating, setDictating] = useState(false);
   const [editing, setEditing] = useState(false),
@@ -439,9 +465,10 @@ function GroupChat({
     [files, setFiles] = useState<GroupFile[]>([]);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const scroll = useRef<HTMLDivElement>(null),
-    follow = useRef(true),
+  const scrollRef = useRef<HTMLDivElement>(null),
+    contentRef = useRef<HTMLDivElement>(null),
     op = useRef<{ digest: string; key: string } | null>(null);
+  const scroll = useTranscriptScroll({ scrollRef, contentRef, observeKey: id });
   const last = data?.messages.at(-1)?.seq;
   useEffect(() => {
     const read = () => {
@@ -452,10 +479,37 @@ function GroupChat({
     return () => document.removeEventListener("visibilitychange", read);
   }, [id, last, before]);
   useEffect(() => {
-    if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [last]);
+    if (!data?.messages.length || !optimisticMessages.length) return;
+    setOptimisticMessages((current) => {
+      const next = current.filter((opt) => !data.messages.some((m) => !m.senderId && m.seq > opt.afterSeq && m.content === opt.content));
+      return next.length === current.length ? current : next;
+    });
+  }, [data?.messages, optimisticMessages.length]);
+  const combinedMessages = useMemo(() => {
+    if (!data) return [];
+    const seen = new Set<string>();
+    const list: GroupMessage[] = [];
+    for (const m of olderPages) {
+      if (!seen.has(m.id) && !deleted.includes(m.id)) { seen.add(m.id); list.push(m); }
+    }
+    for (const m of data.messages) {
+      if (!seen.has(m.id) && !deleted.includes(m.id)) { seen.add(m.id); list.push(m); }
+    }
+    for (const opt of optimisticMessages) {
+      if (!data.messages.some((m) => !m.senderId && m.seq > opt.afterSeq && m.content === opt.content)) {
+        list.push(opt);
+      }
+    }
+    return list;
+  }, [data, olderPages, deleted, optimisticMessages]);
+  useLayoutEffect(() => {
+    scroll.applyLayout();
+  }, [combinedMessages.length, last, scroll.applyLayout]);
+  useLayoutEffect(() => {
+    if (sendPinNonce > 0) scroll.pinToBottom("auto");
+  }, [sendPinNonce, scroll.pinToBottom]);
   const submit = useCallback(
-    async (action: string, fields: Input, after?: () => void) => {
+    async (action: string, fields: Input, after?: () => void, onError?: () => void) => {
       if (busy) return;
       const digest = JSON.stringify([action, fields]);
       if (op.current?.digest !== digest) op.current = { digest, key: crypto.randomUUID() };
@@ -468,6 +522,7 @@ function GroupChat({
         refreshGroups();
       } catch (e) {
         setError((e as Error).message);
+        onError?.();
       } finally {
         setBusy(false);
       }
@@ -494,17 +549,41 @@ function GroupChat({
         saved={(result) => (result ? setEditing(false) : leave())}
       />
     );
-  const messages = data.messages.filter(message => !deleted.includes(message.id));
+  const messages = combinedMessages;
+  const hasMoreOlder = olderHasMore ?? data.hasMore;
+  async function loadOlderMessages() {
+    if (loadingOlder || !messages.length) return;
+    const earliestSeq = messages[0]!.seq;
+    if (!earliestSeq) return;
+    setLoadingOlder(true);
+    setError("");
+    try {
+      const page = await groupApi<GroupHistory>("history", { groupId: id, before: earliestSeq });
+      scroll.capturePrependAnchor();
+      setOlderPages((prev) => {
+        const existingIds = new Set(prev.map((m) => m.id));
+        const fresh = page.messages.filter((m) => !existingIds.has(m.id));
+        return fresh.length ? [...fresh, ...prev] : prev;
+      });
+      setOlderHasMore(page.hasMore);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
   async function jumpToQuote(messageId: string) {
     const element = document.getElementById("group-message-" + messageId);
     if (element) {
+      scroll.detach();
       element.scrollIntoView({ block: "center" });
       return;
     }
     try {
       const page = await groupApi<GroupHistory>("history", { groupId: id, through: messageId, limit: 1 });
       if (page.messages.length) {
-        follow.current = true;
+        setOlderPages([]);
+        setOlderHasMore(null);
         setBefore(page.messages[0].seq + 1);
       }
     } catch (e) {
@@ -522,7 +601,8 @@ function GroupChat({
     setDiscuss(false);
     setSummary("");
     setBefore(undefined);
-    follow.current = true;
+    setOlderPages([]);
+    setOlderHasMore(null);
   };
   const send = () => {
     if (dictating) return;
@@ -535,18 +615,52 @@ function GroupChat({
       });
       return;
     }
+    const content = draft;
+    const mentions = targets;
+    const quoteId = quote?.id;
+    const attachedFiles = files;
+    const tempId = "optimistic:" + crypto.randomUUID();
+    const afterSeq = data.messages.at(-1)?.seq ?? 0;
+    const optimistic: GroupMessage & { afterSeq: number } = {
+      id: tempId,
+      rootId: tempId,
+      afterSeq,
+      seq: afterSeq + 1,
+      senderId: null,
+      author: initial || "我",
+      content,
+      mentions,
+      quoteId: quoteId ?? null,
+      files: attachedFiles,
+      route: "pending",
+      note: "",
+    };
+    setOptimisticMessages((prev) => [...prev, optimistic]);
+    setSendPinNonce((n) => n + 1);
+    const savedDraft = draft;
+    const savedTargets = targets;
+    const savedQuote = quote;
+    const savedFiles = files;
+    clear();
+    if (keepFocus) field.current?.focus({ preventScroll: true });
     void submit(
       "send",
       {
-        content: draft,
-        mentions: targets,
-        quoteId: quote?.id,
-        fileIds: files.map((f) => f.id),
+        content,
+        mentions,
+        quoteId,
+        fileIds: attachedFiles.map((f) => f.id),
         summaryBotId: discuss ? summary : undefined,
       },
-      clear,
+      undefined,
+      () => {
+        setOptimisticMessages((prev) => prev.filter((item) => item.id !== tempId));
+        setDraft((cur) => cur || savedDraft);
+        setTargets((cur) => (cur.length ? cur : savedTargets));
+        setQuote((cur) => cur ?? savedQuote);
+        setFiles((cur) => (cur.length ? cur : savedFiles));
+      },
     );
-    if (keepFocus) field.current?.focus({ preventScroll: true });
   };
   const upload = async (items: FileList | null) => {
     if (!items) return;
@@ -596,27 +710,25 @@ function GroupChat({
       </header>
       <div
         className="group-history"
-        ref={scroll}
-        onScroll={() => {
-          const el = scroll.current;
-          if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
-        }}
+        ref={scrollRef}
+        onScroll={scroll.onScroll}
       >
-        {data.hasMore && (
+        <div ref={contentRef}>
+        {hasMoreOlder && (
           <button
-            onClick={() => {
-              follow.current = true;
-              setBefore(messages[0].seq);
-            }}
+            disabled={loadingOlder}
+            onClick={() => void loadOlderMessages()}
           >
-            较早消息
+            {loadingOlder ? "正在加载…" : "较早消息"}
           </button>
         )}
         {before && (
           <button
             onClick={() => {
               setBefore(undefined);
-              follow.current = true;
+              setOlderPages([]);
+              setOlderHasMore(null);
+              scroll.pinToBottom("auto");
             }}
           >
             返回最新消息
@@ -708,6 +820,7 @@ function GroupChat({
           </article>
           </SelectableMessage>
         ))}
+        </div>
       </div>
       {selection ? <MessageSelectionBar groupId={id} ids={messages.filter(m => selection.has(m.id)).map(m => m.id)}
         close={() => setSelection(null)} updated={refreshGroups} deleted={ids => {
@@ -853,7 +966,7 @@ export function GroupWorkspace({
         <main>
           {id ? (
             <GroupChat
-              key={id + ":" + String(focus ?? "")}
+              key={id}
               id={id}
               focus={focus}
               initial={initial}

@@ -45,6 +45,39 @@ public struct ChatDocument: Equatable, Sendable {
     /// Actual HTML nodes or chart code fences use the isolated rich document.
     public let staticHTML: String?
     private static let registerExtensions: Void = cmark_gfm_core_extensions_ensure_registered()
+    private final class CacheStore: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [String: ChatDocument] = [:]
+        var order: [String] = []
+        let limit = 256
+
+        func get(_ source: String) -> ChatDocument? {
+            lock.lock(); defer { lock.unlock() }
+            return entries[source]
+        }
+
+        func set(_ source: String, document: ChatDocument) {
+            guard source.utf8.count <= 200_000 else { return }
+            lock.lock(); defer { lock.unlock() }
+            if entries[source] == nil {
+                order.append(source)
+                if order.count > limit {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[source] = document
+        }
+    }
+    private static let cache = CacheStore()
+
+    /// Cached CommonMark + GFM parse so SwiftUI body re-evaluations skip redundant C parser runs.
+    public static func cached(_ source: String) -> ChatDocument {
+        if let hit = cache.get(source) { return hit }
+        let parsed = ChatDocument(source)
+        cache.set(source, document: parsed)
+        return parsed
+    }
 
     public init(_ source: String) {
         // Use the same GFM features as remark-gfm, without smart punctuation or

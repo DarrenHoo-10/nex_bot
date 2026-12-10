@@ -268,20 +268,21 @@ export type CliTurnPhase = "started" | "ended" | "aborted";
 export interface CliTaskEnd { id: string; state: "completed" | "failed" | "cancelled" }
 
 export type CliItem =
-  | { kind: "user"; id: string; ts: number; text: string; images?: string[]; queued?: boolean; queuedByUser?: boolean }
-  | { kind: "assistant"; id: string; ts: number; text: string; replyPhase?: "commentary" | "final" | "artifact" }
-  | { kind: "thinking"; id: string; ts: number; text: string }
+  | { kind: "user"; id: string; ts: number; seq?: number; text: string; images?: string[]; queued?: boolean; queuedByUser?: boolean }
+  | { kind: "assistant"; id: string; ts: number; seq?: number; text: string; replyPhase?: "commentary" | "final" | "artifact" }
+  | { kind: "thinking"; id: string; ts: number; seq?: number; text: string }
   | {
       kind: "tool";
       id: string;
       ts: number;
+      seq?: number;
       name: string;
       input: string;
       status: CliToolStatus;
       output?: string;
     }
-  | { kind: "notice"; id: string; ts: number; level: CliNoticeLevel; text: string; taskEnd?: CliTaskEnd }
-  | { kind: "turn"; id: string; ts: number; phase: CliTurnPhase };
+  | { kind: "notice"; id: string; ts: number; seq?: number; level: CliNoticeLevel; text: string; taskEnd?: CliTaskEnd }
+  | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase };
 
 export function cliTaskEnd(id: unknown, status: unknown): CliTaskEnd | undefined {
   if (typeof id !== "string" || typeof status !== "string" || !/^[\w./:-]{1,128}$/.test(id)) return undefined;
@@ -397,11 +398,12 @@ export function cliAgentMessageItem(id: string, ts: number, message: CliAgentMes
 }
 
 export function normalizeCliTaskItem(item: CliItem): CliItem {
-  if (item.kind === "notice" && item.taskEnd) return item.text ? cliTaskNotice(item.id, item.ts, item.taskEnd) : item;
+  const withSeq = (next: CliItem): CliItem => (item.seq !== undefined ? { ...next, seq: item.seq } : next);
+  if (item.kind === "notice" && item.taskEnd) return item.text ? withSeq(cliTaskNotice(item.id, item.ts, item.taskEnd)) : item;
   if (item.kind !== "user" && item.kind !== "notice") return item;
   const trimmed = item.text.trimStart();
   if (trimmed.startsWith("<task-notification>")) {
-    if (item.kind === "notice" && item.level === "info") return cliTaskNotice(item.id, item.ts, parseCliTaskNotification(item.text));
+    if (item.kind === "notice" && item.level === "info") return withSeq(cliTaskNotice(item.id, item.ts, parseCliTaskNotification(item.text)));
     if (item.kind === "user" && !item.queuedByUser && !item.images?.length) {
       const head = cliTaskHeader(item.text);
       const hasTaskId = !!taskIdInHeader(head);
@@ -410,14 +412,14 @@ export function normalizeCliTaskItem(item: CliItem): CliItem {
       // Cached queued notifications (V1) or non-meta Claude task-notification records lack origin provenance.
       // Require runtime metadata fields so plain user-pasted XML stays visible as user text.
       if (hasTaskId && (item.queued ? (hasToolUseId || hasOutputFile) : (hasToolUseId && hasOutputFile))) {
-        return cliTaskNotice(item.id, item.ts, parseCliTaskNotification(head));
+        return withSeq(cliTaskNotice(item.id, item.ts, parseCliTaskNotification(head)));
       }
     }
     return item;
   }
   if (item.kind === "user" && !item.images?.length) {
     const peer = parseCliAgentMessage(item.text);
-    if (peer) return cliAgentMessageItem(item.id, item.ts, peer);
+    if (peer) return withSeq(cliAgentMessageItem(item.id, item.ts, peer));
   }
   return item;
 }
@@ -539,6 +541,8 @@ export interface CliRequestQuestion {
   header?: string;
   options: { label: string; description?: string }[];
   multiSelect?: boolean;
+  optional?: boolean;
+  allowOther?: boolean;
 }
 
 /** What a device sends for a pending request. */
@@ -1169,12 +1173,14 @@ export interface CliGitBranches {
 }
 
 export interface CliOpResult {
-  read: { items: CliItem[]; more: boolean };
+  read: { items: CliItem[]; more: boolean; epoch?: number };
   watch: Record<string, never>;
   unwatch: Record<string, never>;
   start: { ref: CliSessionRef; terminal?: string; cwd?: string };
   continue: { ref: CliSessionRef; terminal?: string };
-  send: { turn: number; started: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean };
+  /** `held`: an idle Claude session outside nex_bot's terminals did not take the message in; Claude Code
+   * holds it until someone allows it on that computer (with `unconfirmed`). */
+  send: { turn: number; started: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean };
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
@@ -1309,7 +1315,7 @@ export interface CliQueueView {
 export type DeviceCliMessage =
   | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
-  | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean }
+  | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
@@ -1340,7 +1346,7 @@ export type CoreCliMessage =
 
 export type ClientMessage =
   | { type: "sub.list" }
-  | { type: "sub.session"; key: CliSessionKey; known?: string[] }
+  | { type: "sub.session"; key: CliSessionKey; known?: string[]; sync?: 2 }
   | { type: "unsub.session"; key: CliSessionKey }
   | { type: "term.open"; req: string; key: CliSessionKey; cols: number; rows: number; observe: boolean }
   | { type: "term.resize"; sid: number; cols: number; rows: number }
@@ -1351,7 +1357,7 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[] }
   | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
-  | { type: "items"; key: CliSessionKey; items: CliItem[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
+  | { type: "items"; key: CliSessionKey; items: CliItem[]; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
   | { type: "term.closed"; sid: number; reason: string }
@@ -1366,6 +1372,8 @@ export type ServerMessage =
   | { type: "workbench"; sessions: CliWorkbenchSessionView[] }
   /** collaboration runs snapshot (`runs`) or single-run update (`run`) */
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
+  /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
+  | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   | { type: "pong" };
 
 // ---------------------------------------------------------------------------
@@ -1611,6 +1619,7 @@ function item(value: unknown): CliItem {
   const o = rec(value);
   const id = str(o.id, CLI_LIMITS.itemId, 1);
   const ts = int(o.ts, 0, COUNTER_MAX);
+  const seq = optInt(o, "seq", 0, COUNTER_MAX);
   switch (o.kind) {
     case "user": {
       let images: string[] | undefined;
@@ -1621,6 +1630,7 @@ function item(value: unknown): CliItem {
         kind: "user" as const,
         id,
         ts,
+        seq,
         text: str(o.text, ITEM_TEXT_MAX),
         images,
         queued: optBool(o, "queued"),
@@ -1628,15 +1638,16 @@ function item(value: unknown): CliItem {
       }));
     }
     case "assistant":
-      return pick({ kind: "assistant" as const, id, ts, text: str(o.text, ITEM_TEXT_MAX),
+      return pick({ kind: "assistant" as const, id, ts, seq, text: str(o.text, ITEM_TEXT_MAX),
         replyPhase: o.replyPhase == null ? undefined : oneOf(o.replyPhase, ["commentary", "final", "artifact"] as const) });
     case "thinking":
-      return { kind: "thinking", id, ts, text: str(o.text, SUMMARY_MAX) };
+      return pick({ kind: "thinking" as const, id, ts, seq, text: str(o.text, SUMMARY_MAX) });
     case "tool":
       return pick({
         kind: "tool" as const,
         id,
         ts,
+        seq,
         name: str(o.name, CLI_LIMITS.toolName),
         input: str(o.input, SUMMARY_MAX),
         status: oneOf(o.status, ["running", "ok", "error"] as const),
@@ -1645,17 +1656,18 @@ function item(value: unknown): CliItem {
     case "notice": {
       const info = present(o, "taskEnd") ? guard(() => rec(o.taskEnd)) : undefined;
       const taskEnd = info && cliTaskEnd(info.id, info.state);
-      return normalizeCliTaskItem({
-        kind: "notice",
+      return normalizeCliTaskItem(pick({
+        kind: "notice" as const,
         id,
         ts,
+        seq,
         level: oneOf(o.level, ["info", "error"] as const),
         text: str(o.text, CLI_LIMITS.noticeText),
-        ...(taskEnd ? { taskEnd } : {}),
-      });
+        taskEnd: taskEnd ?? undefined,
+      }));
     }
     case "turn":
-      return { kind: "turn", id, ts, phase: oneOf(o.phase, ["started", "ended", "aborted"] as const) };
+      return pick({ kind: "turn" as const, id, ts, seq, phase: oneOf(o.phase, ["started", "ended", "aborted"] as const) });
     default:
       return fail();
   }
@@ -1830,6 +1842,8 @@ function requestQuestions(value: unknown): CliRequestQuestion[] {
         });
       }),
       multiSelect: optBool(q, "multiSelect"),
+      optional: optBool(q, "optional") === true ? true : undefined,
+      allowOther: optBool(q, "allowOther") === false ? false : undefined,
     });
   });
 }
@@ -2043,7 +2057,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
 };
 
 const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
-  read: (o) => ({ items: items(o.items), more: bool(o.more) }),
+  read: (o) => pick({ items: items(o.items), more: bool(o.more), epoch: optInt(o, "epoch", 1, COUNTER_MAX) }),
   watch: () => ({}),
   unwatch: () => ({}),
   start: (o) => {
@@ -2070,6 +2084,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY) : undefined,
       waiting: optBool(o, "waiting"),
       nativeQueued: optBool(o, "nativeQueued"),
+      held: optBool(o, "held"),
     }),
   steer: (o) => pick({ accepted: bool(o.accepted), started: optBool(o, "started"), delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY) : undefined }),
   interrupt: (o) => ({ outcome: str(o.outcome, CLI_LIMITS.reason) }),
@@ -2354,6 +2369,8 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           type: "cli.items" as const,
           ref: ref(o.ref),
           items: items(o.items),
+          epoch: optInt(o, "epoch", 1, COUNTER_MAX),
+          removeIds: present(o, "removeIds") ? arr(o.removeIds, MAX_ITEMS_PER_MESSAGE).map((entry) => str(entry, CLI_LIMITS.itemId, 1)) : undefined,
           reset: optBool(o, "reset"),
           more: optBool(o, "more"),
           continues: optBool(o, "continues"),
@@ -2540,7 +2557,12 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       case "sub.list":
         return { type: "sub.list" };
       case "sub.session":
-        return pick({ type: "sub.session" as const, key: key(o.key), known: present(o, "known") ? arr(o.known, 200).map(v => str(v, 512, 66)) : undefined });
+        return pick({
+          type: "sub.session" as const,
+          key: key(o.key),
+          known: present(o, "known") ? arr(o.known, 200).map(v => str(v, 512, 66)) : undefined,
+          sync: o.sync === 2 ? 2 as const : undefined,
+        });
       case "unsub.session":
         return { type: "unsub.session", key: key(o.key) };
       case "term.open":
@@ -2589,10 +2611,18 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           type: "items" as const,
           key: key(o.key),
           items: items(o.items),
+          epoch: optInt(o, "epoch", 1, COUNTER_MAX),
+          removeIds: present(o, "removeIds") ? arr(o.removeIds, MAX_ITEMS_PER_MESSAGE).map((entry) => str(entry, CLI_LIMITS.itemId, 1)) : undefined,
           reset: optBool(o, "reset"),
           more: optBool(o, "more"),
           continues: optBool(o, "continues"),
           snapshot: present(o, "snapshot") ? arr(o.snapshot, 200).map(v => str(v, 512, 66)) : undefined,
+        });
+      case "telemetry":
+        return pick({
+          type: "telemetry" as const,
+          key: key(o.key),
+          telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
         });
       case "term.opened":
         return {

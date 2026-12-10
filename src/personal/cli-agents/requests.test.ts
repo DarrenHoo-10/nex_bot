@@ -3,7 +3,7 @@ import { permissionRequest, questionRequest } from "./fixtures";
 import { newRequests, requestBody } from "./notifications";
 import {
   answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
-  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, resolveRequest, setPending, shownCards, toggleChoice,
+  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, resolveRequest, setPending, shownCards, toggleChoice,
 } from "./requests";
 import { askedSession, waitingCount } from "./session-model";
 import { session } from "./fixtures";
@@ -144,6 +144,18 @@ describe("questions", () => {
     expect(answersComplete(questions, { 0: [OTHER_CHOICE], 1: ["路由", OTHER_CHOICE] }, { 0: "Svelte", 1: "" })).toBe(true);
     expect(answersFor(questions, { 0: [OTHER_CHOICE], 1: ["路由", OTHER_CHOICE] }, { 0: " Svelte ", 1: " 深色模式 " }))
       .toEqual({ "用哪个框架？": "Svelte", "要哪些功能？": "路由, 深色模式" });
+  });
+
+  it("supports optional questions and 0-option free-text questions directly via other text", () => {
+    const form = [
+      { question: "版本名？", options: [] },
+      { question: "补充备注？", options: [], optional: true },
+    ];
+    expect(questionAnswered(form[0]!, 0, {}, {})).toBe(false);
+    expect(answersComplete(form, {}, {})).toBe(false);
+    expect(answersComplete(form, {}, { 0: "v2.0" })).toBe(true);
+    expect(answersFor(form, {}, { 0: " v2.0 " })).toEqual({ "版本名？": "v2.0" });
+    expect(answersFor(form, {}, { 0: "v2.0", 1: "加急" })).toEqual({ "版本名？": "v2.0", "补充备注？": "加急" });
   });
 });
 

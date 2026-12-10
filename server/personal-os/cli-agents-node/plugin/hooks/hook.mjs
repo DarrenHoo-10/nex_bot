@@ -118,9 +118,9 @@ function exchange(pipe, line, waitMs, parentWatch) {
       // When Claude Code ends this hook because the prompt was answered in the
       // terminal, it may kill only the shell around us. Leave when it is gone,
       // which closes the connection and tells the bridge the prompt is closed.
-      // Only a parent seen alive and then gone counts: on Windows the Electron runtime
-      // (NexBot Client.exe as node) under PowerShell gets ESRCH for a parent that is
-      // still running, and leaving on that closed every question card within a second.
+      // Only a parent seen alive and then gone counts: a Windows PowerShell that does not
+      // wait for the GUI-subsystem client executable is gone before we start (older
+      // hooks.json without the output pipe), and leaving on that closed every card at once.
       if (parentWatch) {
         const parent = process.ppid;
         let seen = false;
@@ -216,11 +216,17 @@ async function main() {
   return permissionOutput(input, reply);
 }
 
+/** JSON with every non-ASCII character escaped: Windows PowerShell passes the hook's output on in its
+ * console code page, which would garble Chinese answers. */
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 let output = null;
 try {
   output = await main();
 } catch {
   output = null;
 }
-if (output) process.stdout.write(JSON.stringify(output), () => process.exit(0));
+if (output) process.stdout.write(asciiJson(output), () => process.exit(0));
 else process.exit(0);

@@ -30,6 +30,9 @@ const patterns = {
   android: /^nexbot-(\d+\.\d+\.\d+)-(?!unsigned)[a-z]+\.apk$/,
   mac: /^NexBot-(\d+\.\d+\.\d+)-mac-arm64\.dmg$/,
   ios: /^NexBot-(\d+\.\d+\.\d+)-ios-unsigned\.ipa$/,
+  // The headless Linux node (scripts/build-linux-node.mjs); its install script fetches it through Core.
+  "linux-x64": /^nexbot-node-(\d+\.\d+\.\d+)-linux-x64\.tar\.gz$/,
+  "linux-arm64": /^nexbot-node-(\d+\.\d+\.\d+)-linux-arm64\.tar\.gz$/,
 };
 
 function signed(method, key, headers = {}, md5 = "", type = "") {

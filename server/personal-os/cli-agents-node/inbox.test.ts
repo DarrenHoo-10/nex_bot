@@ -139,6 +139,31 @@ describe("permission class", () => {
     expect(await transcriptPermissionClass(path.join(root, "missing.jsonl"))).toBeNull();
     expect(await transcriptPermissionClass(null)).toBeNull();
   });
+
+  it("finds the last mode however far back a long turn pushed it, even one cut by a read's edge", async () => {
+    const transcript = path.join(root, "long.jsonl");
+    const record = '{"type":"user","permissionMode":"bypassPermissions"}\n';
+    // the mode starts 10 bytes before the last megabyte: the first piece read backwards holds only its end
+    const after = 1024 * 1024 + 10 - (record.length - record.indexOf('"permissionMode"'));
+    writeFileSync(transcript, '{"type":"user","permissionMode":"default"}\n' + record + "x".repeat(after));
+    expect(await transcriptPermissionClass(transcript)).toBe("bypass");
+    // megabytes of one turn's output after it change nothing
+    appendFileSync(transcript, `{"type":"assistant","text":"${"y".repeat(5 * 1024 * 1024)}"}\n`);
+    expect(await transcriptPermissionClass(transcript)).toBe("bypass");
+  });
+
+  it("reads what was appended since the last look: a switch counts, plan keeps the class it was entered from", async () => {
+    const transcript = path.join(root, "t.jsonl");
+    writeFileSync(transcript, '{"type":"user","permissionMode":"bypassPermissions"}\n');
+    expect(await transcriptPermissionClass(transcript)).toBe("bypass");
+    appendFileSync(transcript, '{"type":"permission-mode","permissionMode":"plan"}\n');
+    expect(await transcriptPermissionClass(transcript)).toBe("bypass");
+    appendFileSync(transcript, '{"type":"permission-mode","permissionMode":"default"}\n');
+    expect(await transcriptPermissionClass(transcript)).toBe("prompting");
+    // a rewritten transcript is searched again from its end
+    writeFileSync(transcript, '{"type":"summary","x":1}\n{"type":"user","permissionMode":"bypassPermissions"}\n{"type":"assistant","padding":"' + "z".repeat(200) + '"}\n');
+    expect(await transcriptPermissionClass(transcript)).toBe("bypass");
+  });
 });
 
 describe("envelope", () => {
@@ -257,6 +282,16 @@ describe("sendToInbox", () => {
     expect(result).toEqual({ delivery: "unconfirmed", waiting: false });
     expect(Date.now() - started).toBeLessThan(2000);
     expect(inbox.connections).toBe(1);
+  });
+
+  it("says an idle session that did not take the message in is holding it, a running one only queues it", async () => {
+    const transcript = path.join(root, "t.jsonl");
+    writeFileSync(transcript, '{"type":"user","permissionMode":"default"}\n');
+    const inbox = await listen();
+    writeKey(inbox.socketPath);
+    const options = { platform: process.platform, transcript, pollMs: 10, confirmMs: 60 };
+    expect(await sendToInbox(target(inbox.socketPath), "hi", { ...options, state: "idle" })).toEqual({ delivery: "unconfirmed", waiting: false, held: true });
+    expect(await sendToInbox(target(inbox.socketPath), "hi", { ...options, state: "running" })).toEqual({ delivery: "unconfirmed", waiting: false });
   });
 
   it("does not take a half-written transcript line for a confirmation", async () => {

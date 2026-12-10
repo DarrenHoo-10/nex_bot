@@ -7,7 +7,7 @@ import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicSource, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
 import { createContext, lazy, memo, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
-import { BOTTOM_FOLLOW_THRESHOLD, shouldResumeBottomFollow, useBottomFollowResize } from "../lib/bottom-follow";
+import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
@@ -69,7 +69,7 @@ import { AssistantSwitcher } from "./components/AssistantSwitcher";
 import { ConversationActionButton } from "./components/ConversationActionButton";
 import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
-import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
+import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
 
 // Agent mode pulls in the terminal stack, so it loads only when opened.
 const agentSection = agentModeAvailable;
@@ -189,11 +189,54 @@ function MarkdownCode({ className, children }: ComponentProps<'code'> & ExtraPro
 // refreshes. Context supplies the latest preview callback without remounting.
 const markdownComponents = { pre: MarkdownPre, img: MarkdownImage, a: MarkdownLink, code: MarkdownCode };
 const remarkPlain = [remarkGfm, remarkWindowsPaths], remarkWithFiles = [remarkGfm, remarkWindowsPaths, remarkFileRefs], rehypePlugins = [rehypeRaw, rehypeStaticHTML];
+const EMPTY_ROWS: RecordRow[] = [];
+
+/** Splits Markdown into top-level blocks outside fenced code blocks so streaming
+ * only re-parses the trailing active block instead of O(N²) full-message reparsing. */
+function splitStreamingMarkdownBlocks(source: string): string[] {
+  const lines = source.split("\n");
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let fence: { char: string; len: number } | null = null;
+  for (const line of lines) {
+    if (fence) {
+      current.push(line);
+      const close = new RegExp(`^ {0,3}${fence.char}{${fence.len},}[ \\t]*$`);
+      if (close.test(line)) fence = null;
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (open) {
+      fence = { char: open[1]![0]!, len: open[1]!.length };
+      current.push(line);
+      continue;
+    }
+    if (line.trim() === "") {
+      if (current.length) {
+        blocks.push(current.join("\n"));
+        current = [];
+      }
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.length) blocks.push(current.join("\n"));
+  return blocks.length ? blocks : [source];
+}
+
+const MarkdownChunk = memo(function MarkdownChunk({ source, withFiles }: { source: string; withFiles: boolean }) {
+  return <Markdown remarkPlugins={withFiles ? remarkWithFiles : remarkPlain} rehypePlugins={rehypePlugins} urlTransform={fileAwareUrlTransform} components={markdownComponents}>{source}</Markdown>;
+});
+
 /** `onOpenFile` (NexAgent) turns the files a reply names into links that open the file viewer. */
 export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFile, pending = false }: { value: string; onPreviewFile?: (path: string) => void; onOpenFile?: OpenFileHandler; pending?: boolean }) {
-  return <div className="markdown"><FilePreviewContext.Provider value={onPreviewFile}><FileOpenContext.Provider value={onOpenFile}>{htmlPreviewParts(value).map((part, index) => part.kind === 'preview'
+  const withFiles = Boolean(onOpenFile);
+  const parts = useMemo(() => htmlPreviewParts(value), [value]);
+  return <div className="markdown"><FilePreviewContext.Provider value={onPreviewFile}><FileOpenContext.Provider value={onOpenFile}>{parts.map((part, index) => part.kind === 'preview'
     ? <HtmlPreview key={index} source={part.source} complete={part.complete} pending={pending}/>
-    : <Markdown key={index} remarkPlugins={onOpenFile ? remarkWithFiles : remarkPlain} rehypePlugins={rehypePlugins} urlTransform={fileAwareUrlTransform} components={markdownComponents}>{part.source}</Markdown>)}</FileOpenContext.Provider></FilePreviewContext.Provider></div>;
+    : pending
+      ? <span key={index} className="streaming-md-blocks">{splitStreamingMarkdownBlocks(part.source).map((chunk, chunkIndex) => <MarkdownChunk key={chunkIndex} source={chunk} withFiles={withFiles}/>)}</span>
+      : <MarkdownChunk key={index} source={part.source} withFiles={withFiles}/>)}</FileOpenContext.Provider></FilePreviewContext.Provider></div>;
 });
 
 type LiveReply = { taskId: string; text: string };
@@ -303,11 +346,13 @@ export function AgentDesktop() {
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
   const isLocalVideoFile = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
-  const setFiles = (target: string, files: Attachment[]) => {
+  const setFiles = (target: string, files: Attachment[], revokeRemoved = true) => {
     const prev = attachmentDrafts.current.get(target) ?? [];
-    const kept = new Set(files.map((entry) => entry.previewUrl));
-    for (const entry of prev) {
-      if (entry.previewUrl?.startsWith("blob:") && !kept.has(entry.previewUrl)) URL.revokeObjectURL(entry.previewUrl);
+    if (revokeRemoved) {
+      const kept = new Set(files.map((entry) => entry.previewUrl));
+      for (const entry of prev) {
+        if (entry.previewUrl?.startsWith("blob:") && !kept.has(entry.previewUrl)) URL.revokeObjectURL(entry.previewUrl);
+      }
     }
     attachmentDrafts.current.set(target, files);
     if (destination.current === target) setAttachments(files);
@@ -404,7 +449,27 @@ export function AgentDesktop() {
   const [motion] = useState(() => localStorage.getItem("nexbot.motion") !== "0");
   const [settledState, setSettledState] = useState<CompanionState>("idle");
   const previousTask = useRef<{ botId: string; taskId: string } | undefined>(undefined);
-  const [rawMessages, setMessages] = useState<RecordRow[]>([]), [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
+  const [transcriptState, setTranscriptState] = useState<{ key: string; messages: RecordRow[]; loading: boolean }>({ key: draftKey, messages: EMPTY_ROWS, loading: true });
+  const setMessages = useCallback((update: RecordRow[] | ((shown: RecordRow[]) => RecordRow[]), keyOverride?: string) => {
+    const targetKey = keyOverride ?? destination.current;
+    setTranscriptState((current) => {
+      const base = current.key === targetKey ? current.messages : EMPTY_ROWS;
+      const next = typeof update === "function" ? update(base) : update;
+      if (current.key === targetKey && next === current.messages) return current;
+      return { key: targetKey, messages: next, loading: current.key === targetKey ? current.loading : false };
+    });
+  }, []);
+  const setHistoryLoading = useCallback((loading: boolean, keyOverride?: string) => {
+    const targetKey = keyOverride ?? destination.current;
+    setTranscriptState((current) => {
+      if (current.key === targetKey && current.loading === loading) return current;
+      const base = current.key === targetKey ? current.messages : EMPTY_ROWS;
+      return { key: targetKey, messages: base, loading };
+    });
+  }, []);
+  const [optimisticMediaById, setOptimisticMediaById] = useState<Map<string, MessageImage[]>>(() => new Map());
+  const [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
+  const [sendPinNonce, setSendPinNonce] = useState(0);
   const [draft, setDraft] = useState(""), [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [sendingBotId, setSendingBotId] = useState<string>();
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
@@ -417,7 +482,6 @@ export function AgentDesktop() {
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
   const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<string>();
-  const [historyLoading, setHistoryLoading] = useState(true);
   const chatVisible = page === "agent" && !jobView;
   const chatInView = chatVisible && (wide || !sidebarOpen);
   const chatInViewRef = useRef(chatInView);
@@ -427,10 +491,28 @@ export function AgentDesktop() {
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" ? "settings" : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
     : (detail && tab === "settings") || modelChooserOpen ? "chat-settings" : detail ? "work" : "chat";
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
   const publishedSync = useRef<State["sync"] | undefined>(undefined);
   const liveOffsets = useRef(new Map<string, number>());
   const historyPageRequest = useRef<string | undefined>(undefined);
   const [focusedMessage,setFocusedMessage]=useState("");
+  type HistoryWindow = { botId: string; key: string; messages: RecordRow[]; sync: State["sync"]; olderEnd?: boolean };
+  const loaded = useRef<HistoryWindow | undefined>(undefined);
+  const localHistory = useRef(new Map<string, HistoryWindow>());
+  const lastCacheWrite = useRef<string | undefined>(undefined);
+  const historySync = useRef<State["sync"] | undefined>(undefined);
+  const sameHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
+    first?.coreId === second.coreId && first.bootId === second.bootId && first.privacyEpoch === second.privacyEpoch;
+  const historyTarget=useRef<{botId:string;id:string} | undefined>(undefined),scrolledTarget=useRef("");
+  const switchCached = transcriptState.key !== draftKey && !historyTarget.current
+    ? (() => {
+        const entry = localHistory.current.get(draftKey);
+        return entry && historySync.current && sameHistory(entry.sync, historySync.current) ? entry : undefined;
+      })()
+    : undefined;
+  const rawMessages = transcriptState.key === draftKey ? transcriptState.messages : (switchCached?.messages ?? EMPTY_ROWS);
+  const historyLoading = transcriptState.key === draftKey ? transcriptState.loading : !switchCached;
   const messages = useMemo(() => topicMode && !conversation && !focusedMessage ? topicTimeline(rawMessages,topics) : rawMessages, [topicMode, conversation, focusedMessage, rawMessages, topics]);
   const summary = state?.todoSummary;
   const todoScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
@@ -463,7 +545,6 @@ export function AgentDesktop() {
     });
     return replies;
   }, [messages]);
-  const historyTarget=useRef<{botId:string;id:string} | undefined>(undefined),scrolledTarget=useRef("");
   const selected = useRef(botId), pageRef = useRef(page), scroll = useRef<HTMLDivElement>(null), transcriptInner = useRef<HTMLDivElement>(null), composerRef = useRef<HTMLTextAreaElement>(null), serial = useRef(0);
   const botsRef = useRef<RecordRow[]>([]);
   botsRef.current = state?.bots ?? [];
@@ -477,7 +558,7 @@ export function AgentDesktop() {
   // Set once Core has accepted the send. Cleared only when a later reload publishes
   // its snapshot, so a superseded reload cannot drop the in-progress row first.
   const pendingSend = useRef<{ botId: string; acceptedAfter: number } | undefined>(undefined);
-  const previousScrollTop = useRef(0), touchY = useRef(0), feedRetry = useRef(false), loadedBot = useRef<string | undefined>(undefined);
+  const feedRetry = useRef(false), loadedBot = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     // NexAgent goes up its own levels, layers on top included (CliAgentsWorkspace). Both listen on `window` itself,
@@ -519,8 +600,21 @@ export function AgentDesktop() {
       window.removeEventListener("nex-download-error", downloadError);
     };
   }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings]);
-  const stickToBottom = useRef(true), memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
+  const memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const transcriptScroll = useTranscriptScroll({
+    scrollRef: scroll,
+    contentRef: transcriptInner,
+    observeKey: state && chatInView ? `${draftKey}:${chatEntrySeq}` : null,
+    pillShowDistance: SCROLL_TO_BOTTOM_THRESHOLD,
+    pillHideDistance: SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
+    onFollowingChange: (next) => { if (next) setNewBelowCount(0); },
+    onPillChange: (visible) => {
+      if (historyTarget.current) { setShowScrollPill(messagesRef.current.length > 0); return; }
+      setShowScrollPill(visible && messagesRef.current.length > 0);
+    },
+  });
+  const stickToBottom = transcriptScroll.followingRef;
   useEffect(() => { void desktop?.workspaceReady?.(); }, []);
   const [update, setUpdate] = useState<ClientUpdateState>();
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -587,13 +681,6 @@ export function AgentDesktop() {
     new Uint8Array(blob).set(bytes);
     void uploadRef.current([new File([blob], image.name.trim() || "截图.png", { type: image.type })]);
   }), []);
-  type HistoryWindow = { botId: string; key: string; messages: RecordRow[]; sync: State["sync"]; olderEnd?: boolean };
-  const loaded = useRef<HistoryWindow | undefined>(undefined);
-  const localHistory = useRef(new Map<string, HistoryWindow>());
-  const lastCacheWrite = useRef<string | undefined>(undefined);
-  const historySync = useRef<State["sync"] | undefined>(undefined);
-  const sameHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
-    first?.coreId === second.coreId && first.bootId === second.bootId && first.privacyEpoch === second.privacyEpoch;
   const rememberHistory = (window: HistoryWindow) => {
     const recent = localHistory.current;
     recent.delete(window.key);
@@ -630,7 +717,7 @@ export function AgentDesktop() {
     };
     const valid = () => !signal?.aborted && request === serial.current && selected.current === current && destination.current === draftKey;
     const target=historyTarget.current?.botId===current?historyTarget.current:undefined;
-    const statePath = `state?view=workspace&page=${section}&bot=${encodeURIComponent(current)}`;
+    const statePath = `state?view=workspace&page=${sectionRef.current}&bot=${encodeURIComponent(current)}`;
     const conversationQuery = conversation ? "&conversationId=" + encodeURIComponent(conversation) : "";
     const topicQuery = `bot=${encodeURIComponent(current)}&view=compact` + (conversation ? `&conversationId=${encodeURIComponent(conversation)}` : "");
     const visible = loaded.current?.key === draftKey ? loaded.current : undefined;
@@ -808,7 +895,7 @@ export function AgentDesktop() {
       if (!target) markRead(current, draftKey, conversation, history);
     }
     if (valid()) { publishedSync.current = next.sync; setState(next); setConnected(true); setError(""); setHistoryLoading(false); releaseSend(); }
-  }, [chatVisible, section, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead]);
+  }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading]);
   const midnightReload = useRef(reload);
   useLayoutEffect(() => { midnightReload.current = reload; }, [reload]);
   const coreDate = summary?.date;
@@ -887,6 +974,23 @@ export function AgentDesktop() {
       }
       if (needed() || value.reset) refresh(!!value.reset);
     };
+    const pendingDeltas = new Map<string, string>();
+    let deltaRaf: number | null = null;
+    const flushDeltas = () => {
+      deltaRaf = null;
+      if (!pendingDeltas.size) return;
+      const batch = new Map(pendingDeltas);
+      pendingDeltas.clear();
+      setStreaming((replies) => {
+        const next = [...replies];
+        for (const [taskId, appended] of batch) {
+          const idx = next.findIndex((reply) => reply.taskId === taskId);
+          if (idx >= 0) next[idx] = { ...next[idx]!, text: next[idx]!.text + appended };
+          else next.push({ taskId, text: appended });
+        }
+        return next;
+      });
+    };
     const delta = (event: MessageEvent) => {
       lastFrame = Date.now();
       if (!chatVisible || historyTarget.current || document.visibilityState === "hidden") return;
@@ -896,11 +1000,8 @@ export function AgentDesktop() {
       if (previous > frame.offset) return;
       if (previous < frame.offset) { refresh(true); return; }
       liveOffsets.current.set(frame.taskId, frame.offset + frame.text.length);
-      setStreaming((replies) => {
-        const existing = replies.find((reply) => reply.taskId === frame.taskId);
-        if (existing) return replies.map((reply) => reply === existing ? { ...reply, text: reply.text + frame.text } : reply);
-        return [...replies, { taskId: frame.taskId, text: frame.text }];
-      });
+      pendingDeltas.set(frame.taskId, (pendingDeltas.get(frame.taskId) ?? "") + frame.text);
+      if (deltaRaf === null) deltaRaf = requestAnimationFrame(flushDeltas);
     };
     const expired = () => { scope.abort(); offline(); events.close(); setError("此设备的登录已过期或被撤销，请重新连接。"); };
     const focused = () => {
@@ -923,6 +1024,8 @@ export function AgentDesktop() {
     stale = true;
     void drain();
     return () => {
+      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+      pendingDeltas.clear();
       scope.abort(); clearTimeout(timer); clearInterval(interval); events.close();
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
@@ -1051,11 +1154,15 @@ export function AgentDesktop() {
     setFocusedMessage("");
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
-    setMessages([]); setStreaming([]); setEditInput(undefined);
+    const nextKey = id ? JSON.stringify([selected.current, id]) : selected.current;
+    const entry = localHistory.current.get(nextKey);
+    const cached = entry && historySync.current && sameHistory(entry.sync, historySync.current) ? entry : undefined;
+    setTranscriptState({ key: nextKey, messages: cached?.messages ?? EMPTY_ROWS, loading: !cached });
+    setStreaming([]); setEditInput(undefined);
     setTopicId(id);
     const targetTopic = id ? topicsRef.current.find((item) => item.conversationId === id) : undefined;
     stickToBottom.current = !(targetTopic && Number(targetTopic.unread_count ?? 0) > 0);
-  }, [conversation]);
+  }, [conversation, stickToBottom]);
   const send = (event: FormEvent) => {
     event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
@@ -1072,15 +1179,33 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "instant" });
     const savedDraft = draft, savedQuote = quote;
     drafts.current.delete(draftKey);
     if (destination.current === draftKey) { setDraft(""); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
+    const optimisticMedia: MessageImage[] = attachments
+      .filter((file): file is Attachment & { previewUrl: string; mediaKind: "image" | "video" } => Boolean(file.mediaKind && file.previewUrl))
+      .map((file) => ({
+        id: file.id,
+        ...(file.mediaKind === "video" ? { kind: "video" as const } : {}),
+        url: "",
+        previewUrl: file.previewUrl,
+        name: file.name,
+        alt: file.name,
+      }));
     const outgoing = [content, fileLinks.join("\n")].filter(Boolean).join("\n\n");
-    setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, optimisticOutgoing(clientId, outgoing)]);
+    const optKey = `optimistic:${clientId}`;
+    if (optimisticMedia.length) {
+      setOptimisticMediaById((prev) => {
+        const next = new Map(prev);
+        next.set(optKey, optimisticMedia);
+        return next;
+      });
+    }
+    setMessages((shown) => shown.some((row) => row.id === optKey) ? shown : [...shown, optimisticOutgoing(clientId, outgoing)]);
+    setSendPinNonce((n) => n + 1);
     void run(async () => {
       try {
         const result = await api<{conversationId?:string}>(editInput ? "agents/edit" : "agents/input", {
@@ -1093,12 +1218,20 @@ export function AgentDesktop() {
           if (startsNewTopic && !conversation && result.conversationId) openTopic(result.conversationId);
         }
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
-        setFiles(draftKey, []);
+        setFiles(draftKey, [], false);
         retry.current = undefined;
       } catch (error) {
         pendingSend.current = undefined;
         setSendingBotId((id) => id === target ? undefined : id);
-        setMessages((shown) => shown.filter((row) => row.id !== `optimistic:${clientId}`));
+        setMessages((shown) => shown.filter((row) => row.id !== optKey));
+        if (optimisticMedia.length) {
+          setOptimisticMediaById((prev) => {
+            if (!prev.has(optKey)) return prev;
+            const next = new Map(prev);
+            next.delete(optKey);
+            return next;
+          });
+        }
         if (!drafts.current.has(draftKey)) drafts.current.set(draftKey, savedDraft);
         if (destination.current === draftKey) {
           setDraft((current) => current || savedDraft);
@@ -1121,6 +1254,7 @@ export function AgentDesktop() {
     drafts.current.delete(target);
     setDraft(""); setReplyJob(undefined);
     setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, { ...optimisticOutgoing(clientId, raw), job_id: job.id, job_title: job.title }]);
+    setSendPinNonce((n) => n + 1);
     void run(async () => {
       try { await api("jobs/input", { jobId: job.id, text: raw, clientId }); retry.current = undefined; }
       catch (error) {
@@ -1150,32 +1284,41 @@ export function AgentDesktop() {
     }
   }, [botId, tasks[0]?.id]);
   const avatarState = !connected ? "offline" : tasks.length ? companionState(tasks[0], state?.approvals.some((a) => a.bot_id === botId), connected) : sendingBotId === botId ? "thinking" : settledState;
-  const liveStreaming = withoutCommittedStreaming(messages, topicMode && !conversation ? streaming.filter(s => !topics.some(item => item.activeTask?.id === s.taskId)) : streaming);
+  const completedTaskIds = useMemo(
+    () => new Set((state?.tasks ?? []).filter((task) => terminal.includes(str(task.status))).map((task) => str(task.id))),
+    [state?.tasks],
+  );
+  const liveStreaming = withoutCommittedStreaming(
+    messages,
+    topicMode && !conversation ? streaming.filter(s => !topics.some(item => item.activeTask?.id === s.taskId)) : streaming,
+    completedTaskIds,
+  );
   const processing = connected && !liveStreaming.length && (sendingBotId === botId || tasks.some((task) => ["queued", "running", "cancelling"].includes(str(task.status))));
   const syncScrollPill = useCallback((followingOverride?: boolean) => {
     const el = scroll.current;
     const following = followingOverride ?? stickToBottom.current;
     const distance = el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : 0;
-    setShowScrollPill(shouldShowScrollToBottom({
+    setShowScrollPill((prev) => shouldShowScrollToBottom({
       following,
       distanceFromBottom: distance,
       hasMessages: messagesRef.current.length > 0,
       focused: !!historyTarget.current,
+      currentlyShowing: prev,
     }));
-  }, []);
+  }, [stickToBottom]);
   const setFollowing = useCallback((next: boolean) => {
-    stickToBottom.current = next;
+    if (next) transcriptScroll.pinToBottom("auto");
+    else transcriptScroll.detach();
     if (next) setNewBelowCount(0);
     syncScrollPill(next);
-  }, [syncScrollPill]);
-  const atEnd = () => {
-    const el = scroll.current;
-    return !el || el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_FOLLOW_THRESHOLD;
-  };
-  // Content growth used to unpin follow via the distance check, so streaming
-  // stopped at the send-time jump and the "回到底部" pill appeared. Follow now
-  // breaks only on an upward gesture and tracks height while it stays armed.
-  useBottomFollowResize(scroll, transcriptInner, stickToBottom, state && chatInView ? `${draftKey}:${chatEntrySeq}` : null);
+  }, [syncScrollPill, transcriptScroll.detach, transcriptScroll.pinToBottom]);
+  useLayoutEffect(() => {
+    if (!chatInView || focusedMessage) return;
+    transcriptScroll.applyLayout();
+  }, [messages, liveStreaming.length, processing, chatInView, focusedMessage, transcriptScroll.applyLayout]);
+  useLayoutEffect(() => {
+    if (sendPinNonce > 0) transcriptScroll.pinToBottom("auto");
+  }, [sendPinNonce, transcriptScroll.pinToBottom]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const typing = event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement;
@@ -1215,7 +1358,6 @@ export function AgentDesktop() {
         el.scrollIntoView({ block: "start" });
       }
       const distance = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
-      previousScrollTop.current = scroller.scrollTop;
       const atBottomNow = distance < BOTTOM_FOLLOW_THRESHOLD;
       stickToBottom.current = atBottomNow;
       syncScrollPill(atBottomNow);
@@ -1241,23 +1383,26 @@ export function AgentDesktop() {
     const scrollToEnd = () => {
       const scroller = scroll.current;
       if (!scroller || !stickToBottom.current) return;
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: "instant" });
-      previousScrollTop.current = scroller.scrollTop;
+      transcriptScroll.pinToBottom("auto");
       syncScrollPill(true);
     };
     scrollToEnd();
     const raf = requestAnimationFrame(scrollToEnd);
     return () => cancelAnimationFrame(raf);
-  }, [chatInView, chatEntrySeq, draftKey, focusedMessage, unreadAnchor, messages, syncScrollPill]);
-  useEffect(() => {
+  }, [chatInView, chatEntrySeq, draftKey, focusedMessage, unreadAnchor, messages, syncScrollPill, transcriptScroll.pinToBottom]);
+  useLayoutEffect(() => {
     const field = composerRef.current;
     if (!field) return;
-    // The field wraps with its width, so it is re-fitted when the window or the side panels move it.
-    const fit = () => { field.style.height = "auto"; field.style.height = `${Math.min(160, field.scrollHeight)}px`; };
+    // Re-fit synchronously on text or composer width changes without a 400ms delayed reflow jump.
+    const fit = () => {
+      field.style.height = "auto";
+      if (field.scrollHeight > 0) field.style.height = `${Math.min(160, field.scrollHeight)}px`;
+    };
     fit();
-    const settle = setTimeout(fit, 400);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
+    if (observer && field.parentElement) observer.observe(field.parentElement);
     window.addEventListener("resize", fit);
-    return () => { clearTimeout(settle); window.removeEventListener("resize", fit); };
+    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
   }, [draft, botId, page, detail, rail]);
   const descendantTasks = new Set(tasks.map((task) => task.id));
   for (let depth = 0; depth < 3; depth++) for (const link of state?.delegations ?? []) if (descendantTasks.has(link.parent_task_id)) descendantTasks.add(link.child_task_id);
@@ -1444,15 +1589,18 @@ export function AgentDesktop() {
     return () => cancelAnimationFrame(raf);
   }, [showingChat, chatFindOpen, chatFindQuery, chatFindMatches, chatFindMatchedIds, activeChatFindMatch, chatFindNavNonce, setFollowing]);
 
+  const handleSecretChanged = useCallback(() => { void reload(); }, [reload]);
+  const handleQuoteMessage = useCallback((message: RecordRow) => {
+    const currentBots = botsRef.current;
+    const currentBot = currentBots.find((entry) => entry.id === selected.current);
+    const author = senderLabel(message, currentBot, currentBots), parsed = parseMessageMedia(str(message.content));
+    setQuote({ author, text: parsed.text || (parsed.images.length ? "图片" : "") });
+    composerRef.current?.focus();
+  }, []);
+
   // Composer-only changes, including a model choice, can reuse the history subtree.
   const historyRows = useMemo(() => {
     if (!showingChat || !bots) return null;
-    const detach = () => setFollowing(false);
-    const quoteMessage = (message: RecordRow) => {
-      const author = senderLabel(message, bot, bots), parsed = parseMessageMedia(str(message.content));
-      setQuote({ author, text: parsed.text || (parsed.images.length ? "图片" : "") });
-      composerRef.current?.focus();
-    };
     return messages.map((m, idx) => {
       const prev = messages[idx - 1], next = messages[idx + 1], curDay = formatDay(m.created_at);
       const prevDay = prev ? formatDay(prev.created_at) : "";
@@ -1464,11 +1612,11 @@ export function AgentDesktop() {
       return <div key={transcriptMessageKey(m)} data-find-id={msgId || undefined} data-find-hit={isFindHit ? "1" : undefined} data-find-active={isFindActive ? "1" : undefined} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={detach} onQuote={quoteMessage} onSecretChanged={() => void reload()}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, bots, bot, messages, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, setFollowing, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -1494,6 +1642,7 @@ export function AgentDesktop() {
     const window = { ...current, messages: merged, olderEnd };
     loaded.current = window;
     if (!historyTarget.current) rememberHistory(window);
+    transcriptScroll.capturePrependAnchor();
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
   if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error || "正在连接你的 Agent…"}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
@@ -1653,7 +1802,7 @@ export function AgentDesktop() {
             }}
           />
         ) : null}
-        <div className="transcript" ref={scroll} onPointerDown={(event) => { const el = scroll.current; if (el && event.target === el && event.nativeEvent.offsetX >= el.clientWidth) setFollowing(false); }} onWheel={(event) => { if (event.deltaY < 0) setFollowing(false); else if (atEnd()) setFollowing(true); }} onTouchStart={(event) => { touchY.current = event.touches[0]?.clientY ?? 0; }} onTouchMove={(event) => { const y = event.touches[0]?.clientY ?? 0; if (y > touchY.current + 4) setFollowing(false); else if (atEnd()) setFollowing(true); }} onScroll={() => { const el = scroll.current; if (!el) return; const scrollTop = el.scrollTop; const distance = Math.max(0, el.scrollHeight - scrollTop - el.clientHeight); const movedUp = scrollTop < previousScrollTop.current - 1; const resume = shouldResumeBottomFollow({ following: stickToBottom.current, previousScrollTop: previousScrollTop.current, scrollTop, distanceFromBottom: distance }); previousScrollTop.current = scrollTop; if (resume) setFollowing(true); else if (movedUp && stickToBottom.current) setFollowing(false); else syncScrollPill(); }}>
+        <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
           {!focusedMessage && !olderEnd && Number(rawMessages[0]?.seq) > 1 ? <button className="older" onClick={() => void loadOlder().catch((failure: unknown) => setError(userErrorText(failure, "加载失败")))}>加载更早的消息</button> : null}
@@ -1688,7 +1837,7 @@ export function AgentDesktop() {
         </div>
 
         <div className="composer-dock">
-          {showScrollPill ? <button type="button" className={`scroll-pill ${newBelowCount > 0 ? "has-new" : ""}`} aria-label={focusedMessage ? "返回最新消息" : "回到底部"} onClick={() => { if (focusedMessage) { latestMessages(); return; } setFollowing(true); scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" }); }}><ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/><span>{focusedMessage ? "返回最新消息" : newBelowCount > 0 ? `${newBelowCount} 条新消息` : "回到底部"}</span></button> : null}
+          {showScrollPill ? <button type="button" className={`scroll-pill ${newBelowCount > 0 ? "has-new" : ""}`} aria-label={focusedMessage ? "返回最新消息" : "回到底部"} onClick={() => { if (focusedMessage) { latestMessages(); return; } setNewBelowCount(0); transcriptScroll.pinToBottom("smooth"); }}><ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/><span>{focusedMessage ? "返回最新消息" : newBelowCount > 0 ? `${newBelowCount} 条新消息` : "回到底部"}</span></button> : null}
         {messageSelection ? <MessageSelectionBar key={draftKey} botId={botId}
           ids={messages.filter(m => messageSelection.has(str(m.id))).map(m => str(m.id))}
           close={() => { if (destination.current === draftKey) setMessageSelection(null); }}
@@ -1857,11 +2006,13 @@ function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
 }
-function AgentMessage({ todoNavigation, message: m, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[] }; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: (path: string) => void; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[] }; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: (path: string) => void; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
+  const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const toggleStep = (step: ToolStep) => {
     if (step.tool_name === "device.read" && step.summary) { onPreviewFile(step.summary); return; }
     if (stepDetail?.id === step.id) { setStepDetail(undefined); return; }
+    onDetach();
     setStepDetail({ id: step.id, loading: true });
     void api<PreviewItem>(`preview?callId=${encodeURIComponent(step.id)}`).then((item) => setStepDetail((current) => current?.id === step.id ? { id: step.id, item } : current))
       .catch(() => setStepDetail((current) => current?.id === step.id ? { id: step.id, item: { kind: "tool", id: step.id, title: toolLabel(step.tool_name), status: step.status, content: step.preview || "暂无输出内容", createdAt: step.created_at } } : current));
@@ -1881,19 +2032,20 @@ function AgentMessage({ todoNavigation, message: m, hasJobReply, bot, bots, jobs
   const earliestStep = steps.reduce((min, step) => step.created_at > 0 && (min === 0 || step.created_at < min) ? step.created_at : min, 0);
   const messageAt = Number(m.created_at) || 0;
   const progressDurationMs = earliestStep > 0 && messageAt > earliestStep ? messageAt - earliestStep : undefined;
-  const { text, images, files } = parseMessageMedia(str(m.content), false, m.role === "user");
+  const images = optimisticImages?.length ? [...optimisticImages, ...parsed.images] : parsed.images;
+  const { text, files } = parsed;
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
   return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={str(m.id)}>
     {assistant ? groupEnd ? <Avatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/> : null}
     <div className="message-body">
       {m.role === "user" && jobId ? <div className="job-reply-label">回复后台任务：{job?.title ?? str(m.job_title)}</div> : null}
       {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "Agent"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}
-      {m.stream_progress || steps.length > 0 ? <MoreContent durationMs={progressDurationMs}>{() => <>
+      {m.stream_progress || steps.length > 0 ? <MoreContent durationMs={progressDurationMs} onDetach={onDetach}>{() => <>
         {m.stream_progress ? <RichText value={str(m.stream_progress)} onPreviewFile={onPreviewFile}/> : null}
         {steps.length > 0 ? <div className="step-list">{steps.map((step) => <div className="step-item" key={step.id}><button type="button" className="step-row" aria-expanded={stepDetail?.id === step.id ? "true" : undefined} onClick={() => toggleStep(step)} title={stepDetail?.id === step.id ? "点击收起" : "点击展开详情"}><span className={`step-dot ${step.status}`}/><strong>{toolLabel(step.tool_name)}</strong>{step.summary ? <code>{step.summary}</code> : null}<small>{statuses[step.status] ?? step.status}</small></button>{stepDetail?.id === step.id ? <div className="step-detail"><ToolStepDetail tool={step.tool_name} item={stepDetail.item} loading={stepDetail.loading}/></div> : null}</div>)}</div> : null}
       </>}</MoreContent> : null}
-      <MessageImages images={images} onDelete={(image) => onDeleteImage(str(m.id), image)}/>
-      {document ? <DocumentCard onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
+      <MessageImages images={images} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
+      {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
         {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
         {!!files?.length && <div className="message-files">
           {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} pending={str(m.id).startsWith("optimistic:")}/>)}
@@ -1903,7 +2055,7 @@ function AgentMessage({ todoNavigation, message: m, hasJobReply, bot, bots, jobs
       <div className="message-meta">{m.role !== "user" && (groupEnd || !assistant) ? <time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time> : null}{canAct ? <span className="message-tools"><button type="button" className="tool-link" onClick={() => onQuote(m)} title="引用回复"><CornerUpLeft size={11}/>引用</button><button type="button" className="tool-link" onClick={() => onCopy(str(m.id), str(m.content))} title="复制内容">{copiedId === str(m.id) ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button></span> : null}</div>
     </div>
   </article>;
-}
+});
 /** Consecutive replies from the same assistant within five minutes read as one group. */
 function sameGroup(a: RecordRow | undefined, b: RecordRow) {
   const plain = (m: RecordRow) => m.role === "assistant" && !str(m.a2a_direction) && !str(m.job_id) && !(m as { secret?: unknown }).secret;

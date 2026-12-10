@@ -66,7 +66,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
   },[open,session.key,settingsRevision]);
   const summary = open && saved?.key === session.key && saved.summary;
   const [reading,setReading]=useState(false);
-  const activity=useMemo(()=>sessionActivity(items,session.state,session.online),[items,session.state,session.online]);
+  const activity=useMemo(()=>open ? sessionActivity(items,session.state,session.online) : { todos: [], agents: [], jobs: [] },[open,items,session.state,session.online]);
   useEffect(()=>{
     if(!open)return;
     const controller=new AbortController();

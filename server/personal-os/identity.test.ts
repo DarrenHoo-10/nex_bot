@@ -61,8 +61,8 @@ describe("mandatory built-in account login", () => {
     expect(app.store.get("SELECT protocol FROM user_sessions WHERE id=?", owner.body.sessionId)!.protocol).toBe("native-v1");
     expect(owner.body.expiresAt - Date.now()).toBeLessThanOrEqual(SESSION_MAX_MS);
     expect(owner.body.expiresAt - Date.now()).toBeGreaterThan(SESSION_MAX_MS - 60_000);
-    expect(owner.maxAge).toBeGreaterThanOrEqual(90 * 86400 - 2);
-    expect(owner.maxAge).toBeLessThanOrEqual(90 * 86400);
+    expect(owner.maxAge).toBeGreaterThanOrEqual(30 * 86400 - 2);
+    expect(owner.maxAge).toBeLessThanOrEqual(30 * 86400);
   });
   it("retains the older issuer's expiration when the NexBot-specific endpoint is unavailable", async () => {
     const { app, provider } = await fixture();
@@ -243,6 +243,20 @@ describe("mandatory built-in account login", () => {
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${refreshed.body.token}` })).status).toBe(200);
     expect(((await request(app, "auth/status", undefined, { Authorization: `Bearer ${refreshed.body.token}` })).body as { account?: { deviceName?: string } }).account?.deviceName).toBe("合成设备");
     expect(app.store.get("SELECT action FROM audit_records WHERE action='identity.refresh' AND entity_id=?", owner.body.sessionId)!.action).toBe("identity.refresh");
+  });
+  it("keeps the live token intact when refresh is within 30 minutes of an unextendable upstream expiry", async () => {
+    const { app, provider } = await fixture();
+    provider.state.nexbotSessions = false;
+    provider.state.maxAge = 7 * 86400;
+    const owner = await login(app, await bootstrap(app));
+    expect(owner.status).toBe(200);
+    // Simulate entering the final 15 minutes before upstream expiry without being able to extend.
+    vi.spyOn(Date, "now").mockReturnValue(owner.body.expiresAt - 15 * 60_000);
+    const refreshed = await request(app, "auth/refresh", {}, { Authorization: `Bearer ${owner.body.token}` });
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.token).toBe(owner.body.token);
+    expect(refreshed.body.expiresAt).toBe(owner.body.expiresAt);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(200);
   });
   it("refuses to extend a logged-out, revoked or expired session and fails closed during an outage", async () => {
     const { app, provider } = await fixture();

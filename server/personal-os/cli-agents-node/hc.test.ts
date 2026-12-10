@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +26,7 @@ import {
   herdrCoreExecutableName,
   locateHerdrCore,
   stageHerdrCoreForRuntime,
+  stagedRuntimeRoot,
   type HcAttachStream,
   type HcEvent,
   type HcSnapshot,
@@ -363,9 +364,31 @@ describe("locating herdr-core", () => {
     expect(stageHerdrCoreForRuntime(exePath, { platform: "win32", env: {}, targetRoot: runtimeRoot })).toBe(staged);
     expect(stageHerdrCoreForRuntime(staged, { platform: "win32", env: {}, targetRoot: runtimeRoot })).toBe(staged);
 
-    // Explicit override and non-Windows platforms leave the binary path untouched.
+    // An explicit override leaves the binary path untouched.
     expect(stageHerdrCoreForRuntime(exePath, { platform: "win32", env: { NEX_HERDR_CORE_PATH: exePath }, targetRoot: runtimeRoot })).toBe(exePath);
-    expect(stageHerdrCoreForRuntime(exePath, { platform: "darwin", env: {}, targetRoot: runtimeRoot })).toBe(exePath);
+  });
+
+  it("stages herdr-core on macOS too, so an update adds a copy instead of swapping the file under a running core", () => {
+    const installDir = path.join(root, "NexBot.app", "Contents", "Resources", "Executor", "client-executor", "herdr-core");
+    const runtimeRoot = path.join(root, "home", "Library", "Application Support", "NexBot", "runtime", "herdr-core");
+    const exePath = touch(path.join(installDir, "herdr-core"));
+    writeFileSync(exePath, "herdr-binary-v1");
+    const first = stageHerdrCoreForRuntime(exePath, { platform: "darwin", env: {}, targetRoot: runtimeRoot });
+    expect(first.startsWith(runtimeRoot + path.sep)).toBe(true);
+    expect(readFileSync(first, "utf8")).toBe("herdr-binary-v1");
+    if (process.platform !== "win32") expect(statSync(first).mode & 0o111).not.toBe(0);
+
+    // the update replaces the packaged file: the new build gets its own folder
+    writeFileSync(exePath, "herdr-binary-v2");
+    const second = stageHerdrCoreForRuntime(exePath, { platform: "darwin", env: {}, targetRoot: runtimeRoot });
+    expect(second).not.toBe(first);
+    expect(readFileSync(second, "utf8")).toBe("herdr-binary-v2");
+  });
+
+  it("keeps staged copies in a per-user folder on each platform", () => {
+    expect(stagedRuntimeRoot("darwin", {}, "/Users/u")).toBe(path.join("/Users/u", "Library", "Application Support", "NexBot", "runtime", "herdr-core"));
+    expect(stagedRuntimeRoot("linux", {}, "/home/u")).toBe(path.join("/home/u", ".local", "share", "nexbot", "runtime", "herdr-core"));
+    expect(stagedRuntimeRoot("linux", { XDG_DATA_HOME: "/data" }, "/home/u")).toBe(path.join("/data", "nexbot", "runtime", "herdr-core"));
   });
 });
 

@@ -23,6 +23,7 @@ import {
 } from "./agy-native.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
+import { allocateOverlaySeq, reconcileOverlayTurns } from "./session-ledger.ts";
 
 const IDLE_MS = 5 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
@@ -34,7 +35,6 @@ const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
 const MAX_TAIL = 160;
 const MAX_RECENT_TURNS = 8;
-const HISTORY_LOOKBACK = 200;
 const MODEL_TTL = 60_000;
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MAX_IMAGE = 5 * 1024 * 1024;
@@ -81,7 +81,10 @@ interface Session {
 }
 
 interface Turn {
+  baseUnit: number;
+  nextSlot: number;
   startedAt: number;
+  endedAt?: number;
   waiting: number;
   stopping: boolean;
   cancelTimer?: NodeJS.Timeout;
@@ -89,19 +92,18 @@ interface Turn {
   error?: string;
   version: number;
   items: CliItem[];
-  afterStep?: number;
-  nativeUser?: string;
   calls: Map<string, Extract<CliItem, { kind: "tool" }>>;
   lastText?: Extract<CliItem, { kind: "assistant" | "thinking" }>;
 }
 
 interface Request {
   session: Session;
+  nativeKey?: string;
   wire: CliRequestWire;
   timer: NodeJS.Timeout;
   cancel: unknown;
   answer: (args: CliOpArgs["answer"]) => unknown;
-  reply: (result: unknown) => Promise<void>;
+  replies: Array<(result: unknown) => Promise<void>>;
 }
 
 function safeError(error: unknown): string {
@@ -557,6 +559,9 @@ export class AgyRuntime {
       // a turn still running when the timer fires: look again after another idle period
       if (session.active) return this.armIdle(session);
       void this.retire(session).then(() => {
+        if (!session.active && !session.acp) {
+          session.tails = session.tails.filter((turn) => !turn.completed || Boolean(turn.error));
+        }
         if (!session.isWorker && !session.active && !session.acp && session.count === 0 && !this.native.get(session.id)?.row.transcript) {
           this.sessions.delete(session.id);
           this.options.changed();
@@ -577,9 +582,9 @@ export class AgyRuntime {
     if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
     clearTimeout(session.idle);
     if (!turn) {
-      const afterStep = await agyLastStep(session.dir, id);
+      const baseUnit = (await agyLastStep(session.dir, id)) ?? -1;
       if (session.active) throw new AgyError("busy", "当前轮次还在运行");
-      turn = { afterStep, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map() };
+      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map() };
       session.active = turn;
       session.tails.push(turn);
       if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
@@ -591,7 +596,7 @@ export class AgyRuntime {
     session.title ||= clipUnits(content.text.trim().split("\n", 1)[0], CLI_LIMITS.title);
     session.at = ts;
     active.lastText = undefined;
-    active.items.push(buildUserItem({ id: randomUUID(), ts, text: content.text }));
+    active.items.push({ ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) });
     active.version++;
     active.waiting++;
     const call = acp.prompt({ sessionId: id, prompt: content.prompt });
@@ -625,7 +630,10 @@ export class AgyRuntime {
     if (!request) throw new AgyError("not_found", "此请求已关闭");
     const result = request.answer(args);
     this.finishRequest(request, "nexbot");
-    try { await request.reply(result); } catch { throw new AgyError("unknown", "Antigravity CLI 未确认答复"); }
+    const outcomes = await Promise.allSettled(request.replies.map((reply) => reply(result)));
+    if (!outcomes.some((outcome) => outcome.status === "fulfilled")) {
+      throw new AgyError("unknown", "Antigravity CLI 未确认答复");
+    }
     return { outcome: "delivered" };
   }
 
@@ -641,12 +649,17 @@ export class AgyRuntime {
     if (session.active !== turn) return;
     clearTimeout(turn.cancelTimer);
     for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone");
-    if (turn.error) turn.items.push(buildNoticeItem({ id: randomUUID(), ts: Date.now(), level: "error", text: turn.error }));
+    if (turn.error) {
+      turn.items.push({ ...buildNoticeItem({ id: randomUUID(), ts: Date.now(), level: "error", text: turn.error }), seq: allocateOverlaySeq(turn, session.tails) });
+    } else if (turn.stopping) {
+      turn.items.push({ kind: "turn", id: randomUUID(), ts: Date.now(), phase: "aborted", seq: allocateOverlaySeq(turn, session.tails) });
+    }
     for (const tool of turn.calls.values()) if (tool.status === "running") tool.status = turn.stopping || turn.error ? "error" : "ok";
     turn.version++;
     turn.completed = true;
+    turn.endedAt = Date.now();
     session.active = undefined;
-    session.at = Date.now();
+    session.at = turn.endedAt;
     this.armIdle(session);
     this.options.changed();
     this.options.ended(session.id, session.count, turn.stopping ? "interrupted" : turn.error ? "error" : "end", turn.error);
@@ -686,8 +699,8 @@ export class AgyRuntime {
         appendItemText(previous, text);
       } else {
         const next: NonNullable<Turn["lastText"]> = kind === "thinking"
-          ? buildThinkingItem({ id: randomUUID(), ts: Date.now(), text })
-          : buildAssistantItem({ id: randomUUID(), ts: Date.now(), text });
+          ? { ...buildThinkingItem({ id: randomUUID(), ts: Date.now(), text }), seq: allocateOverlaySeq(turn, session.tails) }
+          : { ...buildAssistantItem({ id: randomUUID(), ts: Date.now(), text }), seq: allocateOverlaySeq(turn, session.tails) };
         turn.lastText = next;
         turn.items.push(next);
       }
@@ -703,7 +716,7 @@ export class AgyRuntime {
       turn.lastText = undefined;
       let item = turn.calls.get(callId);
       if (!item) {
-        item = buildToolItem({ id: randomUUID(), ts: Date.now(), name: "Antigravity", status: "running" });
+        item = { ...buildToolItem({ id: randomUUID(), ts: Date.now(), name: "Antigravity", status: "running" }), seq: allocateOverlaySeq(turn, session.tails) };
         turn.calls.set(callId, item);
         turn.items.push(item);
       }
@@ -721,8 +734,9 @@ export class AgyRuntime {
     turn.version++;
   }
 
-  private permission(session: Session, params: AgyRecord, reply: Request["reply"]): void {
+  private permission(session: Session, params: AgyRecord, reply: (result: unknown) => Promise<void>): void {
     const toolCall = agyRecord(params.toolCall);
+    const toolCallId = agyString(toolCall.toolCallId);
     const opts = agyArray(params.options).map(agyRecord);
     const allow = agyString(opts.find((option) => option.kind === "allow_once")?.optionId);
     const deny = agyString(opts.find((option) => option.kind === "reject_once")?.optionId);
@@ -756,11 +770,12 @@ export class AgyRuntime {
     }, reply, cancelled, (args) => {
       if (args.always && args.decision === "allow" && key && allow && session.allowed.size < 128) session.allowed.add(key);
       return selected(args.decision === "allow" ? allow : deny);
-    });
+    }, toolCallId ? `perm:${toolCallId}` : undefined);
   }
 
-  private question(session: Session, params: AgyRecord, reply: Request["reply"]): void {
+  private question(session: Session, params: AgyRecord, reply: (result: unknown) => Promise<void>): void {
     const cancel = { action: "cancel" };
+    const elicitationId = agyString(params.elicitationId);
     const fields = elicitationFields(params.requestedSchema, agyString(params.message));
     if (session.active?.stopping || !fields) { void reply(cancel).catch(() => {}); return; }
     this.openRequest(session, {
@@ -775,13 +790,21 @@ export class AgyRuntime {
         if (error instanceof ElicitationAnswerError) throw new AgyError("invalid", error.message);
         throw error;
       }
-    });
+    }, elicitationId ? `q:${elicitationId}` : undefined);
   }
 
   private openRequest(
     session: Session, fields: Omit<CliRequestWire, "id" | "ref" | "expiresAt">,
-    reply: Request["reply"], cancel: unknown, answer: Request["answer"],
+    reply: (result: unknown) => Promise<void>, cancel: unknown, answer: Request["answer"], nativeKey?: string,
   ): void {
+    if (nativeKey) {
+      for (const existing of this.requests.values()) {
+        if (existing.session === session && existing.nativeKey === nativeKey) {
+          existing.replies.push(reply);
+          return;
+        }
+      }
+    }
     const wire = {
       ...fields, id: randomUUID(), ref: cliRef("agy", session.id), expiresAt: Date.now() + REQUEST_MS,
     };
@@ -791,7 +814,7 @@ export class AgyRuntime {
     }
     const timer = setTimeout(() => this.finishRequest(request, "timeout", cancel), REQUEST_MS);
     timer.unref();
-    const request: Request = { wire, timer, session, cancel, reply, answer };
+    const request: Request = { wire, timer, session, nativeKey, cancel, replies: [reply], answer };
     this.requests.set(wire.id, request);
     this.options.changed();
     this.options.emit({ type: "cli.request", ...wire });
@@ -800,7 +823,9 @@ export class AgyRuntime {
   private finishRequest(request: Request, resolvedBy: CliRequestResolvedBy, respond?: unknown): void {
     if (!this.requests.delete(request.wire.id)) return;
     clearTimeout(request.timer);
-    if (respond !== undefined) void request.reply(respond).catch(() => {});
+    if (respond !== undefined) {
+      for (const reply of request.replies) void reply(respond).catch(() => {});
+    }
     this.options.emit({ type: "cli.request.resolved", id: request.wire.id, by: resolvedBy });
     this.options.changed();
   }
@@ -820,52 +845,19 @@ export class AgyRuntime {
       const session = this.sessions.get(id);
       const tails = session?.tails;
       if (!tails?.length) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      const page = await reader?.page({ limit: HISTORY_LOOKBACK }) ?? { items: [], more: false };
-      let items = page.items;
-      const settled = new Set<Turn>();
-      let previousStep = -1;
-      for (const turn of tails) {
-        const sent = turn.items[0];
-        if (!sent || sent.kind !== "user") continue;
-        if (previousStep >= 0) turn.afterStep = Math.max(turn.afterStep ?? -1, previousStep);
-        const at = items.findIndex(item => item.kind === "user" && /^agy:\d+$/.test(item.id) && (turn.nativeUser ? item.id === turn.nativeUser :
-          item.text.trim() === sent.text.trim() && (turn.afterStep === undefined ? item.ts >= turn.startedAt : Number(item.id.slice(4)) > turn.afterStep)));
-        let end = at + 1;
-        if (at >= 0) {
-          turn.nativeUser = items[at].id;
-          previousStep = Number(turn.nativeUser.slice(4));
-          const steers = turn.items.slice(1).filter(item => item.kind === "user");
-          let matched = 0;
-          for (; end < items.length; end++) {
-            const next = items[end];
-            if (next.kind !== "user") continue;
-            if (!/^agy:\d+$/.test(next.id) || steers[matched]?.text.trim() !== next.text.trim()) break;
-            previousStep = Number(next.id.slice(4));
-            matched++;
-          }
-        }
-        const lastReply = turn.items.findLast((item) => item.kind === "assistant");
-        const exported = at >= 0 && turn.completed && !turn.error && !turn.stopping &&
-          (lastReply?.kind === "assistant"
-            ? items.slice(at + 1, end).some((item) => item.kind === "assistant" && item.text.trim() === lastReply.text.trim())
-            : turn.items.length === 1 || items.slice(at + 1, end).some((item) => item.kind === "assistant"));
-        if (exported) {
-          settled.add(turn);
-          continue;
-        }
-        // Within the current turn the export can contain only part of the reply.
-        // Replace that part as a unit until the completed native reply catches up.
-        if (at >= 0) {
-          items = [...items.slice(0, at), ...turn.items, ...items.slice(end)];
-        } else items = [...items, ...turn.items];
+      if (options.before !== undefined && !tails.some((turn) => turn.items.some((item) => item.id === options.before))) {
+        return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
       }
+      const page = await reader?.page({ limit }) ?? { items: [], more: false };
+      const lastStep = (await agyLastStep(this.sessionDir(id), id)) ?? -1;
+      const { items, settled } = reconcileOverlayTurns(page.items, tails, {
+        persistedWatermark: lastStep,
+        hasOlderPersisted: page.more,
+      });
       if (session && settled.size) session.tails = session.tails.filter((turn) => !settled.has(turn));
       const at = options.before === undefined ? items.length : items.findIndex((item) => item.id === options.before);
       if (at < 0) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
       const slice = items.slice(Math.max(0, at - limit), at);
-      // HISTORY_LOOKBACK is just the window for reconciling live ACP items.
-      // At its edge continue before the first *native* id, even when a live
-      // turn replaced that id. Never return an empty page claiming more.
       if (slice.length < limit && page.more && reader && page.items.length) {
         const prefix = await reader.page({ before: page.items[0].id, limit: limit - slice.length });
         return { items: [...prefix.items, ...slice], more: prefix.more };

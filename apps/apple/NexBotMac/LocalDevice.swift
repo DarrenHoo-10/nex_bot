@@ -354,7 +354,11 @@ final class LocalDeviceController {
                                     onLine: { [weak self] line in self?.receive(line) },
                                     onExit: { [weak self] host, code in self?.hostExited(host, code: code) })
         host = next
-        try next.send(["op": "init", "key": key.base64EncodedString()])
+        var initPayload: [String: Any] = ["op": "init", "key": key.base64EncodedString()]
+        if let machineId = try? KeychainCredentialStore(profile: profile).clientInstanceId(), !machineId.isEmpty {
+            initPayload["machineId"] = machineId
+        }
+        try next.send(initPayload)
     }
 
     private func connect() async {

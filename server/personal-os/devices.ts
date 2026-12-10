@@ -19,6 +19,29 @@ export const DEVICE_LEASE_MS = 30_000;
 export const DEVICE_DEADLINE_MS = 120_000;
 /** Hard upper bound for transient per-call mask entries retained in memory. */
 const CALL_MASK_TTL_MS = DEVICE_DEADLINE_MS + 60_000;
+/** A Linux pairing code works once, within ten minutes. */
+export const PAIRING_CODE_TTL_MS = 10 * 60_000;
+/** 32 symbols without 0/O/1/I, so a code read off a screen is typed correctly; 12 of them carry 60 random bits. */
+const PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const MAX_PAIRING_CODES = 20;
+
+/** Letters and digits only, upper case: a code pasted with dashes, spaces or in lower case still matches. */
+export function normalizePairingCode(code: unknown) {
+  return typeof code === "string" ? code.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 32) : "";
+}
+
+/** Normalizes a client-supplied machine identifier into the same SHA-256 hex digest
+ * format used by `client_sessions.client_instance_hash`, so old and new clients match. */
+export function normalizeMachineId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length < 8 || trimmed.length > 256) return undefined;
+  for (let index = 0; index < trimmed.length; index++) {
+    const code = trimmed.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return undefined;
+  }
+  return hash(trimmed.toLowerCase());
+}
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
@@ -41,6 +64,8 @@ export class DeviceGateway {
   /** In-memory host load metrics reported periodically by connected dev machines. */
   private readonly telemetry = new Map<string, DeviceTelemetry>();
   private readonly cpuHistories = new Map<string, number[]>();
+  /** Unspent Linux pairing codes by digest. Memory only: a Core restart just invalidates them. */
+  private readonly pairingCodes = new Map<string, { name: string; expiresAt: number }>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
@@ -197,13 +222,87 @@ export class DeviceGateway {
     if (!device || !credential) { socket.destroy(); return; }
     this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws));
   };
-  pair(name: string, sessionId?: string) {
-    const deviceId = id(), token = randomBytes(32).toString("base64url");
+  /** A one-time code a Linux machine exchanges for its own device credential (`claimPairingCode`). */
+  createPairingCode(name = "") {
+    const at = now();
+    for (const [key, entry] of this.pairingCodes) if (entry.expiresAt <= at) this.pairingCodes.delete(key);
+    if (this.pairingCodes.size >= MAX_PAIRING_CODES) throw new Error("未使用的配对码过多，请 10 分钟后再试");
+    let code = "";
+    // 256 is a multiple of 32, so every symbol is equally likely.
+    for (const byte of randomBytes(12)) code += PAIRING_CODE_ALPHABET[byte % PAIRING_CODE_ALPHABET.length];
+    const expiresAt = at + PAIRING_CODE_TTL_MS;
+    this.pairingCodes.set(hash(code), { name: name.trim().slice(0, 80), expiresAt });
+    return { code: `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`, expiresAt };
+  }
+  ownsPairingCode(code: unknown) {
+    const normalized = normalizePairingCode(code);
+    const entry = normalized ? this.pairingCodes.get(hash(normalized)) : undefined;
+    return !!entry && entry.expiresAt > now();
+  }
+  /** Spends the code (even an expired one) and pairs a new Linux device. Undefined when the code is unknown or expired. */
+  claimPairingCode(code: unknown, name: string, machineId?: string) {
+    const normalized = normalizePairingCode(code);
+    if (!normalized) return undefined;
+    const key = hash(normalized), entry = this.pairingCodes.get(key);
+    this.pairingCodes.delete(key);
+    if (!entry || entry.expiresAt <= now()) return undefined;
+    return this.pair(entry.name || name || "Linux", undefined, "linux", machineId);
+  }
+  pair(name: string, sessionId?: string, platform: "windows" | "macos" | "linux" = "windows", machineId?: string) {
+    const token = randomBytes(32).toString("base64url");
+    const machineKey = typeof machineId === "string" && machineId.length === 64 && /^[a-f0-9]+$/.test(machineId)
+      ? machineId
+      : normalizeMachineId(machineId);
+    let deviceId: string = id();
+    let reused = false;
     this.store.transaction(() => {
-      this.store.insert("devices", { id: deviceId, ...this.store.scope(), name: text(name, 80), platform: "windows", protocol_version: "dcp/1", status: "bound", capabilities_json: "[]", session_id: sessionId ?? null, created_at: now() });
+      const existing = machineKey
+        ? (this.store.get(
+            "SELECT id FROM devices WHERE workspace_id=? AND owner_user_id=? AND machine_id=?",
+            this.store.workspace,
+            this.store.owner,
+            machineKey,
+          ) ?? this.store.get(
+            `SELECT d.id FROM devices d
+             JOIN client_sessions c ON c.session_id = d.session_id
+             WHERE d.workspace_id=? AND d.owner_user_id=? AND d.machine_id IS NULL AND c.client_instance_hash=?
+             ORDER BY (d.status='bound') DESC, COALESCE(d.last_seen_at, d.created_at) DESC, d.created_at DESC
+             LIMIT 1`,
+            this.store.workspace,
+            this.store.owner,
+            machineKey,
+          ))
+        : undefined;
+      if (existing && String(existing.id) !== this.hostDeviceId) {
+        deviceId = String(existing.id);
+        reused = true;
+        this.store.run("UPDATE device_credentials SET status='revoked' WHERE device_id=? AND status='active'", deviceId);
+        this.store.run(
+          "UPDATE devices SET name=?,platform=?,status='bound',session_id=?,machine_id=?,revoked_at=NULL,version=version+1 WHERE id=?",
+          text(name, 80),
+          platform,
+          sessionId ?? null,
+          machineKey ?? null,
+          deviceId,
+        );
+      } else {
+        this.store.insert("devices", {
+          id: deviceId,
+          ...this.store.scope(),
+          name: text(name, 80),
+          platform,
+          protocol_version: "dcp/1",
+          status: "bound",
+          capabilities_json: "[]",
+          session_id: sessionId ?? null,
+          machine_id: machineKey ?? null,
+          created_at: now(),
+        });
+      }
       this.store.insert("device_credentials", { id: id(), device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: hash(randomBytes(32).toString("hex")), status: "active", issued_at: now(), access_expires_at: now() + 365 * 86_400_000, refresh_idle_expires_at: now() + 365 * 86_400_000, family_expires_at: now() + 365 * 86_400_000 });
-      this.store.audit("device.pair", "device", deviceId, { name });
+      this.store.audit("device.pair", "device", deviceId, reused ? { name, reused: true } : { name });
     });
+    if (reused) this.sockets.get(deviceId)?.close();
     this.changed(); return { deviceId, token };
   }
   connect(deviceId: string, ws: WebSocket) {
@@ -245,6 +344,11 @@ export class DeviceGateway {
           if (parsed) this.recordTelemetry(deviceId, parsed);
           return;
         }
+        if (event.type === "revoke") {
+          // A node signing out (`nexbot-node logout`) can only remove its own pairing; the Core host never unpairs.
+          if (deviceId !== this.hostDeviceId) this.revoke(deviceId);
+          return;
+        }
         if (event.type === "collector.bootstrap") {
           const handler = this.onCollectorBootstrap;
           const deviceRow = this.store.get("SELECT name FROM devices WHERE id=?", deviceId);
@@ -278,6 +382,31 @@ export class DeviceGateway {
           const cliAgents = event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           const scope = { root: "shared", info: identity.supported.includes("device.info"), read: true, exec: event.exec !== false, computer: event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity };
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
+          // Backfill machine_id onto pre-migration bound devices from their active client_instance_hash
+          // so the next logout/re-login reuses the same device_id without creating a duplicate.
+          if (deviceId !== this.hostDeviceId) {
+            const linked = this.store.get(
+              `SELECT c.client_instance_hash FROM devices d
+               JOIN client_sessions c ON c.session_id = d.session_id
+               WHERE d.id=? AND d.machine_id IS NULL AND c.client_instance_hash IS NOT NULL`,
+              deviceId,
+            );
+            const instanceHash = typeof linked?.client_instance_hash === "string" && linked.client_instance_hash ? linked.client_instance_hash : undefined;
+            if (instanceHash) {
+              try {
+                this.store.run(
+                  `UPDATE devices SET machine_id=?
+                   WHERE id=? AND machine_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM devices WHERE workspace_id=? AND owner_user_id=? AND machine_id=?)`,
+                  instanceHash,
+                  deviceId,
+                  this.store.workspace,
+                  this.store.owner,
+                  instanceHash,
+                );
+              } catch { /* another row claimed this machine_id concurrently */ }
+            }
+          }
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
           this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
