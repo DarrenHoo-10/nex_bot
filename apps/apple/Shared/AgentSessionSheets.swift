@@ -60,15 +60,59 @@ struct AgentByline: View {
     }
 }
 
-/// Official-inspired 3-layer morphing Claude starburst (gather → 6-point spark → 60° spring bloom → serene hold).
-private struct ClaudeMorphingStarburst: View {
+/// Authentic hand-drawn Claude starburst with calm warm terracotta ember breathing (Option C).
+private struct ClaudeEmberStarburst: View {
     let size: CGFloat
     let staticMode: Bool
     let time: TimeInterval
     @Environment(\.colorScheme) private var scheme
 
     private var color: Color {
-        scheme == .dark ? Color(hex: 0xE38867) : Color(hex: 0xD97757)
+        scheme == .dark ? Color(hex: 0xE28666) : Color(hex: 0xD97757)
+    }
+
+    var body: some View {
+        let phase = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
+        let innerPhase = ((time - 0.22) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(phase * 2.0 * .pi))
+        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(innerPhase * 2.0 * .pi))
+
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [color.opacity(scheme == .dark ? 0.26 : 0.22), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
+                .frame(width: size + 6, height: size + 6)
+                .scaleEffect(staticMode ? 1.0 : (0.72 + 0.52 * wave))
+                .opacity(staticMode ? 0.35 : (0.25 + 0.67 * wave))
+
+            Circle()
+                .fill(RadialGradient(colors: [color.opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.56))
+                .frame(width: size + 2, height: size + 2)
+                .scaleEffect(staticMode ? 1.0 : (0.72 + 0.52 * innerWave))
+                .opacity(staticMode ? 0.30 : (0.25 + 0.67 * innerWave))
+
+            Image("HarnessClaude")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(color)
+                .frame(width: size, height: size)
+                .scaleEffect(staticMode ? 1.0 : (0.91 + 0.15 * wave))
+                .rotationEffect(.degrees(staticMode ? 0 : (-3.0 + 6.0 * wave)))
+                .opacity(staticMode ? 0.88 : (0.74 + 0.26 * wave))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Classic ChatGPT 6-petal blossom with precision damped 60° aperture step (Option B).
+private struct CodexStepBlossom: View {
+    let size: CGFloat
+    let staticMode: Bool
+    let time: TimeInterval
+    @Environment(\.colorScheme) private var scheme
+
+    private var color: Color {
+        scheme == .dark ? Color(hex: 0xECEBE6) : Color(hex: 0x171717)
     }
 
     private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
@@ -76,103 +120,264 @@ private struct ClaudeMorphingStarburst: View {
         return t * t * (3 - 2 * t)
     }
 
-    private func evalPrimary(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
-        if staticMode { return (0, 1, 0.92) }
-        if p < 0.26 {
-            let t = smoothstep(0, 0.26, p)
-            return (-10 * t, 1.0 - 0.34 * t, 0.95 - 0.17 * t)
-        } else if p < 0.54 {
-            let t = smoothstep(0.26, 0.54, p)
-            return (-10 + 74 * t, 0.66 + 0.40 * t, 0.78 + 0.22 * t)
-        } else if p < 0.68 {
-            let t = smoothstep(0.54, 0.68, p)
-            return (64 - 4 * t, 1.06 - 0.06 * t, 1.0 - 0.05 * t)
+    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+        if staticMode { return (0, 1, 0.9) }
+        if p < 0.18 {
+            let t = smoothstep(0, 0.18, p)
+            return (-6 * t, 1.0 - 0.09 * t, 0.90 - 0.14 * t)
+        } else if p < 0.46 {
+            let t = smoothstep(0.18, 0.46, p)
+            return (-6 + 68 * t, 0.91 + 0.13 * t, 0.76 + 0.24 * t)
+        } else if p < 0.58 {
+            let t = smoothstep(0.46, 0.58, p)
+            return (62 - 2 * t, 1.04 - 0.04 * t, 1.0 - 0.10 * t)
         }
-        return (60, 1.0, 0.95)
+        return (60, 1.0, 0.90)
     }
 
-    private func evalSecondary(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
-        if staticMode { return (0, 1, 0.85) }
-        if p < 0.26 {
-            let t = smoothstep(0, 0.26, p)
-            return (-14 * t, 1.0 - 0.74 * t, 0.88 - 0.58 * t)
-        } else if p < 0.56 {
-            let t = smoothstep(0.26, 0.56, p)
-            return (-14 + 79 * t, 0.26 + 0.82 * t, 0.30 + 0.70 * t)
-        } else if p < 0.70 {
-            let t = smoothstep(0.56, 0.70, p)
-            return (65 - 5 * t, 1.08 - 0.08 * t, 1.0 - 0.12 * t)
+    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
+        if staticMode { return (1.0, 0.35) }
+        if p < 0.38 {
+            let t = smoothstep(0, 0.38, p)
+            return (0.78 + 0.40 * t, 0.25 + 0.55 * t)
+        } else if p < 0.65 {
+            let t = smoothstep(0.38, 0.65, p)
+            return (1.18 - 0.32 * t, 0.80 - 0.45 * t)
         }
-        return (60, 1.0, 0.88)
+        let t = smoothstep(0.65, 1.0, p)
+        return (0.86 - 0.08 * t, 0.35 - 0.10 * t)
     }
 
     var body: some View {
-        let pA = (time / 2.4).truncatingRemainder(dividingBy: 1.0)
-        let pB = ((time - 0.09) / 2.4 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let coreWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pA * 2.0 * .pi))
-        let a = evalPrimary(pA)
-        let b = evalSecondary(pB)
+        let p = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.16) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let step = evalStep(p)
+        let halo = evalHalo(p)
+        let inner = evalHalo(pInner)
 
         ZStack {
-            // Layer 1: Warm ambient halo + core seed
-            ZStack {
-                Circle()
-                    .fill(color.opacity(0.16))
-                    .frame(width: size * 0.48, height: size * 0.48)
-                Circle()
-                    .fill(color)
-                    .frame(width: size * 0.17, height: size * 0.17)
-            }
-            .scaleEffect(staticMode ? 1.0 : (0.92 + 0.22 * coreWave))
-            .opacity(staticMode ? 0.9 : (0.80 + 0.20 * coreWave))
+            Circle()
+                .fill(RadialGradient(colors: [color.opacity(scheme == .dark ? 0.16 : 0.12), .clear], center: .center, startRadius: 0, endRadius: size * 0.66))
+                .frame(width: size + 6, height: size + 6)
+                .scaleEffect(halo.scale)
+                .opacity(halo.opacity)
 
-            // Layer 2: 6 primary organic rays
-            raysLayer(angles: [0, 60, 120, 180, 240, 300], lengthRatio: 0.37, widthRatio: 0.075, insetRatio: 0.06)
-                .rotationEffect(.degrees(a.angle))
-                .scaleEffect(a.scale)
-                .opacity(a.opacity)
+            Circle()
+                .fill(RadialGradient(colors: [Color(hex: 0x10A37F).opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
+                .frame(width: size + 4, height: size + 4)
+                .scaleEffect(inner.scale)
+                .opacity(inner.opacity)
 
-            // Layer 3: 6 shorter interleaved rays (tuck deep inward during gather)
-            raysLayer(angles: [30, 90, 150, 210, 270, 330], lengthRatio: 0.29, widthRatio: 0.065, insetRatio: 0.06)
-                .rotationEffect(.degrees(b.angle))
-                .scaleEffect(b.scale)
-                .opacity(b.opacity)
+            Image("HarnessCodex")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(color)
+                .frame(width: size, height: size)
+                .rotationEffect(.degrees(step.angle))
+                .scaleEffect(step.scale)
+                .opacity(step.opacity)
         }
         .frame(width: size, height: size)
     }
+}
 
-    private func raysLayer(angles: [Double], lengthRatio: CGFloat, widthRatio: CGFloat, insetRatio: CGFloat) -> some View {
-        let len = size * lengthRatio
-        let w = max(1.4, size * widthRatio)
-        let offset = size * insetRatio + len / 2
-        return ZStack {
-            ForEach(angles, id: \.self) { deg in
-                Capsule(style: .continuous)
-                    .fill(color)
-                    .frame(width: w, height: len)
-                    .offset(y: -offset)
-                    .rotationEffect(.degrees(deg))
-            }
-        }
+/// Canonical 4-point concave Google Gemini sparkle shape.
+private struct GeminiSparkleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let s = { (x: CGFloat, y: CGFloat) in CGPoint(x: rect.minX + x / 24.0 * w, y: rect.minY + y / 24.0 * h) }
+        var p = Path()
+        p.move(to: s(12, 1))
+        p.addCurve(to: s(1, 12), control1: s(12, 7.075), control2: s(7.075, 12))
+        p.addCurve(to: s(12, 23), control1: s(7.075, 12), control2: s(12, 16.925))
+        p.addCurve(to: s(23, 12), control1: s(12, 16.925), control2: s(16.925, 12))
+        p.addCurve(to: s(12, 1), control1: s(16.925, 12), control2: s(12, 7.075))
+        p.closeSubpath()
+        return p
     }
 }
 
-/// The agent is working on the turn: for Claude, the official-inspired 3-layer morphing starburst;
-/// for other engines, a borderless fluid three-dot breathing wave.
+/// Google Gemini 4-point sparkle with precision damped 90° step (Option A).
+private struct GeminiStepSparkle: View {
+    let size: CGFloat
+    let staticMode: Bool
+    let time: TimeInterval
+    @Environment(\.colorScheme) private var scheme
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+        if staticMode { return (0, 1, 0.92) }
+        if p < 0.20 {
+            let t = smoothstep(0, 0.20, p)
+            return (-10 * t, 1.0 - 0.16 * t, 0.92 - 0.16 * t)
+        } else if p < 0.50 {
+            let t = smoothstep(0.20, 0.50, p)
+            return (-10 + 103 * t, 0.84 + 0.23 * t, 0.76 + 0.24 * t)
+        } else if p < 0.62 {
+            let t = smoothstep(0.50, 0.62, p)
+            return (93 - 3 * t, 1.07 - 0.07 * t, 1.0 - 0.08 * t)
+        }
+        return (90, 1.0, 0.92)
+    }
+
+    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
+        if staticMode { return (1.0, 0.35) }
+        if p < 0.42 {
+            let t = smoothstep(0, 0.42, p)
+            return (0.74 + 0.50 * t, 0.24 + 0.64 * t)
+        } else if p < 0.68 {
+            let t = smoothstep(0.42, 0.68, p)
+            return (1.24 - 0.38 * t, 0.88 - 0.54 * t)
+        }
+        let t = smoothstep(0.68, 1.0, p)
+        return (0.86 - 0.12 * t, 0.34 - 0.10 * t)
+    }
+
+    var body: some View {
+        let p = (time / 2.5).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.18) / 2.5 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let step = evalStep(p)
+        let halo = evalHalo(p)
+        let inner = evalHalo(pInner)
+
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [Color(hex: scheme == .dark ? 0x6AA4FF : 0x4285F4).opacity(scheme == .dark ? 0.28 : 0.24), .clear], center: .center, startRadius: 0, endRadius: size * 0.70))
+                .frame(width: size + 8, height: size + 8)
+                .scaleEffect(halo.scale)
+                .opacity(halo.opacity)
+
+            Circle()
+                .fill(RadialGradient(colors: [Color(hex: 0xFBBC04).opacity(0.16), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
+                .frame(width: size + 4, height: size + 4)
+                .scaleEffect(inner.scale)
+                .opacity(inner.opacity)
+
+            ZStack {
+                Color(hex: 0x4285F4)
+                RadialGradient(colors: [Color(hex: 0xEA4335).opacity(0.88), .clear], center: UnitPoint(x: 0.79, y: 0.21), startRadius: 0, endRadius: size * 0.55)
+                RadialGradient(colors: [Color(hex: 0xFBBC04).opacity(0.88), .clear], center: UnitPoint(x: 0.21, y: 0.21), startRadius: 0, endRadius: size * 0.55)
+                RadialGradient(colors: [Color(hex: 0x34A853).opacity(0.88), .clear], center: UnitPoint(x: 0.21, y: 0.79), startRadius: 0, endRadius: size * 0.55)
+            }
+            .frame(width: size, height: size)
+            .clipShape(GeminiSparkleShape())
+            .rotationEffect(.degrees(step.angle))
+            .scaleEffect(step.scale)
+            .opacity(step.opacity)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Canonical NexAgent green companion silhouette matching `nexagent-mark.svg` (512x512).
+private struct NexAgentCompanionBodyShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let s = { (x: CGFloat, y: CGFloat) in CGPoint(x: rect.minX + x / 512.0 * w, y: rect.minY + y / 512.0 * h) }
+        var p = Path()
+        p.move(to: s(64, 267))
+        p.addCurve(to: s(249, 78), control1: s(64, 153), control2: s(138, 78))
+        p.addCurve(to: s(360, 111), control1: s(291, 78), control2: s(330, 91))
+        p.addCurve(to: s(419, 64), control1: s(382, 104), control2: s(402, 85))
+        p.addCurve(to: s(413, 166), control1: s(430, 100), control2: s(427, 138))
+        p.addCurve(to: s(448, 271), control1: s(438, 194), control2: s(450, 230))
+        p.addCurve(to: s(257, 440), control1: s(444, 378), control2: s(367, 440))
+        p.addCurve(to: s(64, 267), control1: s(143, 440), control2: s(64, 382))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// NexAgent default / ZCode companion with attentive blink and subtle thinking glance (Option A).
+private struct NexAgentCompanionThinking: View {
+    let size: CGFloat
+    let staticMode: Bool
+    let time: TimeInterval
+    @Environment(\.colorScheme) private var scheme
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func evalEyes(_ p: Double) -> (dx: Double, scaleY: Double) {
+        if staticMode { return (0, 1) }
+        var scaleY = 1.0
+        if p >= 0.28 && p < 0.33 {
+            scaleY = 1.0 - 0.88 * smoothstep(0.28, 0.33, p)
+        } else if p >= 0.33 && p < 0.38 {
+            scaleY = 0.12 + 0.88 * smoothstep(0.33, 0.38, p)
+        }
+        var dx = 0.0
+        if p >= 0.55 && p < 0.68 {
+            dx = 18.0 * smoothstep(0.55, 0.68, p)
+        } else if p >= 0.68 && p < 0.82 {
+            dx = 18.0 - 32.0 * smoothstep(0.68, 0.82, p)
+        } else if p >= 0.82 && p < 0.94 {
+            dx = -14.0 + 14.0 * smoothstep(0.82, 0.94, p)
+        }
+        return (dx / 512.0 * size, scaleY)
+    }
+
+    var body: some View {
+        let pBody = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.22) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let pEyes = (time / 3.2).truncatingRemainder(dividingBy: 1.0)
+        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pBody * 2.0 * .pi))
+        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pInner * 2.0 * .pi))
+        let eyes = evalEyes(pEyes)
+        let haloColor = scheme == .dark ? Color(hex: 0x4ADE80) : Color(hex: 0x0E7A5F)
+
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [haloColor.opacity(scheme == .dark ? 0.22 : 0.20), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
+                .frame(width: size + 8, height: size + 8)
+                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * wave))
+                .opacity(staticMode ? 0.35 : (0.24 + 0.58 * wave))
+
+            Circle()
+                .fill(RadialGradient(colors: [Color(hex: 0x38BA72).opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
+                .frame(width: size + 4, height: size + 4)
+                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * innerWave))
+                .opacity(staticMode ? 0.30 : (0.24 + 0.58 * innerWave))
+
+            ZStack {
+                NexAgentCompanionBodyShape()
+                    .fill(LinearGradient(colors: [Color(hex: 0x38BA72), Color(hex: 0x097246)], startPoint: UnitPoint(x: 0.29, y: 0.17), endPoint: UnitPoint(x: 0.68, y: 0.85)))
+                HStack(spacing: size * (68.0 / 512.0)) {
+                    Capsule(style: .continuous)
+                        .fill(Color(hex: 0xF4FFF6))
+                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
+                    Capsule(style: .continuous)
+                        .fill(Color(hex: 0xF4FFF6))
+                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
+                }
+                .scaleEffect(x: 1.0, y: eyes.scaleY)
+                .offset(x: size * (-4.5 / 512.0) + eyes.dx, y: size * (-3.0 / 512.0))
+            }
+            .frame(width: size, height: size)
+            .scaleEffect(staticMode ? 1.0 : (0.96 + 0.07 * wave))
+            .offset(y: staticMode ? 0 : (0.8 - 2.4 * wave))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// The agent is working on the turn: Claude uses authentic hand-drawn starburst with warm ember breathing;
+/// Codex uses classic ChatGPT blossom with damped 60° step; Antigravity uses Gemini sparkle with damped 90° step;
+/// ZCode and default engines use the NexAgent companion with attentive blink and subtle thinking glance.
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
     var byline = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var dotColor: Color {
-        switch engine {
-        case .claude: Color(hex: 0xD97757)
-        case .codex: Color(hex: 0x10A37F)
-        case .agy: Color(hex: 0x3186FF)
-        case .zcode: Theme.nexAgentInk.opacity(0.68)
-        }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -180,18 +385,34 @@ struct AgentWorkingRow: View {
             HStack(spacing: 8) {
                 if engine == .claude {
                     if reduceMotion {
-                        ClaudeMorphingStarburst(size: 24, staticMode: true, time: 0)
+                        ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
                     } else {
                         TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            ClaudeMorphingStarburst(size: 24, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                            ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        }
+                    }
+                } else if engine == .codex {
+                    if reduceMotion {
+                        CodexStepBlossom(size: 21, staticMode: true, time: 0)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                            CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        }
+                    }
+                } else if engine == .agy {
+                    if reduceMotion {
+                        GeminiStepSparkle(size: 22, staticMode: true, time: 0)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                            GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                         }
                     }
                 } else {
                     if reduceMotion {
-                        dotsRow(at: 0, staticMode: true)
+                        NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
                     } else {
                         TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            dotsRow(at: context.date.timeIntervalSinceReferenceDate, staticMode: false)
+                            NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                         }
                     }
                 }
@@ -205,27 +426,6 @@ struct AgentWorkingRow: View {
             .padding(.horizontal, 2)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
-        }
-    }
-
-    private func dotsRow(at time: TimeInterval, staticMode: Bool) -> some View {
-        let cycle = (time / 1.35).truncatingRemainder(dividingBy: 1.0)
-        return HStack(spacing: 6) {
-            ForEach(0..<3, id: \.self) { index in
-                let offset = Double(index) * 0.12
-                let local = (cycle - offset + 1.0).truncatingRemainder(dividingBy: 1.0)
-                // Smooth pulse peak over the first 68% of the cycle, calm rest for the tail.
-                let wave = staticMode ? 0.55 : (local < 0.68 ? 0.5 - 0.5 * cos((local / 0.68) * 2.0 * .pi) : 0.0)
-                let scale = staticMode ? 1.0 : (0.72 + 0.40 * wave)
-                let opacity = staticMode ? 0.68 : (0.26 + 0.69 * wave)
-                let yOffset = staticMode ? 0.0 : (-2.5 * wave)
-                Circle()
-                    .fill(dotColor.opacity(0.84))
-                    .frame(width: 5.5, height: 5.5)
-                    .scaleEffect(scale)
-                    .opacity(opacity)
-                    .offset(y: yOffset)
-            }
         }
     }
 }

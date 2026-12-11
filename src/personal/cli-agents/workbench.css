@@ -346,19 +346,60 @@
 .na-stage .cli-app .na-working-dots>span:nth-child(2){animation-delay:.16s}.na-stage .cli-app .na-working-dots>span:nth-child(3){animation-delay:.32s}
 @keyframes na-working-wave{0%,68%,100%{transform:translate3d(0,0,0) scale(.72);opacity:.26}34%{transform:translate3d(0,-2.5px,0) scale(1.12);opacity:.95}}
 
-/* Claude official-inspired 3-layer morphing terracotta starburst (gather → 6-point spark → 60° spring bloom → serene hold) */
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]{position:relative;display:block;width:24px;height:24px;color:#d97757}
-:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="claude-starburst"],
-.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="claude-starburst"]{color:#e38867}
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]>span>svg{display:block;width:100%;height:100%;overflow:visible}
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]>.na-claude-core{animation:na-claude-core 2.4s ease-in-out infinite}
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]>.na-claude-rays-a{animation:na-claude-rays-a 2.4s cubic-bezier(.45,0,.25,1) infinite;animation-delay:0s}
-.na-stage .cli-app .na-working-dots[data-kind="claude-starburst"]>.na-claude-rays-b{animation:na-claude-rays-b 2.4s cubic-bezier(.45,0,.25,1) infinite;animation-delay:.09s}
-@keyframes na-claude-core{0%,100%{transform:scale(.92);opacity:.8}26%{transform:scale(1.14);opacity:1}56%{transform:scale(.96);opacity:.9}}
-@keyframes na-claude-rays-a{0%{transform:rotate(0deg) scale(1);opacity:.95}26%{transform:rotate(-10deg) scale(.66);opacity:.78}54%{transform:rotate(64deg) scale(1.06);opacity:1}68%,100%{transform:rotate(60deg) scale(1);opacity:.95}}
-@keyframes na-claude-rays-b{0%{transform:rotate(0deg) scale(1);opacity:.88}26%{transform:rotate(-14deg) scale(.26);opacity:.3}56%{transform:rotate(65deg) scale(1.08);opacity:1}70%,100%{transform:rotate(60deg) scale(1);opacity:.88}}
-@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span{animation:none!important;transform:none!important;opacity:.82}}
+/* Claude authentic hand-drawn starburst with calm terracotta ember breathing (Option C) */
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]{position:relative;display:block;width:22px;height:22px;color:#d97757}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="claude-ember"],
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="claude-ember"]{color:#e28666}
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo{inset:-3px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(217,119,87,.22) 0%,transparent 72%);animation:na-claude-halo 2.2s ease-in-out infinite;animation-delay:0s}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="claude-ember"]>.na-claude-halo{background:radial-gradient(circle,rgba(226,134,102,.26) 0%,transparent 72%)}
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner{inset:-1px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(217,119,87,.14) 0%,transparent 62%);animation:na-claude-halo 2.2s ease-in-out infinite;animation-delay:.22s}
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-mark{animation:na-claude-ember 2.2s cubic-bezier(.45,.05,.55,.95) infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-mark>svg{display:block;width:100%;height:100%}
+@keyframes na-claude-halo{0%,100%{transform:scale(.72);opacity:.25}50%{transform:scale(1.24);opacity:.92}}
+@keyframes na-claude-ember{0%,100%{transform:scale(.91) rotate(-3deg);opacity:.74}50%{transform:scale(1.06) rotate(3deg);opacity:1}}
+
+/* Codex (ChatGPT) 6-petal blossom with precision damped 60° aperture step (Option B) */
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]{position:relative;display:block;width:21px;height:21px;color:#171717}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]{color:#ecebe6}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo{inset:-3px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(23,23,23,.12) 0%,transparent 70%);animation:na-codex-halo 2.6s ease-in-out infinite;animation-delay:0s}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]>.na-codex-halo{background:radial-gradient(circle,rgba(236,235,230,.16) 0%,transparent 70%)}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(16,163,127,.14) 0%,transparent 65%);animation:na-codex-halo 2.6s ease-in-out infinite;animation-delay:.16s}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-mark{animation:na-codex-step 2.6s cubic-bezier(.42,0,.2,1) infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-mark>svg{display:block;width:100%;height:100%}
+@keyframes na-codex-halo{0%,100%{transform:scale(.78);opacity:.25}38%{transform:scale(1.18);opacity:.8}65%{transform:scale(.86);opacity:.35}}
+@keyframes na-codex-step{0%{transform:rotate(0deg) scale(1);opacity:.9}18%{transform:rotate(-6deg) scale(.91);opacity:.76}46%{transform:rotate(62deg) scale(1.04);opacity:1}58%,100%{transform:rotate(60deg) scale(1);opacity:.9}}
+
+/* Antigravity (Google Gemini) 4-point sparkle with precision damped 90° step (Option A) */
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]{position:relative;display:block;width:22px;height:22px}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo{inset:-4px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(66,133,244,.24) 0%,transparent 72%);animation:na-agy-halo 2.5s ease-in-out infinite;animation-delay:0s}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo{background:radial-gradient(circle,rgba(106,164,255,.28) 0%,transparent 72%)}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(251,188,4,.16) 0%,transparent 65%);animation:na-agy-halo 2.5s ease-in-out infinite;animation-delay:.18s}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-mark{animation:na-agy-step 2.5s cubic-bezier(.42,0,.2,1) infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-mark>svg{display:block;width:100%;height:100%}
+@keyframes na-agy-halo{0%,100%{transform:scale(.74);opacity:.24}42%{transform:scale(1.24);opacity:.88}68%{transform:scale(.86);opacity:.34}}
+@keyframes na-agy-step{0%{transform:rotate(0deg) scale(1);opacity:.92}20%{transform:rotate(-10deg) scale(.84);opacity:.76}50%{transform:rotate(93deg) scale(1.07);opacity:1}62%,100%{transform:rotate(90deg) scale(1);opacity:.92}}
+
+/* NexAgent default / ZCode companion with attentive blink & thinking glance (Option A) */
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]{position:relative;display:block;width:23px;height:23px}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo{inset:-4px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(14,122,95,.20) 0%,transparent 72%);animation:na-companion-halo 2.6s ease-in-out infinite;animation-delay:0s}
+:root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo{background:radial-gradient(circle,rgba(74,222,128,.22) 0%,transparent 72%)}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(56,186,114,.14) 0%,transparent 65%);animation:na-companion-halo 2.6s ease-in-out infinite;animation-delay:.22s}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-mark{animation:na-companion-body 2.6s ease-in-out infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-mark>svg{display:block;width:100%;height:100%}
+.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{transform-box:fill-box;transform-origin:center;animation:na-companion-eyes 3.2s ease-in-out infinite;will-change:transform}
+@keyframes na-companion-halo{0%,100%{transform:scale(.78);opacity:.24}50%{transform:scale(1.22);opacity:.82}}
+@keyframes na-companion-body{0%,100%{transform:translate3d(0,.8px,0) scale(.96)}50%{transform:translate3d(0,-1.6px,0) scale(1.03)}}
+@keyframes na-companion-eyes{0%,28%{transform:translateX(0) scaleY(1)}33%{transform:translateX(0) scaleY(.12)}38%,55%{transform:translateX(0) scaleY(1)}68%{transform:translateX(18px) scaleY(1)}82%{transform:translateX(-14px) scaleY(1)}94%,100%{transform:translateX(0) scaleY(1)}}
+@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{animation:none!important;transform:none!important;opacity:.88}.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{opacity:.35}}
 
 /* Session list: a new-session button on top, what is running pinned above the projects, projects as headings. */
 .na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
