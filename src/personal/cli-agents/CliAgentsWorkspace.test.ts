@@ -93,7 +93,7 @@ async function pickEffort(label: string) {
   await click(button ?? null);
 }
 
-async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter">) {
+async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Partial<Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter" | "canViewTimeline">>) {
   fixture.fetchSnapshot.mockResolvedValue(rows);
   fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: rows.workbench ?? [], queues: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
@@ -1830,5 +1830,13 @@ describe("side chats from Core", () => {
 
     await click(container.querySelector(".test-sidebar .na-new-session"));
     expect(onExitSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the timeline entry only when canViewTimeline is enabled", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "timeline");
+    expect(container.querySelector(".na-timeline-entry")).toBeNull();
+
+    await mount({ devices: [device()], sessions: [session()] }, undefined, { canViewTimeline: true });
+    expect(container.querySelector(".na-timeline-entry")?.textContent).toContain("时间线");
   });
 });

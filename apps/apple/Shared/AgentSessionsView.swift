@@ -42,7 +42,7 @@ struct AgentSessionsView: View {
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var errorText = ""
     #if os(macOS)
     @Binding var timelineOpen: Bool
@@ -122,25 +122,28 @@ struct AgentSessionsView: View {
 
     #if os(iOS)
     private func list(onSelect: @escaping (CliSessionKey) -> Void) -> some View {
-        AgentSessionList(
+        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        return AgentSessionList(
             model: model,
             selected: composing == nil ? model.selectedKey : nil,
             onSelect: { key in composing = nil; onSelect(key) },
             onCreate: { composing = AgentNewTarget(session: model.selected) },
             onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
-            onTimeline: { timelineOpen = true }, timelineSelected: timelineOpen
+            onTimeline: canViewTimeline ? { timelineOpen = true } : nil,
+            timelineSelected: canViewTimeline && timelineOpen
         )
     }
     #endif
 
     #if os(macOS)
     private var layout: some View {
-        VStack(spacing: 0) {
+        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        return VStack(spacing: 0) {
             banner
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target, onOpenStatsDate: openStatsDate) { _ in composing = nil }.id(target.id)
-                } else if timelineOpen {
+                } else if canViewTimeline && timelineOpen {
                     AgentTimelineView(model: model, client: workspace.client, openModelSettings: openModelSettings) { key in
                         timelineOpen = false
                         model.select(key)
@@ -254,7 +257,7 @@ struct AgentSessionList: View {
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
 
     @State private var searchOpen = false
@@ -663,7 +666,7 @@ struct AgentSessionList: View {
                             }
                         }
                         .padding(.horizontal, 8).frame(height: 34)
-                        .background(timelineSelected ? Theme.nexAgentAccent.opacity(0.15) : Color.clear,in:RoundedRectangle(cornerRadius:8))
+                        .background(timelineSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1370,19 +1373,14 @@ struct AgentSessionList: View {
         .background {
             #if os(macOS)
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? Theme.nexAgentSoft : isHovered ? Theme.nexAgentInset : .clear)
+                .fill(isSelected ? Theme.nexAgentSelected : isHovered ? Theme.nexAgentInset : .clear)
             #else
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isSelected ? Theme.nexAgentSoft : .clear)
+                .fill(isSelected ? Theme.nexAgentSelected : .clear)
             #endif
         }
         .overlay(alignment: .leading) {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Theme.nexAgentAccent)
-                    .frame(width: 2.5)
-                    .padding(.vertical, 5)
-            } else if depth > 0 {
+            if depth > 0 {
                 Rectangle()
                     .fill(Theme.nexAgentBorderStrong.opacity(0.75))
                     .frame(width: 1)

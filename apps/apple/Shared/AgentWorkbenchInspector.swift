@@ -798,13 +798,11 @@ private struct AgentSideChatBody: View {
                                     Spacer(minLength: 28)
                                     Text(item.text)
                                         .font(.system(size: 13))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(Theme.nexAgentInk)
                                         .textSelection(.enabled)
                                         .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .background(
-                                            LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                            in: Bubble.user
-                                        )
+                                        .background(Theme.nexAgentUserBubble, in: Bubble.user)
+                                        .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder))
                                 }
                             } else {
                                 VStack(alignment: .leading, spacing: 4) {

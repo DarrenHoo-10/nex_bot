@@ -12,7 +12,7 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var groupTarget: NativeGroupTarget?
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
     private var query: String { ui.contactSearch }
@@ -28,13 +28,15 @@ struct ContactsList: View {
             }
             if ui.agentsVisible && !collapsed {
                 let _ = nexAgentSkinRaw
+                let canViewTimeline = workspace.state?.workspaceAdmin == true
                 AgentSessionList(
                     model: agents,
-                    selected: ui.agentComposing == nil && !ui.agentTimeline ? agents.selectedKey : nil,
+                    selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) ? agents.selectedKey : nil,
                     onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
                     onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
                     onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onTimeline: { ui.agentComposing = nil; ui.agentTimeline = true }, timelineSelected: ui.agentTimeline && ui.agentComposing == nil
+                    onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentTimeline = true } : nil,
+                    timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil
                 )
             } else {
                 searchField

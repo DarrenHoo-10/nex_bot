@@ -9,7 +9,7 @@ import AppKit
 
 @MainActor
 final class DictationController: ObservableObject {
-    enum Phase: Equatable { case idle, recording, finishing }
+    enum Phase: Equatable { case idle, recording, finishing, editing }
     enum InputMode: Equatable { case hold, keyboard, accessible }
     enum Zone: Equatable { case send, cancel, edit }
 
@@ -21,22 +21,26 @@ final class DictationController: ObservableObject {
     nonisolated static let shortTapMove: CGFloat = 14
     private static let waitingMicMs = 600
     private static let slowConnectMs = 1800
+    private static let speechLevelThreshold = 0.12
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var inputMode: InputMode = .hold
     @Published private(set) var zone: Zone = .send
     @Published private(set) var micReady = false
+    @Published private(set) var heardSpeech = false
     @Published private(set) var waitingMic = false
     @Published private(set) var slowConnect = false
     @Published private(set) var level = 0.0
     @Published private(set) var preview = ""
+    @Published var editText = ""
     @Published private(set) var existingDraft = ""
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var flashToken = 0
 
-    var canSend = true
+    @Published var canSend = true
     var isActive: Bool { phase != .idle }
     var isFinishing: Bool { phase == .finishing }
+    var isEditing: Bool { phase == .editing }
     var cancelling: Bool { zone == .cancel }
     private(set) var awaitingPermission = false
 
@@ -47,6 +51,7 @@ final class DictationController: ObservableObject {
     private var ready = false
     private var released = false
     private var sendAfter = false
+    private var editAfter = false
     private var finalText: String?
     private var pointerStartedAt: Date?
     private var maxDragDistance: CGFloat = 0
@@ -75,15 +80,18 @@ final class DictationController: ObservableObject {
         self.zone = .send
         self.phase = .recording
         self.micReady = false
+        self.heardSpeech = false
         self.waitingMic = false
         self.slowConnect = false
         self.awaitingPermission = false
         self.level = 0
         self.preview = ""
+        self.editText = ""
         self.elapsedSeconds = 0
         self.finalText = nil
         self.released = false
         self.sendAfter = false
+        self.editAfter = false
         self.pointerStartedAt = Date()
         self.maxDragDistance = 0
 
@@ -128,6 +136,7 @@ final class DictationController: ObservableObject {
                         guard let self, self.id == id, !self.released else { return }
                         self.micReady = true
                         self.waitingMic = false
+                        if value >= Self.speechLevelThreshold { self.heardSpeech = true }
                         self.level = self.level * 0.35 + value * 0.65
                     }
                 }
@@ -171,7 +180,11 @@ final class DictationController: ObservableObject {
                         slowConnect = false
                         if final {
                             if released {
-                                deliver(id, text: words, send: sendAfter)
+                                if editAfter {
+                                    enterEditing(id, text: words)
+                                } else {
+                                    deliver(id, text: words, send: sendAfter)
+                                }
                             } else {
                                 finalText = words
                                 if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -179,8 +192,11 @@ final class DictationController: ObservableObject {
                                 }
                             }
                             return
-                        } else {
-                            preview = words
+                        } else if phase != .editing {
+                            if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                preview = words
+                            }
                         }
                     case .failure(let error):
                         fail(id, error: error)
@@ -228,13 +244,18 @@ final class DictationController: ObservableObject {
             onShortTap?()
             return
         }
-        finish(send: zone == .send && canSend)
+        if zone == .edit {
+            finish(send: false, edit: true)
+            return
+        }
+        finish(send: canSend, edit: false)
     }
 
-    func finish(send: Bool = false) {
+    func finish(send: Bool = false, edit: Bool = false) {
         guard let id, !released else { return }
         released = true
-        sendAfter = send && canSend
+        editAfter = edit
+        sendAfter = !edit && send && canSend
         waitingMic = false
         slowConnect = false
         phase = .finishing
@@ -243,13 +264,60 @@ final class DictationController: ObservableObject {
         clock?.cancel()
         clock = nil
         if let finalText {
-            deliver(id, text: finalText, send: sendAfter)
+            if editAfter {
+                enterEditing(id, text: finalText)
+            } else {
+                deliver(id, text: finalText, send: sendAfter)
+            }
             return
         }
-        guard capturing else { deliver(id, text: "", send: false); return }
+        guard capturing else {
+            if editAfter {
+                enterEditing(id, text: "")
+            } else {
+                deliver(id, text: "", send: false)
+            }
+            return
+        }
         mic.stop()
         capturing = false
         if ready { timeout(id, seconds: 9) }
+    }
+
+    func confirmEdit() {
+        guard let id, phase == .editing else { return }
+        let text = editText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        deliver(id, text: text, send: false)
+    }
+
+    func sendEdit() {
+        guard let id, phase == .editing, canSend else { return }
+        let text = editText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        deliver(id, text: text, send: true)
+    }
+
+    private func enterEditing(_ id: UUID, text: String) {
+        guard self.id == id else { return }
+        deadline?.cancel(); deadline = nil
+        statusCue?.cancel(); statusCue = nil
+        clock?.cancel(); clock = nil
+        reader?.cancel(); reader = nil
+        writer?.cancel(); writer = nil
+        mic.stop()
+        socket?.cancel(); socket = nil
+        capturing = false
+        ready = false
+        awaitingPermission = false
+        let resolved = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? preview : text
+        editText = resolved
+        preview = resolved
+        zone = .edit
+        waitingMic = false
+        slowConnect = false
+        level = 0
+        phase = .editing
     }
 
     func cancel() {
@@ -269,16 +337,19 @@ final class DictationController: ObservableObject {
         awaitingPermission = false
         released = false
         sendAfter = false
+        editAfter = false
         finalText = nil
         pointerStartedAt = nil
         maxDragDistance = 0
         phase = .idle
         zone = .send
         micReady = false
+        heardSpeech = false
         waitingMic = false
         slowConnect = false
         level = 0
         preview = ""
+        editText = ""
         existingDraft = ""
         elapsedSeconds = 0
     }
@@ -349,13 +420,13 @@ struct DictationButton: View {
         .modifier(pointerInput)
         .focused($focused)
         .onChange(of: focused) { _, value in
-            if !value && controller.isActive && controller.inputMode == .keyboard && !controller.isFinishing {
+            if !value && controller.phase == .recording && controller.inputMode == .keyboard {
                 controller.cancel()
             }
         }
         .onKeyPress(keys: [.space, .return], phases: [.down, .up]) { press in
             if press.phase == .down { begin(.keyboard) }
-            else if controller.isActive && controller.inputMode == .keyboard { controller.finish(send: controller.canSend) }
+            else if controller.phase == .recording && controller.inputMode == .keyboard { controller.finish(send: controller.canSend) }
             return .handled
         }
         .onKeyPress(.escape) {
@@ -363,33 +434,33 @@ struct DictationButton: View {
             controller.cancel()
             return .handled
         }
-        .accessibilityLabel(controller.isFinishing ? "等待识别结果" : controller.isActive ? "结束听写" : "按住说话")
+        .accessibilityLabel(controller.isEditing ? "编辑语音文字" : controller.isFinishing ? "等待识别结果" : controller.isActive ? "结束听写" : "按住说话")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
-            if controller.isActive && controller.inputMode == .accessible { controller.finish(send: controller.canSend) }
+            if controller.phase == .recording && controller.inputMode == .accessible { controller.finish(send: controller.canSend) }
             else { begin(.accessible) }
         }
         .accessibilityAction(named: "取消听写") { controller.cancel() }
-        .disabled(disabled || controller.isFinishing)
+        .disabled(disabled || controller.isFinishing || controller.isEditing)
         .onChange(of: dragging) { _, down in
             guard !down else { return }
             pointerStarted = false
-            guard controller.isActive, controller.inputMode == .hold, !controller.isFinishing else { return }
+            guard controller.phase == .recording, controller.inputMode == .hold else { return }
             // SwiftUI resets GestureState for an interrupted drag without calling onEnded.
             Task { @MainActor in
                 await Task.yield()
-                if controller.isActive && !dragging && controller.inputMode == .hold && !controller.isFinishing {
+                if controller.phase == .recording && !dragging && controller.inputMode == .hold {
                     if controller.zone == .cancel || controller.awaitingPermission {
                         controller.cancel()
                     } else {
-                        controller.finish(send: false)
+                        controller.finish(send: false, edit: controller.zone == .edit)
                     }
                 }
             }
         }
         .onChange(of: disabled) { _, value in if value { controller.cancel() } }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { controller.cancel() }
+            if phase != .active && !controller.isEditing { controller.cancel() }
         }
         .onDisappear { controller.cancel() }
     }

@@ -69,7 +69,7 @@ struct AgentStatsView: View {
         }
     }
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -94,7 +94,7 @@ struct AgentStatsView: View {
     @State private var errorText = ""
 
     private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier).palette
     }
     private var statsAccent: Color { Color(hex: 0x6366F1) }
     private var compactLayout: Bool {
@@ -1908,12 +1908,12 @@ private struct AgentTrajectoryCard: View {
     let summary: CliStatsSummary
     let granularity: String?
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var mode: Int = 0 // 0 = total spline, 1 = structure stacked
     @State private var activeIdx: Int? = nil
 
     private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier).palette
     }
 
     private struct Segment: Identifiable {
@@ -2220,9 +2220,9 @@ private struct AgentDonutCard: View {
     let selectedAgent: String
     let onSelect: (String) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier).palette
     }
 
     private struct DonutSlice {
@@ -2326,9 +2326,9 @@ private struct AgentModelShareCard: View {
     let selectedModel: String
     let onSelect: (String) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism).palette
+        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier).palette
     }
 
     private struct ShareRow: Identifiable {
@@ -2473,7 +2473,7 @@ struct AgentTokenCalendarView: View {
     var controlledSelectedDate: String? = nil
     var onSelectDate: ((String) -> Void)? = nil
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @State private var chosenMonth: String?
     @State private var selectedDate: String?
@@ -2486,7 +2486,7 @@ struct AgentTokenCalendarView: View {
     }
 
     private var skin: NexAgentSkin {
-        NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .prism
+        NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier
     }
 
     private var palette: NexAgentPalette {
@@ -2608,6 +2608,23 @@ struct AgentTokenCalendarView: View {
     private func tone(for level: Int) -> HeatmapTone {
         let dark = colorScheme == .dark
         switch skin {
+        case .atelier:
+            if dark {
+                return switch level {
+                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.15)), text: Color(hex: 0xF0BCA9), border: Color(hex: 0xDA7756).opacity(0.18))
+                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.28)), text: Color(hex: 0xF7D5C8), border: Color(hex: 0xDA7756).opacity(0.26))
+                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.48)), text: Color(hex: 0xFFF5F1), border: Color(hex: 0xE89B81).opacity(0.32))
+                case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC96442)), text: .white, border: Color(hex: 0xF2B8A3).opacity(0.36))
+                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECEBE5).opacity(0.05)), text: palette.muted, border: Color(hex: 0xECEBE5).opacity(0.06))
+                }
+            }
+            return switch level {
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF6E6DF)), text: Color(hex: 0x8F4127), border: Color(hex: 0xC96442).opacity(0.12))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECC8BA)), text: Color(hex: 0x7A341D), border: Color(hex: 0xC96442).opacity(0.18))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDF9C83)), text: Color(hex: 0x5C2412), border: Color(hex: 0xC96442).opacity(0.24))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC96442)), text: .white, border: Color(hex: 0xA85033).opacity(0.28))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F1EC)), text: palette.muted, border: Color(hex: 0x1C1917).opacity(0.05))
+            }
         case .prism:
             if dark {
                 return switch level {

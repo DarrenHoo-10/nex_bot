@@ -82,6 +82,7 @@ it("keeps a finalized sentence while the next interim sentence is revised, then 
   await vi.waitFor(() => expect(events.ready).toHaveBeenCalledOnce());
   const segment = (text: string, isFinal: boolean) => ({ alternatives: [{ transcript: text }], isFinal });
   rpc.emit("data", { results: [segment("明天", false)] });
+  rpc.emit("data", { results: [{ alternatives: [] }] });
   rpc.emit("data", { results: [segment("明天下午。", true), segment("开", false)] });
   rpc.emit("data", { results: [segment("开会。", true), segment(" Nex", false)] });
   rpc.emit("data", { results: [segment(" NexBot", true)] });

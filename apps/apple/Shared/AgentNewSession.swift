@@ -256,7 +256,7 @@ struct AgentNewSessionPage: View {
     let target: AgentNewTarget
     var onOpenStatsDate: ((String) -> Void)? = nil
     let started: (CliSessionKey) -> Void
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var calendarDays: [CliStatsCalendarDay] = []
     @State private var streakDays = 0
     #if os(iOS)
@@ -1327,19 +1327,10 @@ struct AgentNewSessionPage: View {
             }
         }
         .padding(14)
-        // the soft accent glow around the box, as on the web and in a session's own box
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(LinearGradient(colors: [Theme.nexAgentAccent.opacity(focused ? 0.16 : 0.08),
-                                              Theme.nexAgentAccent2.opacity(focused ? 0.14 : 0.06)],
-                                     startPoint: .leading, endPoint: .trailing))
-                .blur(radius: 16)
-                .padding(-6)
-        )
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: focused && !dictating ? 1.5 : 1))
-        .shadow(color: focused && !dictating ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: focused && !dictating ? 6 : 8, y: 2)
-        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 20)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1))
+        .shadow(color: Theme.shadowInk.opacity(focused && !dictating ? 0.06 : 0.035), radius: focused && !dictating ? 8 : 5, y: 2)
+        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(catalog.models, id: id) }

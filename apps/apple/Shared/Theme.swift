@@ -38,6 +38,7 @@ enum Theme {
     static var nexAgentCanvas: Color { NexAgentSkin.current.palette.canvas }
     static var nexAgentSurface: Color { NexAgentSkin.current.palette.surface }
     static var nexAgentInset: Color { NexAgentSkin.current.palette.inset }
+    static var nexAgentSelected: Color { NexAgentSkin.current.palette.selected }
     static var nexAgentInk: Color { NexAgentSkin.current.palette.ink }
     static var nexAgentMuted: Color { NexAgentSkin.current.palette.muted }
     static var nexAgentBorder: Color { NexAgentSkin.current.palette.border }
@@ -47,6 +48,8 @@ enum Theme {
     static var nexAgentSolid: Color { NexAgentSkin.current.palette.solid }
     static var nexAgentSoft: Color { NexAgentSkin.current.palette.soft }
     static var nexAgentRing: Color { NexAgentSkin.current.palette.ring }
+    static var nexAgentUserBubble: Color { NexAgentSkin.current.palette.userBubble }
+    static var nexAgentUserBubbleBorder: Color { NexAgentSkin.current.palette.userBubbleBorder }
     static var nexAgentBubbleTop: Color { NexAgentSkin.current.palette.bubbleTop }
     static var nexAgentBubbleBottom: Color { NexAgentSkin.current.palette.bubbleBottom }
     static var nexAgentTPS: Color { NexAgentSkin.current.palette.tps }
@@ -91,6 +94,7 @@ enum Theme {
 
 /// Curated NexAgent skins persisted under `nexagent.skin`, matching `src/personal/cli-agents/skins.ts`.
 enum NexAgentSkin: String, CaseIterable, Identifiable {
+    case atelier
     case prism
     case studio
     case amber
@@ -102,6 +106,7 @@ enum NexAgentSkin: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .atelier: "暖石极简"
         case .prism: "棱镜黑曜"
         case .studio: "翡翠工作室"
         case .amber: "暖金工坊"
@@ -111,22 +116,24 @@ enum NexAgentSkin: String, CaseIterable, Identifiable {
 
     var swatchHexes: (UInt32, UInt32, UInt32) {
         switch self {
-        case .prism: (0x0C0D12, 0x7C6CFF, 0x34D399)
-        case .studio: (0x151817, 0x267C50, 0xCDE8D8)
-        case .amber: (0x110F0D, 0xE09A3A, 0xF1EBE0)
-        case .cobalt: (0x0B111C, 0x4F86FF, 0x38BDF8)
+        case .atelier: (0xFAF9F5, 0x1C1917, 0xC96442)
+        case .prism: (0x16171D, 0x6E62E8, 0x34D399)
+        case .studio: (0x151817, 0x1E7A5C, 0xD5E8DF)
+        case .amber: (0x15120E, 0xC97B28, 0xF3EDE2)
+        case .cobalt: (0x101624, 0x3B71E8, 0x60A5FA)
         }
     }
 
     static var current: NexAgentSkin {
         guard let raw = UserDefaults.standard.string(forKey: storageKey), let skin = NexAgentSkin(rawValue: raw) else {
-            return .prism
+            return .atelier
         }
         return skin
     }
 
     var palette: NexAgentPalette {
         switch self {
+        case .atelier: .atelier
         case .prism: .prism
         case .studio: .studio
         case .amber: .amber
@@ -140,6 +147,7 @@ struct NexAgentPalette {
     let canvas: Color
     let surface: Color
     let inset: Color
+    let selected: Color
     let ink: Color
     let muted: Color
     let border: Color
@@ -149,6 +157,8 @@ struct NexAgentPalette {
     let solid: Color
     let soft: Color
     let ring: Color
+    let userBubble: Color
+    let userBubbleBorder: Color
     let bubbleTop: Color
     let bubbleBottom: Color
     let tps: Color
@@ -156,20 +166,48 @@ struct NexAgentPalette {
     let warn: Color
     let danger: Color
 
+    static let atelier = NexAgentPalette(
+        nav: Theme.dynamic(light: 0xF3F1EC, dark: 0x141413),
+        canvas: Theme.dynamic(light: 0xFAF9F5, dark: 0x1B1B19),
+        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x232320),
+        inset: Theme.dynamic(light: 0xF0EDE6, dark: 0x2A2926),
+        selected: Theme.dynamic(light: 0xE9E6DE, dark: 0x2B2A27),
+        ink: Theme.dynamic(light: 0x1C1917, dark: 0xECEBE6),
+        muted: Theme.dynamic(light: 0x6E6A63, dark: 0x9C988F),
+        border: Theme.dynamic(light: 0x1C1917, dark: 0xFAF9F5, lightAlpha: 0.08, darkAlpha: 0.085),
+        borderStrong: Theme.dynamic(light: 0x1C1917, dark: 0xFAF9F5, lightAlpha: 0.14, darkAlpha: 0.15),
+        accent: Theme.dynamic(light: 0xC96442, dark: 0xDA7756),
+        accent2: Theme.dynamic(light: 0xD97757, dark: 0xE5936B),
+        solid: Theme.dynamic(light: 0x1C1917, dark: 0xC96442),
+        soft: Theme.dynamic(light: 0xC96442, dark: 0xDA7756, lightAlpha: 0.10, darkAlpha: 0.14),
+        ring: Theme.dynamic(light: 0xC96442, dark: 0xDA7756, lightAlpha: 0.24, darkAlpha: 0.30),
+        userBubble: Theme.dynamic(light: 0xEFECE4, dark: 0x2B2A27),
+        userBubbleBorder: Theme.dynamic(light: 0x1C1917, dark: 0xFAF9F5, lightAlpha: 0.065, darkAlpha: 0.075),
+        bubbleTop: Theme.dynamic(light: 0x3B3530, dark: 0x3A3733),
+        bubbleBottom: Theme.dynamic(light: 0x1C1917, dark: 0x282623),
+        tps: Theme.dynamic(light: 0x15803D, dark: 0x4ADE80),
+        cache: Theme.dynamic(light: 0x0369A1, dark: 0x38BDF8),
+        warn: Theme.dynamic(light: 0xB45309, dark: 0xFBBF24),
+        danger: Theme.dynamic(light: 0xC4322B, dark: 0xF87171)
+    )
+
     static let prism = NexAgentPalette(
-        nav: Theme.dynamic(light: 0xECEFF7, dark: 0x08090D),
-        canvas: Theme.dynamic(light: 0xF5F7FC, dark: 0x0D0F15),
-        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x131620),
-        inset: Theme.dynamic(light: 0xEEF1F9, dark: 0x191D2A),
-        ink: Theme.dynamic(light: 0x141625, dark: 0xEEF0F8),
-        muted: Theme.dynamic(light: 0x5A6178, dark: 0x8F96B0),
-        border: Theme.dynamic(light: 0x202848, dark: 0xB2BEF5, lightAlpha: 0.10, darkAlpha: 0.12),
-        borderStrong: Theme.dynamic(light: 0x202848, dark: 0xB2BEF5, lightAlpha: 0.18, darkAlpha: 0.20),
-        accent: Theme.dynamic(light: 0x5B4EF0, dark: 0x8275FF),
+        nav: Theme.dynamic(light: 0xF1F2F7, dark: 0x111218),
+        canvas: Theme.dynamic(light: 0xF8F9FC, dark: 0x161820),
+        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x1D202B),
+        inset: Theme.dynamic(light: 0xEEF0F6, dark: 0x232735),
+        selected: Theme.dynamic(light: 0xE7EAF3, dark: 0x252938),
+        ink: Theme.dynamic(light: 0x161822, dark: 0xECEEF5),
+        muted: Theme.dynamic(light: 0x60667B, dark: 0x939AB0),
+        border: Theme.dynamic(light: 0x181E34, dark: 0xD2DAF8, lightAlpha: 0.08, darkAlpha: 0.09),
+        borderStrong: Theme.dynamic(light: 0x181E34, dark: 0xD2DAF8, lightAlpha: 0.14, darkAlpha: 0.16),
+        accent: Theme.dynamic(light: 0x5B4EF0, dark: 0x8C7FFF),
         accent2: Theme.dynamic(light: 0x0EA5E9, dark: 0x38BDF8),
-        solid: Theme.dynamic(light: 0x5B4EF0, dark: 0x6B5CFF),
-        soft: Theme.dynamic(light: 0x5B4EF0, dark: 0x8275FF, lightAlpha: 0.11, darkAlpha: 0.16),
-        ring: Theme.dynamic(light: 0x5B4EF0, dark: 0x8275FF, lightAlpha: 0.34, darkAlpha: 0.42),
+        solid: Theme.dynamic(light: 0x5346E5, dark: 0x6C5CE7),
+        soft: Theme.dynamic(light: 0x5B4EF0, dark: 0x8C7FFF, lightAlpha: 0.10, darkAlpha: 0.14),
+        ring: Theme.dynamic(light: 0x5B4EF0, dark: 0x8C7FFF, lightAlpha: 0.24, darkAlpha: 0.30),
+        userBubble: Theme.dynamic(light: 0xECEEF6, dark: 0x242838),
+        userBubbleBorder: Theme.dynamic(light: 0x181E34, dark: 0xD2DAF8, lightAlpha: 0.065, darkAlpha: 0.08),
         bubbleTop: Theme.dynamic(light: 0x6759F5, dark: 0x6C5CE7),
         bubbleBottom: Theme.dynamic(light: 0x4E42D9, dark: 0x5646CC),
         tps: Theme.dynamic(light: 0x059669, dark: 0x34D399),
@@ -179,19 +217,22 @@ struct NexAgentPalette {
     )
 
     static let studio = NexAgentPalette(
-        nav: Theme.dynamic(light: 0xF1F5F3, dark: 0x0C1311),
-        canvas: Theme.dynamic(light: 0xF7FAF8, dark: 0x0F1715),
-        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x121C19),
-        inset: Theme.dynamic(light: 0xECF3EF, dark: 0x16221F),
-        ink: Theme.dynamic(light: 0x11201B, dark: 0xE6F0EC),
-        muted: Theme.dynamic(light: 0x5A7067, dark: 0x8FA39B),
-        border: Theme.dynamic(light: 0x0F2A21, dark: 0xD4F0E5, lightAlpha: 0.09, darkAlpha: 0.10),
-        borderStrong: Theme.dynamic(light: 0x0F2A21, dark: 0xD4F0E5, lightAlpha: 0.16, darkAlpha: 0.18),
+        nav: Theme.dynamic(light: 0xF1F4F2, dark: 0x111614),
+        canvas: Theme.dynamic(light: 0xF8FAF9, dark: 0x161D1A),
+        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x1D2622),
+        inset: Theme.dynamic(light: 0xEDF2EF, dark: 0x232E29),
+        selected: Theme.dynamic(light: 0xE5EDE9, dark: 0x25312C),
+        ink: Theme.dynamic(light: 0x14211C, dark: 0xE8F0EC),
+        muted: Theme.dynamic(light: 0x5C6E66, dark: 0x8EA39A),
+        border: Theme.dynamic(light: 0x122820, dark: 0xC8E8DA, lightAlpha: 0.08, darkAlpha: 0.09),
+        borderStrong: Theme.dynamic(light: 0x122820, dark: 0xC8E8DA, lightAlpha: 0.14, darkAlpha: 0.16),
         accent: Theme.dynamic(light: 0x0E7A5F, dark: 0x2AB58A),
         accent2: Theme.dynamic(light: 0x0D9488, dark: 0x2DD4BF),
         solid: Theme.dynamic(light: 0x0E7A5F, dark: 0x158765),
-        soft: Theme.dynamic(light: 0x0E7A5F, dark: 0x2AB58A, lightAlpha: 0.10, darkAlpha: 0.16),
-        ring: Theme.dynamic(light: 0x0E7A5F, dark: 0x2AB58A, lightAlpha: 0.34, darkAlpha: 0.42),
+        soft: Theme.dynamic(light: 0x0E7A5F, dark: 0x2AB58A, lightAlpha: 0.10, darkAlpha: 0.14),
+        ring: Theme.dynamic(light: 0x0E7A5F, dark: 0x2AB58A, lightAlpha: 0.24, darkAlpha: 0.30),
+        userBubble: Theme.dynamic(light: 0xEAF1ED, dark: 0x24302B),
+        userBubbleBorder: Theme.dynamic(light: 0x122820, dark: 0xC8E8DA, lightAlpha: 0.065, darkAlpha: 0.08),
         bubbleTop: Theme.dynamic(light: 0x158C6D, dark: 0x188567),
         bubbleBottom: Theme.dynamic(light: 0x0D6F55, dark: 0x11664F),
         tps: Theme.dynamic(light: 0x15803D, dark: 0x4ADE80),
@@ -201,21 +242,24 @@ struct NexAgentPalette {
     )
 
     static let amber = NexAgentPalette(
-        nav: Theme.dynamic(light: 0xEFE9DE, dark: 0x0C0A08),
-        canvas: Theme.dynamic(light: 0xF8F4ED, dark: 0x12100D),
-        surface: Theme.dynamic(light: 0xFFFDF9, dark: 0x1A1713),
-        inset: Theme.dynamic(light: 0xF2ECE0, dark: 0x221D17),
-        ink: Theme.dynamic(light: 0x221C15, dark: 0xF3EDE4),
-        muted: Theme.dynamic(light: 0x6C6152, dark: 0xA69A8A),
-        border: Theme.dynamic(light: 0x382A18, dark: 0xF0D6B2, lightAlpha: 0.11, darkAlpha: 0.12),
-        borderStrong: Theme.dynamic(light: 0x382A18, dark: 0xF0D6B2, lightAlpha: 0.18, darkAlpha: 0.20),
-        accent: Theme.dynamic(light: 0xB4651C, dark: 0xE09A3A),
+        nav: Theme.dynamic(light: 0xF1ECE2, dark: 0x13100D),
+        canvas: Theme.dynamic(light: 0xFAF6EF, dark: 0x1A1612),
+        surface: Theme.dynamic(light: 0xFFFDF9, dark: 0x221D17),
+        inset: Theme.dynamic(light: 0xF2ECE0, dark: 0x2A241D),
+        selected: Theme.dynamic(light: 0xEBE4D6, dark: 0x2D261E),
+        ink: Theme.dynamic(light: 0x221B14, dark: 0xF3EDE4),
+        muted: Theme.dynamic(light: 0x6D6152, dark: 0xA69988),
+        border: Theme.dynamic(light: 0x382A18, dark: 0xF0D6B2, lightAlpha: 0.085, darkAlpha: 0.09),
+        borderStrong: Theme.dynamic(light: 0x382A18, dark: 0xF0D6B2, lightAlpha: 0.15, darkAlpha: 0.16),
+        accent: Theme.dynamic(light: 0xB45D14, dark: 0xE59D3C),
         accent2: Theme.dynamic(light: 0xD97706, dark: 0xF59E0B),
-        solid: Theme.dynamic(light: 0xB4651C, dark: 0xC88224),
-        soft: Theme.dynamic(light: 0xB4651C, dark: 0xE09A3A, lightAlpha: 0.11, darkAlpha: 0.16),
-        ring: Theme.dynamic(light: 0xB4651C, dark: 0xE09A3A, lightAlpha: 0.34, darkAlpha: 0.42),
-        bubbleTop: Theme.dynamic(light: 0xC47224, dark: 0xC98324),
-        bubbleBottom: Theme.dynamic(light: 0xA35816, dark: 0xA66A19),
+        solid: Theme.dynamic(light: 0xB45D14, dark: 0xC2781C),
+        soft: Theme.dynamic(light: 0xB45D14, dark: 0xE59D3C, lightAlpha: 0.10, darkAlpha: 0.14),
+        ring: Theme.dynamic(light: 0xB45D14, dark: 0xE59D3C, lightAlpha: 0.24, darkAlpha: 0.30),
+        userBubble: Theme.dynamic(light: 0xEFE8DA, dark: 0x2B251E),
+        userBubbleBorder: Theme.dynamic(light: 0x382A18, dark: 0xF0D6B2, lightAlpha: 0.07, darkAlpha: 0.08),
+        bubbleTop: Theme.dynamic(light: 0xC96F1D, dark: 0xCC8122),
+        bubbleBottom: Theme.dynamic(light: 0x9F500F, dark: 0xA36214),
         tps: Theme.dynamic(light: 0x15803D, dark: 0x4ADE80),
         cache: Theme.dynamic(light: 0x0369A1, dark: 0x38BDF8),
         warn: Theme.dynamic(light: 0xB45309, dark: 0xFBBF24),
@@ -223,21 +267,24 @@ struct NexAgentPalette {
     )
 
     static let cobalt = NexAgentPalette(
-        nav: Theme.dynamic(light: 0xE9EFFA, dark: 0x070B14),
-        canvas: Theme.dynamic(light: 0xF4F7FD, dark: 0x0C1220),
-        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x121B2E),
-        inset: Theme.dynamic(light: 0xEDF2FB, dark: 0x17233A),
-        ink: Theme.dynamic(light: 0x121C2D, dark: 0xEAF0FB),
-        muted: Theme.dynamic(light: 0x55657F, dark: 0x8B9CB8),
-        border: Theme.dynamic(light: 0x18346C, dark: 0xA6C6FF, lightAlpha: 0.10, darkAlpha: 0.12),
-        borderStrong: Theme.dynamic(light: 0x18346C, dark: 0xA6C6FF, lightAlpha: 0.18, darkAlpha: 0.20),
-        accent: Theme.dynamic(light: 0x2563EB, dark: 0x4F86FF),
+        nav: Theme.dynamic(light: 0xEFF3F9, dark: 0x0F141E),
+        canvas: Theme.dynamic(light: 0xF7F9FD, dark: 0x141B27),
+        surface: Theme.dynamic(light: 0xFFFFFF, dark: 0x1B2434),
+        inset: Theme.dynamic(light: 0xECF1F8, dark: 0x222D40),
+        selected: Theme.dynamic(light: 0xE4EBF6, dark: 0x243045),
+        ink: Theme.dynamic(light: 0x131C2B, dark: 0xEAF0FA),
+        muted: Theme.dynamic(light: 0x58667D, dark: 0x8C9DB7),
+        border: Theme.dynamic(light: 0x18346C, dark: 0xBAD2FF, lightAlpha: 0.08, darkAlpha: 0.09),
+        borderStrong: Theme.dynamic(light: 0x18346C, dark: 0xBAD2FF, lightAlpha: 0.14, darkAlpha: 0.16),
+        accent: Theme.dynamic(light: 0x2563EB, dark: 0x568CFF),
         accent2: Theme.dynamic(light: 0x0EA5E9, dark: 0x38BDF8),
-        solid: Theme.dynamic(light: 0x2563EB, dark: 0x3B74F2),
-        soft: Theme.dynamic(light: 0x2563EB, dark: 0x4F86FF, lightAlpha: 0.11, darkAlpha: 0.16),
-        ring: Theme.dynamic(light: 0x2563EB, dark: 0x4F86FF, lightAlpha: 0.34, darkAlpha: 0.42),
-        bubbleTop: Theme.dynamic(light: 0x3571F2, dark: 0x3E75EE),
-        bubbleBottom: Theme.dynamic(light: 0x1E54D1, dark: 0x2C5CCB),
+        solid: Theme.dynamic(light: 0x2563EB, dark: 0x3169E6),
+        soft: Theme.dynamic(light: 0x2563EB, dark: 0x568CFF, lightAlpha: 0.10, darkAlpha: 0.14),
+        ring: Theme.dynamic(light: 0x2563EB, dark: 0x568CFF, lightAlpha: 0.24, darkAlpha: 0.30),
+        userBubble: Theme.dynamic(light: 0xE9EFF8, dark: 0x222D40),
+        userBubbleBorder: Theme.dynamic(light: 0x18346C, dark: 0xBAD2FF, lightAlpha: 0.065, darkAlpha: 0.08),
+        bubbleTop: Theme.dynamic(light: 0x3571F2, dark: 0x3A73F0),
+        bubbleBottom: Theme.dynamic(light: 0x1D4ED8, dark: 0x2555C7),
         tps: Theme.dynamic(light: 0x059669, dark: 0x34D399),
         cache: Theme.dynamic(light: 0x0284C7, dark: 0x38BDF8),
         warn: Theme.dynamic(light: 0xD97706, dark: 0xFBBF24),
