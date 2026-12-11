@@ -39,7 +39,7 @@ export interface NewSessionComposerProps {
   devices: readonly CliDeviceView[];
   initialDeviceId?: string;
   initialCwd?: string;
-  /** recent folders per computer, newest first */
+  /** recent project roots per computer, newest first */
   recents(deviceId: string): readonly string[];
   source(deviceId: string): DirectorySource;
   onLaunch(request: NewSessionRequest): void;
@@ -89,7 +89,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [worktreeCreateBranch, setWorktreeCreateBranch] = useState(false);
   const [worktreeDirtyAction, setWorktreeDirtyAction] = useState<"discard" | "keep">();
   const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
-  // each CLI keeps its own choice across new sessions: full access by default, Antigravity asking
+  // Antigravity's permission choice applies to this form. Other CLIs remember theirs.
   const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>(() => getNewSessionPermissions());
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
@@ -139,21 +139,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
         setNamedWorktrees(info.namedWorktrees ?? []);
         if (info.git) {
           setGit(true);
-          // a new session starts on the repository's main branch by default
-          // (master next, then wherever the checkout is); a worktree without an
-          // explicit base branch starts from the repository's own main, so only
-          // a user choice sends one
+          // Prefer main or master when it can be checked out in the project directory.
           const fallback = info.current && info.branches.includes(info.current) ? info.current : "";
           const preferred = info.branches.includes("main") ? "main" : info.branches.includes("master") ? "master" : fallback;
-          setSelectedBranch(preferred);
+          const occupied = occupiedBranchLabel(preferred, dir.path, info.worktrees, info.repoRoot, info.namedWorktrees ?? []);
+          setSelectedBranch(info.dirty || occupied ? fallback : preferred);
           setBaseBranch("");
-          // a dirty checkout cannot switch in place, so the default main start
-          // degrades into a fresh worktree from main instead of blocking the send
-          if (info.dirty && preferred !== info.current) {
-            setWorktreeOn(true);
-            setWorktreeTab("new");
-            setNewBranch(randomBranch());
-          }
         } else {
           setGit(false);
           setWorktreeOn(false);
@@ -207,7 +198,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const canUseNamedWorktrees = canPickBranch;
 
   const permissionModes = cliPermissionModes(engine, features);
-  const preferred = modeOf[engine] ?? (engine === "agy" ? "ask" : "full");
+  const preferred = modeOf[engine] ?? "full";
   const selectedPermissions = permissionModes.includes(preferred) ? preferred : permissionModes.includes("full") ? "full" : permissionModes[0];
   const canChoosePermissions = permissionModes.length > 0;
 

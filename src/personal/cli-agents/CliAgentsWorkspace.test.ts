@@ -383,6 +383,30 @@ describe("session pane", () => {
     expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:s9");
   });
 
+  it("continues the same session again after it stops while the pane stays open", async () => {
+    const stopped = session({ engine: "codex", state: "stopped", terminal: undefined });
+    fixture.continueSession.mockResolvedValue({ key: stopped.key });
+    await mount({ devices: [device()], sessions: [stopped] }, stopped.key);
+    await act(async () => socket.open());
+
+    const input = container.querySelector("textarea")!;
+    await typeText(input, "第一次发送");
+    await click(button("发送"));
+    expect(fixture.continueSession).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      socket.push({ type: "list.delta", upserts: [session({ engine: "codex" })], removes: [] });
+      socket.push({ type: "items", key: stopped.key, items: [assistantItem("reply", Date.now())] });
+    });
+    await act(async () => socket.push({ type: "list.delta", upserts: [stopped], removes: [] }));
+
+    expect(container.querySelector("textarea")).toBe(input);
+    await typeText(input, "休眠后发送");
+    await click(button("发送"));
+    expect(fixture.continueSession.mock.calls).toEqual([[stopped.key, undefined], [stopped.key, undefined]]);
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(1, stopped.key, "第一次发送", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(2, stopped.key, "休眠后发送", expect.objectContaining({ delivery: "send" }));
+  });
+
   it("continues a stopped session with the model and effort picked in the composer", async () => {
     fixture.continueSession.mockResolvedValue({ key: "dev1:claude:s9" });
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "attach"] } });
@@ -712,37 +736,29 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")?.textContent).not.toContain("已送达");
   });
 
-  it("does not show an idle Codex as working until the pending input is recorded", async () => {
-    const row = session({ engine: "codex", state: "idle" });
-    fixture.sendMessage.mockResolvedValue({ status: "sent", delivery: "unconfirmed" });
+  it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {
+    const row = surface === "terminal" ? session({ engine: "codex" })
+      : session({ engine: "codex", liveIn: "desktop", terminal: undefined, sendVia: "daemon" });
+    let finishSend!: () => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve) => {
+      finishSend = () => resolve({ status: "sent", delivery: "unconfirmed", nativeQueued: surface === "terminal" });
+    }));
     await mount({ devices: [device()], sessions: [row] }, row.key);
-    const box = container.querySelector("textarea")!;
-    await typeText(box, "first");
-    await click(container.querySelector('button[type="submit"]'));
-    expect(text()).toContain("等待 Codex 确认收件");
-    expect(container.querySelector("[data-testid=cli-working]")).toBeNull();
     await act(async () => socket.open());
-    await act(async () => socket.push({ type: "items", key: row.key, items: [{ id: "first-record", kind: "user", text: "first", ts: Date.now() }] }));
-    expect(text()).not.toContain("等待 Codex 确认收件");
-  });
-
-  it("keeps a native Codex queue acknowledgment until the user record appears", async () => {
-    const row = session({ engine: "codex", state: "idle" });
-    fixture.sendMessage.mockResolvedValue({ turn: 0, started: false, status: "sent", delivery: "unconfirmed", nativeQueued: true });
-    await mount({ devices: [device()], sessions: [row] }, row.key);
     await typeText(container.querySelector("textarea")!, "hello");
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      await click(container.querySelector('button[type="submit"]'));
-      expect(text()).toContain("已加入 Codex 队列");
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-      expect(text()).toContain("已排队但尚未开始，请查看终端，不要重发");
-    } finally { vi.useRealTimers(); }
-    expect(text()).not.toContain("等待 Codex 确认收件");
-    expect(container.querySelector("[data-testid=cli-working]")).toBeNull();
-    await act(async () => socket.open());
-    await act(async () => socket.push({ type: "items", key: row.key, items: [{ id: "receipt", kind: "user", text: "hello", ts: Date.now() }] }));
-    expect(text()).not.toContain("已加入 Codex 队列");
+    const dots = () => container.querySelector('[data-testid=cli-working] [aria-label="输出中"]');
+    await click(container.querySelector('button[type="submit"]'));
+    expect(dots()).not.toBeNull();
+
+    await act(async () => finishSend());
+    expect(dots()).not.toBeNull();
+    expect(container.querySelector("[data-testid=cli-composer-note]")).toBeNull();
+    expect(text()).not.toMatch(/已加入 Codex 队列|等待 Codex 确认收件/);
+
+    await act(async () => socket.push({ type: "items", key: row.key, items: [userItem("receipt", Date.now(), "hello")] }));
+    expect(dots()).not.toBeNull();
+    await act(async () => socket.push({ type: "items", key: row.key, items: [assistantItem("reply", Date.now(), "done")] }));
+    expect(dots()).toBeNull();
     expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
   });
 
@@ -955,6 +971,41 @@ describe("new session", () => {
     return container.querySelector("[data-testid=cli-new-session]")!;
   };
   beforeEach(() => { fixture.listDirs.mockReset(); fixture.listDirs.mockImplementation(async (_device: string, path: string) => listing(path)); });
+
+  it.each(["selected", "recent"] as const)("starts from the project root of the %s session", async (source) => {
+    const linked = session({ cwd: String.raw`D:\elsewhere\feature-tree\src`, repoRoot: ALPHA, lastActivityAt: 10 });
+    const other = session({ nativeId: "other", cwd: String.raw`D:\work\beta`, lastActivityAt: source === "selected" ? 20 : 5 });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-project" });
+    await mount({ devices: [capable()], sessions: [linked, other] }, source === "selected" ? linked.key : undefined);
+
+    const page = await openNew();
+    expect(page.querySelector('button[aria-label="工作目录"]')?.getAttribute("title")).toBe(ALPHA);
+    await typeInto(page.querySelector("textarea")!, "在项目中继续");
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
+  });
+
+  it("starts each new Antigravity form with full access and sends an explicit override once", async () => {
+    localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ agy: "ask" }));
+    const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["agy"], features: ["dirs", "permissions", "permissionModes"] } });
+    fixture.startSession.mockResolvedValueOnce({ key: "dev1:agy:restricted" }).mockResolvedValueOnce({ key: "dev1:agy:full" });
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "agy" })] });
+
+    const first = await openNew();
+    await click(first.querySelector('button[aria-label="会话选项"]'));
+    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
+    await click(button("自动接受编辑"));
+    await typeInto(first.querySelector("textarea")!, "本次使用较低权限");
+    await click(first.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenNthCalledWith(1, "dev1", "agy", ALPHA, { permissions: "edits" });
+
+    const second = await openNew();
+    await click(second.querySelector('button[aria-label="会话选项"]'));
+    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
+    await typeInto(second.querySelector("textarea")!, "使用默认权限");
+    await click(second.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenNthCalledWith(2, "dev1", "agy", ALPHA, { permissions: "full" });
+  });
 
   it("selects the computer when the first device list arrives and keeps the new-session draft", async () => {
     await mount({ devices: [], sessions: [] });
@@ -1374,26 +1425,23 @@ describe("new session", () => {
     expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, {});
   });
 
-  it("degrades the dirty default-main start into a worktree instead of blocking", async () => {
+  it.each(["dirty", "occupied"] as const)("keeps a new session in the project directory when switching to main is blocked (%s)", async (reason) => {
     const branchCapable = () => device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "dirs", "gitBranch"] } });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:new-dm" });
-    fixture.fetchBranches.mockResolvedValue({ git: true, current: "feature/live", dirty: true, branches: ["main", "feature/live"] });
+    fixture.fetchBranches.mockResolvedValue({
+      git: true, current: "feature/live", branches: ["main", "feature/live"],
+      ...(reason === "dirty" ? { dirty: true } : { worktrees: [
+        { path: ALPHA, branch: "feature/live" },
+        { path: String.raw`D:\work\.nexbot-worktrees\alpha\main`, branch: "main" },
+      ] }),
+    });
     await mount({ devices: [branchCapable()], sessions: [session({ cwd: ALPHA })] });
     const page = await openNew();
     await flush();
-    // the dirty checkout cannot switch in place, so the composer pre-arms a
-    // worktree (base branch empty = the device starts it from main); sending works
-    expect(page.querySelector<HTMLButtonElement>("button[aria-label=发送]")!.disabled).toBe(false);
-    await click(page.querySelector("button[aria-label=会话选项]"));
-    expect((page.querySelector<HTMLInputElement>("input[aria-label=新分支名称]")!).value).toMatch(/^nexagent\//);
-    expect(document.querySelector<HTMLButtonElement>("button[aria-label=基准分支]")!.getAttribute("data-value")).toBe("");
-    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-    await flush();
-    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, expect.objectContaining({
-      worktreeBranch: expect.stringMatching(/^nexagent\//),
-      requestId: expect.any(String),
-    }));
-    expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("worktreeBaseBranch");
+    expect(page.querySelector('button[aria-label="会话选项"]')?.textContent).toBe("feature/live");
+    await typeInto(page.querySelector("textarea")!, "在当前分支继续");
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenLastCalledWith("dev1", "claude", ALPHA, {});
   });
 
   it("blocks in-place branch switch when working tree is dirty, offering discard, keep or Worktree", async () => {
@@ -1491,7 +1539,7 @@ describe("new session", () => {
       socket.push({
         type: "items",
         key: "dev1:claude:s1",
-        items: [assistantItem("a2", 3000, "我这边无法直接看到这张截图")],
+        items: [assistantItem("a2", Date.now(), "我这边无法直接看到这张截图")],
       });
     });
     await flush();

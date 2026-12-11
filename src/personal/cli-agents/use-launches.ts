@@ -56,7 +56,7 @@ export interface Launch extends LaunchRequest {
 }
 
 /** A first message the real session's pane shows until its transcript has it. */
-export interface LaunchEcho { text: string; at: number; images?: readonly File[]; nativeQueued?: boolean }
+export interface LaunchEcho { text: string; at: number; images?: readonly File[] }
 
 /** Ids that make a retry the same request: the device reuses the worktree, Core the message. */
 interface Attempt { requestId: string; clientMessageId: string; sendRequestId: string; files?: PickedFile[] }
@@ -86,9 +86,11 @@ export function launchRow(launch: Launch): CliSessionView {
 }
 
 /** How far a launch got, where the session's own state would show. */
-export function launchStatus(launch: Launch): string {
+export function launchStatus(launch: Launch): string | undefined {
   if (launch.phase === "failed") return launch.target ? "发送失败" : "未启动";
-  return launch.phase === "starting" ? "正在启动" : launch.phase === "sending" ? "正在发送" : "等待会话同步";
+  if (launch.phase === "starting") return "正在启动";
+  if (launch.engine === "codex") return undefined;
+  return launch.phase === "sending" ? "正在发送" : "等待会话同步";
 }
 
 /** What `git worktree add -b` and the device accept as a new branch name. */
@@ -191,7 +193,6 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
             if (outcome.queued) echoes.current.delete(key);
-            else if (outcome.nativeQueued) echoes.current.set(key, { text, at: launch.createdAt, ...(existingEcho?.images ? { images: existingEcho.images } : {}), nativeQueued: true });
             break;
           } catch (cause) {
             // the computer lists a just-started session once the CLI is up; while a startup approval

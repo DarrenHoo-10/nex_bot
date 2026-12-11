@@ -17,7 +17,7 @@ import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
-import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
+import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
 import { useWorkbenchTree } from "./use-workbench";
 import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
@@ -315,7 +315,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const paneSession = launching ? launchRow(launching) : selected;
   const openComposer = () => {
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
-    else create({ deviceId: selected?.deviceId, cwd: selected?.cwd });
+    else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: () => { setReloadToken(token => token + 1); void reload(); } }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);

@@ -107,7 +107,7 @@ describe("extensible harness registry and strategies", () => {
       });
       const page = await reader.page();
       reader.close();
-      expect(page.items).toEqual([{ kind: "assistant", id: "future:1", ts: 1000, text: "hello from future harness" }]);
+      expect(page.items).toEqual([{ kind: "assistant", id: "future:1", ts: 1000, seq: 1, text: "hello from future harness" }]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

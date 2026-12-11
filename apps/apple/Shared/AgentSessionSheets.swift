@@ -80,7 +80,9 @@ struct AgentWorkingRow: View {
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .shadow(color: Theme.shadowInk.opacity(0.06), radius: 2, y: 1)
             .accessibilityLabel(label)
-            Text(label).font(.caption2).foregroundStyle(Theme.muted).padding(.leading, 4)
+            if engine != .codex {
+                Text(label).font(.caption2).foregroundStyle(Theme.muted).padding(.leading, 4)
+            }
         }
         .task {
             while !Task.isCancelled {

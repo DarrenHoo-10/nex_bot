@@ -38,6 +38,12 @@ export function stripLongPath(path: string): string {
   return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
 }
 
+function folderPath(path: string): string {
+  const clean = stripLongPath(path);
+  const trimmed = clean.replace(/[\\/]+$/, "");
+  return trimmed && !/^[a-z]:$/i.test(trimmed) ? trimmed : clean;
+}
+
 /** The form paths are compared in: no long-path prefix, one separator, no trailing slash, lower case. */
 export function normalizePath(path: string): string {
   return stripLongPath(path).replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
@@ -51,10 +57,10 @@ export function samePath(a: string, b: string): boolean {
 /** The repository root a linked-worktree cwd belongs to (`<root>\.claude\worktrees\<name>`,
  * `<parent>\.nexbot-worktrees\<repo>\<name>`); any other cwd is its own root. The long-path prefix is dropped. */
 export function worktreeRoot(cwd: string): string {
-  const clean = stripLongPath(cwd).replace(/[\\/]+$/, "");
+  const clean = folderPath(cwd);
   const sep = clean.includes("\\") ? "\\" : "/";
   const claude = /^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)/i.exec(clean);
-  if (claude) return claude[1] || sep;
+  if (claude) return /^[a-z]:$/i.test(claude[1]) ? claude[1] + sep : claude[1] || sep;
   const nexbot = /^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)/i.exec(clean);
   if (nexbot) return `${nexbot[1]}${sep}${nexbot[2]}`;
   return clean || cwd;
@@ -89,7 +95,7 @@ export function projectOf(session: CliSessionView, root?: string): ProjectRef {
   const explicit = root?.trim() || session.repoRoot?.trim();
   const candidate = explicit || session.cwd;
   if (isScratchCwd(candidate)) return { key: SCRATCH_KEY, root: "", label: SCRATCH_LABEL, scratch: true };
-  const path = stripLongPath(explicit || worktreeRoot(session.cwd)).replace(/[\\/]+$/, "") || session.cwd;
+  const path = explicit ? folderPath(explicit) : worktreeRoot(session.cwd);
   return { key: normalizePath(path), root: path, label: folderLabel(path), scratch: false };
 }
 
@@ -292,14 +298,19 @@ export function hiddenCount(sessions: readonly CliSessionView[]): number {
   return sessions.filter((session) => session.hidden || session.archived === true).length;
 }
 
-/** Most recently used folders on a computer, for the new-session dialog. */
+/** Most recently used project roots on a computer, for the new-session dialog. */
 export function recentCwds(sessions: readonly CliSessionView[], deviceId: string, limit = 8): string[] {
-  const latest = new Map<string, number>();
+  const latest = new Map<string, { root: string; at: number }>();
   for (const session of sessions) {
-    if (session.deviceId !== deviceId || !session.cwd || isScratchCwd(session.cwd)) continue;
-    latest.set(session.cwd, Math.max(latest.get(session.cwd) ?? 0, session.lastActivityAt));
+    if (session.deviceId !== deviceId) continue;
+    const project = projectOf(session);
+    if (project.scratch) continue;
+    const previous = latest.get(project.key);
+    if (!previous || session.lastActivityAt > previous.at) {
+      latest.set(project.key, { root: project.root, at: session.lastActivityAt });
+    }
   }
-  return [...latest.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([cwd]) => cwd);
+  return [...latest.values()].sort((a, b) => b.at - a.at).slice(0, limit).map(({ root }) => root);
 }
 
 /** Why a new session cannot start on this computer, or null when it can. */

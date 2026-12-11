@@ -126,7 +126,7 @@ struct AgentSessionsView: View {
             model: model,
             selected: composing == nil ? model.selectedKey : nil,
             onSelect: { key in composing = nil; onSelect(key) },
-            onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
+            onCreate: { composing = AgentNewTarget(session: model.selected) },
             onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
             onTimeline: { timelineOpen = true }, timelineSelected: timelineOpen
         )
@@ -427,10 +427,9 @@ struct AgentSessionList: View {
             } else {
                 anchor = s
             }
-            let explicit = anchor.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let candidate = explicit.isEmpty ? anchor.cwd : explicit
-            let scratch = CliSessions.isScratchCwd(candidate)
-            let root = scratch ? "" : (explicit.isEmpty ? CliSessions.worktreeRoot(anchor.cwd) : CliSessions.stripLongPath(explicit))
+            let project = CliSessions.projectRoot(anchor)
+            let scratch = project == nil
+            let root = project ?? ""
             let label = scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(root)
             let name = scratch ? CliSessions.scratchKey : label.lowercased()
             if folders[name] == nil {

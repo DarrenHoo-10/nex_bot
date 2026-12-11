@@ -17,6 +17,12 @@ struct AgentNewTarget: Hashable, Identifiable {
     let id = UUID()
 }
 
+extension AgentNewTarget {
+    init(session: CliSession?) {
+        self.init(deviceId: session?.deviceId, cwd: session.flatMap(CliSessions.projectRoot))
+    }
+}
+
 private let startable: [CliEngine] = [.claude, .codex, .zcode, .agy]
 func agentName(_ engine: CliEngine) -> String { engine == .claude ? "Claude Code" : engine.label }
 
@@ -292,7 +298,8 @@ struct AgentNewSessionPage: View {
     private static func loadSavedPermissions() -> [CliEngine: CliPermissionMode] {
         guard let raw = UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String] else { return [:] }
         var out: [CliEngine: CliPermissionMode] = [:]
-        for engine in CliEngine.allCases {
+        // Antigravity starts each new session form with full access, including after an old default was saved.
+        for engine in CliEngine.allCases where engine != .agy {
             if let value = raw[engine.rawValue],
                let mode = CliPermissionMode(rawValue: value),
                CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
@@ -303,6 +310,7 @@ struct AgentNewSessionPage: View {
     }
 
     private static func savePermission(_ mode: CliPermissionMode, for engine: CliEngine) {
+        guard engine != .agy else { return }
         var raw = (UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String]) ?? [:]
         raw[engine.rawValue] = mode.rawValue
         UserDefaults.standard.set(raw, forKey: savedPermissionsKey)
@@ -336,7 +344,7 @@ struct AgentNewSessionPage: View {
     private var reprobable: Bool { status != nil && status == blocker && CliSessions.canReprobe(device, engine: engine) }
     private var permissionModes: [CliPermissionMode] { CliPermissions.modes(engine: engine, features: device?.cliAgents?.features ?? []) }
     private var selectedPermissions: CliPermissionMode {
-        let preferred = modeOf[engine] ?? (engine == .agy ? .ask : .full)
+        let preferred = modeOf[engine] ?? .full
         if permissionModes.contains(preferred) { return preferred }
         return permissionModes.contains(.full) ? .full : permissionModes.first ?? .full
     }
@@ -688,20 +696,13 @@ struct AgentNewSessionPage: View {
             namedWorktrees = info.namedWorktrees
             if info.git {
                 git = true
-                // a new session starts on the repository's main branch by default
-                // (master next, then wherever the checkout is); a worktree without
-                // an explicit base branch starts from main, so only a user choice
-                // sends one
+                // Prefer main or master when it can be checked out in the project directory.
                 let fallback = info.current.flatMap { info.branches.contains($0) ? $0 : nil } ?? ""
-                selectedBranch = info.branches.contains("main") ? "main" : info.branches.contains("master") ? "master" : fallback
+                let preferred = info.branches.contains("main") ? "main" : info.branches.contains("master") ? "master" : fallback
+                let occupied = CliWorktrees.occupiedBranchLabel(branch: preferred, activePath: dir.path,
+                    worktrees: info.worktrees, repoRoot: info.repoRoot, namedWorktrees: info.namedWorktrees) != nil
+                selectedBranch = info.dirty || occupied ? fallback : preferred
                 baseBranch = ""
-                // a dirty checkout cannot switch in place, so the default main start
-                // degrades into a fresh worktree from main instead of blocking the send
-                if info.dirty, selectedBranch != info.current {
-                    worktreeOn = true
-                    worktreeTab = .new
-                    newBranch = CliLaunches.randomBranch()
-                }
             } else {
                 git = false
                 worktreeOn = false

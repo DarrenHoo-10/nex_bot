@@ -100,17 +100,25 @@ public enum CliSessions {
         return path
     }
 
+    private static func folderPath(_ path: String) -> String {
+        let clean = stripLongPath(path)
+        let trimmed = clean.replacingOccurrences(of: #"[\\/]+$"#, with: "", options: .regularExpression)
+        return trimmed.isEmpty || trimmed.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil ? clean : trimmed
+    }
+
     /// The repository root a linked-worktree cwd belongs to (`<root>/.claude/worktrees/<name>`,
     /// `<parent>/.nexbot-worktrees/<repo>/<name>`); any other cwd is its own root.
     public static func worktreeRoot(_ cwd: String) -> String {
-        var clean = stripLongPath(cwd)
-        while clean.count > 1 && (clean.hasSuffix("/") || clean.hasSuffix("\\")) { clean.removeLast() }
+        let clean = folderPath(cwd)
         let sep = clean.contains("\\") ? "\\" : "/"
         if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)"#, options: .caseInsensitive),
            let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
            let r = Range(m.range(at: 1), in: clean) {
             let root = String(clean[r])
-            return root.isEmpty ? sep : root
+            if root.isEmpty || root.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil {
+                return root + sep
+            }
+            return root
         }
         if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)"#, options: .caseInsensitive),
            let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
@@ -133,12 +141,15 @@ public enum CliSessions {
         return nil
     }
 
-    public static func projectLabel(_ s: CliSession) -> String {
+    public static func projectRoot(_ s: CliSession) -> String? {
         let explicit = s.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let candidate = explicit.isEmpty ? s.cwd : explicit
-        if isScratchCwd(candidate) { return scratchLabel }
-        let root = explicit.isEmpty ? worktreeRoot(s.cwd) : stripLongPath(explicit)
-        return folderLabel(root)
+        if isScratchCwd(candidate) { return nil }
+        return explicit.isEmpty ? worktreeRoot(s.cwd) : folderPath(explicit)
+    }
+
+    public static func projectLabel(_ s: CliSession) -> String {
+        projectRoot(s).map(folderLabel) ?? scratchLabel
     }
 
     public static func title(_ s: CliSession) -> String {
@@ -169,10 +180,9 @@ public enum CliSessions {
             // a worktree sits under the repository it was made from; folders that show the same name are one project,
             // wherever they are (two `workspace` folders list once), and it starts new sessions in the one used last
             for s in mine {
-                let explicit = s.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let candidate = explicit.isEmpty ? s.cwd : explicit
-                let scratch = isScratchCwd(candidate)
-                let root = scratch ? "" : (explicit.isEmpty ? worktreeRoot(s.cwd) : stripLongPath(explicit))
+                let project = projectRoot(s)
+                let scratch = project == nil
+                let root = project ?? ""
                 let label = scratch ? scratchLabel : folderLabel(root)
                 let name = scratch ? scratchKey : label.lowercased()
                 if folders[name] == nil {
@@ -248,11 +258,16 @@ public enum CliSessions {
         }.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 
-    /// Most recently used folders on a computer, for the new-session sheet.
+    /// Most recently used project roots on a computer, for the new-session sheet.
     public static func recentCwds(_ sessions: [CliSession], deviceId: String, limit: Int = 8) -> [String] {
-        var latest: [String: Int] = [:]
-        for s in sessions where s.deviceId == deviceId && !s.cwd.isEmpty && !isScratchCwd(s.cwd) { latest[s.cwd] = max(latest[s.cwd] ?? 0, s.lastActivityAt) }
-        return latest.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }.prefix(limit).map(\.key)
+        var latest: [String: (root: String, at: Int)] = [:]
+        for s in sessions where s.deviceId == deviceId {
+            guard let root = projectRoot(s) else { continue }
+            let key = normalizePath(root)
+            if let previous = latest[key], previous.at >= s.lastActivityAt { continue }
+            latest[key] = (root, s.lastActivityAt)
+        }
+        return latest.values.sorted { $0.at > $1.at || ($0.at == $1.at && $0.root < $1.root) }.prefix(limit).map(\.root)
     }
 
     /// Why a new session cannot start on this computer, or nil when it can.
