@@ -1947,6 +1947,7 @@ private struct AgentTranscript: View {
             canEditUser: canEditUser,
             onEditUser: onEdit,
             onSelectSession: onSelectSession,
+            branching: branching,
             branch: conclusions.contains(block.id) ? branch : nil,
             onNote: conclusions.contains(block.id) ? onNote : nil,
             pages: pages
@@ -1971,6 +1972,7 @@ private struct AgentBlockView: View {
     var canEditUser = false
     var onEditUser: ((String, String) -> Void)?
     var onSelectSession: ((CliSessionKey) -> Void)?
+    var branching = false
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     var pages: [String]? = nil
