@@ -1399,18 +1399,15 @@ struct AgentSessionList: View {
     }
 }
 
-/// Per-harness signature GPU motion matching `marks.css`:
-/// - Claude: terracotta starburst rotation + bloom
-/// - Codex: ChatGPT 6-petal blossom precision spin
-/// - Antigravity: weightless zero-G levitation + subtle tilt
-/// - ZCode: crisp geometric terminal pulse
-struct AgentHarnessAnimatedGlyph: View {
+/// Official brand Harness mark tile matching `HarnessMark.tsx` & `harnessBrand.ts`,
+/// with a calm live status indicator dot when running, waiting, or failed.
+struct AgentEngineIcon: View {
     let engine: CliEngine
-    let size: CGFloat
-    var animated: Bool = false
-    var subtle: Bool = false
-    var adaptiveBareTint: Bool = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var tone: CliTone = .idle
+    var size: CGFloat = 18
+    var failed: Bool = false
+    var showStatusDot: Bool = true
+    @State private var breathing = false
 
     private var assetName: String {
         switch engine {
@@ -1420,90 +1417,6 @@ struct AgentHarnessAnimatedGlyph: View {
         case .zcode: "HarnessZCode"
         }
     }
-
-    var body: some View {
-        if animated && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                glyph(at: context.date.timeIntervalSinceReferenceDate)
-            }
-        } else {
-            baseGlyph
-        }
-    }
-
-    @ViewBuilder
-    private var baseGlyph: some View {
-        if adaptiveBareTint && (engine == .codex || engine == .zcode) {
-            Image(assetName)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(Theme.nexAgentInk)
-                .frame(width: size, height: size)
-        } else {
-            Image(assetName)
-                .resizable()
-                .scaledToFit()
-                .frame(width: size, height: size)
-        }
-    }
-
-    private func glyph(at t: TimeInterval) -> some View {
-        let angle: Double
-        let scale: Double
-        let yOffset: Double
-        let opacity: Double
-        switch engine {
-        case .claude:
-            let period = subtle ? 5.2 : 3.6
-            let phase = (t / period).truncatingRemainder(dividingBy: 1.0)
-            let wave = 0.5 - 0.5 * cos(phase * 2.0 * .pi)
-            angle = phase * 360.0
-            scale = 0.92 + 0.15 * wave
-            yOffset = 0
-            opacity = 0.84 + 0.16 * wave
-        case .codex:
-            let period = subtle ? 4.8 : 3.2
-            let phase = (t / period).truncatingRemainder(dividingBy: 1.0)
-            let wave = 0.5 - 0.5 * cos(phase * 2.0 * .pi)
-            angle = phase * 360.0
-            scale = 1.0
-            yOffset = 0
-            opacity = 0.86 + 0.14 * wave
-        case .agy:
-            let period = subtle ? 2.4 : 1.9
-            let phase = (t / period).truncatingRemainder(dividingBy: 1.0)
-            let wave = 0.5 - 0.5 * cos(phase * 2.0 * .pi)
-            angle = -2.0 + 4.0 * wave
-            scale = 0.96 + 0.08 * wave
-            yOffset = 1.2 - 3.4 * wave
-            opacity = 1.0
-        case .zcode:
-            let period = subtle ? 1.9 : 1.45
-            let phase = (t / period).truncatingRemainder(dividingBy: 1.0)
-            let wave = 0.5 - 0.5 * cos(phase * 2.0 * .pi)
-            angle = 0
-            scale = 0.91 + 0.19 * wave
-            yOffset = 0
-            opacity = 0.68 + 0.32 * wave
-        }
-        return baseGlyph
-            .rotationEffect(.degrees(angle))
-            .scaleEffect(scale)
-            .offset(y: yOffset)
-            .opacity(opacity)
-    }
-}
-
-/// Official brand Harness mark tile matching `HarnessMark.tsx` & `harnessBrand.ts`,
-/// with a live status indicator dot and signature per-harness motion when running.
-struct AgentEngineIcon: View {
-    let engine: CliEngine
-    var tone: CliTone = .idle
-    var size: CGFloat = 18
-    var failed: Bool = false
-    var showStatusDot: Bool = true
-    @State private var breathing = false
 
     private var tileBackground: Color {
         switch engine {
@@ -1531,12 +1444,10 @@ struct AgentEngineIcon: View {
                 .fill(tileBackground)
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(tileBorder, lineWidth: 0.75))
                 .overlay {
-                    AgentHarnessAnimatedGlyph(
-                        engine: engine,
-                        size: glyphSize,
-                        animated: tone == .running && !failed,
-                        subtle: showStatusDot
-                    )
+                    Image(assetName)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: glyphSize, height: glyphSize)
                 }
                 .frame(width: size, height: size)
                 .opacity(tone == .offline ? 0.45 : 1)

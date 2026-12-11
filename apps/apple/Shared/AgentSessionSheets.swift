@@ -42,7 +42,6 @@ private struct AgentChip: View {
 struct AgentByline: View {
     let engine: CliEngine
     var ts: Int? = nil
-    var running: Bool = false
 
     private var timeText: String? {
         guard let ts, ts > 0 else { return nil }
@@ -52,7 +51,7 @@ struct AgentByline: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            AgentEngineIcon(engine: engine, tone: running ? .running : .idle, size: 17, showStatusDot: false)
+            AgentEngineIcon(engine: engine, tone: .idle, size: 17, showStatusDot: false)
             Text(agentName(engine)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
             if let timeText {
                 Text(timeText).font(.system(size: 11)).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
@@ -61,7 +60,105 @@ struct AgentByline: View {
     }
 }
 
-/// The agent is working on the turn: signature per-harness animated glyph + borderless fluid three-dot breathing wave.
+/// Official-inspired 3-layer morphing Claude starburst (gather → 6-point spark → 60° spring bloom → serene hold).
+private struct ClaudeMorphingStarburst: View {
+    let size: CGFloat
+    let staticMode: Bool
+    let time: TimeInterval
+    @Environment(\.colorScheme) private var scheme
+
+    private var color: Color {
+        scheme == .dark ? Color(hex: 0xE38867) : Color(hex: 0xD97757)
+    }
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func evalPrimary(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+        if staticMode { return (0, 1, 0.92) }
+        if p < 0.26 {
+            let t = smoothstep(0, 0.26, p)
+            return (-10 * t, 1.0 - 0.34 * t, 0.95 - 0.17 * t)
+        } else if p < 0.54 {
+            let t = smoothstep(0.26, 0.54, p)
+            return (-10 + 74 * t, 0.66 + 0.40 * t, 0.78 + 0.22 * t)
+        } else if p < 0.68 {
+            let t = smoothstep(0.54, 0.68, p)
+            return (64 - 4 * t, 1.06 - 0.06 * t, 1.0 - 0.05 * t)
+        }
+        return (60, 1.0, 0.95)
+    }
+
+    private func evalSecondary(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+        if staticMode { return (0, 1, 0.85) }
+        if p < 0.26 {
+            let t = smoothstep(0, 0.26, p)
+            return (-14 * t, 1.0 - 0.74 * t, 0.88 - 0.58 * t)
+        } else if p < 0.56 {
+            let t = smoothstep(0.26, 0.56, p)
+            return (-14 + 79 * t, 0.26 + 0.82 * t, 0.30 + 0.70 * t)
+        } else if p < 0.70 {
+            let t = smoothstep(0.56, 0.70, p)
+            return (65 - 5 * t, 1.08 - 0.08 * t, 1.0 - 0.12 * t)
+        }
+        return (60, 1.0, 0.88)
+    }
+
+    var body: some View {
+        let pA = (time / 2.4).truncatingRemainder(dividingBy: 1.0)
+        let pB = ((time - 0.09) / 2.4 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let coreWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pA * 2.0 * .pi))
+        let a = evalPrimary(pA)
+        let b = evalSecondary(pB)
+
+        ZStack {
+            // Layer 1: Warm ambient halo + core seed
+            ZStack {
+                Circle()
+                    .fill(color.opacity(0.16))
+                    .frame(width: size * 0.48, height: size * 0.48)
+                Circle()
+                    .fill(color)
+                    .frame(width: size * 0.17, height: size * 0.17)
+            }
+            .scaleEffect(staticMode ? 1.0 : (0.92 + 0.22 * coreWave))
+            .opacity(staticMode ? 0.9 : (0.80 + 0.20 * coreWave))
+
+            // Layer 2: 6 primary organic rays
+            raysLayer(angles: [0, 60, 120, 180, 240, 300], lengthRatio: 0.37, widthRatio: 0.075, insetRatio: 0.06)
+                .rotationEffect(.degrees(a.angle))
+                .scaleEffect(a.scale)
+                .opacity(a.opacity)
+
+            // Layer 3: 6 shorter interleaved rays (tuck deep inward during gather)
+            raysLayer(angles: [30, 90, 150, 210, 270, 330], lengthRatio: 0.29, widthRatio: 0.065, insetRatio: 0.06)
+                .rotationEffect(.degrees(b.angle))
+                .scaleEffect(b.scale)
+                .opacity(b.opacity)
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func raysLayer(angles: [Double], lengthRatio: CGFloat, widthRatio: CGFloat, insetRatio: CGFloat) -> some View {
+        let len = size * lengthRatio
+        let w = max(1.4, size * widthRatio)
+        let offset = size * insetRatio + len / 2
+        return ZStack {
+            ForEach(angles, id: \.self) { deg in
+                Capsule(style: .continuous)
+                    .fill(color)
+                    .frame(width: w, height: len)
+                    .offset(y: -offset)
+                    .rotationEffect(.degrees(deg))
+            }
+        }
+    }
+}
+
+/// The agent is working on the turn: for Claude, the official-inspired 3-layer morphing starburst;
+/// for other engines, a borderless fluid three-dot breathing wave.
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
@@ -79,16 +176,23 @@ struct AgentWorkingRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if byline { AgentByline(engine: engine, running: true) }
+            if byline { AgentByline(engine: engine) }
             HStack(spacing: 8) {
-                if !byline {
-                    AgentHarnessAnimatedGlyph(engine: engine, size: 15, animated: true, adaptiveBareTint: true)
-                }
-                if reduceMotion {
-                    dotsRow(at: 0, staticMode: true)
+                if engine == .claude {
+                    if reduceMotion {
+                        ClaudeMorphingStarburst(size: 24, staticMode: true, time: 0)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                            ClaudeMorphingStarburst(size: 24, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                        }
+                    }
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                        dotsRow(at: context.date.timeIntervalSinceReferenceDate, staticMode: false)
+                    if reduceMotion {
+                        dotsRow(at: 0, staticMode: true)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                            dotsRow(at: context.date.timeIntervalSinceReferenceDate, staticMode: false)
+                        }
                     }
                 }
                 if engine != .codex {
