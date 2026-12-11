@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 全引擎思考动效、实时命令流光、NexBot 蓝精灵与真 CLI 分支 · 0.9.89 四端发布记录（2026-12-12）](nexagent-motion-fork-0989-release-20261212.md)
 - [NexAgent 暖石极简重构、语音实时居中编辑与时间线管理员门控 · Core 与 Web 端部署记录（2026-12-11）](nexagent-atelier-web-core-20261211.md)
 - [NexAgent 续接与新建会话默认项 · 0.9.88 四端发布记录（2026-12-11）](nexagent-session-defaults-0988-release-20261211.md)
 - [NexAgent 规范 (epoch, seq, removeIds) 消息同步重构与串行逐步审批 · 0.9.87 四端发布记录（2026-12-10）](transcript-sync-approvals-0987-release-20261210.md)

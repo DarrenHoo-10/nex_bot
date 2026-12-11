@@ -599,54 +599,12 @@ export function liveWorkingCommand(items: readonly CliItem[]): string | undefine
   return undefined;
 }
 
-/** Style 1: soft luminance shimmer sweep with clean two-phase non-overlapping swap. */
+/** Style 1: soft luminance shimmer sweep with clean single-node non-overlapping fade-up swap. */
 function LiveWorkingCommand({ text }: { text: string }) {
-  const [shown, setShown] = useState(text);
-  const [phase, setPhase] = useState<"idle" | "out" | "in">("idle");
-  const shownRef = useRef(text);
-  const timerRef = useRef<number | null>(null);
-  const raf1Ref = useRef<number | null>(null);
-  const raf2Ref = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (text === shownRef.current) return;
-    if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
-    if (raf1Ref.current !== null) { cancelAnimationFrame(raf1Ref.current); raf1Ref.current = null; }
-    if (raf2Ref.current !== null) { cancelAnimationFrame(raf2Ref.current); raf2Ref.current = null; }
-
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      shownRef.current = text;
-      setShown(text);
-      setPhase("idle");
-      return;
-    }
-
-    setPhase("out");
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      shownRef.current = text;
-      setShown(text);
-      setPhase("in");
-      raf1Ref.current = requestAnimationFrame(() => {
-        raf1Ref.current = null;
-        raf2Ref.current = requestAnimationFrame(() => {
-          raf2Ref.current = null;
-          setPhase("idle");
-        });
-      });
-    }, 110);
-  }, [text]);
-
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    if (raf1Ref.current !== null) cancelAnimationFrame(raf1Ref.current);
-    if (raf2Ref.current !== null) cancelAnimationFrame(raf2Ref.current);
-  }, []);
-
   return (
-    <span className="na-working-cmd-viewport" title={shown}>
-      <span className="na-working-cmd" data-phase={phase === "idle" ? undefined : phase}>
-        {shown}
+    <span className="na-working-cmd-viewport" title={text}>
+      <span key={text} className="na-working-cmd">
+        {text}
       </span>
     </span>
   );

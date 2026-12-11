@@ -48,10 +48,12 @@ describe("HarnessMark", () => {
       expect(mark.querySelector("b")).toBeNull();
     }
 
-    const clipIds = marks.map((mark) => mark.querySelector("clipPath")?.getAttribute("id"));
-    expect(clipIds[0]).toBeTruthy();
-    expect(clipIds[1]).toBeTruthy();
-    expect(clipIds[0]).not.toBe(clipIds[1]);
+    const gradIds = marks.map((mark) => mark.querySelector("radialGradient")?.getAttribute("id"));
+    expect(gradIds[0]).toBeTruthy();
+    expect(gradIds[1]).toBeTruthy();
+    expect(gradIds[0]).not.toBe(gradIds[1]);
+    expect(gradIds[0]).toMatch(/^[a-zA-Z0-9_-]+$/);
+    expect(marks[0].querySelector("clipPath")).toBeNull();
   });
 
   it("renders Codex with the classic ChatGPT blossom mark on a clean white tile", () => {
