@@ -24,6 +24,8 @@ const sources: FakeEventSource[] = [];
 const observers: FakeResizeObserver[] = [];
 class FakeEventSource {
   onerror: ((event: Event) => void) | null = null;
+  onopen: ((event: Event) => void) | null = null;
+  readyState = 0;
   private listeners = new Map<string, (event: Event) => void>();
   constructor(public url: string) { sources.push(this); }
   addEventListener(type: string, listener: (event: Event) => void) { this.listeners.set(type, listener); }
@@ -459,29 +461,39 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     let height = 400;
     Object.defineProperty(el, "clientHeight", { configurable: true, get: () => 100 });
     Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => height });
-    Object.defineProperty(el, "scrollTop", { configurable: true, get: () => top, set: (value: number) => { top = value; } });
-    el.scrollTo = ((options?: ScrollToOptions) => { if (options && typeof options.top === "number") top = options.top; }) as typeof el.scrollTo;
-    const follow = () => observers.at(-1)!.callback([], observers.at(-1) as unknown as ResizeObserver);
-    expect(observers.at(-1)!.targets).toContain(el);
+    const setTop = (value: number) => { top = Math.max(0, Math.min(value, height - 100)); };
+    Object.defineProperty(el, "scrollTop", { configurable: true, get: () => top, set: setTop });
+    el.scrollTo = ((options?: ScrollToOptions) => { if (typeof options?.top === "number") setTop(options.top); }) as typeof el.scrollTo;
+    const follow = () => {
+      const observer = [...observers].reverse().find((entry) => entry.targets.includes(el))!;
+      observer.callback([], observer as unknown as ResizeObserver);
+    };
     top = 300;
     await act(async () => { el.dispatchEvent(new Event("scroll")); });
     height = 700;
     await act(async () => { el.dispatchEvent(new Event("scroll")); });
     await act(async () => { follow(); });
-    expect(top).toBe(700);
-    await act(async () => { el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 })); });
+    expect(top).toBe(600);
+    await act(async () => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
+      setTop(560);
+      el.dispatchEvent(new Event("scroll"));
+    });
     height = 900;
     await act(async () => { follow(); });
-    expect(top).toBe(700);
+    expect(top).toBe(560);
     await type("在上面");
     await enter();
-    expect(top).toBe(900);
+    expect(top).toBe(800);
     expect(container.querySelector(".scroll-pill")).toBeNull();
     height = 1000;
     await act(async () => { follow(); });
-    expect(top).toBe(1000);
-    await act(async () => { el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 })); });
-    top = 800;
+    expect(top).toBe(900);
+    await act(async () => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
+      setTop(800);
+      el.dispatchEvent(new Event("scroll"));
+    });
     height = 1100;
     await act(async () => { follow(); });
     expect(top).toBe(800);
@@ -489,7 +501,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     await act(async () => { el.dispatchEvent(new Event("scroll")); });
     height = 1200;
     await act(async () => { follow(); });
-    expect(top).toBe(1200);
+    expect(top).toBe(1100);
   });
 
   it("attaches a pasted screenshot and leaves a text paste alone", async () => {
@@ -829,6 +841,31 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 12, conversationId: topic.conversationId });
 });
 
+it("keeps the loaded workspace on foreground and refetches only when the sync revision advances", async () => {
+  const version = { ...sync, revision: 1 };
+  state = { ...state, sync: version };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "warm-workspace" })); });
+  const events = sources.at(-1)!;
+  events.readyState = 1;
+  await act(async () => { events.onopen?.(new Event("open")); events.emit("change", version); });
+  fixture.api.mockClear();
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    events.onopen?.(new Event("open"));
+    events.emit("change", version);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.some(([route]) => route.startsWith("state?view=workspace"))).toBe(false);
+  expect(container.querySelector(".boot")).toBeNull();
+
+  state = { ...state, sync: { ...version, revision: 2 } };
+  await act(async () => {
+    events.emit("change", state.sync);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace"))).toHaveLength(1);
+});
+
 it("marks loaded messages read as soon as the window regains focus", async () => {
   let focused = false;
   vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
@@ -909,7 +946,10 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1200 });
     Object.defineProperty(scroller, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } });
     scroller.scrollTo = ((options?: ScrollToOptions) => { if (options && typeof options.top === "number") scrollTop = options.top; }) as typeof scroller.scrollTo;
-    await act(async () => { scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -80 })); });
+    await act(async () => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -80 }));
+      scroller.dispatchEvent(new Event("scroll"));
+    });
     const pill = container.querySelector<HTMLButtonElement>(".scroll-pill");
     expect(pill).toBeTruthy();
     expect(pill?.textContent).toContain("回到底部");
@@ -923,13 +963,11 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
 
 it("scrolls to the latest message by default when there are no unread messages, including when returning from settings", async () => {
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  const transcriptScrolls: Array<ScrollToOptions | undefined> = [];
-  const origScrollTo = HTMLElement.prototype.scrollTo;
-  HTMLElement.prototype.scrollTo = function (options?: ScrollToOptions | number) {
-    if (this.classList?.contains("transcript")) {
-      transcriptScrolls.push(typeof options === "object" ? options : undefined);
-    }
-  };
+  const originalHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!.get!;
+  const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("transcript") ? 400 : originalHeight.call(this);
+  });
+  const transcriptTop = () => container.querySelector<HTMLElement>(".transcript")?.scrollTop;
   try {
     const readMessages = [
       { id: "r-1", seq: 1, role: "user", kind: "message", content: "早前的提问", created_at: 100 },
@@ -949,8 +987,7 @@ it("scrolls to the latest message by default when there are no unread messages, 
     await act(async () => { root.render(createElement(AgentDesktop, { key: "read-default-bottom" })); });
 
     expect(container.querySelector('[data-unread-target="true"]')).toBeNull();
-    expect(transcriptScrolls.length).toBeGreaterThan(0);
-    expect(transcriptScrolls.at(-1)?.behavior).toBe("instant");
+    expect(transcriptTop()).toBe(400);
 
     // Open Settings and return to the same assistant: the newly mounted transcript must jump to bottom again.
     await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
@@ -960,13 +997,11 @@ it("scrolls to the latest message by default when there are no unread messages, 
     expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeTruthy();
     expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBeNull();
 
-    transcriptScrolls.length = 0;
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
     expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
-    expect(transcriptScrolls.length).toBeGreaterThan(0);
-    expect(transcriptScrolls.at(-1)?.behavior).toBe("instant");
+    expect(transcriptTop()).toBe(400);
   } finally {
-    HTMLElement.prototype.scrollTo = origScrollTo;
+    height.mockRestore();
   }
 });
 

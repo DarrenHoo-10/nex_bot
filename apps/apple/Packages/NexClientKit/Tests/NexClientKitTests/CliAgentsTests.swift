@@ -333,6 +333,17 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliSessions.recentCwds(sessions, deviceId: "d1"), ["/work/nex_bot"])
     }
 
+    func testRecentProjectsUseProjectRootsForWorktrees() {
+        var linked = cliSession("d1:codex:linked", cwd: "/other/worktree/src", at: 30, engine: .codex)
+        linked.repoRoot = "/work/b"
+        let legacy = cliSession("d1:claude:linked", cwd: "/work/a/.claude/worktrees/task/src", at: 20)
+        let main = cliSession("d1:claude:main", cwd: "/work/b", at: 10)
+        XCTAssertEqual(CliSessions.projectRoot(linked), "/work/b")
+        XCTAssertEqual(CliSessions.projectRoot(legacy), "/work/a")
+        XCTAssertEqual(CliSessions.projectRoot(cliSession(cwd: "D:\\")), "D:\\")
+        XCTAssertEqual(CliSessions.recentCwds([linked, legacy, main], deviceId: "d1"), ["/work/b", "/work/a"])
+    }
+
     func testWaitingAndAsked() {
         let a = cliSession("a", state: .running), b = cliSession("b", state: .waiting), c = cliSession("c", state: .waiting, online: false), d = cliSession("d", state: .waiting, hidden: true)
         XCTAssertEqual(CliSessions.waitingCount([a, b, c, d]), 1)

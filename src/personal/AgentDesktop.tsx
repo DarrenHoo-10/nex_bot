@@ -483,6 +483,8 @@ export function AgentDesktop() {
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
   const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<string>();
   const chatVisible = page === "agent" && !jobView;
+  const hasUnfinishedReply = useRef(false);
+  hasUnfinishedReply.current = chatVisible && !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
   const chatInView = chatVisible && (wide || !sidebarOpen);
   const chatInViewRef = useRef(chatInView);
   chatInViewRef.current = chatInView && (wide || !preview);
@@ -931,7 +933,8 @@ export function AgentDesktop() {
     const events = new EventSource(`/api/events?${query}`);
     const scope = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let running = false, stale = false, forceHistory = false, reopened = false, lastFrame = Date.now();
+    let foregroundProbe: ReturnType<typeof setTimeout> | undefined;
+    let running = false, stale = false, forceHistory = false, opened = false, catchUpAfterOpen = false, lastFrame = Date.now();
     let lastEvent: (State["sync"] & { reset?: boolean }) | undefined;
     const needed = () => {
       const current = publishedSync.current;
@@ -972,7 +975,10 @@ export function AgentDesktop() {
         clearLocalCache();
         setState(undefined); setMessages([]); setStreaming([]); setPreview(undefined);
       }
-      if (needed() || value.reset) refresh(!!value.reset);
+      const changed = needed() || value.reset;
+      const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
+      catchUpAfterOpen = false;
+      if (changed || catchUp) refresh(!!value.reset || catchUp);
     };
     const pendingDeltas = new Map<string, string>();
     let deltaRaf: number | null = null;
@@ -1005,18 +1011,28 @@ export function AgentDesktop() {
     };
     const expired = () => { scope.abort(); offline(); events.close(); setError("此设备的登录已过期或被撤销，请重新连接。"); };
     const focused = () => {
+      if (document.visibilityState === "hidden") return;
       if (chatInViewRef.current && botId && loaded.current?.key === draftKey) markRead(botId, draftKey, conversation, loaded.current.messages);
       if (stale) refresh();
-      if (Date.now() - lastFrame > 20_000 || events.readyState !== 1) refresh(true);
+      if (events.readyState !== 1) refresh(true);
+      else if (!foregroundProbe && Date.now() - lastFrame > 20_000) {
+        // A suspended renderer may have a heartbeat waiting to be delivered when it becomes visible.
+        foregroundProbe = setTimeout(() => {
+          foregroundProbe = undefined;
+          if (document.visibilityState !== "hidden" && Date.now() - lastFrame > 20_000) refresh(true);
+        }, 1000);
+      }
     };
     const visibilityChanged = () => {
-      if (document.visibilityState === "visible") refresh(true);
+      if (document.visibilityState !== "visible") return;
+      if (stale || hasUnfinishedReply.current) refresh(true);
+      focused();
     };
     events.addEventListener("change", change as EventListener);
     events.addEventListener("delta", delta as EventListener);
     events.addEventListener("revoked", () => window.dispatchEvent(new Event("nex-session-expired")));
-    events.onopen = () => { lastFrame = Date.now(); if (reopened) refresh(true); reopened = true; };
-    events.onerror = () => { reopened = true; refresh(true); };
+    events.onopen = () => { lastFrame = Date.now(); catchUpAfterOpen = opened; opened = true; };
+    events.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
     window.addEventListener("nex-session-expired", expired);
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -1026,7 +1042,7 @@ export function AgentDesktop() {
     return () => {
       if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
       pendingDeltas.clear();
-      scope.abort(); clearTimeout(timer); clearInterval(interval); events.close();
+      scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
       document.removeEventListener("visibilitychange", visibilityChanged);

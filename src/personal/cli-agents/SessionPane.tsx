@@ -12,7 +12,7 @@ import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
-import { Composer, NATIVE_QUEUED_NOTE, type LaunchChoice } from "./Composer";
+import { Composer, type LaunchChoice } from "./Composer";
 import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState } from "./composer-telemetry";
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
@@ -168,7 +168,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     ? cliQuestionToSteer(pendingRequests.map((record) => record.view)) : undefined;
   const interruptWaiting = managedClaude && session.state === "waiting" && pendingRequests.length === 0;
   const waitingSteer = { questionId: steerQuestionId, ...(interruptWaiting ? { interruptWaiting: true } : {}) };
-  const resumedKey = useRef<CliSessionKey|null>(null);
+  // Keep a changed key until the pane switches to it, including if delivery fails.
+  const replacementKey = useRef<CliSessionKey | null>(null);
+  useEffect(() => {
+    if (replacementKey.current === session.key) replacementKey.current = null;
+  }, [session.key]);
   const { queue, refreshQueue } = useCliQueue(stream, session.key, false);
   const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
@@ -233,7 +237,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     hide(messageId, true);
     setRevision({ messageId, text });
     if (!review && (session.state === "running" || session.state === "waiting")) {
-      void interruptSession(resumedKey.current ?? session.key).catch(() => { /* best-effort immediate stop */ });
+      void interruptSession(replacementKey.current ?? session.key).catch(() => { /* best-effort immediate stop */ });
     }
   }, [hide, review, revision, session.key, session.state]);
   const cancelEdit = useCallback(() => { if (revision) hide(revision.messageId, false); setRevision(null); }, [hide, revision]);
@@ -304,7 +308,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   };
   // From a send until the session answers: a resumed CLI can take a while to
   // print anything, and without this the page looks like nothing happened.
-  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean; unconfirmed?: boolean; fresh?: boolean } | null>(() => echo && !startFailure ? { known: new Set(), resuming: false, fresh: true } : null);
+  const [awaiting, setAwaiting] = useState<{ known: ReadonlySet<string>; resuming: boolean } | null>(() => echo && !startFailure ? { known: new Set(), resuming: false } : null);
   const awaitingActive = Boolean(
     awaiting &&
     !startFailure &&
@@ -328,20 +332,10 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     if (visibleEchoes.length < echoes.length) setEchoes((list) => list.filter((entry) => !entry.queueId || !queuedIds.has(entry.queueId)));
   }, [queuedIds, visibleEchoes.length, echoes.length]);
   const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
-  const codexReceiptPending = session.engine === "codex" && session.online && session.state !== "running" && session.state !== "waiting" && awaitingActive &&
-    (awaiting?.fresh ? !items.some(item => item.kind === "user") : visibleEchoes.length > 0);
-  const nativeQueued = awaiting?.fresh ? echo?.nativeQueued : visibleEchoes.at(-1)?.nativeQueued;
-  const receiptId = codexReceiptPending ? visibleEchoes.at(-1)?.id ?? session.key : null;
-  const [lateReceipt, setLateReceipt] = useState<string | null>(null);
-  useEffect(() => {
-    setLateReceipt(null);
-    if (!receiptId) return;
-    const timer = setTimeout(() => setLateReceipt(receiptId), 15_000);
-    return () => clearTimeout(timer);
-  }, [receiptId]);
-  const deliveryLabel = uploadPreview ? "正在上传附件" : codexReceiptPending ? (nativeQueued ? (lateReceipt === receiptId ? "已排队但尚未开始，请查看终端，不要重发" : NATIVE_QUEUED_NOTE) : lateReceipt === receiptId ? "Codex 尚未确认收件，请查看终端" : awaiting?.resuming ? "正在恢复会话" : "等待 Codex 确认收件") : "";
+  const deliveryLabel = uploadPreview ? "正在上传附件" : "";
   const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
-  const working = useMemo(() => progress && !compact ? { label: progress } : undefined, [progress, compact]);
+  const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
+  const working = useMemo(() => progressLabel && !compact ? { label: progressLabel } : undefined, [progressLabel, compact]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
@@ -389,7 +383,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     noteTurnSend();
     // the message and the dots show before any request leaves
     if (!compact) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
-    setAwaiting({ known, resuming: session.state === "stopped" && !resumedKey.current });
+    setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     setScrollPinNonce((n) => n + 1);
     try { return await deliver(text, known, delivery, echoId); }
     catch (cause) { dropPending(echoId); setAwaiting(null); throw cause; }
@@ -401,14 +395,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     const direct = !review && session.state !== "stopped" && composerMode(shown).kind === "blocked";
     const options = { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) };
     const pendingMode = !review && permission?.pending ? permission.mode : undefined;
-    if(session.state==="stopped" && !resumedKey.current){
+    let key = replacementKey.current ?? session.key;
+    if (session.state === "stopped" && !replacementKey.current) {
       // the chosen model, effort and permission mode start the CLI (an older executor only takes a plain continue)
       const launchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
-      resumedKey.current=(await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined)).key;
-      markApplied(resumedKey.current, launch);
-      if (pendingMode) tookPermission(resumedKey.current, pendingMode);
+      key = (await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined)).key;
+      if (key !== session.key) replacementKey.current = key;
+      markApplied(key, launch);
+      if (pendingMode) tookPermission(key, pendingMode);
     }
-    const key=resumedKey.current??session.key;
     if (!direct && !review && managedProtocol && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
@@ -455,8 +450,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       }
       else {
         if (optimisticQueueId) setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
-        if (outcome.nativeQueued) setEchoes(list => list.map(entry => entry.id === echoId ? { ...entry, nativeQueued: true } : entry));
-        setAwaiting({ known, resuming: false, unconfirmed: outcome.delivery === "unconfirmed" });
+        setAwaiting({ known, resuming: false });
       }
     }
     if(revision)setRevision(null);

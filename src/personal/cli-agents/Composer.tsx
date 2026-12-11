@@ -42,13 +42,11 @@ export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
 /** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
 export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
-export const NATIVE_QUEUED_NOTE = "已加入 Codex 队列";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
 
 /** What a send to a session outside nex_bot's terminals adds to the status line; a confirmed one says nothing more. */
 export function deliveryNote(result: unknown): string {
   const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
-  if (sent.nativeQueued) return NATIVE_QUEUED_NOTE;
   if (sent.held) return HELD_NOTE;
   return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
@@ -428,7 +426,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
     }
     if (!mounted.current) return;
     if(!active)setSentAt(Date.now());
-    setNote(deliveryNote(result));
+    if (session.engine !== "codex") setNote(deliveryNote(result));
   };
 
   useLayoutEffect(() => {

@@ -63,8 +63,9 @@ afterEach(async () => {
 async function pointer(type: string, y: number, x = 100, targetOverride?: EventTarget) {
   const target: EventTarget = targetOverride ?? (type === "pointerdown" ? mic : window);
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
-  Object.defineProperties(event, { pointerId: { value: 5 }, isPrimary: { value: true } });
+  Object.defineProperties(event, { pointerId: { value: 5 }, isPrimary: { value: true }, pointerType: { value: "touch" } });
   await act(async () => { target.dispatchEvent(event); });
+  return event;
 }
 
 it("renders the full-screen dark backdrop with orb-to-bubble transition, two side zones, and sends directly on release", async () => {
@@ -218,7 +219,7 @@ it("saves spoken text to draft on unexpected pointercancel and cancels on Escape
   expect(backdrop()).toBeNull();
 });
 
-it("shows the idle press-to-talk bar on touch devices where tap focuses typing and hold starts dictation", async () => {
+it("keeps touch taps on the native editor and starts dictation only on hold", async () => {
   vi.useFakeTimers();
   try {
     (window as unknown as { nex?: { platform: string } }).nex = { platform: "android" };
@@ -229,16 +230,49 @@ it("shows the idle press-to-talk bar on touch devices where tap focuses typing a
     vi.spyOn(form, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 320, height: 96, bottom: 96, right: 320, x: 0, y: 0, toJSON: () => ({}) });
     await act(async () => { window.dispatchEvent(new Event("resize")); });
 
-    const fieldBar = form.querySelector<HTMLButtonElement>(".dictation-field-bar");
-    expect(fieldBar).not.toBeNull();
-    expect(fieldBar?.textContent).toContain("可按住 转文字");
+    const fieldBar = () => form.querySelector(".dictation-field-bar");
+    expect(fieldBar()?.textContent).toContain("可按住 转文字");
+    expect(fieldBar()?.getAttribute("aria-hidden")).toBe("true");
+
+    const down = await pointer("pointerdown", 30, 120, editor);
+    await pointer("pointermove", 30, 132);
+    const up = await pointer("pointerup", 30, 132, editor);
+    const tap = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
+    await act(async () => { editor.dispatchEvent(tap); });
+    expect(down.defaultPrevented).toBe(false);
+    expect(up.defaultPrevented).toBe(false);
+    expect(tap.defaultPrevented).toBe(false);
+    await act(async () => { vi.advanceTimersByTime(200); });
+    expect(capture.current).toBeNull();
+
+    // The fixture cannot open an IME. Simulate the browser focusing the textarea.
+    await act(async () => editor.focus());
+    expect(document.activeElement).toBe(editor);
+    expect(fieldBar()).toBeNull();
+    await act(async () => editor.blur());
+
+    // A release just after the hold arms cancels the empty recording and still types.
+    await pointer("pointerdown", 30, 120, editor);
+    await act(async () => { vi.advanceTimersByTime(200); });
+    expect(backdrop()).not.toBeNull();
+    nowMs += 50;
+    await pointer("pointerup", 30, 120);
+    expect(backdrop()).toBeNull();
+    expect(capture.cancel).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(editor);
+    expect(sent).not.toHaveBeenCalled();
+    await act(async () => editor.blur());
 
     // Hold for >= 180ms starts full-screen dictation without focusing the textarea.
-    await pointer("pointerdown", 30, 120, fieldBar!);
+    await pointer("pointerdown", 30, 120, editor);
     await act(async () => { vi.advanceTimersByTime(200); });
     expect(backdrop()).not.toBeNull();
     nowMs += 400;
-    await pointer("pointerup", 30, 120);
+    const afterHoldUp = await pointer("pointerup", 30, 120);
+    const afterHold = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
+    await act(async () => { editor.dispatchEvent(afterHold); });
+    expect(afterHoldUp.defaultPrevented).toBe(true);
+    expect(afterHold.defaultPrevented).toBe(true);
     await act(async () => { capture.current!.done("按住说"); });
     expect(sent.mock.calls).toEqual([["按住说"]]);
   } finally {

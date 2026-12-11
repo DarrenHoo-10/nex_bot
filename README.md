@@ -41,13 +41,13 @@ NexAgent 新建会话时，输入框上方依次是项目、运行工具和会�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.87 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.9.87-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.86 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/nexbot-0.2.86-debug.apk) | 可覆盖安装 0.2.85 |
-| Mac（Apple 芯片）· 0.2.80 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.2.80-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.71 / 0.2.80 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) | 非中国大陆区可在 App Store 安装 0.2.71 正式版；中国大陆区通过 TestFlight 安装预览版（以邀请页为准） |
-| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
+| Windows x64 · 0.9.88 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/NexBot-0.9.88-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.87 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/nexbot-0.2.87-debug.apk) | 可覆盖安装 0.2.86 |
+| Mac（Apple 芯片）· 0.2.81 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/NexBot-0.2.81-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.81 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/NexBot-0.2.81-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
+| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-NexAgent 消息同步架构彻底重构与全端审批卡重做：引入规范 `(epoch, seq, removeIds)` 事件流协议与 Core SQLite Migration 88，Claude / Codex / ZCode / Antigravity 四套运行工具全部按原生单调序号 `seq` 排序，Device Bridge 采用水位线账本与增量 `SessionStreamDiff`（实时态收敛到落盘态通过原子 `removeIds + items` 完成，不再误发 `reset: true`、不再出现旧消息瞬移到末尾或后续轮次被截断，AGY 中断状态准确落盘并结束 `...`），Web / Windows / Android 与 Mac / iOS 全部接入规范 `(epoch, seq)` 归约器并兼容旧客户端自动降级；重做四端审批与提问卡片，合并 Antigravity 伴随自由文本输入、修复跨运行工具重复弹卡、改为待审队列一次只出一张（带 `待审 1 / N` 进度）及多题单选自动下一题并支持「上一题」回改。Windows 安装包尚无发布者签名。[0.9.87 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.87-preview.1)
+本版修复会话多次休眠后的自动续接、返回前台时的重复同步和轻点输入框。Codex 发送后直接显示输出动画，Antigravity 新会话默认完全访问，新建会话默认使用项目根目录。Windows 安装包尚无发布者签名。[0.9.88 四端发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.88-preview.1)
 
 Android 已包含完整设置和助手管理。自行构建请参阅 [Android 安装包说明](android/README.md)。
 
@@ -79,16 +79,16 @@ Android 当前为测试版，尚未上架应用商店。
 1. 下载 `NexBot-<版本>-mac-arm64.dmg`（Apple 芯片，macOS 14 及以上），双击打开。
 2. 把 NexBot 拖到「应用程序」文件夹。
 3. 在「应用程序」里打开 NexBot。这版应用和 DMG 都已通过 Apple 公证。
-4. 使用 NexorAI 账号登录，默认连接 NexBot 正式服务。登录后这台 Mac 会自动成为可供助手读取文件、运行命令的设备，可在设置里暂停。
+4. 使用 NexorAI 账号登录，默认连接 NexBot 正式服务。登录期间，这台 Mac 会自动提供本机执行能力，退出登录后停止。
 
 **更新方式：** 退出 NexBot，用新版 DMG 里的应用替换「应用程序」中的旧版，再打开。使用同一账号登录后继续查看原有助手和消息。下载后可用 `shasum -a 256` 对照校验文件核对完整性。
 
 ### 在 iPhone 上安装
 
-- **App Store（非中国大陆区，当前正式版 `0.2.71`）**：直接使用非中国大陆区 Apple ID 在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装与自动更新。
+- **App Store（非中国大陆区）**：使用非中国大陆区 Apple ID 在商店搜索 **Nexbot**，或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装与自动更新。
 - **TestFlight（中国大陆区与预览版）**：先在 App Store 安装 Apple 官方的 **TestFlight**，然后在 iPhone 上打开邀请链接安装并自动接收后续预览版更新。[加入 NexBot TestFlight](https://testflight.apple.com/join/HZTgGRER)
 
-旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.87-preview.1/NexBot-0.2.80-ios-unsigned.ipa)
+旧侧载用户也可下载本版侧载 IPA，用 AltStore 或 Sideloadly 重签后覆盖安装。发布页中的 `ios-signed.ipa` 是提交给 Apple 的正式分发归档。[下载侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.88-preview.1/NexBot-0.2.81-ios-unsigned.ipa)
 
 ## 第一次使用
 

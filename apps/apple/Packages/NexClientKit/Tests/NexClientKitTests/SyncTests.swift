@@ -474,6 +474,28 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(other.account)
     }
 
+    func testWarmStartKeepsSnapshotUntilSyncRevisionChanges() async throws {
+        let core = StubCore(), fake = Fake()
+        fake.sync["revision"] = 1
+        let change = #"{"cursor":1,"privacyEpoch":0,"coreId":"core-1","bootId":"boot-1","revision":1}"#
+        core.handle { r in r.path == "/api/events" ? .text("id: 1\nevent: change\ndata: \(change)\n\n") : fake.handler(r) }
+        let store = WorkspaceStore(client: core.client(), timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 5, maximum: 5)))
+        store.select("b1")
+        await store.refresh()
+        let before = core.recorded("/api/state").count
+        store.start()
+        defer { store.stop() }
+        try await waitUntil { core.recorded("/api/events").count == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(core.recorded("/api/state").count, before)
+        XCTAssertNotNil(store.state)
+
+        fake.lock.withLock { fake.sync["revision"] = 2 }
+        store.handleChange(ChangeEvent(sync: SyncIdentity(cursor: 1, coreId: coreID, bootId: "boot-1", revision: 2), reset: false))
+        try await waitUntil { store.sync?.revision == 2 }
+        XCTAssertEqual(core.recorded("/api/state").count, before + 1)
+    }
+
     func testStartStopLifecycleSendsLastEventID() async throws {
         let core = StubCore(), fake = Fake()
         let change = #"{"cursor":7,"privacyEpoch":0,"coreId":"core-1","bootId":"boot-1","reset":false}"#

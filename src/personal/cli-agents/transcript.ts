@@ -498,7 +498,7 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 }
 
 /** A message sent from this page that the session's records do not hold yet. */
-export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string; nativeQueued?: boolean }
+export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
 const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
 

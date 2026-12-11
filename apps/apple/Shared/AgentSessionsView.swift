@@ -91,10 +91,9 @@ struct AgentSessionsView: View {
 
     private var linkText: String {
         switch model.link {
-        case .connecting: "正在连接"
-        case .reconnecting: "正在重新连接"
+        case .connecting where !model.loaded: "正在连接"
         case .closed: "连接已断开"
-        case .idle, .open: ""
+        case .idle, .connecting, .open, .reconnecting: ""
         }
     }
 
@@ -127,7 +126,7 @@ struct AgentSessionsView: View {
             model: model,
             selected: composing == nil ? model.selectedKey : nil,
             onSelect: { key in composing = nil; onSelect(key) },
-            onCreate: { composing = AgentNewTarget(deviceId: model.selected?.deviceId, cwd: model.selected?.cwd) },
+            onCreate: { composing = AgentNewTarget(session: model.selected) },
             onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
             onTimeline: { timelineOpen = true }, timelineSelected: timelineOpen
         )
@@ -428,10 +427,9 @@ struct AgentSessionList: View {
             } else {
                 anchor = s
             }
-            let explicit = anchor.repoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let candidate = explicit.isEmpty ? anchor.cwd : explicit
-            let scratch = CliSessions.isScratchCwd(candidate)
-            let root = scratch ? "" : (explicit.isEmpty ? CliSessions.worktreeRoot(anchor.cwd) : CliSessions.stripLongPath(explicit))
+            let project = CliSessions.projectRoot(anchor)
+            let scratch = project == nil
+            let root = project ?? ""
             let label = scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(root)
             let name = scratch ? CliSessions.scratchKey : label.lowercased()
             if folders[name] == nil {

@@ -14,7 +14,7 @@ interface Props {
   activeChange?(active: boolean): void;
   send?(): void;
   canSend?: boolean;
-  /** Enable idle press-to-talk over the empty unfocused textarea on touch devices. */
+  /** Enable press-to-talk on the empty unfocused textarea on touch devices. */
   holdField?: boolean;
 }
 
@@ -28,6 +28,7 @@ interface Session {
   editor: HTMLTextAreaElement;
   host: HTMLElement | null;
   captureEl: HTMLElement | null;
+  fromField: boolean;
   original: string;
   selectionStart: number;
   selectionEnd: number;
@@ -38,6 +39,7 @@ interface Session {
   zone: Zone;
   released: boolean;
   sendAfter: boolean;
+  preview?: string;
   final?: string;
 }
 
@@ -53,7 +55,6 @@ interface PendingFieldHold {
 const shortTapMs = 180;
 const shortTapMovePx = 14;
 const fieldHoldDelayMs = 180;
-const fieldHoldMovePx = 10;
 const zoneEnterUpPx = 48;
 const zoneHorizontalPx = 36;
 const pillHitPadPx = 18;
@@ -75,6 +76,7 @@ function haptic(ms = 12) {
 export function DictationButton({ field, change, error, disabled, activeChange, send, canSend = true, holdField = true }: Props) {
   const hold = useRef<Session | null>(null);
   const fieldHold = useRef<PendingFieldHold | null>(null);
+  const suppressFieldClick = useRef(false);
   const previewRef = useRef<HTMLDivElement>(null);
   const cancelPillRef = useRef<HTMLDivElement>(null);
   const editPillRef = useRef<HTMLDivElement>(null);
@@ -238,18 +240,27 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     const sync = () => {
       const empty = !editor.value.length;
       const focused = document.activeElement === editor;
-      setFieldIdle(!disabled && empty && !focused);
+      setFieldIdle(!disabled && !editor.disabled && !editor.readOnly && empty && !focused);
+    };
+    const preventConsumedTap = (event: MouseEvent) => {
+      if (suppressFieldClick.current && event.detail !== 0) event.preventDefault();
     };
     sync();
     editor.addEventListener("focus", sync);
     editor.addEventListener("blur", sync);
     editor.addEventListener("input", sync);
+    editor.addEventListener("pointerdown", fieldPointerDown);
+    editor.addEventListener("mousedown", preventConsumedTap);
+    editor.addEventListener("click", preventConsumedTap);
     const frame = requestAnimationFrame(sync);
     return () => {
       cancelAnimationFrame(frame);
       editor.removeEventListener("focus", sync);
       editor.removeEventListener("blur", sync);
       editor.removeEventListener("input", sync);
+      editor.removeEventListener("pointerdown", fieldPointerDown);
+      editor.removeEventListener("mousedown", preventConsumedTap);
+      editor.removeEventListener("click", preventConsumedTap);
     };
   }, [touchPrimary, holdField, disabled, field, phase]);
 
@@ -260,7 +271,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     if (!editor) return;
     const empty = !editor.value.length;
     const focused = document.activeElement === editor;
-    setFieldIdle(!disabled && empty && !focused);
+    setFieldIdle(!disabled && !editor.disabled && !editor.readOnly && empty && !focused);
   });
 
   // Mark composer host when idle press-to-talk bar is active and mirror the textarea bounds.
@@ -366,7 +377,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       if (pendingField && pendingField.pointerId === event.pointerId) {
         pendingField.lastX = event.clientX;
         pendingField.lastY = event.clientY;
-        if (Math.hypot(event.clientX - pendingField.startX, event.clientY - pendingField.startY) > fieldHoldMovePx) {
+        if (Math.hypot(event.clientX - pendingField.startX, event.clientY - pendingField.startY) >= shortTapMovePx) {
           clearFieldHold();
         }
       }
@@ -385,22 +396,22 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       const pendingField = fieldHold.current;
       if (pendingField && pendingField.pointerId === event.pointerId) {
         clearFieldHold();
-        const editor = field.current;
-        if (editor && !disabled) {
-          setFieldIdle(false);
-          editor.focus();
-        }
         return;
       }
       const session = hold.current;
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.released) return;
+      if (session.fromField) event.preventDefault();
       const finalZone = resolveZone(session, event.clientX, event.clientY);
       session.zone = finalZone;
       if (finalZone === "cancel") { cancel(); return; }
       const heldMs = performance.now() - session.startedAt;
       const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
-      if (finalZone === "send" && heldMs < shortTapMs && moved < shortTapMovePx && !session.final?.trim()) {
+      const hasText = session.final?.trim() || session.preview?.trim();
+      if (finalZone === "send" && heldMs < shortTapMs && moved < shortTapMovePx && !hasText) {
         cancel();
+        if (session.fromField && field.current === session.editor && !session.editor.readOnly && !session.editor.disabled) {
+          session.editor.focus({ preventScroll: true });
+        }
         return;
       }
       release(false, finalZone === "send");
@@ -454,7 +465,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
 
   useLayoutEffect(() => { if (disabled) cancel(); }, [disabled]);
 
-  function begin(input: Input, startX = 0, startY = 0, captureEl: HTMLElement | null = null) {
+  function begin(input: Input, startX = 0, startY = 0, captureEl: HTMLElement | null = null, fromField = false) {
     const editor = field.current;
     if (disabled || hold.current || !editor) return;
     const host = editor.closest<HTMLElement>("form, .group-compose");
@@ -471,7 +482,9 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         }
       },
       preview: text => {
-        if (hold.current?.recording === recording && !hold.current.released) {
+        const session = hold.current;
+        if (session?.recording === recording && !session.released) {
+          session.preview = text;
           setMicReady(true);
           setServiceReady(true);
           setPreview(text);
@@ -495,7 +508,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       },
     }, audioCache);
     hold.current = {
-      recording, input, editor, host, captureEl,
+      recording, input, editor, host, captureEl, fromField,
       original: editor.value, selectionStart: editor.selectionStart, selectionEnd: editor.selectionEnd,
       startedAt: performance.now(), startX, startY, maxMove: 0, zone: "send", released: false, sendAfter: false,
     };
@@ -520,19 +533,25 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     begin(event.pointerId, event.clientX, event.clientY, event.currentTarget);
   }
 
-  function fieldBarPointerDown(event: PointerEvent<HTMLButtonElement>) {
-    if (!event.isPrimary || event.button !== 0 || disabled || hold.current) return;
-    event.preventDefault();
+  function fieldPointerDown(event: globalThis.PointerEvent) {
+    if (!event.isPrimary || event.button !== 0) return;
     clearFieldHold();
+    suppressFieldClick.current = false;
+    const editor = field.current;
+    if (!editor || disabled || editor.disabled || editor.readOnly || editor.value || document.activeElement === editor || hold.current) return;
+    if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
+    // Leave native text focus untouched until the finger has actually held the field.
     const timer = setTimeout(() => {
       const pending = fieldHold.current;
       if (!pending || pending.pointerId !== pointerId) return;
       fieldHold.current = null;
-      field.current?.blur();
-      begin(pointerId, pending.lastX, pending.lastY, null);
+      if (field.current !== editor || !editor.isConnected || editor.disabled || editor.readOnly || editor.value || hold.current) return;
+      suppressFieldClick.current = true;
+      editor.blur();
+      begin(pointerId, pending.lastX, pending.lastY, null, true);
     }, fieldHoldDelayMs);
     fieldHold.current = { pointerId, startX, startY, lastX: startX, lastY: startY, timer };
   }
@@ -615,17 +634,14 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
 
   const showFieldBar = touchPrimary && holdField && fieldIdle && !active && !disabled && Boolean(composerHost) && Boolean(fieldBox);
   const fieldBar = showFieldBar && fieldBox ? (
-    <button
-      type="button"
+    <span
       className="dictation-field-bar"
-      aria-label="按住转文字，轻点输入文字"
+      aria-hidden="true"
       style={{ top: `${fieldBox.top}px`, left: `${fieldBox.left}px`, width: `${fieldBox.width}px`, height: `${fieldBox.height}px` }}
-      onPointerDown={fieldBarPointerDown}
-      onContextMenu={event => event.preventDefault()}
     >
-      <span className="dictation-field-icon" aria-hidden="true"><AudioLines size={15}/></span>
+      <span className="dictation-field-icon"><AudioLines size={15}/></span>
       <span className="dictation-field-label">可按住 转文字</span>
-    </button>
+    </span>
   ) : null;
 
   return <span className="dictation-control">

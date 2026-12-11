@@ -39,8 +39,16 @@
   position: relative;
 }
 
-[data-dictation-field-bar="1"] > textarea {
+[data-dictation-field-bar="1"] > textarea:not(:focus) {
+  touch-action: none;
+}
+
+[data-dictation-field-bar="1"] > textarea:not(:focus)::placeholder {
   opacity: 0;
+}
+
+[data-dictation-field-bar="1"]:has(> textarea:focus) > .dictation-field-bar {
+  visibility: hidden;
 }
 
 .dictation-field-bar {
@@ -58,12 +66,9 @@
   font: inherit;
   font-size: 15px;
   text-align: left;
-  cursor: pointer;
-  touch-action: none;
+  pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  -webkit-touch-callout: none;
-  -webkit-tap-highlight-color: transparent;
 }
 
 .dictation-field-icon {

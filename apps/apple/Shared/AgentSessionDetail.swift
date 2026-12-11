@@ -170,7 +170,6 @@ struct AgentPendingSend: Identifiable, Equatable {
     var text: String
     var localImages: [CliImageUpload] = []
     var uploading = false
-    var nativeQueued = false
     var at: Int = Int(Date().timeIntervalSince1970 * 1000)
     /// the items the transcript held when it was sent
     let known: Set<String>
@@ -198,6 +197,10 @@ struct AgentPendingSend: Identifiable, Equatable {
             if item.kind == .user { return item.text.trimmingCharacters(in: .whitespacesAndNewlines) == plain }
             return Self.isAgentRecord(item)
         }
+    }
+
+    func awaitingAgent(in items: [CliItem]) -> Bool {
+        !tailSlice(in: items).contains { isFreshItem($0) && Self.isAgentRecord($0) }
     }
 
     /// Answered before any new user record appeared: show inline right before the new agent items.
@@ -279,11 +282,11 @@ struct AgentSessionDetail: View {
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
     private var session: CliSession? { model.sessions.first { $0.key == key } ?? launch.map(CliLaunches.row) }
 
-    private static func launchStatus(_ launch: CliLaunch) -> String {
+    private static func launchStatus(_ launch: CliLaunch) -> String? {
         switch launch.phase {
         case .starting: "正在启动"
-        case .sending: "正在发送"
-        case .sent: "等待会话同步"
+        case .sending: launch.request.engine == .codex ? nil : "正在发送"
+        case .sent: launch.request.engine == .codex ? nil : "等待会话同步"
         case .failed: launch.target == nil ? "未启动" : "发送失败"
         }
     }
@@ -409,7 +412,7 @@ struct AgentSessionDetail: View {
 
         let conversationColumn = VStack(spacing: 0) {
             #if os(macOS)
-            macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.map(Self.launchStatus))
+            macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
             #endif
             if let workerBinding {
                 AgentTeamWorkerBanner(
@@ -1465,7 +1468,6 @@ private struct AgentTranscript: View {
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
-    @State private var lateReceipt: String?
     @State private var following = true
     @State private var visibleTurns = AgentVisibleTurnsBox()
     @State private var activeTurnID: String?
@@ -1501,22 +1503,10 @@ private struct AgentTranscript: View {
             let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
             return recorded ? nil : launch
         }
-        let receipt = model.sessions.first { $0.key == key }
-        let codexPending = engine == .codex && receipt?.online == true && (receipt?.state == .idle || receipt?.state == .stopped) && (echo != nil || !sent.isEmpty)
-        let nativeQueued = sent.last?.nativeQueued ?? echo?.nativeQueued ?? false
-        let receiptID = codexPending ? (sent.last?.id.uuidString ?? key) : nil
-        let delivery: String? = if sent.contains(where: \.uploading) {
-            "正在上传附件"
-        } else if let receiptID {
-            if nativeQueued {
-                lateReceipt == receiptID ? "已排队但尚未开始，请查看终端，不要重发" : "已加入 Codex 队列"
-            } else {
-                lateReceipt == receiptID ? "Codex 尚未确认收件，请查看终端" : "等待 Codex 确认收件"
-            }
-        } else {
-            nil
-        }
-        let working = suppressWaiting || delivery != nil ? nil : (self.working ?? (sent.isEmpty && echo == nil ? nil : "等待回复"))
+        let uploading = sent.contains(where: \.uploading)
+        let awaitingCodexReply = engine == .codex && !active && pending.last?.awaitingAgent(in: t.items) == true
+        let progress = self.working ?? (!sent.isEmpty || echo != nil || awaitingCodexReply ? "等待回复" : nil)
+        let working = suppressWaiting || uploading ? nil : progress.map { engine == .codex ? "输出中" : $0 }
         let baseItems: [CliItem] = {
             let inline = pending.filter { $0.inlineIn(t.items) }
             guard !inline.isEmpty else { return t.items }
@@ -1650,7 +1640,7 @@ private struct AgentTranscript: View {
                                 }
                                 if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                if let delivery { Text(delivery).font(.caption).foregroundStyle(Theme.nexAgentMuted) }
+                                if uploading { Text("正在上传附件").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                                 if let working { AgentWorkingRow(engine: engine, label: working, byline: echo != nil || !sent.isEmpty || !hasAssistantInCurrentTurn) }
                                 Color.clear.frame(height: 1).id("bottom")
                                     .onAppear { following = true }
@@ -1762,12 +1752,6 @@ private struct AgentTranscript: View {
         }
         #endif
         .onDisappear { flashTask?.cancel() }
-        .task(id: receiptID) {
-            lateReceipt = nil
-            guard let receiptID else { return }
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
-            lateReceipt = receiptID
-        }
     }
 
     private func updateActiveTurn(from turns: [AgentTimelineTurn]) {
@@ -2874,7 +2858,6 @@ private struct AgentComposer: View {
     @State private var sending = false
     @State private var takingOver = false
     @State private var error = ""
-    @State private var deliveryNotice: String?
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
     @State private var restoredAttachments: [AgentRestoredAttachment] = []
@@ -3001,7 +2984,6 @@ private struct AgentComposer: View {
         VStack(alignment: .leading, spacing: 6) {
             composerCard(running: canStop, stopped: session.state == .stopped)
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 4) }
-            if let deliveryNotice { Text(deliveryNotice).font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 4) }
         }
         #if os(macOS)
         .frame(maxWidth: 820)
@@ -3733,7 +3715,6 @@ private struct AgentComposer: View {
             if tooLong { error = "内容和附件内容超过可发送长度"; return }
             if goalBlocked { error = "请填写会话目标"; return }
         }
-        deliveryNotice = nil
         let rawDraft = draft
         let submittedBody = composedText
         let submittedImages = images
@@ -3798,7 +3779,6 @@ private struct AgentComposer: View {
     private func send() async {
         guard canSend else { return }
         let keepKeyboard = composerFocused
-        deliveryNotice = nil
         let rawDraft = draft
         let submittedBody = composedText
         let submittedImages = images
@@ -3893,8 +3873,8 @@ private struct AgentComposer: View {
                 pending.removeAll { $0.id == entry.id }
             } else {
                 let sent = try await model.send(targetKey, text: message, revisesMessageId: canDispatchQueued || wasStopped ? currentRevision?.messageId : nil)
-                if sent?.nativeQueued == true, let index = pending.firstIndex(where: { $0.id == entry.id }) {
-                    pending[index].nativeQueued = true
+                if session.engine == .codex && sent?.dispatched == false {
+                    pending.removeAll { $0.id == entry.id }
                 }
                 if sent?.held == true { self.error = CliSendResult.heldNote }
             }

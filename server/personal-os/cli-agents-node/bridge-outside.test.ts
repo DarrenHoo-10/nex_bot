@@ -494,7 +494,10 @@ describe("Codex App chats", () => {
     expect(pages()[0].reset).toBe(true);
     addItem("i2", "second answer", 2);
     await until(() => pages().some((page) => page.items.some((item) => item.kind === "assistant" && item.text === "second answer")));
-    expect(pages().at(-1)?.reset).toBe(true);
+    const delta = pages().at(-1)!;
+    expect(delta.reset).toBeUndefined();
+    expect(delta.epoch).toBe(pages()[0].epoch);
+    expect(delta.items).not.toContainEqual(expect.objectContaining({ text: "first answer" }));
 
     await t.call("unwatch", { ref: `codex:${XID(7)}` });
     const count = pages().length;

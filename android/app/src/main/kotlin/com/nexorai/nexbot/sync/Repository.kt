@@ -457,9 +457,9 @@ class Repository(
     fun setForeground(value: Boolean) {
         foreground = value
         if (value) {
+            backgroundJob?.cancel()
             if (_state.value.phase == Phase.Ready) {
-                requestReload(forceSnapshot = true)
-                if (streamJob?.isActive != true) startStream()
+                if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
             }
             return
         }
@@ -629,6 +629,7 @@ class Repository(
     private fun startStream() {
         val core = client ?: return
         streamJob?.cancel()
+        lastStreamFrameAt = null
         streamJob = scope.launch {
             var attempt = 0
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
@@ -650,6 +651,8 @@ class Repository(
                                 }
                                 if (frame.revision == null || frame.revision != loadedSync?.revision || frame.cursor != loadedSync?.cursor) {
                                     requestReload(forceSnapshot = true)
+                                } else if (!_state.value.connected) {
+                                    _state.update { it.copy(connected = true, error = null) }
                                 }
                             }
 

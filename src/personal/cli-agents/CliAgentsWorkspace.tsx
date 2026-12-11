@@ -17,7 +17,7 @@ import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
-import { forkParentKey, groupSessions, listTitle, recentCwds, sessionTitle } from "./session-model";
+import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
 import { useWorkbenchTree } from "./use-workbench";
 import { useCliTeams } from "./use-teams";
 import type { WorkbenchMeta } from "./SessionList";
@@ -315,7 +315,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const paneSession = launching ? launchRow(launching) : selected;
   const openComposer = () => {
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
-    else create({ deviceId: selected?.deviceId, cwd: selected?.cwd });
+    else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: () => { setReloadToken(token => token + 1); void reload(); } }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);
@@ -506,7 +506,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
   const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
-  const linkText = status === "connecting" ? "正在连接" : status === "reconnecting" ? "正在重新连接" : status === "closed" ? "连接已断开" : "";
+  const linkText = status === "closed" ? "连接已断开" : status === "connecting" && !loaded ? "正在连接" : "";
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   return (
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>

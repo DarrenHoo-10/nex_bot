@@ -18,7 +18,7 @@ final class DictationController: ObservableObject {
     private static let zoneEnterUp: CGFloat = 48
     private static let zoneHorizontal: CGFloat = 36
     private static let shortTapDuration: TimeInterval = 0.18
-    private static let shortTapMove: CGFloat = 14
+    nonisolated static let shortTapMove: CGFloat = 14
     private static let waitingMicMs = 600
     private static let slowConnectMs = 1800
 
@@ -215,7 +215,7 @@ final class DictationController: ObservableObject {
         }
     }
 
-    func endHold(translation: CGSize, locationX: CGFloat? = nil, screenWidth: CGFloat? = nil) {
+    func endHold(translation: CGSize, locationX: CGFloat? = nil, screenWidth: CGFloat? = nil, onShortTap: (() -> Void)? = nil) {
         guard id != nil, inputMode == .hold, !released else { return }
         updateDrag(translation: translation, locationX: locationX, screenWidth: screenWidth)
         if zone == .cancel { cancel(); return }
@@ -225,6 +225,7 @@ final class DictationController: ObservableObject {
             || !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if zone == .send && held < Self.shortTapDuration && moved < Self.shortTapMove && !hasText {
             cancel()
+            onShortTap?()
             return
         }
         finish(send: zone == .send && canSend)

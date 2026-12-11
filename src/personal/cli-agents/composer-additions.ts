@@ -97,6 +97,8 @@ export function getNewSessionPermissions():Partial<Record<CliEngine,CliPermissio
     if(!raw||typeof raw!=="object")return {};
     const out:Partial<Record<CliEngine,CliPermissionMode>>={};
     for(const engine of CLI_ENGINES){
+      // Antigravity starts each new session form with full access, including after an old default was saved.
+      if(engine==="agy")continue;
       const mode=CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
       if(mode&&cliPermissionModes(engine).includes(mode))out[engine]=mode;
     }
@@ -104,6 +106,7 @@ export function getNewSessionPermissions():Partial<Record<CliEngine,CliPermissio
   }catch{return {}}
 }
 export function saveNewSessionPermission(engine:CliEngine,mode:CliPermissionMode){
+  if(engine==="agy")return;
   try{
     const next={...getNewSessionPermissions(),[engine]:mode};
     localStorage.setItem(newSessionPermissionsKey,JSON.stringify(next));
