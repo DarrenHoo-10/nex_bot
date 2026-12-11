@@ -54,7 +54,7 @@ struct Composer: View {
         }
     }
     @State private var contentHeight: CGFloat = 20
-    private var height: CGFloat { min(120, max(66, contentHeight)) }
+    private var height: CGFloat { min(120, max(34, contentHeight)) }
 
     /// Other agents whose name contains the text typed after a trailing `@`.
     private var mentions: [Bot] {
@@ -84,32 +84,29 @@ struct Composer: View {
                     .padding(.horizontal, 4).padding(.top, 2)
             }
             DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
-                VStack(spacing: 4) {
-                    textInput.padding(.horizontal, 4).padding(.top, 5)
-                    HStack(spacing: 6) {
+                VStack(spacing: 0) {
+                    textInput.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
+                    HStack(spacing: 8) {
                         plusButton
-                        Spacer(minLength: 4)
-                        ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                        Spacer(minLength: 8)
                         Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
                             .buttonStyle(.plain).disabled(controlsDisabled)
                             .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                        ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                         disabled: workspace.connection != .connected || conversation.isSending,
                                         onSend: send) { menuError = $0 }
                             .id([botID, conversation.replyJob?.id ?? ""])
                         sendButton
                     }
+                    .padding(.horizontal, 10).padding(.bottom, 8)
                 }
             }
         }
-        .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
-        .glass(RoundedRectangle(cornerRadius: 26, style: .continuous), strong: true)
+        .messageComposerSurface(focused: focused, dictation: dictation)
         .sheet(isPresented: $showSkills) {
             ChatSkillPicker(load: { try await workspace.skills() }) { conversation.draft = $0.adding(to: conversation.draft); focused = true }
         }
-        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(focused && !dictating ? Theme.brand : .clear, lineWidth: 1.5))
-        .shadow(color: focused && !dictating ? Theme.brandRing.opacity(0.45) : .clear, radius: 7, y: 0)
-        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 26)
         .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
     }
 
@@ -158,20 +155,18 @@ struct Composer: View {
     @ViewBuilder private var sendButton: some View {
         if showStop {
             Button(action: stopAll) {
-                Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(Theme.primaryForeground)
+                Image(systemName: "stop.circle.fill").font(.system(size: 26))
+                    .foregroundStyle(Theme.nexAgentInk)
                     .frame(width: 34, height: 34)
-                    .background(Theme.primary, in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(stopping || tasks.allSatisfy { $0.status == "cancelling" })
             .help("停止任务").accessibilityLabel("停止任务")
         } else {
             Button(action: send) {
-                Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
+                    .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
                     .frame(width: 34, height: 34)
-                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(!canSend).help("发送 (Return)").accessibilityLabel("发送消息")

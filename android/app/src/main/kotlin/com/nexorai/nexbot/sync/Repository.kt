@@ -635,7 +635,7 @@ class Repository(
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
             while (isActive && foreground) {
                 try {
-                    core.events(cursor, "incremental=1").collect { frame ->
+                    core.events(cursor, "?incremental=1").collect { frame ->
                         lastStreamFrameAt = clock()
                         when (frame) {
                             is LiveFrame.Change -> {

@@ -702,7 +702,7 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe("做个贪吃蛇");
   });
 
-  it("shows a centred dialog when a model call fails while the page is open, not for old failures", async () => {
+  it("keeps model call errors in the conversation without opening a dialog", async () => {
     const now = Date.now();
     fixture.fetchItems.mockResolvedValue({ more: false, items: [
       { kind: "user", id: "u0", ts: now - 600_000, text: "旧的" },
@@ -710,15 +710,11 @@ describe("session pane", () => {
     ] });
     await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
     await flush();
-    expect(document.querySelector(".na-failure")).toBeNull();
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     await act(async () => { socket.open(); socket.push({ type: "items", key: "dev1:claude:s1", items: [{ kind: "notice", id: "new", ts: Date.now(), level: "error", text: "API Error: Request rejected (429) · credits are used up" }] }); });
     await flush();
-    const dialog = document.querySelector("[role=alertdialog].na-failure")!;
-    expect(dialog.textContent).toContain("模型调用失败");
-    expect(dialog.textContent).toContain("模型服务的额度已用完");
-    expect(dialog.textContent).not.toContain("Qoder");
-    await click(dialog.querySelector("button")!);
-    expect(document.querySelector(".na-failure")).toBeNull();
+    expect(container.querySelector(".cli-transcript")?.textContent).toContain("模型调用失败：模型服务的额度已用完");
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
   it("says a sent message was delivered until the session answers", async () => {

@@ -190,7 +190,7 @@ try {
   await until(() => evaluate("!!document.querySelector('.composer-command-menu')"));
   await screenshot("composer-add-menu-light");
   if (await evaluate("/目标|反馈|压缩/.test(document.querySelector('.composer-command-menu').textContent)")) throw new Error("Unimplemented menu entries exposed");
-  await textButton("文件", "document.querySelector('.composer-command-menu')");
+  await textButton("添加附件", "document.querySelector('.composer-command-menu')");
   await until(() => fileChoosers === 1, "file command opens picker");
   const documentNode = await command("DOM.getDocument");
   const uploadNode = await command("DOM.querySelector", { nodeId: documentNode.root.nodeId, selector: "input[type=file]" });

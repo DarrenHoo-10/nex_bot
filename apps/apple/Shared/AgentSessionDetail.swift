@@ -263,9 +263,6 @@ struct AgentSessionDetail: View {
     @State private var pending: [AgentPendingSend] = []
     @State private var revision: AgentRevision?
     @State private var hiddenMessageIds: Set<String> = []
-    @State private var failure: String?
-    @State private var failuresSeen: Set<String>?
-    @State private var openedAt = Date()
     @State private var expandedActivities: Set<String> = []
 
     // Right side pane & Team panel state
@@ -328,18 +325,10 @@ struct AgentSessionDetail: View {
         }
         .onChange(of: key) { _, _ in
             pending = []
-            failuresSeen = nil
-            openedAt = Date()
             revision = nil
             hiddenMessageIds = []
             terminalMounted = false
             teamPanelOpen = false
-        }
-        .onChange(of: model.transcript(key).items) { _, items in noteFailures(items) }
-        .alert("模型调用失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("知道了", role: .cancel) { failure = nil }
-        } message: {
-            Text(failure ?? "")
         }
         .sheet(isPresented: $forking, onDismiss: {
             forkItemId = nil
@@ -839,20 +828,6 @@ struct AgentSessionDetail: View {
     }
     #endif
 
-    private func noteFailures(_ items: [CliItem]) {
-        let failures = items.compactMap { item -> (id: String, ts: Int, reason: String)? in
-            guard item.kind == .notice, item.level == .error, let reason = CliTranscript.modelFailureReason(item.text) else { return nil }
-            return (item.id, item.ts, reason)
-        }
-        if failuresSeen == nil {
-            guard !items.isEmpty else { return }
-            let opened = Int(openedAt.timeIntervalSince1970 * 1000) - 5_000
-            failuresSeen = Set(failures.filter { $0.ts < opened }.map(\.id))
-        }
-        let fresh = failures.filter { !(failuresSeen?.contains($0.id) ?? false) }
-        for entry in fresh { failuresSeen?.insert(entry.id) }
-        if let last = fresh.last { failure = last.reason }
-    }
 }
 
 // MARK: Terminal (with FindBar, OSC 52, Mac shortcuts & Context Menu)
@@ -3286,12 +3261,7 @@ private struct AgentComposer: View {
             .padding(.horizontal, dictating ? 10 : 0)
             .padding(.vertical, dictating ? 8 : 0)
         }
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(composerFocused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1)
-        )
-        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
+        .messageComposerSurface(focused: composerFocused, dictation: dictation)
         .onChange(of: [session.key, revision?.messageId ?? ""]) { dictation.cancel() }
         .overlay(alignment: .topTrailing) {
             if companionsEnabled {
@@ -3299,7 +3269,6 @@ private struct AgentComposer: View {
                     .offset(x: -16, y: -22)
             }
         }
-        .shadow(color: Theme.shadowInk.opacity(composerFocused && !dictating ? 0.06 : 0.035), radius: composerFocused && !dictating ? 8 : 5, y: 2)
     }
 
     private var composerNotesPopover: some View {

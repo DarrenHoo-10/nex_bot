@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
-import { BookOpen, Check, Cpu, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { BookOpen, Check, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { SkillPicker } from "./SkillPicker";
 import type { SkillOption } from "../../../shared/cli-agents";
@@ -32,7 +32,7 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
     const position = () => {
       const anchor = (menu === "permissions" ? add.current : root.current?.closest("form"))?.getBoundingClientRect();
       if (!anchor) return;
-      panel.style.width = `${Math.min(menu === "add" ? anchor.width : menu === "skills" ? Math.min(380, anchor.width) : 216, window.innerWidth - 24)}px`;
+      panel.style.width = `${Math.min(menu === "add" ? Math.min(232, anchor.width) : menu === "skills" ? Math.min(380, anchor.width) : 216, window.innerWidth - 24)}px`;
       panel.style.maxHeight = `${Math.max(80, Math.min(360, anchor.top - 20))}px`;
       panel.style.left = `${Math.max(12, Math.min(anchor.left, window.innerWidth - panel.offsetWidth - 12))}px`;
       panel.style.top = `${Math.max(10, anchor.top - panel.offsetHeight - 10)}px`;
@@ -73,20 +73,15 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
       <SkillPicker load={loadSkills} select={row => { close(); onSkill(row); }}/>
     </div>}
     {menu === "add" && <div ref={menuRef} id={`${id}-add`} className="composer-popover composer-command-menu" popover="manual" role="menu" aria-label="添加与指令" onKeyDown={navigate}>
-      <div className="composer-menu-heading" role="presentation">添加</div>
-      <button type="button" role="menuitem" disabled={disabled || uploading} onClick={() => { close(); onFile(); }}><Paperclip size={18}/><span>文件</span><small>file</small></button>
+      <button type="button" role="menuitem" disabled={disabled || uploading} onClick={() => { close(); onFile(); }}><Paperclip size={18}/><span>添加附件</span></button>
       <button type="button" role="menuitem" onClick={() => setMenu("skills")}><BookOpen size={18}/><span>技能</span></button>
-      <div className="composer-menu-heading" role="presentation">指令</div>
-      {compact && <button type="button" role="menuitem" disabled={disabled} onClick={() => { add.current?.focus(); setMenu("models"); }}><Cpu size={18}/><span>模型</span></button>}
-      <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("permissions")}><ModeIcon size={18}/><span>权限</span><small>permission</small><span className="menu-value">{full ? "完全权限" : "标准权限"}</span></button>
-      {onNewTopic && <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onNewTopic(); }}><MessageSquarePlus size={18}/><span>新话题</span><small>topic</small></button>}
-      <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onExport(); }}><Download size={18}/><span>导出对话</span><small>export</small><span className="menu-value">Markdown</span></button>
+      <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("permissions")}><ModeIcon size={18}/><span>权限</span><span className="menu-value">{full ? "完全权限" : "标准权限"}</span></button>
+      {onNewTopic && <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onNewTopic(); }}><MessageSquarePlus size={18}/><span>新话题</span></button>}
+      <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onExport(); }}><Download size={18}/><span>导出对话</span><span className="menu-value">Markdown</span></button>
     </div>}
-    <div className="composer-model-controls">
-      <ComposerContext {...context} open={menu === "context"} onOpenChange={open => setMenu(current => open ? "context" : current === "context" ? null : current)}/>
-      <ModelMenu composer label="选择模型" anchorRef={compact ? add : undefined} triggerClassName="composer-model-trigger" displayValue={modelLabel} connections={connections} choice={choice}
-        onChange={onModel} disabled={disabled} open={menu === "models"} onOpenChange={open => setMenu(current => open ? "models" : current === "models" ? null : current)}/>
-    </div>
+    <ModelMenu composer label="选择模型" triggerClassName={compact ? "composer-model-trigger is-compact" : "composer-model-trigger"} displayValue={modelLabel} connections={connections} choice={choice}
+      onChange={onModel} disabled={disabled} open={menu === "models"} onOpenChange={open => setMenu(current => open ? "models" : current === "models" ? null : current)}/>
+    <ComposerContext {...context} open={menu === "context"} onOpenChange={open => setMenu(current => open ? "context" : current === "context" ? null : current)}/>
     {children}
   </div>;
 }

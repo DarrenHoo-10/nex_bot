@@ -6,8 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
-import { ModelFailureDialog } from "./ModelFailureDialog";
+import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
 import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
@@ -251,26 +250,6 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     };
     return () => { back.current = null; };
   }, [back, teamOpen, workspaceOpen, revision, cancelEdit]);
-  // A model call that failed for good, as it arrives: a dialog, and the turn stays where it stopped.
-  const [failure, setFailure] = useState<string | null>(null);
-  const failuresSeen = useRef<Set<string> | null>(null);
-  const openedAt = useRef(Date.now());
-  useEffect(() => {
-    const failures = items.flatMap((item) => {
-      if (item.kind !== "notice" || item.level !== "error") return [];
-      const reason = modelFailureReason(item.text);
-      return reason ? [{ id: item.id, ts: item.ts, reason }] : [];
-    });
-    if (failuresSeen.current === null) {
-      if (!items.length) return;
-      // what the records already held when the page opened is history, not news
-      failuresSeen.current = new Set(failures.filter((entry) => entry.ts < openedAt.current - 5_000).map((entry) => entry.id));
-    }
-    const seen = failuresSeen.current;
-    const fresh = failures.filter((entry) => !seen.has(entry.id));
-    for (const entry of fresh) seen.add(entry.id);
-    if (fresh.length) setFailure(fresh[fresh.length - 1].reason);
-  }, [items]);
   const [launch, setLaunch] = useState<LaunchChoice>(() => getLaunch(session.key));
   /** what the running CLI was started with or last told, so a send only switches when the choice changed.
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
@@ -622,7 +601,6 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         autoFocus={autoFocusComposer}
         celebrateNonce={celebrateNonce}
       />
-      {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>
   );
 }

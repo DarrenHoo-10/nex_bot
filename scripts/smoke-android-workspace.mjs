@@ -96,14 +96,13 @@ try {
   await back();
   check("full permission mode saves");
   await click(".composer-add");
-  check("plus menu includes files permissions model and export", await c.evaluate("['文件','权限','模型','导出'].every(t=>document.querySelector('.composer-popover:popover-open')?.textContent.includes(t))"));
+  check("plus menu includes attachments permissions and export", await c.evaluate("['添加附件','权限','导出'].every(t=>document.querySelector('.composer-popover:popover-open')?.textContent.includes(t))"));
   await back();
   check("Back closes menu state", await c.evaluate("document.querySelector('.composer-add').getAttribute('aria-expanded')==='false'"));
-  await click(".composer-add"); await c.evaluate("[...document.querySelectorAll('.composer-command-menu button')].find(b=>b.querySelector('small')?.textContent==='model').click()");
-  await wait("[...document.querySelectorAll('.model-picker-popover [role=option]')].some(b=>b.textContent==='fixture-reasoning')");
+  await click(".composer-model-trigger");
+  await wait("!!document.querySelector('.composer-toolbar .model-menu [role=option][title=fixture-reasoning]')");
   check("composer opens model selector without settings", await c.evaluate("!document.querySelector('.preferences-nav') && !!document.querySelector('[aria-label=搜索模型]')"));
-  await c.evaluate("[...document.querySelectorAll('.model-picker-popover [role=option]')].find(el=>el.textContent==='fixture-reasoning').click()");
-  await wait("!document.querySelector('.model-picker-popover')");
+  await click(".composer-toolbar .model-menu [role=option][title=fixture-reasoning]");
   await new Promise(resolve=>setTimeout(resolve,500));
   check("selected model saved per assistant", (await api("state")).bots.some(b=>String(b.name).startsWith('手机助手') && b.selected_model==='fixture-reasoning'));
   check("mobile layout has no horizontal overflow", await c.evaluate("document.documentElement.scrollWidth<=innerWidth"));

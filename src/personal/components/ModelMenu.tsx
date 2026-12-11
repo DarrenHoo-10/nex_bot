@@ -1,5 +1,5 @@
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import { defaultReasoningLevels, listConnectionModels, modelName, reasoningLabels, resolveReasoning, type Connection, type ReasoningChoice } from "../api";
 import { useAnchoredPopover } from "./anchored-popover";
@@ -14,9 +14,9 @@ const formatLabel = (connection: Connection) => connection.provider === "anthrop
  * The chat model menu: the provider on top (switch it in a sub-list), that provider's enabled models, and the
  * reasoning choices for the selected model.
  */
-export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, anchorRef, triggerClassName, displayValue, composer = false, selectionOnly = false }: {
+export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, triggerClassName, displayValue, composer = false, selectionOnly = false }: {
   connections: Connection[]; choice: ModelChoice; onChange: (choice: ModelChoice) => void; disabled?: boolean; label?: string;
-  open?: boolean; onOpenChange?: (open: boolean) => void; anchorRef?: RefObject<HTMLElement | null>; triggerClassName?: string; displayValue?: string; composer?: boolean; selectionOnly?: boolean;
+  open?: boolean; onOpenChange?: (open: boolean) => void; triggerClassName?: string; displayValue?: string; composer?: boolean; selectionOnly?: boolean;
 }) {
   const compact = useCompactComposer();
   const [localOpen, setLocalOpen] = useState(false);
@@ -39,7 +39,7 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
       .catch((error: unknown) => setCatalogs((all) => ({ ...all, [provider.id]: { error: userErrorText(error, "获取模型失败") } })));
   }, [open, provider, catalogs]);
 
-  useAnchoredPopover(open, panel, () => anchorRef?.current ?? trigger.current, () => [root.current, anchorRef?.current], () => setOpen(false), 320, composer && !anchorRef ? "end" : "start", compact);
+  useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 320, "start", compact);
 
   const effective = provider && provider.id === current?.id ? choice.model || (selectionOnly ? "" : provider.defaultModel) : "";
   const models = useMemo(() => {
@@ -67,12 +67,12 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
     if (provider.id !== choice.connectionId || model !== choice.model) {
       onChange({ connectionId: provider.id, model, reasoning: provider.id === current?.id ? choice.reasoning : null });
     }
-    if (!composer) { setOpen(false); (anchorRef?.current ?? trigger.current)?.focus(); }
+    if (!composer) { setOpen(false); trigger.current?.focus(); }
   };
 
   return <div className="model-menu-root" ref={root}>
-    {!anchorRef && <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)} title={displayValue}><span>{displayValue || chosenModel || label}</span>{composer && offered.length > 0 && <small className="model-trigger-effort">{reasoningLabels[resolved]}</small>}<ChevronDown size={15}/></button>}
-    {open && <div ref={panel} popover="manual" className="model-menu" role="dialog" aria-label={label} tabIndex={-1} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); (anchorRef?.current ?? trigger.current)?.focus(); } }}>
+    <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)} title={displayValue}><span>{displayValue || chosenModel || label}</span>{composer && offered.length > 0 && <small className="model-trigger-effort">{reasoningLabels[resolved]}</small>}<ChevronDown size={15}/></button>
+    {open && <div ref={panel} popover="manual" className="model-menu" role="dialog" aria-label={label} tabIndex={-1} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus(); } }}>
       {!usable.length ? <p className="model-menu-empty">还没有可用的供应商，请在设置 → 模型中添加。</p> : picking ? <>
         <button type="button" className="model-menu-provider" onClick={() => setPicking(false)}><ChevronLeft size={15}/><span>供应商</span></button>
         <div className="model-menu-list" role="listbox" aria-label="供应商">

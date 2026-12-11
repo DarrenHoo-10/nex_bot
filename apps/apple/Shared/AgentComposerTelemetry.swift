@@ -380,27 +380,7 @@ struct AgentTelemetryControl: View {
                 onPulse()
                 open.toggle()
             } label: {
-                HStack(spacing: 4) {
-                    ZStack {
-                        if let share = CliContext.share(usage) {
-                            Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
-                            Circle().trim(from: 0, to: max(0.04, share))
-                                .stroke(ringColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                        } else {
-                            Circle().stroke(Theme.nexAgentMuted, style: StrokeStyle(lineWidth: 1.4, dash: [2, 2]))
-                        }
-                    }
-                    .frame(width: 15, height: 15)
-                    if let share = CliContext.share(usage) {
-                        Text("\(Int((share * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.nexAgentInk)
-                    }
-                }
-                .padding(.horizontal, 6).padding(.vertical, 4)
-                .background(open ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
+                ComposerContextIndicator(fraction: CliContext.share(usage), tint: ringColor, open: open)
             }
             .buttonStyle(.plain)
             .help(CliContext.summary(usage))

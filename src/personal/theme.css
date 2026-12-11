@@ -812,13 +812,16 @@
     background: var(--muted-foreground);
   }
 
-  /* ---------- 5. Composer Capsule & Bright-Blue Send CTA ---------- */
-  .rk-workspace .composer.conversation-input {
-    background: var(--glass-strong);
-    border: 1px solid var(--border-strong);
-    border-radius: 24px;
-    box-shadow: 0 4px 20px rgba(20, 42, 86, 0.07), inset 0 1px 0 var(--surface-highlight);
-    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  /* Chat keeps its page palette while sharing the NexAgent composer surface. */
+  .rk-workspace .composer-dock {
+    width: min(760px, calc(100% - clamp(24px, 5vw, 80px)));
+    max-width: 100%;
+  }
+  .rk-workspace .composer-area {
+    padding: 0 0 max(18px, env(safe-area-inset-bottom));
+  }
+  .rk-workspace .conversation-input {
+    gap: 7px;
   }
   .rk-workspace .conversation-input:has(> .na-pets) {
     position: relative;
@@ -828,35 +831,6 @@
   .rk-workspace[data-motion="off"] .conversation-input .na-pets[data-running] :is(.na-pet, .na-pet-plus) {
     animation: none;
   }
-  .rk-workspace .composer.conversation-input:focus-within {
-    border-color: var(--brand);
-    box-shadow: 0 6px 24px rgba(45, 96, 229, 0.13), 0 0 0 3px var(--brand-soft);
-  }
-
-  .rk-workspace .composer .send {
-    width: 36px;
-    height: 36px;
-    flex-basis: 36px;
-    border-radius: 9999px;
-    background: var(--brand);
-    color: #ffffff;
-    box-shadow: 0 2px 8px rgba(45, 96, 229, 0.28);
-    transition: background-color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
-  }
-  .rk-workspace .composer .send:hover:not(:disabled) {
-    background: var(--brand-hover);
-    opacity: 1;
-    box-shadow: 0 4px 12px rgba(45, 96, 229, 0.35);
-  }
-  .rk-workspace .composer .send:active:not(:disabled) {
-    transform: scale(0.95);
-  }
-  .rk-workspace .composer .send:disabled {
-    background: var(--wash);
-    color: var(--muted-foreground);
-    box-shadow: none;
-    opacity: 0.72;
-  }
   .rk-workspace .composer .send.stop {
     background: var(--foreground);
     color: var(--background);
@@ -864,10 +838,10 @@
   }
 
   .rk-workspace .composer-add {
-    width: 36px;
-    height: 36px;
-    flex-basis: 36px;
-    border-radius: 9999px;
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+    border-radius: 9px;
   }
   .rk-workspace .composer-popover {
     border-radius: var(--radius-lg);
@@ -3143,11 +3117,14 @@
     border-bottom: 0;
   }
   @media (max-width: 720px) {
-    .na-stage .cli-app[data-page="settings"] .cli-main {
+    .na-stage .cli-app .cli-main {
       margin: 0;
       border: 0;
       border-radius: 0;
       box-shadow: none;
+    }
+    .na-stage .cli-app[data-mobile="list"] .cli-main > header.na-workspace-status {
+      background: var(--na-paper);
     }
     .na-stage .cli-app[data-page="settings"] .cli-main > header {
       height: 56px;
@@ -3787,26 +3764,6 @@
     background: var(--na-inset);
     border-radius: 0 8px 8px 0;
   }
-  .modal.na-dialog.na-failure {
-    background: var(--na-paper, var(--card));
-    color: var(--na-ink, var(--foreground));
-    border: 1px solid var(--na-line-strong, var(--border-strong));
-    border-radius: 18px;
-    box-shadow: var(--na-shadow-float, var(--shadow-float));
-  }
-  .na-failure p {
-    color: var(--na-ink, var(--foreground));
-  }
-  .na-failure small {
-    color: var(--na-muted, var(--muted-foreground));
-  }
-  .na-dialog.na-failure footer button.primary {
-    background: var(--na-accent, #0e7a5f);
-  }
-  .na-dialog.na-failure footer button.primary:hover {
-    background: var(--na-accent-hover, #0b664f);
-  }
-
   /* NexAgent Session Pane Header */
   .na-stage .cli-app .cli-pane-head {
     background: transparent;
@@ -4823,7 +4780,7 @@
 
   /* NexAgent Composer — Clean Elevated Surface (Zero Blurred Aura) */
   /* the box itself shows focus; a second ring around the text inside it is noise */
-  .na-stage .cli-app .na-message-box textarea:focus-visible {
+  .rk-workspace form.message-composer > textarea:focus-visible {
     outline: none;
   }
   .na-stage .cli-app .cli-content {
@@ -4831,39 +4788,55 @@
     background-image: none;
   }
   .na-stage .cli-app form.na-message-box {
-    position: relative;
-    isolation: isolate;
     width: min(760px, calc(100% - clamp(24px, 5vw, 80px)));
     margin: 14px auto 18px;
+  }
+  .rk-workspace form.message-composer {
+    position: relative;
+    isolation: isolate;
     padding: 12px 14px 9px;
     border-radius: 18px;
-    border: 1px solid var(--na-line-strong);
-    background: var(--na-paper);
-    box-shadow: var(--na-shadow-card);
-    transition: border-color 150ms var(--na-ease), box-shadow 150ms var(--na-ease), background-color 150ms var(--na-ease);
+    border: 1px solid var(--na-line-strong, var(--border-strong));
+    background: var(--na-paper, var(--card));
+    box-shadow: var(--na-shadow-card, var(--shadow-card));
+    transition: border-color 150ms var(--na-ease, ease), box-shadow 150ms var(--na-ease, ease), background-color 150ms var(--na-ease, ease);
   }
-  .na-stage .cli-app form.na-message-box:focus-within {
-    border-color: color-mix(in srgb, var(--na-ink) 28%, var(--na-line-strong));
-    box-shadow: 0 2px 12px rgba(28, 25, 23, 0.06), 0 0 0 3px var(--na-soft);
+  .rk-workspace form.message-composer:focus-within {
+    border-color: color-mix(in srgb, var(--na-ink, var(--foreground)) 28%, var(--na-line-strong, var(--border-strong)));
+    box-shadow: 0 2px 12px rgba(28, 25, 23, 0.06), 0 0 0 3px var(--na-soft, var(--brand-soft));
   }
-  .na-stage .cli-app .na-message-box .cli-composer-actions .primary {
+  .na-stage .cli-app .na-message-box .cli-composer-actions .primary,
+  .rk-workspace .conversation-input .send:not(.stop) {
     width: 34px;
     min-width: 34px;
     height: 34px;
     border-radius: 9999px;
-    background: var(--na-send-bg, var(--na-accent-solid));
+    background: var(--na-send-bg, var(--na-accent-solid, var(--brand)));
     color: var(--na-send-fg, #ffffff);
     box-shadow: none;
-    transition: background-color 140ms var(--na-ease), color 140ms var(--na-ease), transform 110ms var(--na-ease);
+    transition: background-color 140ms var(--na-ease, ease), color 140ms var(--na-ease, ease), transform 110ms var(--na-ease, ease);
   }
-  .na-stage .cli-app .na-message-box .cli-composer-actions .primary:hover:enabled {
-    background: var(--na-send-hover, var(--na-accent));
+  .na-stage .cli-app .na-message-box .cli-composer-actions .primary:hover:enabled,
+  .rk-workspace .conversation-input .send:not(.stop):hover:enabled {
+    background: var(--na-send-hover, var(--na-accent, var(--brand-hover)));
     color: #ffffff;
   }
-  .na-stage .cli-app .na-message-box .cli-composer-actions .primary:disabled {
-    background: var(--na-control);
-    color: var(--na-muted);
+  .na-stage .cli-app .na-message-box .cli-composer-actions .primary:disabled,
+  .rk-workspace .conversation-input .send:not(.stop):disabled {
+    background: var(--na-control, var(--wash));
+    color: var(--na-muted, var(--muted-foreground));
     box-shadow: none;
+  }
+
+  .rk-workspace form.message-composer > textarea {
+    min-height: 60px;
+    max-height: 140px;
+    padding: 2px 4px 7px;
+    font-size: 15px;
+    line-height: 1.55;
+  }
+  @media (max-width: 720px) {
+    .rk-workspace form.message-composer > textarea { min-height: 54px; }
   }
 
   /* ==========================================================================
