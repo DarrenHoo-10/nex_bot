@@ -21,7 +21,7 @@ const KNOWN: Record<string, KnownHarness> = {
   cursor: { color: '#F54E00', markBg: '#F54E00', markFg: '#fff' },
   zcode: { color: '#171717', markBg: '#171717', markFg: '#fff' },
   'claude-code': { color: '#D97757', markBg: '#FAF9F5', markFg: '#D97757', border: '#E8E0D6' },
-  codex: { color: '#3941FF', markBg: '#3941FF', markFg: '#fff' },
+  codex: { color: '#10A37F', markBg: '#FFFFFF', markFg: '#111111', border: '#E4E4E7' },
   agy: { color: '#3186FF', markBg: '#FFFFFF', markFg: '#3186FF', border: '#DCE4F2' },
   'grok-build': { color: '#111111', markBg: '#111111', markFg: '#fff' },
   'deepseek-harness': { color: '#4D6BFE', markBg: '#4D6BFE', markFg: '#fff' },

@@ -53,4 +53,45 @@ describe("HarnessMark", () => {
     expect(clipIds[1]).toBeTruthy();
     expect(clipIds[0]).not.toBe(clipIds[1]);
   });
+
+  it("renders Codex with the classic ChatGPT blossom mark on a clean white tile", () => {
+    const brand = resolveHarnessBrand("codex");
+    expect(brand.id).toBe("codex");
+    expect(brand.markBg).toBe("#FFFFFF");
+    expect(brand.markFg).toBe("#111111");
+
+    act(() => {
+      root.render(createElement(HarnessMark, { agentId: "codex", size: "sm" }));
+    });
+
+    const mark = container.querySelector(".harness-mark");
+    expect(mark?.getAttribute("data-harness")).toBe("codex");
+    const path = mark?.querySelector("svg path")?.getAttribute("d") ?? "";
+    expect(path.startsWith("M22.2819 9.8211")).toBe(true);
+  });
+
+  it("supports animated bare glyphs for known harnesses without emitting text", () => {
+    act(() => {
+      root.render(
+        createElement(
+          "div",
+          null,
+          createElement(HarnessMark, { agentId: "claude", size: "sm", bare: true, animated: true }),
+          createElement(HarnessMark, { agentId: "codex", size: "sm", bare: true, animated: true }),
+          createElement(HarnessMark, { agentId: "agy", size: "sm", bare: true, animated: true }),
+          createElement(HarnessMark, { agentId: "zcode", size: "sm", bare: true, animated: true }),
+          createElement(HarnessMark, { agentId: "unknown-tool", size: "sm", bare: true, animated: true }),
+        ),
+      );
+    });
+
+    const marks = Array.from(container.querySelectorAll(".harness-mark"));
+    expect(marks).toHaveLength(4);
+    expect(container.textContent).toBe("");
+    for (const mark of marks) {
+      expect(mark.getAttribute("data-bare")).toBe("1");
+      expect(mark.getAttribute("data-animated")).toBe("1");
+      expect(mark.querySelector("svg")).not.toBeNull();
+    }
+  });
 });

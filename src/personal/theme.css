@@ -4039,6 +4039,44 @@
     flex: none;
     opacity: 0.78;
   }
+  .na-stage .cli-app .na-activity[data-live="true"] .na-activity-icon {
+    color: var(--na-accent);
+    opacity: 0.92;
+    animation: na-live-icon-pulse 1.8s ease-in-out infinite;
+  }
+  .na-stage .cli-app .na-activity[data-live="true"] .na-activity-label {
+    background: linear-gradient(
+      90deg,
+      var(--na-muted) 0%,
+      var(--na-ink) 42%,
+      var(--na-accent) 52%,
+      var(--na-ink) 62%,
+      var(--na-muted) 100%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: na-live-shimmer 2.1s linear infinite;
+  }
+  @keyframes na-live-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -120% 0; }
+  }
+  @keyframes na-live-icon-pulse {
+    0%, 100% { opacity: 0.55; transform: scale(0.95); }
+    50% { opacity: 1; transform: scale(1.04); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .na-stage .cli-app .na-activity[data-live="true"] .na-activity-icon {
+      animation: none;
+    }
+    .na-stage .cli-app .na-activity[data-live="true"] .na-activity-label {
+      animation: none;
+      background: none;
+      color: var(--na-ink);
+    }
+  }
   .na-stage .cli-app .na-activity-failed {
     color: var(--destructive);
     font-size: 12px;

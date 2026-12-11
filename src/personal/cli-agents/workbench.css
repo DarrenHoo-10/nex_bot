@@ -336,12 +336,17 @@
 /* --- end side chats --- */
 .na-stage .cli-app .na-launch-reply .na-launch-error{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0;text-align:left}
 .na-stage .cli-app .na-launch-reply .na-launch-error span{flex:1 1 200px}
-.na-stage .cli-app .na-working{display:grid;justify-items:start;gap:0}
-.na-stage .cli-app .na-working-dots{display:flex;align-items:center;gap:5px;padding:12px 16px;border-radius:14px 14px 14px 5px;background:var(--na-paper);box-shadow:0 1px 3px #17271b14}
-.na-stage .cli-app .na-working-dots>span{width:5px;height:5px;border-radius:50%;background:var(--na-muted);opacity:.45;animation:na-working-bounce 1.2s ease-in-out infinite}
-.na-stage .cli-app .na-working-dots>span:nth-child(2){animation-delay:.15s}.na-stage .cli-app .na-working-dots>span:nth-child(3){animation-delay:.3s}
-@keyframes na-working-bounce{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-4px);opacity:1}}
-@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span{animation:none;opacity:.75}}
+.na-stage .cli-app .na-working{display:grid;justify-items:start;gap:4px}
+.na-stage .cli-app .na-working-indicator{display:inline-flex;align-items:center;gap:8px;padding:5px 2px}
+.na-stage .cli-app .na-working-dots{display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:0;background:transparent;box-shadow:none}
+.na-stage .cli-app .na-working-dots>span{width:5.5px;height:5.5px;border-radius:50%;background:color-mix(in srgb,var(--na-accent) 72%,var(--na-muted));opacity:.28;will-change:transform,opacity;animation:na-working-wave 1.35s cubic-bezier(.45,.05,.55,.95) infinite}
+.na-stage .cli-app .na-working[data-engine="claude"] .na-working-dots>span{background:color-mix(in srgb,#d97757 78%,var(--na-muted))}
+.na-stage .cli-app .na-working[data-engine="codex"] .na-working-dots>span{background:color-mix(in srgb,#10a37f 68%,var(--na-muted))}
+.na-stage .cli-app .na-working[data-engine="agy"] .na-working-dots>span{background:color-mix(in srgb,#3186ff 72%,var(--na-muted))}
+.na-stage .cli-app .na-working[data-engine="zcode"] .na-working-dots>span{background:color-mix(in srgb,var(--na-ink) 58%,var(--na-muted))}
+.na-stage .cli-app .na-working-dots>span:nth-child(2){animation-delay:.16s}.na-stage .cli-app .na-working-dots>span:nth-child(3){animation-delay:.32s}
+@keyframes na-working-wave{0%,68%,100%{transform:translate3d(0,0,0) scale(.72);opacity:.26}34%{transform:translate3d(0,-2.5px,0) scale(1.12);opacity:.95}}
+@media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span{animation:none;transform:none;opacity:.68}}
 
 /* Session list: a new-session button on top, what is running pinned above the projects, projects as headings. */
 .na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
