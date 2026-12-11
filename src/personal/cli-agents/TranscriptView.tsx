@@ -513,16 +513,45 @@ const BlockView = memo(function BlockView({
   }
 });
 
-/** The agent is working on the turn: signature animated harness mark + three fluid breathing dots.
+const CLAUDE_RAY_ANGLES_A = [0, 60, 120, 180, 240, 300] as const;
+const CLAUDE_RAY_ANGLES_B = [30, 90, 150, 210, 270, 330] as const;
+
+/** The agent is working on the turn: for Claude, an Anthropic-inspired 3-layer morphing starburst
+ * (gather → 6-point spark → 60° spring bloom → serene hold); for other engines, a borderless fluid wave.
  * The agent's name heads it only when nothing of this reply is shown yet. */
 export function WorkingRow({ engine, label, byline }: { engine?: CliEngine; label: string; byline: boolean }) {
   const activeEngine = engine ?? "claude";
+  const isClaude = activeEngine === "claude";
   return (
     <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
-      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} animated /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
+      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
       <div className="na-working-indicator">
-        {!byline && engine ? <HarnessMark agentId={engine} size="sm" bare animated /> : null}
-        <div className="na-working-dots" role="status" aria-label={label}><span aria-hidden="true"/><span aria-hidden="true"/><span aria-hidden="true"/></div>
+        {isClaude ? (
+          <div className="na-working-dots" data-kind="claude-starburst" role="status" aria-label={label}>
+            <span className="na-claude-core" aria-hidden="true">
+              <svg viewBox="0 0 100 100" focusable="false">
+                <circle cx="50" cy="50" r="24" fill="currentColor" opacity="0.16" />
+                <circle cx="50" cy="50" r="8.5" fill="currentColor" />
+              </svg>
+            </span>
+            <span className="na-claude-rays-a" aria-hidden="true">
+              <svg viewBox="0 0 100 100" focusable="false">
+                {CLAUDE_RAY_ANGLES_A.map((deg) => (
+                  <path key={deg} fill="currentColor" d="M47.3 43.5 L48.1 9.2 A1.9 1.9 0 0 1 51.9 9.2 L52.7 43.5 Z" transform={`rotate(${deg} 50 50)`} />
+                ))}
+              </svg>
+            </span>
+            <span className="na-claude-rays-b" aria-hidden="true">
+              <svg viewBox="0 0 100 100" focusable="false">
+                {CLAUDE_RAY_ANGLES_B.map((deg) => (
+                  <path key={deg} fill="currentColor" d="M47.6 43.5 L48.4 15.2 A1.6 1.6 0 0 1 51.6 15.2 L52.4 43.5 Z" transform={`rotate(${deg} 50 50)`} />
+                ))}
+              </svg>
+            </span>
+          </div>
+        ) : (
+          <div className="na-working-dots" role="status" aria-label={label}><span aria-hidden="true"/><span aria-hidden="true"/><span aria-hidden="true"/></div>
+        )}
       </div>
     </div>
   );
