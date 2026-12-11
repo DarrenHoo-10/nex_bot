@@ -594,6 +594,24 @@
   --na-tcal-4-fg: #ffffff;
   --na-tcal-4-bd: rgba(191, 219, 254, 0.36);
 }
+/* Atelier Light — Warm Stone & Terracotta */
+[data-na-skin="atelier"] .na-tcal {
+  --na-tcal-ring: rgba(201, 100, 66, 0.34);
+  --na-tcal-0-bg: #f3f1ec;
+  --na-tcal-0-bd: rgba(28, 25, 23, 0.05);
+  --na-tcal-1-bg: #f6e6df;
+  --na-tcal-1-fg: #8f4127;
+  --na-tcal-1-bd: rgba(201, 100, 66, 0.12);
+  --na-tcal-2-bg: #ecc8ba;
+  --na-tcal-2-fg: #7a341d;
+  --na-tcal-2-bd: rgba(201, 100, 66, 0.18);
+  --na-tcal-3-bg: #df9c83;
+  --na-tcal-3-fg: #5c2412;
+  --na-tcal-3-bd: rgba(201, 100, 66, 0.24);
+  --na-tcal-4-bg: #c96442;
+  --na-tcal-4-fg: #ffffff;
+  --na-tcal-4-bd: rgba(168, 80, 51, 0.28);
+}
 /* Prism Light — Alpine Indigo-Sapphire */
 [data-na-skin="prism"] .na-tcal {
   --na-tcal-ring: rgba(91, 78, 240, 0.34);
@@ -647,6 +665,26 @@
   --na-tcal-4-bg: linear-gradient(155deg, #bc6215 0%, #96490b 100%);
   --na-tcal-4-fg: #ffffff;
   --na-tcal-4-bd: rgba(150, 73, 11, 0.28);
+}
+/* Atelier Dark */
+:root[data-dark="1"] [data-na-skin="atelier"] .na-tcal,
+[data-na-skin="atelier"][data-dark="1"] .na-tcal,
+[data-na-skin="atelier"] [data-dark="1"] .na-tcal {
+  --na-tcal-ring: rgba(218, 119, 86, 0.42);
+  --na-tcal-0-bg: rgba(236, 235, 229, 0.05);
+  --na-tcal-0-bd: rgba(236, 235, 229, 0.06);
+  --na-tcal-1-bg: rgba(218, 119, 86, 0.15);
+  --na-tcal-1-fg: #f0bca9;
+  --na-tcal-1-bd: rgba(218, 119, 86, 0.18);
+  --na-tcal-2-bg: rgba(218, 119, 86, 0.28);
+  --na-tcal-2-fg: #f7d5c8;
+  --na-tcal-2-bd: rgba(218, 119, 86, 0.26);
+  --na-tcal-3-bg: rgba(218, 119, 86, 0.48);
+  --na-tcal-3-fg: #fff5f1;
+  --na-tcal-3-bd: rgba(232, 155, 129, 0.32);
+  --na-tcal-4-bg: #c96442;
+  --na-tcal-4-fg: #ffffff;
+  --na-tcal-4-bd: rgba(242, 184, 163, 0.36);
 }
 /* Prism Dark */
 :root[data-dark="1"] [data-na-skin="prism"] .na-tcal,

@@ -146,6 +146,8 @@ export interface CliAgentsWorkspaceProps {
   bots?: readonly CliBotChoice[];
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
+  /** Timeline view is temporarily visible only to admin accounts. */
+  canViewTimeline?: boolean;
   /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
   settingsView?: ReactNode;
   /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
@@ -157,7 +159,7 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -248,7 +250,13 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     setReloadToken(token => token + 1);
     return {};
   }, [reload]);
-  const [selection, setSelectedKey] = useState<Selection>(readSelected);
+  const [selection, setSelectedKey] = useState<Selection>(() => {
+    const initial = readSelected();
+    return initial === "timeline" && !canViewTimeline ? null : initial;
+  });
+  useEffect(() => {
+    if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
+  }, [canViewTimeline, selection]);
   const selectedKey = selection === "timeline" ? null : selection;
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
@@ -463,7 +471,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
         back={listBack}
         groups={groups}
         selectedKey={showingSettings ? null : selectedKey}
-        timeline={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
+        timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
@@ -548,7 +556,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                     select(launcher.launch(request).key, keepFocus);
                   }}
                 />
-              ) : selection === "timeline" ? (
+              ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {
                 const selectedWorker = teams.index.workerBySession.get(paneSession.key);

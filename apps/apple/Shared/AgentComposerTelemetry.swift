@@ -338,7 +338,7 @@ struct AgentTelemetryControl: View {
     let telemetry: AgentComposerTelemetrySnapshot?
     let onPulse: () -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var open = false
 
     private var ringColor: Color {
@@ -439,7 +439,7 @@ struct AgentTelemetryPopover: View {
     let modelName: String?
     let telemetry: AgentComposerTelemetrySnapshot?
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var selectedProviderId = ""
     @State private var hoveredWindowId: String?
 

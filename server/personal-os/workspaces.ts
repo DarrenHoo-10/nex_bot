@@ -18,7 +18,7 @@ type App = Awaited<ReturnType<typeof createPersonalApp>>;
 /** One endpoint, separate Core databases. The original database stays in place. */
 export async function createWorkspaceService(options: AppOptions) {
   if (options.identity === false) throw new Error("账号工作区必须启用 NexorAI 登录");
-  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true });
+  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
   const directory = path.join(options.dir, "account-workspaces");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -68,7 +68,7 @@ export async function createWorkspaceService(options: AppOptions) {
       const keyMaterial = createHmac("sha256", options.key).update("nexbot-workspace-v1:" + key).digest();
       // Every workspace has its own authenticated stream handler and borrows the Core's recognizer.
       const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
-        listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false,accountWorkspaces:true });
+        listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false, accountWorkspaces: true, isAdmin: false });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
       workspaces.set(key, app); installChannels(app); app.feishu.start(); if (channelsReady) app.wecom.start(); return app;

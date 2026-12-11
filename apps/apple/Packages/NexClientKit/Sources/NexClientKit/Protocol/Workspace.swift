@@ -136,6 +136,8 @@ public struct WorkspaceState: Codable, Sendable {
     public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
+    /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
+    public var workspaceAdmin: Bool = false
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -190,6 +192,7 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)

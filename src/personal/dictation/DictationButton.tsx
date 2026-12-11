@@ -19,7 +19,7 @@ interface Props {
 }
 
 type Input = number | "keyboard" | "accessible";
-type Phase = "idle" | "recording" | "finishing";
+type Phase = "idle" | "recording" | "finishing" | "editing";
 type Zone = "send" | "cancel" | "edit";
 
 interface Session {
@@ -39,7 +39,9 @@ interface Session {
   zone: Zone;
   released: boolean;
   sendAfter: boolean;
-  preview?: string;
+  editAfter: boolean;
+  editing: boolean;
+  preview: string;
   final?: string;
 }
 
@@ -60,6 +62,8 @@ const zoneHorizontalPx = 36;
 const pillHitPadPx = 18;
 const waitingMicMs = 600;
 const slowConnectMs = 1800;
+const speechLevelThreshold = 0.12;
+const waveWeights = [0.46, 0.82, 1, 0.76, 0.5];
 const maxSeconds = Math.floor(DICTATION_MAX_MS / 1000);
 const warnSeconds = maxSeconds - 20;
 
@@ -78,6 +82,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const fieldHold = useRef<PendingFieldHold | null>(null);
   const suppressFieldClick = useRef(false);
   const previewRef = useRef<HTMLDivElement>(null);
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
   const cancelPillRef = useRef<HTMLDivElement>(null);
   const editPillRef = useRef<HTMLDivElement>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -87,10 +92,12 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const [zone, setZone] = useState<Zone>("send");
   const [micReady, setMicReady] = useState(false);
   const [serviceReady, setServiceReady] = useState(false);
+  const [heardSpeech, setHeardSpeech] = useState(false);
   const [waitingMic, setWaitingMic] = useState(false);
   const [slowConnect, setSlowConnect] = useState(false);
   const [level, setLevel] = useState(0);
   const [preview, setPreview] = useState("");
+  const [editText, setEditText] = useState("");
   const [elapsed, setElapsed] = useState(0);
   const [sendTick, setSendTick] = useState(0);
   const [touchPrimary] = useState(isTouchPrimary);
@@ -124,10 +131,12 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     setZone("send");
     setMicReady(false);
     setServiceReady(false);
+    setHeardSpeech(false);
     setWaitingMic(false);
     setSlowConnect(false);
     setLevel(0);
     setPreview("");
+    setEditText("");
     setElapsed(0);
     callbacks.current.activeChange?.(false);
   }
@@ -138,6 +147,33 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     pendingSend.current = null;
     hold.current.recording.cancel();
     clear();
+  }
+
+  function enterEditing(session: Session, text: string) {
+    if (hold.current !== session) return;
+    const resolved = text.trim() ? text : session.preview;
+    session.editing = true;
+    session.zone = "edit";
+    session.preview = resolved;
+    setZone("edit");
+    setWaitingMic(false);
+    setSlowConnect(false);
+    setLevel(0);
+    setPreview(resolved);
+    setEditText(resolved);
+    setPhase("editing");
+  }
+
+  function confirmEdit() {
+    const session = hold.current;
+    if (!session || !session.editing || !editText.trim()) return;
+    complete(session, editText, false);
+  }
+
+  function sendEdit() {
+    const session = hold.current;
+    if (!session || !session.editing || !editText.trim() || !canDirectSend(session)) return;
+    complete(session, editText, true);
   }
 
   function flashHost(target: HTMLElement | null) {
@@ -178,16 +214,21 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     return callbacks.current.canSend && Boolean(callbacks.current.send || session?.editor.form);
   }
 
-  function release(discard: boolean, sendAfter: boolean) {
+  function release(discard: boolean, sendAfter: boolean, editAfter = false) {
     const session = hold.current;
     if (!session || session.released) return;
     if (discard) { cancel(); return; }
     releasePointer(session);
     session.released = true;
-    session.sendAfter = sendAfter && canDirectSend(session);
+    session.editAfter = editAfter;
+    session.sendAfter = !editAfter && sendAfter && canDirectSend(session);
     setPhase("finishing");
-    if (session.final !== undefined) complete(session, session.final, session.sendAfter);
-    else session.recording.stop();
+    if (session.final !== undefined) {
+      if (session.editAfter) enterEditing(session, session.final);
+      else complete(session, session.final, session.sendAfter);
+    } else {
+      session.recording.stop();
+    }
   }
 
   function resolveZone(session: Session, clientX: number, clientY: number): Zone {
@@ -343,12 +384,29 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     if (box) box.scrollTop = box.scrollHeight;
   }, [preview]);
 
+  // Focus the center editor immediately when entering in-place edit mode.
+  useEffect(() => {
+    if (phase !== "editing") return;
+    const frame = requestAnimationFrame(() => {
+      const box = editInputRef.current;
+      if (!box) return;
+      box.focus();
+      const end = box.value.length;
+      box.setSelectionRange(end, end);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [phase]);
+
   // Global lifecycle, Escape cancel, and window pointer tracking for the full-screen overlay.
   useLayoutEffect(() => {
     const leave = () => { cancel(); audioCache.clear(); };
-    const hidden = () => { if (document.hidden) leave(); };
+    const hidden = () => {
+      if (!document.hidden) return;
+      if (hold.current?.editing) { audioCache.clear(); return; }
+      leave();
+    };
     const onBlur = () => {
-      if (document.hidden) { leave(); return; }
+      if (document.hidden) { hidden(); return; }
       clearFieldHold();
       // If a system permission prompt steals focus while holding, release the dark backdrop
       // so the permission dialog stays unobstructed; Android still completes the grant.
@@ -357,7 +415,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       }
     };
     const onContextMenu = (event: Event) => {
-      if (hold.current || fieldHold.current) event.preventDefault();
+      if ((hold.current && !hold.current.editing) || fieldHold.current) event.preventDefault();
     };
     const escape = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape" && hold.current) {
@@ -406,15 +464,18 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       if (finalZone === "cancel") { cancel(); return; }
       const heldMs = performance.now() - session.startedAt;
       const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
-      const hasText = session.final?.trim() || session.preview?.trim();
-      if (finalZone === "send" && heldMs < shortTapMs && moved < shortTapMovePx && !hasText) {
+      if (finalZone === "send" && heldMs < shortTapMs && moved < shortTapMovePx && !session.final?.trim() && !session.preview.trim()) {
         cancel();
         if (session.fromField && field.current === session.editor && !session.editor.readOnly && !session.editor.disabled) {
           session.editor.focus({ preventScroll: true });
         }
         return;
       }
-      release(false, finalZone === "send");
+      if (finalZone === "edit") {
+        release(false, false, true);
+        return;
+      }
+      release(false, true, false);
     };
     const onPointerCancel = (event: globalThis.PointerEvent) => {
       const pendingField = fieldHold.current;
@@ -427,8 +488,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         cancel();
         return;
       }
-      // Preserve any spoken text into the draft instead of discarding on an unexpected OS touch cancel.
-      release(false, false);
+      // Preserve any spoken text (into the center editor if in Edit zone, otherwise into the draft).
+      release(false, false, session.zone === "edit");
     };
 
     window.addEventListener("blur", onBlur);
@@ -483,27 +544,34 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       },
       preview: text => {
         const session = hold.current;
-        if (session?.recording === recording && !session.released) {
+        if (session?.recording !== recording || session.editing) return;
+        setMicReady(true);
+        setServiceReady(true);
+        if (text.trim() || !session.preview.trim()) {
           session.preview = text;
-          setMicReady(true);
-          setServiceReady(true);
           setPreview(text);
         }
       },
       level: value => {
         if (hold.current?.recording === recording && !hold.current.released) {
           setMicReady(true);
+          if (value >= speechLevelThreshold) setHeardSpeech(true);
           setLevel(current => current * 0.35 + value * 0.65);
         }
       },
       done: (text, problem) => {
         const session = hold.current;
-        if (session?.recording !== recording) return;
+        if (session?.recording !== recording || session.editing) return;
         if (problem) { clear(); callbacks.current.error(problem); return; }
-        if (session.released) complete(session, text, session.sendAfter);
-        else {
+        if (session.released) {
+          if (session.editAfter) enterEditing(session, text);
+          else complete(session, text, session.sendAfter);
+        } else {
           session.final = text;
-          if (text.trim()) setPreview(text);
+          if (text.trim()) {
+            session.preview = text;
+            setPreview(text);
+          }
         }
       },
     }, audioCache);
@@ -511,13 +579,16 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       recording, input, editor, host, captureEl, fromField,
       original: editor.value, selectionStart: editor.selectionStart, selectionEnd: editor.selectionEnd,
       startedAt: performance.now(), startX, startY, maxMove: 0, zone: "send", released: false, sendAfter: false,
+      editAfter: false, editing: false, preview: "",
     };
     setZone("send");
     setLevel(0);
     setPreview("");
+    setEditText("");
     setElapsed(0);
     setMicReady(false);
     setServiceReady(false);
+    setHeardSpeech(false);
     setWaitingMic(false);
     setSlowConnect(false);
     setPhase("recording");
@@ -565,11 +636,23 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
 
   const active = phase !== "idle";
   const finishing = phase === "finishing";
+  const editing = phase === "editing";
   const session = hold.current;
   const directSendSupported = canDirectSend(session);
-  const nearLimit = !finishing && elapsed >= warnSeconds;
+  const nearLimit = phase === "recording" && elapsed >= warnSeconds;
   const remainSec = Math.max(0, maxSeconds - elapsed);
   const hasPreview = Boolean(preview.trim());
+  const canCommitEdit = Boolean(editText.trim());
+
+  const bubbleStatus = finishing
+    ? "正在识别…"
+    : waitingMic
+      ? "请允许使用麦克风"
+      : slowConnect
+        ? "连接中…"
+        : heardSpeech
+          ? "正在识别…"
+          : "请开始说话…";
 
   const cue = finishing
     ? "整理中…"
@@ -586,49 +669,105 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
               : "松手 填入";
 
   const cueWithLimit = nearLimit && zone === "send" ? `${cue} · 剩余 ${remainSec}s` : cue;
-  const orbScale = 1 + Math.min(0.48, level * 0.48);
+
+  const waveBars = (
+    <span
+      className="dictation-wave"
+      data-connecting={!micReady || finishing || undefined}
+      aria-hidden="true"
+    >
+      {waveWeights.map((weight, index) => {
+        const scale = micReady && !finishing
+          ? 0.28 + Math.min(1, level * 1.15) * weight * 0.72
+          : 0.42;
+        return (
+          <span
+            key={index}
+            className="dictation-wave-bar"
+            style={{ "--dic-bar": scale.toFixed(3), "--dic-delay": `${index * 90}ms` } as CSSProperties}
+          />
+        );
+      })}
+    </span>
+  );
 
   const overlay = active ? (
     <div
       className="dictation-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="语音输入"
+      aria-label={editing ? "编辑语音文字" : "语音输入"}
       data-phase={phase}
       data-zone={zone}
-      onContextMenu={event => event.preventDefault()}
+      onContextMenu={event => { if (!editing) event.preventDefault(); }}
     >
       <div className="dictation-stage">
-        {hasPreview ? (
-          <div ref={previewRef} className="dictation-bubble" data-zone={zone}>
-            <span className="dictation-bubble-text">{preview}</span>
-          </div>
+        {editing ? (
+          <>
+            <div className="dictation-bubble is-editing" data-zone="edit">
+              <textarea
+                ref={editInputRef}
+                className="dictation-editor"
+                aria-label="编辑语音文字"
+                placeholder="编辑或输入文字…"
+                rows={4}
+                value={editText}
+                onChange={event => setEditText(event.currentTarget.value)}
+                onKeyDown={event => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    sendEdit();
+                  }
+                }}
+              />
+            </div>
+            <div className="dictation-edit-actions">
+              <button type="button" className="dictation-edit-btn is-cancel" onClick={cancel}>取消</button>
+              <button type="button" className="dictation-edit-btn is-confirm" disabled={!canCommitEdit} onClick={confirmEdit}>确认</button>
+              <button type="button" className="dictation-edit-btn is-send" disabled={!canCommitEdit || !directSendSupported} onClick={sendEdit}>发送</button>
+            </div>
+          </>
         ) : (
-          <div
-            className="dictation-orb"
-            data-zone={zone}
-            data-connecting={!micReady || undefined}
-            style={{ "--dic-scale": orbScale.toFixed(3) } as CSSProperties}
-            aria-hidden="true"
-          />
+          <>
+            <div className="dictation-bubble" data-zone={zone} data-empty={!hasPreview || undefined}>
+              {hasPreview ? (
+                <>
+                  <div ref={previewRef} className="dictation-bubble-scroll">
+                    <span className="dictation-bubble-text">{preview}</span>
+                  </div>
+                  <div className="dictation-bubble-live">
+                    {waveBars}
+                    <span className="dictation-bubble-live-label">{finishing ? "整理中…" : "识别中"}</span>
+                  </div>
+                </>
+              ) : (
+                <div className="dictation-bubble-empty">
+                  {waveBars}
+                  <span className="dictation-bubble-placeholder">{bubbleStatus}</span>
+                </div>
+              )}
+            </div>
+            <p className="dictation-cue" role="status" data-zone={zone}>{cueWithLimit}</p>
+          </>
         )}
-        <p className="dictation-cue" role="status" data-zone={zone}>{cueWithLimit}</p>
       </div>
 
-      <div className="dictation-dock-wrap" aria-hidden="true">
-        <div className="dictation-zones">
-          <div ref={cancelPillRef} className="dictation-zone-pill is-cancel" data-active={zone === "cancel" || undefined}>
-            <span>取消</span>
+      {!editing && (
+        <div className="dictation-dock-wrap" aria-hidden="true">
+          <div className="dictation-zones">
+            <div ref={cancelPillRef} className="dictation-zone-pill is-cancel" data-active={zone === "cancel" || undefined}>
+              <span>取消</span>
+            </div>
+            <div className="dictation-zone-spacer"/>
+            <div ref={editPillRef} className="dictation-zone-pill is-edit" data-active={zone === "edit" || undefined}>
+              <span>编辑</span>
+            </div>
           </div>
-          <div className="dictation-zone-spacer"/>
-          <div ref={editPillRef} className="dictation-zone-pill is-edit" data-active={zone === "edit" || undefined}>
-            <span>编辑</span>
+          <div className="dictation-arc" data-active={zone === "send" || undefined}>
+            <AudioLines size={22} className="dictation-arc-icon"/>
           </div>
         </div>
-        <div className="dictation-arc" data-active={zone === "send" || undefined}>
-          <AudioLines size={22} className="dictation-arc-icon"/>
-        </div>
-      </div>
+      )}
     </div>
   ) : null;
 
@@ -648,11 +787,11 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     <button
       type="button"
       className="dictation-key"
-      aria-label={finishing ? "等待识别结果" : active ? "结束听写" : "按住说话"}
+      aria-label={editing ? "编辑语音文字" : finishing ? "等待识别结果" : active ? "结束听写" : "按住说话"}
       title="按住说话"
-      aria-pressed={active && !finishing}
+      aria-pressed={active && !finishing && !editing}
       aria-busy={finishing}
-      disabled={disabled || finishing}
+      disabled={disabled || finishing || editing}
       onPointerDown={pointerDown}
       onContextMenu={event => event.preventDefault()}
       onKeyDown={event => key(event, true)}

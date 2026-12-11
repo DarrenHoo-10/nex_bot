@@ -462,11 +462,9 @@ struct AgentImageMessage: View {
                 }
                 if !bodyText.isEmpty {
                     AgentUserCaptionView(caption: bodyText)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(
-                            LinearGradient(colors: [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: Bubble.user
-                        )
+                        .padding(.horizontal, 15).padding(.vertical, 10)
+                        .background(Theme.nexAgentUserBubble, in: Bubble.user)
+                        .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
                 }
                 if !parsedAnn.annotations.isEmpty {
                     AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
@@ -553,9 +551,9 @@ private struct AgentUserCaptionView: View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
             Text(caption)
-                .font(.system(size: 14.5))
+                .font(.system(size: 15))
                 .lineSpacing(4)
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
         } else {
             VStack(alignment: .leading, spacing: 6) {
@@ -593,7 +591,7 @@ private struct AgentUserQuoteCard: View {
         let card = Text(text)
             .font(.system(size: 13))
             .lineSpacing(3)
-            .foregroundStyle(Color.white.opacity(0.92))
+            .foregroundStyle(Theme.nexAgentInk.opacity(0.84))
             .multilineTextAlignment(.leading)
             .lineLimit(isLong && !expanded ? 3 : nil)
             .fixedSize(horizontal: false, vertical: true)
@@ -602,15 +600,15 @@ private struct AgentUserQuoteCard: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.white.opacity(0.14))
+                    .fill(Theme.nexAgentInk.opacity(0.055))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                    .stroke(Theme.nexAgentInk.opacity(0.10), lineWidth: 1)
             )
             .overlay(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.white.opacity(0.74))
+                    .fill(Theme.nexAgentInk.opacity(0.38))
                     .frame(width: 2.5)
                     .padding(.leading, 5)
                     .padding(.vertical, 7)
@@ -644,9 +642,9 @@ private struct AgentUserInlineText: View {
                 return nil
             }.joined()
             Text(plain)
-                .font(.system(size: 14.5))
+                .font(.system(size: 15))
                 .lineSpacing(4)
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
         } else {
             Text(Self.attributed(segments))
@@ -661,8 +659,8 @@ private struct AgentUserInlineText: View {
             switch segment {
             case .text(let text):
                 var run = AttributedString(text)
-                run.font = .system(size: 14.5)
-                run.foregroundColor = .white
+                run.font = .system(size: 15)
+                run.foregroundColor = Theme.nexAgentInk
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -673,13 +671,13 @@ private struct AgentUserInlineText: View {
                 }
                 if needsLeadSpace {
                     var lead = AttributedString(" ")
-                    lead.font = .system(size: 14.5)
+                    lead.font = .system(size: 15)
                     result.append(lead)
                 }
                 var chip = AttributedString(" ❝ 引用 ")
                 chip.font = .system(size: 12, weight: .medium)
-                chip.foregroundColor = Color.white.opacity(0.96)
-                chip.backgroundColor = Color.white.opacity(0.20)
+                chip.foregroundColor = Theme.nexAgentInk.opacity(0.88)
+                chip.backgroundColor = Theme.nexAgentInk.opacity(0.09)
                 result.append(chip)
                 let needsTrailSpace: Bool
                 if index + 1 < segments.count, case .text(let next) = segments[index + 1] {

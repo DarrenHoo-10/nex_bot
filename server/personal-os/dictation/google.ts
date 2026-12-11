@@ -126,14 +126,16 @@ class GoogleSession implements RecognitionSession {
   private update(message: GoogleResponse) {
     if (this.closed || !message.results?.length) return;
     let interim = "";
+    let hasText = false;
     for (const result of message.results) {
       const text = result.alternatives?.[0]?.transcript;
       if (!text) continue;
+      hasText = true;
       // The API supplies word spacing. Never trim a segment or add spaces between Chinese phrases.
       if (result.isFinal) this.committed += text;
       else interim += text;
     }
-    this.events.transcript(this.committed + interim, false);
+    if (hasText) this.events.transcript(this.committed + interim, false);
   }
 
   write(pcm: Buffer) {

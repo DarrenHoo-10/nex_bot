@@ -251,7 +251,7 @@ struct AgentSessionDetail: View {
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var forking = false
     @State private var statsOverview: CliStatsOverviewResponse?
     @State private var statsQuotas: CliStatsQuotasResponse?
@@ -1467,7 +1467,7 @@ private struct AgentTranscript: View {
     var onEdit: ((String, String) -> Void)?
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var following = true
     @State private var visibleTurns = AgentVisibleTurnsBox()
     @State private var activeTurnID: String?
@@ -2586,9 +2586,9 @@ struct AgentRequestCard: View {
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
         .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.08), radius: 10, y: 3)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+        .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
     }
 
     private var questionIsland: some View {
@@ -2642,9 +2642,9 @@ struct AgentRequestCard: View {
             }
         }
         .padding(16)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.08), radius: 10, y: 3)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+        .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
     }
 
     private func questionSection(
@@ -2849,7 +2849,7 @@ private struct AgentComposer: View {
     let onOpenNotes: () -> Void
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
+    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var localCelebrate = 0
     @State private var editing: CliQueuedEntry?
@@ -3286,25 +3286,12 @@ private struct AgentComposer: View {
             .padding(.horizontal, dictating ? 10 : 0)
             .padding(.vertical, dictating ? 8 : 0)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Theme.nexAgentAccent.opacity(composerFocused || running ? 0.16 : 0.08),
-                                 Theme.nexAgentAccent2.opacity(composerFocused || running ? 0.14 : 0.06)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .blur(radius: 16)
-                .padding(-6)
-        )
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(composerFocused && !dictating ? Theme.nexAgentAccent : Theme.nexAgentBorderStrong, lineWidth: composerFocused && !dictating ? 1.5 : 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(composerFocused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1)
         )
-        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 16)
+        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
         .onChange(of: [session.key, revision?.messageId ?? ""]) { dictation.cancel() }
         .overlay(alignment: .topTrailing) {
             if companionsEnabled {
@@ -3312,7 +3299,7 @@ private struct AgentComposer: View {
                     .offset(x: -16, y: -22)
             }
         }
-        .shadow(color: composerFocused && !dictating ? Theme.nexAgentRing : Theme.shadowInk.opacity(0.05), radius: composerFocused && !dictating ? 6 : 8, y: 2)
+        .shadow(color: Theme.shadowInk.opacity(composerFocused && !dictating ? 0.06 : 0.035), radius: composerFocused && !dictating ? 8 : 5, y: 2)
     }
 
     private var composerNotesPopover: some View {

@@ -123,6 +123,8 @@ export interface State {
   hostDeviceId?: string;
   /** Agent mode summary; absent from a Core that predates it. */
   cliAgents?: { waiting: number; running: number };
+  /** True for the Core's primary/admin workspace; false for isolated non-admin account workspaces. */
+  workspaceAdmin?: boolean;
   node: { hosted?: boolean; status: string; origin: string; root: string; exec: boolean; computer?: boolean; computerSupported?: boolean; deviceId?: string; connected: boolean; unknownCalls: RecordRow[] };
   dataDir: string; address: string; lanEnabled: boolean;
 }
