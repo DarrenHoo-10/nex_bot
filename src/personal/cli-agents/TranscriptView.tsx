@@ -513,13 +513,17 @@ const BlockView = memo(function BlockView({
   }
 });
 
-/** The agent is working on the turn: NexBot's three dots in the conversation; what is happening is only read out.
+/** The agent is working on the turn: signature animated harness mark + three fluid breathing dots.
  * The agent's name heads it only when nothing of this reply is shown yet. */
 export function WorkingRow({ engine, label, byline }: { engine?: CliEngine; label: string; byline: boolean }) {
+  const activeEngine = engine ?? "claude";
   return (
-    <div className="cli-msg is-assistant na-working" data-testid="cli-working">
-      {byline ? <div className="na-byline"><HarnessMark agentId={engine ?? "claude"}/><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
-      <div className="na-working-dots" role="status" aria-label={label}><span aria-hidden="true"/><span aria-hidden="true"/><span aria-hidden="true"/></div>
+    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
+      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} animated /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
+      <div className="na-working-indicator">
+        {!byline && engine ? <HarnessMark agentId={engine} size="sm" bare animated /> : null}
+        <div className="na-working-dots" role="status" aria-label={label}><span aria-hidden="true"/><span aria-hidden="true"/><span aria-hidden="true"/></div>
+      </div>
     </div>
   );
 }

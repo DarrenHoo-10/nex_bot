@@ -34,3 +34,85 @@
 .harness-mark[data-size='sm'][data-harness='doubao-work'] svg,
 .harness-mark[data-size='sm'][data-harness='agy'] svg { width: 12px; height: 12px; }
 .harness-mark[data-size='sm'][data-harness='workbuddy'] svg { width: 14px; height: 14px; }
+
+/* Bare inline glyph (used in live working row without tile chrome) */
+.harness-mark[data-bare='1'] {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+.harness-mark[data-bare='1'] svg { width: 15px; height: 15px; }
+.harness-mark[data-bare='1'][data-harness='codex'],
+.harness-mark[data-bare='1'][data-harness='zcode'] {
+  color: var(--na-ink, currentColor) !important;
+}
+
+/* Per-harness signature live animations (GPU-only transform + opacity) */
+.harness-mark[data-animated='1'] svg,
+.na-engine[data-tone='running'] .harness-mark svg {
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+/* Claude Code: warm terracotta starburst rotation + gentle bloom */
+.harness-mark[data-animated='1'][data-harness='claude-code'] svg {
+  animation: na-harness-claude 3.6s linear infinite;
+}
+.na-engine[data-tone='running'] .harness-mark[data-harness='claude-code'] svg {
+  animation: na-harness-claude 5.2s linear infinite;
+}
+@keyframes na-harness-claude {
+  0% { transform: rotate(0deg) scale(0.92); opacity: 0.84; }
+  50% { transform: rotate(180deg) scale(1.07); opacity: 1; }
+  100% { transform: rotate(360deg) scale(0.92); opacity: 0.84; }
+}
+
+/* Codex (ChatGPT): precision 6-petal blossom continuous spin */
+.harness-mark[data-animated='1'][data-harness='codex'] svg {
+  animation: na-harness-codex 3.2s linear infinite;
+}
+.na-engine[data-tone='running'] .harness-mark[data-harness='codex'] svg {
+  animation: na-harness-codex 4.8s linear infinite;
+}
+@keyframes na-harness-codex {
+  0% { transform: rotate(0deg); opacity: 0.86; }
+  50% { transform: rotate(180deg); opacity: 1; }
+  100% { transform: rotate(360deg); opacity: 0.86; }
+}
+
+/* Antigravity: weightless zero-G levitation + subtle aerodynamic tilt */
+.harness-mark[data-animated='1'][data-harness='agy'] svg {
+  animation: na-harness-agy 1.9s ease-in-out infinite;
+}
+.na-engine[data-tone='running'] .harness-mark[data-harness='agy'] svg {
+  animation: na-harness-agy 2.4s ease-in-out infinite;
+}
+@keyframes na-harness-agy {
+  0%, 100% { transform: translate3d(0, 1.2px, 0) rotate(-2deg) scale(0.96); }
+  50% { transform: translate3d(0, -2.2px, 0) rotate(2deg) scale(1.04); }
+}
+
+/* ZCode: crisp geometric terminal pulse */
+.harness-mark[data-animated='1'][data-harness='zcode'] svg {
+  animation: na-harness-zcode 1.45s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+.na-engine[data-tone='running'] .harness-mark[data-harness='zcode'] svg {
+  animation: na-harness-zcode 1.9s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+@keyframes na-harness-zcode {
+  0%, 100% { transform: scale(0.91); opacity: 0.68; }
+  45% { transform: scale(1.10); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .harness-mark[data-animated='1'] svg,
+  .na-engine[data-tone='running'] .harness-mark svg {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}

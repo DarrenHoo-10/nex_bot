@@ -42,6 +42,7 @@ private struct AgentChip: View {
 struct AgentByline: View {
     let engine: CliEngine
     var ts: Int? = nil
+    var running: Bool = false
 
     private var timeText: String? {
         guard let ts, ts > 0 else { return nil }
@@ -51,7 +52,7 @@ struct AgentByline: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            AgentEngineIcon(engine: engine, tone: .idle, size: 17)
+            AgentEngineIcon(engine: engine, tone: running ? .running : .idle, size: 17, showStatusDot: false)
             Text(agentName(engine)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
             if let timeText {
                 Text(timeText).font(.system(size: 11)).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
@@ -60,34 +61,66 @@ struct AgentByline: View {
     }
 }
 
-/// The agent is working on the turn: NexBot's three dots in the conversation, with what is happening under them.
+/// The agent is working on the turn: signature per-harness animated glyph + borderless fluid three-dot breathing wave.
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
     var byline = false
-    @State private var phase = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var dotColor: Color {
+        switch engine {
+        case .claude: Color(hex: 0xD97757)
+        case .codex: Color(hex: 0x10A37F)
+        case .agy: Color(hex: 0x3186FF)
+        case .zcode: Theme.nexAgentInk.opacity(0.68)
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if byline { AgentByline(engine: engine) }
-            HStack(spacing: 5) {
-                ForEach(0..<3) { i in
-                    Circle().fill(Theme.muted).frame(width: 5, height: 5)
-                        .opacity(phase == i ? 1 : 0.4).offset(y: phase == i ? -2 : 0)
+        VStack(alignment: .leading, spacing: 5) {
+            if byline { AgentByline(engine: engine, running: true) }
+            HStack(spacing: 8) {
+                if !byline {
+                    AgentHarnessAnimatedGlyph(engine: engine, size: 15, animated: true, adaptiveBareTint: true)
+                }
+                if reduceMotion {
+                    dotsRow(at: 0, staticMode: true)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        dotsRow(at: context.date.timeIntervalSinceReferenceDate, staticMode: false)
+                    }
+                }
+                if engine != .codex {
+                    Text(label)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentMuted)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 11)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .shadow(color: Theme.shadowInk.opacity(0.06), radius: 2, y: 1)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 2)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
-            if engine != .codex {
-                Text(label).font(.caption2).foregroundStyle(Theme.muted).padding(.leading, 4)
-            }
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                withAnimation(.easeInOut(duration: 0.25)) { phase = (phase + 1) % 3 }
+    }
+
+    private func dotsRow(at time: TimeInterval, staticMode: Bool) -> some View {
+        let cycle = (time / 1.35).truncatingRemainder(dividingBy: 1.0)
+        return HStack(spacing: 6) {
+            ForEach(0..<3, id: \.self) { index in
+                let offset = Double(index) * 0.12
+                let local = (cycle - offset + 1.0).truncatingRemainder(dividingBy: 1.0)
+                // Smooth pulse peak over the first 68% of the cycle, calm rest for the tail.
+                let wave = staticMode ? 0.55 : (local < 0.68 ? 0.5 - 0.5 * cos((local / 0.68) * 2.0 * .pi) : 0.0)
+                let scale = staticMode ? 1.0 : (0.72 + 0.40 * wave)
+                let opacity = staticMode ? 0.68 : (0.26 + 0.69 * wave)
+                let yOffset = staticMode ? 0.0 : (-2.5 * wave)
+                Circle()
+                    .fill(dotColor.opacity(0.84))
+                    .frame(width: 5.5, height: 5.5)
+                    .scaleEffect(scale)
+                    .opacity(opacity)
+                    .offset(y: yOffset)
             }
         }
     }
