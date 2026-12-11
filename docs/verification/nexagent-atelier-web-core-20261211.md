@@ -34,4 +34,21 @@
 ## 验证边界与未验证项
 
 - 本次仅发布 Core + Web UI，未打包和发布四端桌面/移动客户端，README 与官网客户端下载版本保持 0.9.88 不变。
-- GitHub Actions CI run `48776109222` 中 `typecheck + lint` 与 `Kotlin tests + Android fixtures` 已通过，`core tests` 结果需待其结束后核对。
+- GitHub Actions CI run `48776109222` 中 `typecheck + lint` 与 `Kotlin tests + Android fixtures` 已通过，`core tests` 中 2,930 / 2,931 项通过（唯一失败项为无关旧用例 `server/personal-os/secrets-p1.test.ts:407` 的固定日期过期约束）。
+
+---
+
+## 补充部署：Codex 经典 ChatGPT 图标与 Harness 专属运行动效（2026-12-12）
+
+- 生产提交：`main` @ `ba4925b0bfbc908a8664ab89aa993f52cddf0d69`
+- Mac Air 线上发布目录：`~/nexbot/releases/main-ba4925b0-20261212`（由 `main-60e13a65-20261211` 切换）
+- 切换前备份：`~/nexbot/backups/main-ba4925b0-20261212-pre-2`
+- 变更内容：
+  1. 将 Codex 图标替换为经典 ChatGPT / OpenAI 六瓣交织花结（白底 `#FFFFFF` + `#E4E4E7` 细边 + `#111111` 矢量图，Web 与 Apple 原生同步）。
+  2. 优化 Agent 输出/执行中动效：去掉白色聊天气泡，改为无框流体呼吸三点与活动行微光扫过；并为 Claude（星芒旋转绽放）、Codex（六瓣花结匀速旋转）、Antigravity（反重力失重悬浮）、ZCode（极客终端脉冲）分别定制四端专属运行动效。
+- 验证结果：
+  - 静态检查：`pnpm lint`、`pnpm typecheck`、`pnpm i18n:check` 全部通过。
+  - Mac Air 隔离候选校验（`verify-candidate.mjs`）通过（`/health` 200、`/api/state` & `/api/cli-agents` 401、跨站 WS 403、鉴权 WS 101）。
+  - Detached 切换（`deploy.py`）通过（8 个工作区业务表哈希一致，本地与公网 17 个资源逐字节一致；首次尝试因启动瞬间后台记忆索引刷新 `memory_documents` 触发自动回滚，重试切换一次通过）。
+  - 本机独立公网验收（`verify-public.mjs`）：`{"passed":true,"origin":"https://bot.nexorai.com.cn","health":200,"state401":true,"cliAgents401":true,"referenced":3,"assetsCompared":17,"stream401ThroughRelay":true}`。
+- 边界说明：本次仍仅部署 Core + Web 端供预览，四端客户端安装包与 README / 官网客户端版本保持 0.9.88 未动。
