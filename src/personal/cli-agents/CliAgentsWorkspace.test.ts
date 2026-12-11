@@ -779,11 +779,22 @@ describe("session pane", () => {
     const progress = container.querySelector(".message-progress")!;
     expect(progress.textContent).toContain("先看看");
     expect(progress.querySelector(".na-byline, [aria-label='复制']")).toBeNull();
-    // the running turn already has a reply: the dots follow it without another name, inside the transcript
+    // the running turn already has a reply: the working indicator follows it without another name, with live status text beside it
     const working = container.querySelector("[data-testid=cli-transcript] [data-testid=cli-working]")!;
     expect(working.querySelector(".na-byline")).toBeNull();
     expect(working.querySelectorAll(".na-working-dots > span")).toHaveLength(3);
-    expect(working.textContent).toBe("");
+    expect(working.querySelector(".na-working-cmd")?.textContent).toBeTruthy();
+    expect(working.textContent).not.toContain("Claude Code");
+  });
+
+  it("shows the active running tool command beside the working indicator", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [
+      { kind: "user", id: "u1", ts: 1, text: "帮我检查一下" },
+      { kind: "tool", id: "t1", ts: 2, name: "Bash", input: "git status --short", status: "running" },
+    ] });
+    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+    const cmd = container.querySelector("[data-testid=cli-working] .na-working-cmd");
+    expect(cmd?.textContent).toBe("运行 git status --short");
   });
 
   it("only changes each operation list when its own summary is clicked", async () => {

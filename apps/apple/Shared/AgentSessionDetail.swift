@@ -263,6 +263,8 @@ struct AgentSessionDetail: View {
     @State private var pending: [AgentPendingSend] = []
     @State private var revision: AgentRevision?
     @State private var hiddenMessageIds: Set<String> = []
+    @State private var branchingSession = false
+    @State private var branchError: String?
     @State private var expandedActivities: Set<String> = []
 
     // Right side pane & Team panel state
@@ -329,6 +331,11 @@ struct AgentSessionDetail: View {
             hiddenMessageIds = []
             terminalMounted = false
             teamPanelOpen = false
+        }
+        .alert("分支会话启动失败", isPresented: Binding(get: { branchError != nil }, set: { if !$0 { branchError = nil } })) {
+            Button("知道了", role: .cancel) { branchError = nil }
+        } message: {
+            Text(branchError ?? "")
         }
         .sheet(isPresented: $forking, onDismiss: {
             forkItemId = nil
@@ -399,6 +406,19 @@ struct AgentSessionDetail: View {
         } ?? ""
         let sideCount = model.sideSessions(of: key).count
 
+        let canForkCliSession: Bool = {
+            guard !CliLaunches.isLaunchKey(session.key),
+                  !model.isTeamWorker(session),
+                  CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil,
+                  model.device(session.deviceId)?.cliAgents?.forkEngines?.contains(session.engine) == true else {
+                return false
+            }
+            if let parent = model.parentKey(of: session), model.workbenchMeta[parent]?.parent != nil {
+                return false
+            }
+            return true
+        }()
+
         let conversationColumn = VStack(spacing: 0) {
             #if os(macOS)
             macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
@@ -433,10 +453,20 @@ struct AgentSessionDetail: View {
                         Task { try? await model.interrupt(session.key, requestId: nil) }
                     }
                 },
-                branch: workspace.bots.isEmpty ? nil : { itemId in
-                    forkItemId = itemId
-                    forking = true
-                },
+                branching: branchingSession,
+                branch: canForkCliSession ? { _ in
+                    guard !branchingSession else { return }
+                    branchingSession = true
+                    Task {
+                        defer { branchingSession = false }
+                        do {
+                            let forkedKey = try await model.forkWorkbenchSession(session, title: "", kind: .fork, requestId: UUID().uuidString)
+                            onKeyChange(forkedKey)
+                        } catch {
+                            branchError = CliErrorText.text(for: error, fallback: "分支会话启动失败")
+                        }
+                    }
+                } : nil,
                 onNote: { item in
                     noteDraft = AgentNoteDraft(messageId: item.id, quote: item.text)
                     openInspector(.notes)
@@ -1440,6 +1470,7 @@ private struct AgentTranscript: View {
     var hiddenIds: Set<String> = []
     var onSelectSession: ((CliSessionKey) -> Void)?
     var onEdit: ((String, String) -> Void)?
+    var branching = false
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
@@ -1469,6 +1500,32 @@ private struct AgentTranscript: View {
     private static let timelineTrailingInset: CGFloat = 2
     private static func trailingPad(hasTimeline: Bool) -> CGFloat { hasTimeline ? 26 : padH }
     #endif
+
+    private static func liveWorkingCommand(in items: [CliItem]) -> String? {
+        var latestItem: CliItem?
+        for item in items.reversed() {
+            if item.kind == .user { break }
+            if latestItem == nil { latestItem = item }
+            if item.kind == .tool && item.status == .running {
+                let kind = AgentToolKind.classify(item.name)
+                let summary = CliTranscript.toolSummary(kind == .message ? (item.output ?? item.input) : item.input)
+                switch kind {
+                case .shell: return summary.isEmpty ? "运行命令" : "运行 \(summary)"
+                case .read: return summary.isEmpty ? "读取文件" : "读取 \(summary)"
+                case .edit: return summary.isEmpty ? "编辑文件" : "编辑 \(summary)"
+                case .search: return summary.isEmpty ? "搜索内容" : "搜索 \(summary)"
+                case .message:
+                    let sender = item.input.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let who = sender.isEmpty ? "协作者" : sender
+                    return summary.isEmpty ? "接收 \(who) 消息" : "\(who) · \(summary)"
+                default:
+                    return summary.isEmpty ? item.name : "\(item.name) · \(summary)"
+                }
+            }
+        }
+        if latestItem?.kind == .thinking { return "正在思考…" }
+        return nil
+    }
 
     var body: some View {
         let _ = nexAgentSkinRaw
@@ -1509,6 +1566,7 @@ private struct AgentTranscript: View {
         let displayState = displayRows(from: rows)
         let displayList = displayState.rows
         let hasAssistantInCurrentTurn = displayState.seenAssistant
+        let liveCommand = working != nil ? Self.liveWorkingCommand(in: baseItems) : nil
         #if os(macOS)
         let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: displayList), query: findQuery) : []
         let findIndex: Int = {
@@ -1616,7 +1674,7 @@ private struct AgentTranscript: View {
                                 if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 if uploading { Text("正在上传附件").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
-                                if let working { AgentWorkingRow(engine: engine, label: working, byline: echo != nil || !sent.isEmpty || !hasAssistantInCurrentTurn) }
+                                if let working { AgentWorkingRow(engine: engine, label: working, command: liveCommand, byline: echo != nil || !sent.isEmpty || !hasAssistantInCurrentTurn) }
                                 Color.clear.frame(height: 1).id("bottom")
                                     .onAppear { following = true }
                                     .onDisappear { following = false }
@@ -1946,7 +2004,7 @@ private struct AgentBlockView: View {
             if let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
-                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branch: branch, onNote: onNote, pages: pages)
+                AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branching: branching, branch: branch, onNote: onNote, pages: pages)
             }
         case .activity(let id, let items):
             AgentActivity(items: items, open: Binding(get: { expandedActivities.contains(id) }, set: { open in
@@ -1969,6 +2027,7 @@ private struct AgentReplyText: View {
     var autoTranslate = true
     var debounceTranslate = false
     var actions = true
+    var branching = false
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     var pages: [String]? = nil
@@ -2060,7 +2119,7 @@ private struct AgentReplyText: View {
             translationControl
             if let pages, !pages.isEmpty { AgentPageCards(paths: pages) }
             if actions {
-                HStack(spacing: 8) {
+                HStack(spacing: 14) {
                     Button {
                         #if os(macOS)
                         NSPasteboard.general.clearContents()
@@ -2074,22 +2133,45 @@ private struct AgentReplyText: View {
                             copied = false
                         }
                     } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .foregroundStyle(copied ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                        HStack(spacing: 4) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text(copied ? "已复制" : "复制")
+                        }
+                        .foregroundStyle(copied ? Theme.nexAgentAccent : Theme.nexAgentMuted.opacity(0.78))
                     }
                     .help(copied ? "已复制" : "复制")
                     .accessibilityLabel("复制")
                     if let branch {
-                        Button { branch(item.id) } label: { Image(systemName: "arrow.triangle.branch") }
-                            .help("分支到新聊天").accessibilityLabel("分支到新聊天")
+                        Button { branch(item.id) } label: {
+                            HStack(spacing: 4) {
+                                if branching {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.triangle.branch")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                Text(branching ? "分支中…" : "分支")
+                            }
+                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
+                        }
+                        .disabled(branching)
+                        .help("分支到新会话").accessibilityLabel("分支到新会话")
                     }
                     if let onNote {
-                        Button { onNote(item) } label: { Image(systemName: "note.text.badge.plus") }
-                            .help("添加到会话笔记").accessibilityLabel("记笔记")
+                        Button { onNote(item) } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "note.text.badge.plus")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text("笔记")
+                            }
+                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
+                        }
+                        .help("添加到会话笔记").accessibilityLabel("记笔记")
                     }
                 }
-                .buttonStyle(.borderless).font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
-                .padding(.top, 2)
+                .buttonStyle(.borderless).font(.system(size: 12))
+                .padding(.top, 5)
             }
         }
         .task(id: taskRequest) {

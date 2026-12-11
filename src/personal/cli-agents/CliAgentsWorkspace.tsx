@@ -279,6 +279,20 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     onExitSettings?.();
   }, [onExitSettings]);
 
+  const canForkCliSession = useCallback((target: CliSessionView, dev: CliDeviceView | undefined) => {
+    if (isLaunchKey(target.key)) return false;
+    if (teams.index.workerBySession.has(target.key)) return false;
+    const parent = listMeta.get(target.key)?.parent;
+    if (parent && listMeta.get(parent)?.parent) return false;
+    return !!dev?.online && dev.cliAgents?.terminal?.ready !== false && !!dev.cliAgents?.forkEngines?.includes(target.engine);
+  }, [teams.index.workerBySession, listMeta]);
+
+  const forkCliSession = useCallback(async (target: CliSessionView) => {
+    const res = await runWorkbenchAction("fork", target);
+    if (!res.key) throw new Error("分支会话启动失败");
+    select(res.key);
+  }, [runWorkbenchAction, select]);
+
   useEffect(() => {
     if (!isLaunchKey(selection)) writeSelected(selection);
   }, [selection]);
@@ -564,13 +578,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                 const leadTitle = selectedLead ? (listMeta.get(selectedLead.key)?.title || sessionTitle(selectedLead)) : selectedWorker?.run.title;
                 const selectedTeamRuns = teams.index.runsByLead.get(paneSession.key);
                 const selectedDevice = devices.find((d) => d.id === paneSession.deviceId);
-                const selectedParent = listMeta.get(paneSession.key)?.parent;
-                const atForkLimit = !!(selectedParent && listMeta.get(selectedParent)?.parent);
-                const canForkTakeover = !isLaunchKey(paneSession.key)
-                  && !atForkLimit
-                  && !!selectedDevice?.online
-                  && selectedDevice.cliAgents?.terminal?.ready !== false
-                  && !!selectedDevice.cliAgents?.forkEngines?.includes(paneSession.engine);
+                const canForkTakeover = canForkCliSession(paneSession, selectedDevice);
                 return (
                 <SessionPane
                   key={logicalPaneKey(paneSession.key)}
@@ -593,7 +601,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                     if (!res.key) throw new Error("分支会话启动失败");
                     return res.key;
                   } : undefined}
-                  onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: paneSession, itemId }) : undefined}
+                  onBranchReply={canForkTakeover ? () => forkCliSession(paneSession) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}
@@ -654,7 +662,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
                   local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
                   onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
-                : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={bots?.length && onOpenTopic ? itemId => setForking({ session: side, itemId }) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
+                : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={canForkCliSession(side, devices.find(d => d.id===side.deviceId)) ? () => forkCliSession(side) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
                 : sideDraft && <section className="na-side-blank"><Composer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}

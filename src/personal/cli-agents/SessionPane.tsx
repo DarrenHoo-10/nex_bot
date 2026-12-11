@@ -43,7 +43,7 @@ export interface SessionPaneProps {
   onFork?(): void;
   /** fork an externally opened session into a managed nex_bot terminal */
   onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
-  onBranchReply?(itemId: string): void;
+  onBranchReply?(itemId: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   onTerminalOpen?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
@@ -113,6 +113,21 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   },[teamOpen]);
   // Core keeps the notes; the isolated review fixture keeps them in the tab
   const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
+  const [branching, setBranching] = useState(false);
+  const [branchError, setBranchError] = useState("");
+  useEffect(() => { setBranching(false); setBranchError(""); }, [session.key]);
+  const handleBranchReply = useMemo(() => (onBranchReply ? async (itemId: string) => {
+    if (branching) return;
+    setBranching(true);
+    setBranchError("");
+    try {
+      await onBranchReply(itemId);
+    } catch (cause) {
+      setBranchError(cause instanceof Error && cause.message ? cause.message : "分支会话启动失败");
+    } finally {
+      setBranching(false);
+    }
+  } : undefined), [onBranchReply, branching]);
   const [items,setItems]=useState<CliItem[]>([]);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   useEffect(() => {
@@ -522,10 +537,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         </div>
       ) : null}
       {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
+      {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={effectiveQueue?.entries} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={onBranchReply} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={effectiveQueue?.entries} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}

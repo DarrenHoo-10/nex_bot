@@ -263,8 +263,8 @@ export const CORE_STREAM_STABLE_MS = 1500;
 
 interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
 
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch, after }: {
-  source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void;
+export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after }: {
+  source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
   /** shown under the text, above copy and branch (the turn's page cards) */
   after?: ReactNode;
 }) {
@@ -361,10 +361,12 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
     {after}
     {actions && <div className="na-reply-actions">
       <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
-        <CopyIcon size={15} aria-hidden="true" />
+        <CopyIcon size={13} strokeWidth={1.75} aria-hidden="true" />
+        <span>{copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"}</span>
       </button>
-      {onBranch && <button type="button" aria-label="分支到新聊天" title="分支到新聊天" onClick={onBranch}>
-        <GitBranch size={15} aria-hidden="true" />
+      {onBranch && <button type="button" aria-label="分支到新会话" title="分支到新会话" disabled={branching} onClick={onBranch}>
+        {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
+        <span>{branching ? "分支中…" : "分支"}</span>
       </button>}
     </div>}
   </>;
@@ -406,6 +408,7 @@ interface BlockViewProps {
   coreDebounce?: boolean;
   coreVerdict?: CliTranslationVerdictRecord;
   onBranch?: (messageId: string) => void;
+  branching?: boolean;
   progress?: ReactNode;
   canAnnotate?: boolean;
   notes?: Note[];
@@ -433,6 +436,7 @@ const BlockView = memo(function BlockView({
   coreDebounce,
   coreVerdict,
   onBranch,
+  branching = false,
   progress,
   canAnnotate = false,
   notes = NO_NOTES,
@@ -483,6 +487,7 @@ const BlockView = memo(function BlockView({
         <ReplyText
           actions={actions}
           onBranch={handleBranch}
+          branching={branching}
           source={block.item.text}
           local={local}
           core={core}
@@ -523,11 +528,10 @@ const GEMINI_SPARKLE_PATH =
   "M12 1C12 7.075 7.075 12 1 12C7.075 12 12 16.925 12 23C12 16.925 16.925 12 23 12C16.925 12 12 7.075 12 1Z";
 
 function GeminiSparkleSvg() {
-  const uid = useId().replace(/:/g, "");
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "gem";
   return (
     <svg viewBox="0 0 24 24" focusable="false">
       <defs>
-        <clipPath id={`${uid}-c`}><path d={GEMINI_SPARKLE_PATH} /></clipPath>
         <radialGradient id={`${uid}-r`} cx="19" cy="5" r="12" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#EA4335" /><stop offset="62%" stopColor="#EA4335" stopOpacity="0.85" /><stop offset="100%" stopColor="#EA4335" stopOpacity="0" />
         </radialGradient>
@@ -538,12 +542,10 @@ function GeminiSparkleSvg() {
           <stop offset="0%" stopColor="#34A853" /><stop offset="62%" stopColor="#34A853" stopOpacity="0.88" /><stop offset="100%" stopColor="#34A853" stopOpacity="0" />
         </radialGradient>
       </defs>
-      <g clipPath={`url(#${uid}-c)`}>
-        <rect x="-2" y="-2" width="28" height="28" fill="#4285F4" />
-        <rect x="-2" y="-2" width="28" height="28" fill={`url(#${uid}-r)`} />
-        <rect x="-2" y="-2" width="28" height="28" fill={`url(#${uid}-y)`} />
-        <rect x="-2" y="-2" width="28" height="28" fill={`url(#${uid}-g)`} />
-      </g>
+      <path d={GEMINI_SPARKLE_PATH} fill="#4285F4" />
+      <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-r)`} />
+      <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-y)`} />
+      <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-g)`} />
     </svg>
   );
 }
@@ -552,7 +554,7 @@ const NEXAGENT_COMPANION_PATH =
   "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
 
 function NexAgentCompanionSvg() {
-  const uid = useId().replace(/:/g, "");
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "na";
   return (
     <svg viewBox="0 0 512 512" focusable="false">
       <defs>
@@ -570,12 +572,93 @@ function NexAgentCompanionSvg() {
   );
 }
 
+/** Concise one-line description of what the agent is currently executing in the active turn. */
+export function liveWorkingCommand(items: readonly CliItem[]): string | undefined {
+  let latestItem: CliItem | undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.kind === "user") break;
+    if (!latestItem) latestItem = item;
+    if (item.kind === "tool" && item.status === "running") {
+      const category = toolCategory(item);
+      const summary = toolSummary(category === "message" ? (item.output ?? item.input) : item.input);
+      switch (category) {
+        case "shell": return summary ? `运行 ${summary}` : "运行命令";
+        case "read": return summary ? `读取 ${summary}` : "读取文件";
+        case "edit": return summary ? `编辑 ${summary}` : "编辑文件";
+        case "search": return summary ? `搜索 ${summary}` : "搜索内容";
+        case "message": {
+          const sender = item.input.trim() || "协作者";
+          return summary ? `${sender} · ${summary}` : `接收 ${sender} 消息`;
+        }
+        default: return summary ? `${item.name} · ${summary}` : item.name;
+      }
+    }
+  }
+  if (latestItem?.kind === "thinking") return "正在思考…";
+  return undefined;
+}
+
+/** Style 1: soft luminance shimmer sweep with clean two-phase non-overlapping swap. */
+function LiveWorkingCommand({ text }: { text: string }) {
+  const [shown, setShown] = useState(text);
+  const [phase, setPhase] = useState<"idle" | "out" | "in">("idle");
+  const shownRef = useRef(text);
+  const timerRef = useRef<number | null>(null);
+  const raf1Ref = useRef<number | null>(null);
+  const raf2Ref = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (text === shownRef.current) return;
+    if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
+    if (raf1Ref.current !== null) { cancelAnimationFrame(raf1Ref.current); raf1Ref.current = null; }
+    if (raf2Ref.current !== null) { cancelAnimationFrame(raf2Ref.current); raf2Ref.current = null; }
+
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      shownRef.current = text;
+      setShown(text);
+      setPhase("idle");
+      return;
+    }
+
+    setPhase("out");
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      shownRef.current = text;
+      setShown(text);
+      setPhase("in");
+      raf1Ref.current = requestAnimationFrame(() => {
+        raf1Ref.current = null;
+        raf2Ref.current = requestAnimationFrame(() => {
+          raf2Ref.current = null;
+          setPhase("idle");
+        });
+      });
+    }, 110);
+  }, [text]);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    if (raf1Ref.current !== null) cancelAnimationFrame(raf1Ref.current);
+    if (raf2Ref.current !== null) cancelAnimationFrame(raf2Ref.current);
+  }, []);
+
+  return (
+    <span className="na-working-cmd-viewport" title={shown}>
+      <span className="na-working-cmd" data-phase={phase === "idle" ? undefined : phase}>
+        {shown}
+      </span>
+    </span>
+  );
+}
+
 /** The agent is working on the turn: Claude uses Anthropic's hand-drawn starburst with warm ember breathing;
  * Codex uses classic ChatGPT blossom with damped 60° step; Antigravity uses Google Gemini sparkle with damped 90° step;
  * ZCode and default engines use the NexAgent companion with attentive blink and subtle thinking glance.
  * The agent's name heads it only when nothing of this reply is shown yet. */
-export function WorkingRow({ engine, label, byline }: { engine?: CliEngine; label: string; byline: boolean }) {
+export function WorkingRow({ engine, label, command, byline }: { engine?: CliEngine; label: string; command?: string; byline: boolean }) {
   const activeEngine = engine ?? "claude";
+  const displayCommand = command?.trim() || label;
   return (
     <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
       {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
@@ -617,6 +700,7 @@ export function WorkingRow({ engine, label, byline }: { engine?: CliEngine; labe
             </span>
           </div>
         )}
+        {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
       </div>
     </div>
   );
@@ -808,7 +892,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, onSelectSession, onEchoSettled, echo, guides, queueEntries, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -1200,6 +1284,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
     return () => clearTimeout(timer);
   }, [editable.next]);
+  const workingCommand = useMemo(() => (working ? liveWorkingCommand(itemsWithPending) : undefined), [working, itemsWithPending]);
   const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
@@ -1395,6 +1480,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         onSelectSession={onSelectSession}
         actions={conclusion}
         onBranch={conclusion ? onBranch : undefined}
+        branching={branching}
         byline={showByline}
         progress={progress}
         canAnnotate={!!onNotes && !localOnly}
@@ -1475,7 +1561,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {working ? <WorkingRow engine={engine} label={working.label} byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
+          {working ? <WorkingRow engine={engine} label={working.label} command={workingCommand} byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
           {!loading && !error && !items.length && !echo && !settledPending.length ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}

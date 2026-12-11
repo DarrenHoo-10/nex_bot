@@ -327,31 +327,14 @@ struct StreamingRow: View {
     }
 }
 
-/// Three pulsing dots in a card while the agent works and nothing streams yet.
+/// Attentive blue companion thinking indicator (Option A) with Style 1 shimmer status text.
 struct ThinkingIndicator: View {
     let name: String
     let phrase: String
     var workspace: WorkspaceStore?
     var bot: Bot?
-    @State private var phase = false
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            if let workspace, let bot { workspace.avatar(of: bot, size: 26) } else { Color.clear.frame(width: 26, height: 1) }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { index in
-                        Circle().fill(Theme.muted).frame(width: 6, height: 6)
-                            .opacity(phase ? 1 : 0.3)
-                            .animation(.easeInOut(duration: 0.6).repeatForever().delay(Double(index) * 0.15), value: phase)
-                    }
-                }
-                .padding(.horizontal, 16).padding(.vertical, 14)
-                .cardSurface(Bubble.assistant(tail: true))
-                .accessibilityElement().accessibilityLabel("\(name) 正在处理消息")
-                if !phrase.isEmpty { Text(phrase).font(.caption).foregroundStyle(Theme.muted).padding(.horizontal, 6) }
-            }
-        }
-        .onAppear { phase = true }
+        NexBotThinkingRow(name: name, phrase: phrase.isEmpty ? "正在处理…" : phrase)
     }
 }
 
