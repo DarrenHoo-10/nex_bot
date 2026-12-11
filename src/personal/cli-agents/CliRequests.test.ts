@@ -12,6 +12,8 @@ const fixture = vi.hoisted(() => ({
   fetchItems: vi.fn(),
   answerRequest: vi.fn(),
   forkSession: vi.fn(),
+  branchSession: vi.fn(),
+  startSession: vi.fn(),
   fetchSupervision: vi.fn(),
   saveSupervision: vi.fn(),
 }));
@@ -446,7 +448,7 @@ describe("hand over to an assistant", () => {
     expect(container.querySelector("[role=dialog]")).toBeNull();
   });
 
-  it("copies and branches from the selected conclusion, with no actions on interim replies", async () => {
+  it("copies and forks a CLI session from the selected conclusion, with no actions on interim replies", async () => {
     fixture.fetchItems.mockResolvedValue({ more: false, items: [
       { id: "u1", kind: "user", ts: 1, text: "First task" },
       { id: "progress", kind: "assistant", ts: 2, text: "Working on the task" },
@@ -454,7 +456,8 @@ describe("hand over to an assistant", () => {
       { id: "u2", kind: "user", ts: 4, text: "Second task" },
       { id: "a2", kind: "assistant", ts: 5, text: "Later conclusion" },
     ] });
-    fixture.forkSession.mockResolvedValue({ botId: "bot1", conversationId: "conv9" });
+    fixture.branchSession.mockResolvedValue({ id: "wb-fork-1", version: 1 });
+    fixture.startSession.mockResolvedValue({ key: "dev1:claude:s2" });
     const onOpenTopic = vi.fn();
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     try {
@@ -463,19 +466,20 @@ describe("hand over to an assistant", () => {
       await click(container.querySelector(".message-progress > button"));
       const [first, interim, last] = container.querySelectorAll('[data-testid="cli-assistant"]');
       expect(interim.textContent).toContain("Working on the task");
-      expect(interim.querySelector('button[title="复制"], button[title="分支到新聊天"]')).toBeNull();
+      expect(interim.querySelector('button[title="复制"], button[title="分支到新会话"]')).toBeNull();
       expect(last.querySelector('button[title="复制"]')).not.toBeNull();
       const copy = first.querySelector(':scope > .na-reply-actions button[title="复制"], button[title="复制"]');
-      const branch = first.querySelector(':scope > .na-reply-actions button[title="分支到新聊天"], button[title="分支到新聊天"]');
-      expect(copy?.textContent).toBe("");
-      expect(branch?.textContent).toBe("");
+      const branch = first.querySelector(':scope > .na-reply-actions button[title="分支到新会话"], button[title="分支到新会话"]');
+      expect(copy?.textContent).toBe("复制");
+      expect(branch?.textContent).toBe("分支");
       await click(copy);
       expect(write).toHaveBeenCalledWith("Earlier conclusion");
       await click(branch);
-      const dialog = container.querySelector('[role="dialog"][aria-label="分支到新聊天"]')!;
-      await submit(dialog);
-      expect(fixture.forkSession).toHaveBeenCalledWith(KEY, "bot1", "a1");
-      expect(onOpenTopic).toHaveBeenCalledWith("bot1", "conv9");
+      await flush();
+      expect(fixture.branchSession).toHaveBeenCalledWith(KEY, "", expect.any(String));
+      expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", "D:\\work\\alpha", { parentId: "wb-fork-1", forkFrom: KEY });
+      expect(fixture.forkSession).not.toHaveBeenCalled();
+      expect(onOpenTopic).not.toHaveBeenCalled();
     } finally {
       write.mockRestore();
     }

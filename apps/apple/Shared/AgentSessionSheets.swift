@@ -370,19 +370,119 @@ private struct NexAgentCompanionThinking: View {
     }
 }
 
+/// Style 1: soft luminance shimmer sweep with clean two-phase non-overlapping swap.
+private struct LiveWorkingCommandText: View {
+    let text: String
+    var mutedColor: Color = Theme.nexAgentMuted
+    var inkColor: Color = Theme.nexAgentInk
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayedText: String
+    @State private var swapOpacity: Double = 1.0
+    @State private var swapOffsetY: CGFloat = 0
+    @State private var swapTask: Task<Void, Never>?
+
+    init(text: String, mutedColor: Color = Theme.nexAgentMuted, inkColor: Color = Theme.nexAgentInk) {
+        self.text = text
+        self.mutedColor = mutedColor
+        self.inkColor = inkColor
+        _displayedText = State(initialValue: text)
+    }
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                Text(displayedText)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(mutedColor)
+                    .lineLimit(1)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    let p = (context.date.timeIntervalSinceReferenceDate / 2.4).truncatingRemainder(dividingBy: 1.0)
+                    let center = -0.35 + p * 1.70
+                    let base = mutedColor.opacity(0.88)
+                    let peak = inkColor
+                    Text(displayedText)
+                        .font(.system(size: 13, weight: .regular))
+                        .lineLimit(1)
+                        .foregroundStyle(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: base, location: max(0, center - 0.24)),
+                                    .init(color: peak, location: min(1, max(0, center))),
+                                    .init(color: base, location: min(1, center + 0.24)),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
+            }
+        }
+        .opacity(swapOpacity)
+        .offset(y: swapOffsetY)
+        .padding(.trailing, 18)
+        .mask {
+            GeometryReader { geo in
+                let fadeFraction = geo.size.width > 0 ? min(0.18, 20.0 / geo.size.width) : 0.12
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: max(0, 1 - fadeFraction)),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            }
+        }
+        .onChange(of: text) { _, next in
+            guard next != displayedText else { return }
+            swapTask?.cancel()
+            if reduceMotion {
+                displayedText = next
+                swapOpacity = 1.0
+                swapOffsetY = 0
+                return
+            }
+            swapTask = Task { @MainActor in
+                withAnimation(.easeIn(duration: 0.11)) {
+                    swapOpacity = 0
+                    swapOffsetY = -4
+                }
+                try? await Task.sleep(for: .milliseconds(115))
+                guard !Task.isCancelled else { return }
+                displayedText = next
+                swapOpacity = 0
+                swapOffsetY = 5
+                withAnimation(.easeOut(duration: 0.18)) {
+                    swapOpacity = 1
+                    swapOffsetY = 0
+                }
+            }
+        }
+        .onDisappear { swapTask?.cancel() }
+    }
+}
+
 /// The agent is working on the turn: Claude uses authentic hand-drawn starburst with warm ember breathing;
 /// Codex uses classic ChatGPT blossom with damped 60° step; Antigravity uses Gemini sparkle with damped 90° step;
 /// ZCode and default engines use the NexAgent companion with attentive blink and subtle thinking glance.
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
+    var command: String? = nil
     var byline = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var displayCommand: String {
+        let trimmed = command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? label : trimmed
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if byline { AgentByline(engine: engine) }
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 if engine == .claude {
                     if reduceMotion {
                         ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
@@ -416,17 +516,115 @@ struct AgentWorkingRow: View {
                         }
                     }
                 }
-                if engine != .codex {
-                    Text(label)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                }
+                LiveWorkingCommandText(text: displayCommand)
             }
             .padding(.vertical, 5)
             .padding(.horizontal, 2)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(label)
+            .accessibilityLabel(displayCommand)
         }
+    }
+}
+
+/// NexBot blue companion with attentive blink and subtle thinking glance (Option A).
+private struct NexBotCompanionThinking: View {
+    let size: CGFloat
+    let staticMode: Bool
+    let time: TimeInterval
+    @Environment(\.colorScheme) private var scheme
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func evalEyes(_ p: Double) -> (dx: Double, scaleY: Double) {
+        if staticMode { return (0, 1) }
+        var scaleY = 1.0
+        if p >= 0.28 && p < 0.33 {
+            scaleY = 1.0 - 0.88 * smoothstep(0.28, 0.33, p)
+        } else if p >= 0.33 && p < 0.38 {
+            scaleY = 0.12 + 0.88 * smoothstep(0.33, 0.38, p)
+        }
+        var dx = 0.0
+        if p >= 0.55 && p < 0.68 {
+            dx = 18.0 * smoothstep(0.55, 0.68, p)
+        } else if p >= 0.68 && p < 0.82 {
+            dx = 18.0 - 32.0 * smoothstep(0.68, 0.82, p)
+        } else if p >= 0.82 && p < 0.94 {
+            dx = -14.0 + 14.0 * smoothstep(0.82, 0.94, p)
+        }
+        return (dx / 512.0 * size, scaleY)
+    }
+
+    var body: some View {
+        let pBody = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.22) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let pEyes = (time / 3.2).truncatingRemainder(dividingBy: 1.0)
+        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pBody * 2.0 * .pi))
+        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pInner * 2.0 * .pi))
+        let eyes = evalEyes(pEyes)
+        let haloColor = scheme == .dark ? Color(hex: 0x6B9AFF) : Color(hex: 0x306CFF)
+
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [haloColor.opacity(scheme == .dark ? 0.30 : 0.24), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
+                .frame(width: size + 8, height: size + 8)
+                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * wave))
+                .opacity(staticMode ? 0.35 : (0.24 + 0.60 * wave))
+
+            Circle()
+                .fill(RadialGradient(colors: [Color(hex: 0x5285FF).opacity(0.16), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
+                .frame(width: size + 4, height: size + 4)
+                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * innerWave))
+                .opacity(staticMode ? 0.30 : (0.24 + 0.60 * innerWave))
+
+            ZStack {
+                NexAgentCompanionBodyShape()
+                    .fill(LinearGradient(colors: [Color(hex: 0x5285FF), Color(hex: 0x2859DC)], startPoint: UnitPoint(x: 0.29, y: 0.17), endPoint: UnitPoint(x: 0.68, y: 0.85)))
+                HStack(spacing: size * (68.0 / 512.0)) {
+                    Capsule(style: .continuous)
+                        .fill(Color(hex: 0xF2F6FF))
+                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
+                    Capsule(style: .continuous)
+                        .fill(Color(hex: 0xF2F6FF))
+                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
+                }
+                .scaleEffect(x: 1.0, y: eyes.scaleY)
+                .offset(x: size * (-4.5 / 512.0) + eyes.dx, y: size * (-3.0 / 512.0))
+            }
+            .frame(width: size, height: size)
+            .scaleEffect(staticMode ? 1.0 : (0.96 + 0.07 * wave))
+            .offset(y: staticMode ? 0 : (0.8 - 2.4 * wave))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// NexBot chat thinking row (Option A): attentive blue companion + Style 1 shimmer status text.
+struct NexBotThinkingRow: View {
+    let name: String
+    let phrase: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if reduceMotion {
+                NexBotCompanionThinking(size: 24, staticMode: true, time: 0)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    NexBotCompanionThinking(size: 24, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                }
+            }
+            if !phrase.isEmpty {
+                LiveWorkingCommandText(text: phrase, mutedColor: Theme.muted, inkColor: Theme.foreground)
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(phrase.isEmpty ? "\(name) 正在处理消息" : "\(name) \(phrase)")
     }
 }
 

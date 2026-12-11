@@ -435,14 +435,10 @@ private struct MessageList: View {
                         StreamingReply(workspace: workspace, bot: bot, stream: stream)
                     }
                     if processing {
-                        AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                TypingDots().accessibilityLabel("\(bot?.name ?? "Agent") 正在处理消息")
-                                    .padding(.horizontal, 16).padding(.vertical, 14)
-                                    .cardSurface(Bubble.assistant(tail: true))
-                                Text(tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)).font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.leading, 6)
-                            }
-                        }
+                        NexBotThinkingRow(
+                            name: bot?.name ?? "Agent",
+                            phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
+                        )
                         .padding(.top, 14)
                     }
                     if let error = conversation.sendError {

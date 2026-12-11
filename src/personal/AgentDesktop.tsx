@@ -6,7 +6,7 @@ import { AssistantActionDialog } from "./components/AssistantActions";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicSource, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
+import { createContext, lazy, memo, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -250,6 +250,44 @@ function historyWindowPath(bot: string, conversation: string | undefined, cursor
 }
 const latestCursor = (at = Date.now()): HistoryCursor => ({ before: Number.MAX_SAFE_INTEGER, at });
 const afterMessage = (last: RecordRow | undefined): HistoryCursor => ({ after: Number(last?.seq ?? 0), at: Number(last?.created_at ?? 0) });
+
+const NEXBOT_COMPANION_PATH =
+  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
+
+/** NexBot Option A thinking indicator: attentive blue companion blink/glance + Style 1 shimmer status text. */
+function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string }) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "nb";
+  return (
+    <article className="message assistant processing-message">
+      <div className="nb-processing-row" role="status" aria-label={`${name} 正在处理消息`}>
+        <div className="nb-processing-companion" aria-hidden="true">
+          <span className="nb-companion-halo" />
+          <span className="nb-companion-halo-inner" />
+          <span className="nb-companion-mark">
+            <svg viewBox="0 0 512 512" focusable="false">
+              <defs>
+                <linearGradient id={`${uid}-blue`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
+                  <stop stopColor="#5285FF" />
+                  <stop offset="1" stopColor="#2859DC" />
+                </linearGradient>
+              </defs>
+              <path fill={`url(#${uid}-blue)`} d={NEXBOT_COMPANION_PATH} />
+              <g className="nb-companion-eyes" fill="#F2F6FF">
+                <rect x="174" y="212" width="43" height="82" rx="21.5" />
+                <rect x="285" y="212" width="43" height="82" rx="21.5" />
+              </g>
+            </svg>
+          </span>
+        </div>
+        <span className="nb-processing-cmd-viewport" title={phrase}>
+          <span key={phrase} className="processing-caption nb-processing-cmd">
+            {phrase}
+          </span>
+        </span>
+      </div>
+    </article>
+  );
+}
 
 export function AgentDesktop() {
   const { status: accountStatus, logout } = useAccount();
@@ -1841,13 +1879,7 @@ export function AgentDesktop() {
               </div>
             </article>;
           })}
-          {processing ? <article className="message assistant processing-message">
-            <Avatar bot={bot} allBots={state.bots} size={26} state={avatarState}/>
-            <div className="message-body">
-              <div className="bubble processing-dots" role="status" aria-label={`${bot?.name ?? "Agent"} 正在处理消息`}><span aria-hidden="true"/><span aria-hidden="true"/><span aria-hidden="true"/></div>
-              <span className="muted processing-caption">{tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"}</span>
-            </div>
-          </article> : null}
+          {processing ? <NexBotProcessingRow name={str(bot?.name) || "Agent"} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
           </div>
         </div>
         </div>
