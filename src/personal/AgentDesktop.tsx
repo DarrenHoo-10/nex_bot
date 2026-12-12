@@ -36,6 +36,7 @@ import { AgentAvatar as Avatar } from "./components/AgentAvatar";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
 import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
+import { StatsCacheContext, useStatsCache } from "./cli-agents/stats-cache";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { PixelCompanions } from "./components/PixelCompanions";
@@ -326,7 +327,9 @@ export function AgentDesktop() {
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
   const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library">("agent");
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
-  const openSettings = (category?: SettingsCategory) => {
+  const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
+    // A heatmap date belongs to this navigation, not the next visit to Settings.
+    setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
       setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" || page === "library" ? page : "agent");
@@ -342,10 +345,7 @@ export function AgentDesktop() {
     setPage("settings");
     setSidebarOpen(false);
   };
-  const openStatsDate = (date: string) => {
-    setStatsDateTarget((current) => ({ date, nonce: current.nonce + 1 }));
-    openSettings("stats");
-  };
+  const openStatsDate = (date: string) => openSettings("stats", date);
   const closeSettings = useCallback(() => {
     setSettingsDirectOpen(false);
     setPage(settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage);
@@ -357,6 +357,7 @@ export function AgentDesktop() {
     setSidebarOpen(false);
   }, []);
   const selectSettingsCategory = (category: SettingsCategory) => {
+    setStatsDateTarget((current) => current.date ? { date: null, nonce: current.nonce + 1 } : current);
     setSettingsCategory(category);
     setSettingsDetailOpen(true);
     setSettingsDirectOpen(false);
@@ -568,6 +569,7 @@ export function AgentDesktop() {
   const messages = useMemo(() => topicMode && !conversation && !focusedMessage ? topicTimeline(rawMessages,topics) : rawMessages, [topicMode, conversation, focusedMessage, rawMessages, topics]);
   const summary = state?.todoSummary;
   const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
+  const statsCache = useStatsCache(workspaceScope);
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const [visitedCliScope, setVisitedCliScope] = useState<string>();
   useEffect(() => {
@@ -1825,7 +1827,7 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
   const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <Suspense fallback={null}><CliAgentsWorkspace key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
@@ -2076,7 +2078,7 @@ export function AgentDesktop() {
     {draftPreview ? <ImageLightbox kind={draftPreview.kind} src={draftPreview.src} alt={draftPreview.label} deleteLabel={draftPreview.kind === "video" ? "移除视频" : "移除图片"} onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
     </div>
   </div>;
-  return <>{cliWorkspace}{main}</>;
+  return <StatsCacheContext.Provider value={statsCache}>{cliWorkspace}{main}</StatsCacheContext.Provider>;
 }
 
 function A2AMarker({ direction, peer, bots, timestamp, select }: { direction: string; peer?: RecordRow; bots: RecordRow[]; timestamp: RecordRow[string]; select: (id: string) => void }) {

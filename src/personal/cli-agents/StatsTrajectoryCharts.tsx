@@ -1,54 +1,54 @@
-// TokenDance-inspired multi-hue interactive charts for NexAgent Statistics.
-// Spectrum: Sky (#0ea5e9) -> Indigo (#6366f1) -> Violet (#8b5cf6) -> Fuchsia (#d946ef) -> Rose (#f43f5e) -> Amber (#f59e0b).
-// Zero monochrome green across all data visuals.
-
-import { useEffect, useId, useMemo, useRef, useState, type PointerEvent } from "react";
-import { ArrowDownRight, ArrowUpRight, CheckCircle2, ChevronRight, Flame, Monitor, RefreshCw, Sparkles } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { ArrowDownRight, ArrowUpRight, CheckCircle2, CircleAlert, ChevronRight, Monitor, RefreshCw, Sparkles } from "lucide-react";
 import type {
   CliStatsBreakdownItem,
   CliStatsDeviceOption,
-  CliStatsRange,
   CliStatsSkillItem,
   CliStatsSummary,
   CliStatsSyncInfo,
   CliStatsTrendPoint,
 } from "../../../shared/cli-stats";
+import { type tokenStack, trendSegments, trendTicks } from "./stats-series";
 import { HarnessMark } from "./tokendance/HarnessMark";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const BEIJING_OFFSET_MS = 8 * HOUR_MS;
 
-export const MULTI_HUE_SERIES = [
-  "#6366f1", // Indigo
-  "#0ea5e9", // Sky
-  "#a855f7", // Violet
-  "#f43f5e", // Coral Rose
-  "#f59e0b", // Amber
-  "#ec4899", // Pink
-  "#3b82f6", // Cobalt
-  "#f97316", // Tangerine
-] as const;
+function usePlotWidth() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(320);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width) setWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, width };
+}
 
-const HARNESS_COLORS: Record<string, string> = {
-  claude: "#f97316",
-  "claude-code": "#f97316",
-  codex: "#6366f1",
-  agy: "#a855f7",
-  antigravity: "#a855f7",
-  cursor: "#0ea5e9",
-  zcode: "#ec4899",
-  gemini: "#3b82f6",
-  windsurf: "#d946ef",
-  copilot: "#8b5cf6",
-};
+function plotX(e: PointerEvent<SVGSVGElement>) {
+  const matrix = e.currentTarget.getScreenCTM();
+  if (!matrix?.a) return null;
+  return new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse()).x;
+}
+
+function moveCursor(event: KeyboardEvent, index: number, count: number, select: (idx: number) => void) {
+  const next: Record<string, number> = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: count - 1 };
+  if (!Object.hasOwn(next, event.key)) return;
+  event.preventDefault();
+  select(Math.max(0, Math.min(count - 1, next[event.key])));
+}
 
 const STRUCTURE_SEGMENTS = [
-  { key: "cacheRead", label: "缓存读取", color: "#0ea5e9" },
-  { key: "cacheWrite", label: "缓存写入", color: "#6366f1" },
-  { key: "freshInput", label: "新输入", color: "#a855f7" },
-  { key: "output", label: "输出", color: "#f43f5e" },
-  { key: "reasoning", label: "推理", color: "#f59e0b" },
+  { key: "cacheRead", label: "缓存读取", color: "var(--na-series-1)" },
+  { key: "cacheWrite", label: "缓存写入", color: "var(--na-series-2)" },
+  { key: "freshInput", label: "新输入", color: "var(--na-series-3)" },
+  { key: "output", label: "输出", color: "var(--na-series-4)" },
+  { key: "reasoning", label: "推理", color: "var(--na-series-5)" },
 ] as const;
 
 type StructureKey = (typeof STRUCTURE_SEGMENTS)[number]["key"];
@@ -66,11 +66,6 @@ function parseBucketTime(bucket: string): number {
   if (/^\d{4}-\d{2}$/.test(normalized)) return Date.parse(`${normalized}-01T00:00:00+08:00`);
   if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return Date.parse(`${normalized}T00:00:00+08:00`);
   return Date.parse(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}+08:00`);
-}
-
-function harnessColor(key: string, index: number): string {
-  const lower = key.trim().toLowerCase();
-  return HARNESS_COLORS[lower] ?? MULTI_HUE_SERIES[index % MULTI_HUE_SERIES.length]!;
 }
 
 function splitPointStructure(pt: {
@@ -102,51 +97,15 @@ interface AxisTick {
 function buildTrendAxis(
   rawPoints: readonly CliStatsTrendPoint[],
   tickCount: number,
-  period: string,
-  range?: CliStatsRange,
+  granularity?: string,
 ): { points: AxisPoint[]; ticks: AxisTick[]; start: number; span: number; hourly: boolean; monthly: boolean } {
-  let points: AxisPoint[] = rawPoints
+  const points: AxisPoint[] = rawPoints
     .map((pt) => ({ ...pt, time: parseBucketTime(pt.bucket) }))
     .filter((pt) => Number.isFinite(pt.time))
     .sort((a, b) => a.time - b.time);
 
-  const rawHourly = points.some((pt) => /[ T]\d{2}:/.test(pt.bucket));
-  if (range && (period === "today" || period === "7d" || period === "30d" || period === "custom")) {
-    const from = Date.parse(range.from);
-    const to = Date.parse(range.to);
-    const singleDayHourly = period === "today" || (period === "custom" && Number.isFinite(from) && Number.isFinite(to) && to - from <= DAY_MS && rawHourly);
-    const unit = singleDayHourly ? HOUR_MS : DAY_MS;
-    if (Number.isFinite(from) && Number.isFinite(to)) {
-      const startBucket = Math.floor((from + BEIJING_OFFSET_MS) / unit) * unit - BEIJING_OFFSET_MS;
-      const endBucket = Math.floor((to + BEIJING_OFFSET_MS) / unit) * unit - BEIJING_OFFSET_MS;
-      const count = Math.round((endBucket - startBucket) / unit) + 1;
-      if (count > 0 && count <= 31) {
-        const byTime = new Map(points.map((pt) => [pt.time, pt]));
-        points = Array.from({ length: count }, (_, idx) => {
-          const time = startBucket + idx * unit;
-          const hit = byTime.get(time);
-          if (hit) return hit;
-          const bucket = new Date(time + BEIJING_OFFSET_MS)
-            .toISOString()
-            .slice(0, singleDayHourly ? 16 : 10)
-            .replace("T", " ");
-          return {
-            bucket,
-            time,
-            totalTokens: 0,
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            reasoningTokens: 0,
-            cacheHitRate: { value: null, coverage: "unavailable" },
-            outputTps: { value: null, coverage: "unavailable" },
-          };
-        });
-      }
-    }
-  }
-
+  // Only observed buckets belong in the plot and its detail table. A date-only
+  // range cannot describe the times of a single day's hourly observations.
   if (!points.length) {
     return { points: [], ticks: [], start: 0, span: 0, hourly: false, monthly: false };
   }
@@ -154,8 +113,8 @@ function buildTrendAxis(
   const start = points[0]!.time;
   const end = points[points.length - 1]!.time;
   const span = end - start;
-  const hourly = points.some((pt) => /[ T]\d{2}:/.test(pt.bucket));
-  const monthly = points.every((pt) => /^\d{4}-\d{2}$/.test(pt.bucket));
+  const monthly = granularity === "month" || points.every((pt) => /^\d{4}-\d{2}$/.test(pt.bucket));
+  const hourly = !monthly && granularity !== "day" && (granularity === "hour" || points.some((pt) => /[ T]\d{2}:/.test(pt.bucket)));
   const unit = hourly ? HOUR_MS : DAY_MS;
   const step = Math.max(1, Math.ceil(span / Math.max(1, tickCount - 1) / unit)) * unit;
 
@@ -217,31 +176,21 @@ function pointTooltipTime(bucket: string, time: number): string {
 
 export interface TokenTrajectoryCardProps {
   points: readonly CliStatsTrendPoint[];
-  period: string;
-  range?: CliStatsRange;
   summary?: CliStatsSummary;
   granularity?: string;
+  unavailable?: boolean;
+  onRetry(): void;
+  loading: boolean;
 }
 
-export function TokenTrajectoryCard({ points, period, range, summary, granularity }: TokenTrajectoryCardProps) {
+export function TokenTrajectoryCard({ points, summary, granularity, unavailable, onRetry, loading }: TokenTrajectoryCardProps) {
   const uid = useId().replace(/:/g, "");
   const [chartMode, setChartMode] = useState<"total" | "structure">("total");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [svgWidth, setSvgWidth] = useState(640);
+  const { ref: wrapRef, width: svgWidth } = usePlotWidth();
 
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setSvgWidth(Math.max(280, Math.round(entry.contentRect.width)));
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [points.length]);
-
-  const tickCount = Math.max(3, Math.min(7, Math.floor(svgWidth / 96)));
-  const axis = useMemo(() => buildTrendAxis(points, tickCount, period, range), [points, tickCount, period, range]);
+  const tickCount = Math.max(2, Math.min(7, Math.floor((svgWidth - 50) / 96)));
+  const axis = useMemo(() => buildTrendAxis(points, tickCount, granularity), [points, tickCount, granularity]);
 
   const seriesTotal = useMemo(
     () => axis.points.reduce((acc, pt) => acc + pt.totalTokens, 0),
@@ -279,22 +228,24 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
     structureTotals.reasoning;
 
   const height = 212;
-  const padTop = 38;
+  const padTop = 54;
   const padBottom = 28;
-  const padX = 12;
+  const left = 58;
+  const plotWidth = Math.max(1, svgWidth - left - 14);
   const bottom = height - padBottom;
   const plotH = bottom - padTop;
 
-  const timeX = (t: number) => (axis.span === 0 ? svgWidth / 2 : padX + ((t - axis.start) / axis.span) * (svgWidth - padX * 2));
-  const maxVal = Math.max(1, ...axis.points.map((pt) => pt.totalTokens)) * 1.08;
+  const timeX = (t: number) => left + (axis.span === 0 ? 0.5 : (t - axis.start) / axis.span) * plotWidth;
+  const maxVal = Math.max(1, ...axis.points.map((pt) => pt.totalTokens));
   const valY = (v: number) => bottom - (Math.max(0, v) / maxVal) * plotH;
 
   const coords = axis.points.map((pt) => ({ x: timeX(pt.time), y: valY(pt.totalTokens) }));
-  const linePath = smoothSplinePath(coords);
-  const areaPath =
-    coords.length > 0
-      ? `${linePath} L ${coords[coords.length - 1]!.x.toFixed(1)} ${bottom} L ${coords[0]!.x.toFixed(1)} ${bottom} Z`
-      : "";
+  const segments: (typeof coords)[] = [];
+  const bucketSpan = axis.monthly ? 31 * DAY_MS : axis.hourly ? HOUR_MS : DAY_MS;
+  coords.forEach((coord, i) => {
+    if (!i || axis.points[i].time - axis.points[i - 1].time > bucketSpan) segments.push([]);
+    segments[segments.length - 1].push(coord);
+  });
 
   const activeIdx =
     hoveredIdx !== null && axis.points.length > 0 ? Math.max(0, Math.min(hoveredIdx, axis.points.length - 1)) : -1;
@@ -304,9 +255,8 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
 
   const handlePointer = (e: PointerEvent<SVGSVGElement>) => {
     if (!axis.points.length) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect.width) return;
-    const pos = ((e.clientX - rect.left) / rect.width) * svgWidth;
+    const pos = plotX(e);
+    if (pos == null) return;
     let best = 0;
     let bestDist = Infinity;
     for (let i = 0; i < coords.length; i += 1) {
@@ -322,85 +272,78 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
   const granLabel =
     granularity === "hour" || axis.hourly ? "按小时" : granularity === "month" || axis.monthly ? "按月" : "按天";
 
-  const barStep = axis.points.length > 1 ? (svgWidth - padX * 2) / axis.points.length : 28;
-  const barW = Math.max(4, Math.min(22, barStep * 0.66));
+  const barStep = coords.reduce((min, pt, i) => {
+    const gap = i > 0 ? pt.x - coords[i - 1].x : 0;
+    return gap > 0 ? Math.min(min, gap) : min;
+  }, 30);
+  const barW = Math.min(22, barStep * 0.75);
 
   return (
     <section className="na-stats-card na-traj-card">
       <div className="na-stats-card-head">
         <div className="na-traj-title-block">
-          <h3>Token 创作轨迹</h3>
-          <div className="na-traj-hero-row">
-            <strong>{compactTokens(headlineTotal)}</strong>
-            <span>Token</span>
-            <em className="na-stats-badge">{granLabel}</em>
-          </div>
+          <h3>Token 用量趋势</h3>
+          {!unavailable && axis.points.length > 0 && <span>{granLabel} · UTC+8</span>}
         </div>
-        <div className="na-stats-seg" role="tablist" aria-label="轨迹视图">
-          <button type="button" role="tab" aria-selected={chartMode === "total"} onClick={() => setChartMode("total")}>
+        {!unavailable && axis.points.length > 0 && <div className="na-stats-seg" role="group" aria-label="轨迹视图">
+          <button type="button" aria-pressed={chartMode === "total"} onClick={() => setChartMode("total")}>
             总用量曲线
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={chartMode === "structure"}
-            onClick={() => setChartMode("structure")}
-          >
+          <button type="button" aria-pressed={chartMode === "structure"} onClick={() => setChartMode("structure")}>
             结构堆叠
           </button>
-        </div>
+        </div>}
       </div>
 
       <div className="na-traj-canvas" ref={wrapRef}>
-        {axis.points.length === 0 ? (
-          <div className="na-traj-empty">当前周期暂无轨迹数据</div>
+        {unavailable || axis.points.length === 0 ? (
+          <div className="na-traj-empty">
+            {unavailable ? "趋势加载失败" : "当前周期暂无趋势数据"}
+            {unavailable && <button className="na-tcal-more" type="button" disabled={loading} onClick={onRetry}>重试</button>}
+          </div>
         ) : (
           <svg
             className="na-traj-svg"
             viewBox={`0 0 ${svgWidth} ${height}`}
             style={{ height }}
-            role="img"
-            aria-label={`Token 创作轨迹，共 ${compactTokens(headlineTotal)} Token`}
+            role="slider" tabIndex={0} aria-readonly="true"
+            aria-label={`Token 用量趋势，共 ${compactTokens(headlineTotal)} Token`}
+            aria-valuemin={0} aria-valuemax={axis.points.length - 1} aria-valuenow={Math.max(0, activeIdx)}
+            aria-valuetext={activePoint ? `${activePoint.bucket} · ${compactTokens(activePoint.totalTokens)} Token` : undefined}
+            onKeyDown={(e) => moveCursor(e, activeIdx, axis.points.length, setHoveredIdx)}
+            onFocus={() => setHoveredIdx((current) => current ?? 0)} onBlur={() => setHoveredIdx(null)}
             onPointerMove={handlePointer}
             onPointerDown={handlePointer}
-            onPointerLeave={() => setHoveredIdx(null)}
+            onPointerLeave={(e) => { if (e.pointerType === "mouse") setHoveredIdx(null); }}
             onPointerCancel={() => setHoveredIdx(null)}
           >
             <defs>
               <linearGradient id={`na-traj-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#6366f1" stopOpacity="0.46" />
-                <stop offset="55%" stopColor="#a855f7" stopOpacity="0.18" />
-                <stop offset="100%" stopColor="#0ea5e9" stopOpacity="0.02" />
-              </linearGradient>
-              <linearGradient id={`na-traj-stroke-${uid}`} x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="#0ea5e9" />
-                <stop offset="48%" stopColor="#6366f1" />
-                <stop offset="100%" stopColor="#d946ef" />
+                <stop offset="0%" stopColor="var(--na-accent)" stopOpacity="0.16" />
+                <stop offset="100%" stopColor="var(--na-accent)" stopOpacity="0.01" />
               </linearGradient>
             </defs>
 
-            {axis.ticks.map((tick) => {
-              const x = timeX(tick.time);
-              return (
-                <line
-                  key={tick.time}
-                  x1={x}
-                  x2={x}
-                  y1={24}
-                  y2={bottom}
-                  stroke="var(--na-line)"
-                  strokeDasharray="3 5"
-                  opacity={0.75}
-                />
-              );
-            })}
-            <line x1={padX} x2={svgWidth - padX} y1={bottom} y2={bottom} stroke="var(--na-line)" />
+            {(maxVal > 1 ? [0, 0.5, 1] : [0, 1]).map((ratio) => (
+              <g key={ratio}>
+                <line x1={left - 10} x2={svgWidth - 2} y1={valY(maxVal * ratio)} y2={valY(maxVal * ratio)} stroke="var(--na-line)" />
+                <text x={left - 14} y={valY(maxVal * ratio) + 4} textAnchor="end" fill="var(--na-muted)" fontSize="11.5">
+                  {compactTokens(maxVal * ratio)}
+                </text>
+              </g>
+            ))}
 
             {chartMode === "total" ? (
-              <>
-                <path d={areaPath} fill={`url(#na-traj-fill-${uid})`} />
-                <path d={linePath} fill="none" stroke={`url(#na-traj-stroke-${uid})`} strokeWidth="2.4" strokeLinecap="round" />
-              </>
+              segments.map((part, i) => {
+                const first = part[0];
+                if (part.length === 1) return <circle key={i} cx={first.x} cy={first.y} r="4" fill="var(--na-accent)" />;
+                const linePath = smoothSplinePath(part);
+                const areaPath = `${linePath} L ${part[part.length - 1].x} ${bottom} L ${first.x} ${bottom} Z`;
+                return <g key={i}>
+                  <path d={areaPath} fill={`url(#na-traj-fill-${uid})`} />
+                  <path d={linePath} fill="none" stroke="var(--na-accent)" strokeWidth="2" strokeLinecap="round" />
+                </g>;
+              })
             ) : (
               axis.points.map((pt, idx) => {
                 const cx = coords[idx]!.x;
@@ -414,7 +357,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
                     {STRUCTURE_SEGMENTS.map((seg) => {
                       const rawV = segs[seg.key] * scale;
                       if (rawV <= 0) return null;
-                      const h = Math.max(1.5, (rawV / maxVal) * plotH);
+                      const h = (rawV / maxVal) * plotH;
                       yCursor -= h;
                       return (
                         <rect
@@ -440,7 +383,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
                   x2={activeCoord.x}
                   y1={activeCoord.y}
                   y2={bottom}
-                  stroke="#6366f1"
+                  stroke="var(--na-accent)"
                   strokeDasharray="3 4"
                   opacity={0.75}
                 />
@@ -448,7 +391,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
                   cx={activeCoord.x}
                   cy={activeCoord.y}
                   r="4.8"
-                  fill="#4f46e5"
+                  fill="var(--na-accent)"
                   stroke="var(--na-paper, #ffffff)"
                   strokeWidth="2.6"
                 />
@@ -456,11 +399,11 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
                   transform={`translate(${Math.max(54, Math.min(svgWidth - 54, activeCoord.x))},${Math.max(2, activeCoord.y - 52)})`}
                   aria-hidden="true"
                 >
-                  <rect x="-48" width="96" height="42" rx="9" fill="#181c30" opacity="0.95" />
-                  <text y="17" textAnchor="middle" fill="#a5b4fc" fontSize="12.5" fontWeight="700">
+                  <rect x="-48" width="96" height="42" rx="8" fill="var(--na-paper)" stroke="var(--na-line)" />
+                  <text y="17" textAnchor="middle" fill="var(--na-ink)" fontSize="12.5" fontWeight="700">
                     {compactTokens(activePoint.totalTokens)}
                   </text>
-                  <text y="33" textAnchor="middle" fill="#e2e8f0" fontSize="10">
+                  <text y="33" textAnchor="middle" fill="var(--na-muted)" fontSize="11.5">
                     {pointTooltipTime(activePoint.bucket, activePoint.time)}
                   </text>
                 </g>
@@ -474,7 +417,7 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
                 y={height - 6}
                 textAnchor={axis.ticks.length === 1 ? "middle" : idx === 0 ? "start" : idx === axis.ticks.length - 1 ? "end" : "middle"}
                 fill="var(--na-muted)"
-                fontSize="10.5"
+                fontSize="11.5"
               >
                 {tick.label}
               </text>
@@ -530,269 +473,79 @@ export function TokenTrajectoryCard({ points, period, range, summary, granularit
         </div>
       ) : null}
 
-      <div className="na-traj-footer">
-        <span className="na-traj-dot-legend">
-          <i /> 已同步 Token
-        </span>
-        {summary && (summary.currentStreakDays > 0 || summary.longestStreakDays > 0) ? (
-          <span className="na-traj-streak">
-            <Flame size={13} />
-            连续活跃 {summary.currentStreakDays} 天
-            {summary.longestStreakDays > summary.currentStreakDays ? ` · 最长 ${summary.longestStreakDays} 天` : ""}
-          </span>
-        ) : null}
-      </div>
+      {axis.points.length > 0 && <TrendTable points={axis.points} labels={["总 Tokens", ...STRUCTURE_SEGMENTS.map((seg) => seg.label)]}
+        values={axis.points.map((point) => {
+          const structure = splitPointStructure(point);
+          return [point.totalTokens, ...STRUCTURE_SEGMENTS.map((seg) => structure[seg.key])];
+        })} />}
     </section>
   );
 }
 
 // ---------------------------------------------------------------------------
-// 3. Agent Donut Chart
-// ---------------------------------------------------------------------------
-
-export interface AgentDonutCardProps {
-  agents: readonly CliStatsBreakdownItem[];
-  selectedAgent: string;
-  onSelectAgent(agentKey: string): void;
-}
-
-export function AgentDonutCard({ agents, selectedAgent, onSelectAgent }: AgentDonutCardProps) {
-  const normalized = useMemo(() => {
-    const total = agents.reduce((acc, item) => acc + item.totalTokens, 0);
-    return agents
-      .filter((item) => item.totalTokens > 0)
-      .map((item, idx) => {
-        const pct = item.share > 0 ? (item.share <= 1 ? item.share * 100 : item.share) : total > 0 ? (item.totalTokens / total) * 100 : 0;
-        return {
-          ...item,
-          pct,
-          color: harnessColor(item.key, idx),
-        };
-      });
-  }, [agents]);
-
-  const totalTokens = normalized.reduce((acc, item) => acc + item.totalTokens, 0);
-  const totalPct = normalized.reduce((acc, item) => acc + item.pct, 0) || 1;
-  const stops = useMemo(() => {
-    let cursor = 0;
-    return normalized
-      .map((item, idx) => {
-        const start = cursor;
-        cursor += (item.pct / totalPct) * 100;
-        const gap = normalized.length > 1 && idx < normalized.length - 1 ? 0.8 : 0;
-        const end = Math.max(start, cursor - gap);
-        return gap
-          ? `${item.color} ${start.toFixed(2)}% ${end.toFixed(2)}%, transparent ${end.toFixed(2)}% ${cursor.toFixed(2)}%`
-          : `${item.color} ${start.toFixed(2)}% ${cursor.toFixed(2)}%`;
-      })
-      .join(", ");
-  }, [normalized, totalPct]);
-
-  return (
-    <section className="na-stats-card na-donut-card">
-      <div className="na-stats-card-head">
-        <h3>Agent 构成</h3>
-        <span className="na-stats-badge">{normalized.length} 个来源</span>
-      </div>
-
-      {normalized.length === 0 ? (
-        <div className="na-traj-empty">暂无 Agent 用量数据</div>
-      ) : (
-        <>
-          <div className="na-donut-body">
-            <div
-              className="na-donut-ring"
-              style={{ background: `conic-gradient(${stops})` }}
-              role="img"
-              aria-label={normalized.map((a) => `${a.name} ${a.pct.toFixed(0)}%`).join(", ")}
-            >
-              <div className="na-donut-hole">
-                <span>总 Tokens</span>
-                <strong>{compactTokens(totalTokens)}</strong>
-              </div>
-            </div>
-            <div className="na-donut-legend">
-              {normalized.slice(0, 5).map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={`na-donut-legend-row${selectedAgent === item.key ? " is-selected" : ""}`}
-                  onClick={() => onSelectAgent(selectedAgent === item.key ? "" : item.key)}
-                >
-                  <i style={{ background: item.color }} />
-                  <HarnessMark agentId={item.key} label={item.name} size="sm" />
-                  <span className="na-donut-name">{item.name}</span>
-                  <strong>{item.pct.toFixed(0)}%</strong>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="na-donut-rows">
-            {normalized.slice(0, 6).map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className={`na-donut-detail-row${selectedAgent === item.key ? " is-selected" : ""}`}
-                onClick={() => onSelectAgent(selectedAgent === item.key ? "" : item.key)}
-              >
-                <span className="na-donut-detail-name">
-                  <i style={{ background: item.color }} />
-                  {item.name}
-                </span>
-                <span className="na-donut-detail-meta">
-                  <strong>{compactTokens(item.totalTokens)}</strong>
-                  <small>Token</small>
-                </span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 4. Model Share Stacked Bar + Deduplicated Ranking
-// ---------------------------------------------------------------------------
-
-function foldModelKey(modelId: string): string {
-  const lowered = modelId.trim().toLowerCase();
-  const idx = lowered.indexOf("/models/");
-  const slug = idx >= 0 ? lowered.slice(idx + "/models/".length) : lowered;
-  let decoded = "";
-  for (let i = 0; i < slug.length; i += 1) {
-    const ch = slug[i]!;
-    const isVersionDot = ch === "p" && i > 0 && i + 1 < slug.length && /\d/.test(slug[i - 1]!) && /\d/.test(slug[i + 1]!);
-    decoded += isVersionDot ? "." : ch;
+// Agent and model breakdowns share one compact, directly labelled ranking.
+// A selectable row always represents exactly one API key, never a group of aliases.
+function UsageRanking({ items, selected, onSelect, agents }: {
+  items: readonly CliStatsBreakdownItem[];
+  selected: string;
+  onSelect(key: string): void;
+  agents: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const all = items.filter((item) => item.totalTokens > 0).sort((a, b) => b.totalTokens - a.totalTokens);
+  const total = all.reduce((sum, item) => sum + item.totalTokens, 0);
+  const limit = 7;
+  const rows = expanded ? all : all.filter((item, i) => i < limit || item.key === selected);
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { name } of all) {
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
   }
-  return decoded;
-}
-
-export interface ModelShareCardProps {
-  models: readonly CliStatsBreakdownItem[];
-  selectedModel: string;
-  onSelectModel(modelKey: string): void;
-}
-
-export function ModelShareCard({ models, selectedModel, onSelectModel }: ModelShareCardProps) {
-  const { rows, distinctCount } = useMemo(() => {
-    const merged = new Map<
-      string,
-      { key: string; rawKey: string; label: string; tokens: number; pct: number; top: number; aliases: string[] }
-    >();
-    for (const item of models) {
-      if (item.totalTokens <= 0) continue;
-      const folded = foldModelKey(item.key);
-      const isPath = item.key.toLowerCase().includes("/models/");
-      const label = isPath ? folded : item.name || item.key;
-      const pct = item.share <= 1 ? item.share * 100 : item.share;
-      const existing = merged.get(folded);
-      if (existing) {
-        existing.tokens += item.totalTokens;
-        existing.pct += Math.max(0, pct);
-        existing.aliases.push(item.key);
-        if (item.totalTokens > existing.top) {
-          existing.top = item.totalTokens;
-          existing.label = label;
-          existing.rawKey = item.key;
-        }
-      } else {
-        merged.set(folded, {
-          key: folded,
-          rawKey: item.key,
-          label,
-          tokens: item.totalTokens,
-          pct: Math.max(0, pct),
-          top: item.totalTokens,
-          aliases: [item.key],
-        });
-      }
-    }
-    const sorted = [...merged.values()].sort((a, b) => b.tokens - a.tokens);
-    const MAX_ROWS = 7;
-    const head = sorted.slice(0, sorted.length > MAX_ROWS ? MAX_ROWS - 1 : MAX_ROWS);
-    const out: Array<{
-      key: string;
-      rawKey: string;
-      label: string;
-      tokens: number;
-      pct: number;
-      top: number;
-      aliases: string[];
-      color: string;
-      isOther: boolean;
-    }> = head.map((item, idx) => ({
-      ...item,
-      color: MULTI_HUE_SERIES[idx % MULTI_HUE_SERIES.length]!,
-      isOther: false,
-    }));
-    const rest = sorted.slice(head.length);
-    if (rest.length) {
-      out.push({
-        key: "__other__",
-        rawKey: "",
-        label: `其他 (${rest.length})`,
-        tokens: rest.reduce((s, r) => s + r.tokens, 0),
-        pct: rest.reduce((s, r) => s + r.pct, 0),
-        top: 0,
-        aliases: [],
-        color: "#94a3b8",
-        isOther: true,
-      });
-    }
-    return { rows: out, distinctCount: sorted.length };
-  }, [models]);
-
   return (
-    <section className="na-stats-card na-mshare-card">
+    <section className="na-stats-card">
       <div className="na-stats-card-head">
-        <h3>模型占比</h3>
-        <span className="na-stats-badge">{distinctCount} 个模型</span>
+        <h3>{agents ? "Agent 构成" : "模型占比"}</h3>
+        {all.length > limit ? (
+          <button type="button" className="na-tcal-more" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "收起" : `全部 ${all.length} 项`}
+          </button>
+        ) : <span className="na-stats-badge">{all.length} 个{agents ? "来源" : "模型"}</span>}
       </div>
-
-      {rows.length === 0 ? (
-        <div className="na-traj-empty">当前周期暂无模型记录</div>
-      ) : (
-        <>
-          <div className="na-mshare-bar" role="img" aria-label={rows.map((r) => `${r.label} ${r.pct.toFixed(1)}%`).join(", ")}>
-            {rows.map((row) => (
-              <i key={row.key} style={{ flexGrow: row.tokens, background: row.color }} title={`${row.label} · ${row.pct.toFixed(1)}%`} />
-            ))}
-          </div>
-          <ul className="na-mshare-list">
-            {rows.map((row) => {
-              const active = Boolean(selectedModel) && (row.rawKey === selectedModel || row.aliases.includes(selectedModel));
-              const pctLabel = row.pct > 0 && row.pct < 0.1 ? "<0.1%" : `${row.pct.toFixed(1)}%`;
-              return (
-                <li key={row.key}>
-                  <button
-                    type="button"
-                    className={`na-mshare-row${active ? " is-selected" : ""}`}
-                    disabled={row.isOther}
-                    onClick={() => {
-                      if (!row.isOther) onSelectModel(active ? "" : row.rawKey);
-                    }}
-                  >
-                    <i style={{ background: row.color }} />
-                    <span className="na-mshare-name" title={row.label}>
-                      {row.label}
-                    </span>
-                    <b className="na-mshare-pct">{pctLabel}</b>
-                    <em className="na-mshare-tok">
-                      {compactTokens(row.tokens)}
-                      <small>Token</small>
-                    </em>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </>
+      {!rows.length ? <div className="na-traj-empty">{agents ? "暂无 Agent 用量数据" : "当前周期暂无模型记录"}</div> : (
+        <ul className="na-mshare-list">
+          {rows.map((item) => {
+            const active = item.key === selected;
+            const pct = item.share > 0 ? (item.share <= 1 ? item.share * 100 : item.share) : (100 * item.totalTokens) / total;
+            const label = !agents || duplicates.has(item.name) || !item.name ? item.key : item.name;
+            return (
+              <li key={item.key}>
+                <button type="button" className="na-mshare-row" aria-pressed={active}
+                  onClick={() => onSelect(active ? "" : item.key)} title={item.key}>
+                  <span className="na-mshare-name">{agents && <HarnessMark agentId={item.key} label={item.name} size="sm" />}{label}</span>
+                  <b className="na-mshare-pct">{pct < 0.1 ? "<0.1%" : `${pct.toFixed(1)}%`}</b>
+                  <span className="na-mshare-tok">{compactTokens(item.totalTokens)}</span>
+                  <span className="na-mshare-bar"><i style={{ width: `${Math.min(100, pct)}%` }} /></span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
       )}
     </section>
   );
+}
+
+export function AgentShareCard({ agents, selectedAgent, onSelectAgent }: {
+  agents: readonly CliStatsBreakdownItem[]; selectedAgent: string; onSelectAgent(key: string): void;
+}) {
+  return <UsageRanking items={agents} selected={selectedAgent} onSelect={onSelectAgent} agents />;
+}
+
+export function ModelShareCard({ models, selectedModel, onSelectModel }: {
+  models: readonly CliStatsBreakdownItem[]; selectedModel: string; onSelectModel(key: string): void;
+}) {
+  return <UsageRanking items={models} selected={selectedModel} onSelect={onSelectModel} agents={false} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -828,7 +581,7 @@ export function DeviceSyncCard({
           <RefreshCw size={14} className="na-inline-icon" /> 设备与同步
         </h3>
         <span className={`na-sync-pill is-${status}`}>
-          <CheckCircle2 size={12} />
+          {status === "healthy" ? <CheckCircle2 size={12} /> : <CircleAlert size={12} />}
           {status === "healthy" ? "同步正常" : status === "warning" ? "同步告警" : "等待同步"}
         </span>
       </div>
@@ -843,7 +596,7 @@ export function DeviceSyncCard({
           <strong>{sync?.pendingLocalCount ?? "—"}</strong>
         </div>
         <div>
-          <span>已连接设备</span>
+          <span>采集设备</span>
           <strong>
             {devices.length}
             {onlineCount > 0 ? <small> · {onlineCount} 在线</small> : null}
@@ -941,316 +694,155 @@ export function TopSkillsCard({
 
 export type ModelsTrendView = "by_model" | "by_harness" | "tps" | "cache";
 
-function shortBucketLabel(bucket: string): string {
-  if (bucket.length >= 16 && /[ T]\d{2}:/.test(bucket)) return bucket.slice(5, 16).replace("-", ".");
-  if (bucket.length >= 10) return bucket.slice(5, 10).replace("-", ".");
-  return bucket;
+type Readings = (number | null)[][];
+
+function TrendTable({ points, labels, values }: {
+  points: readonly CliStatsTrendPoint[];
+  labels: string[];
+  values: Readings;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="na-trend-table" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>数据明细</summary>
+      {open && <div className="na-table-wrap">
+        <table className="na-stats-table">
+          <thead><tr><th>时间</th>{labels.map((label, i) => <th className="num" key={i}>{label}</th>)}</tr></thead>
+          <tbody>{points.map((point, i) => (
+            <tr key={point.bucket}>
+              <th scope="row">{point.bucket}</th>
+              {values[i].map((v, j) => <td className="num" key={j}>{v == null ? "—" : v.toLocaleString()}</td>)}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>}
+    </details>
+  );
 }
 
-export function InteractiveModelsTrendChart({
-  points,
-  seriesKeys,
-  view,
-}: {
+function shortBucketLabel(bucket: string): string {
+  if (bucket.length >= 16 && /[ T]\d{2}:/.test(bucket)) return bucket.slice(5, 16).replace("T", " ").replace("-", ".");
+  return bucket.length >= 10 ? bucket.slice(5, 10).replace("-", ".") : bucket;
+}
+
+function lineSeries(values: (number | null)[], x: (i: number) => number, y: (v: number) => number,
+  color: string, dashed = false) {
+  return trendSegments(values).map((segment) => {
+    const coords = segment.map((i) => ({ x: x(i), y: y(values[i]!) }));
+    if (coords.length === 1) return <circle key={segment[0]} cx={coords[0].x} cy={coords[0].y} r={4} fill={color} />;
+    return <path key={segment[0]} d={smoothSplinePath(coords)} fill="none" stroke={color}
+      strokeWidth={2} strokeDasharray={dashed ? "4 4" : undefined} strokeLinecap="round" />;
+  });
+}
+
+export function InteractiveModelsTrendChart({ points, breakdown, view }: {
   points: readonly CliStatsTrendPoint[];
-  seriesKeys: readonly string[];
+  breakdown: ReturnType<typeof tokenStack>;
   view: ModelsTrendView;
 }) {
-  const uid = useId().replace(/:/g, "");
-  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-
-  if (!points.length) {
-    return <div className="na-kpi-sub">暂无趋势数据</div>;
-  }
-
-  const width = 760;
-  const height = 198;
-  const padLeft = 46;
-  const padRight = 16;
-  const padTop = 36;
-  const padBottom = 26;
-  const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
-  const bottom = padTop + plotH;
-
-  const axisTickIndices = (count: number): number[] => {
-    if (count <= 1) return [0];
-    if (count <= 5) return Array.from({ length: count }, (_, i) => i);
-    const step = Math.max(1, Math.floor((count - 1) / 4));
-    const out: number[] = [];
-    for (let i = 0; i < count; i += step) out.push(i);
-    if (out[out.length - 1] !== count - 1) out.push(count - 1);
-    return out;
+  const { ref, width } = usePlotWidth();
+  const [cursor, setCursor] = useState<number | null>(null);
+  const tps = view === "tps";
+  const cache = view === "cache";
+  const stack = tps || cache ? null : breakdown;
+  const last = points.length - 1;
+  const left = 53;
+  const plotWidth = Math.max(1, width - left - 10);
+  const top = 12;
+  const bottom = 157;
+  const height = 185;
+  const step = plotWidth / Math.max(1, points.length);
+  const barWidth = Math.min(28, step * 0.76);
+  const x = (i: number) => left + (stack || last === 0 ? (i + 0.5) * step : (i / last) * plotWidth);
+  const values = points.map((p) => {
+    if (tps) return p.outputTps.p50 ?? p.outputTps.value;
+    if (!cache) return p.totalTokens;
+    const v = p.cacheHitRate.value;
+    return v == null ? null : v <= 1 ? v * 100 : v;
+  });
+  const p99 = points.map((p) => tps ? p.outputTps.p99 ?? null : null);
+  const max = cache ? 100 : Math.max(1, ...values.map((v) => v ?? 0), ...p99.map((v) => v ?? 0));
+  const y = (v: number) => bottom - (v / max) * (bottom - top);
+  const selected = cursor == null || cursor > last ? null : cursor;
+  const index = selected ?? last;
+  const point = points[index];
+  const format = (v: number | null | undefined) => v == null ? "—" : v.toFixed(1);
+  const title = cache ? "缓存命中率" : tps ? "输出速度" : "Token 用量";
+  const activeValue = point && values[index] != null ? (stack ? `${compactTokens(point.totalTokens)} Token`
+    : cache ? `${format(values[index])}%`
+    : `${point.outputTps.p50 != null ? "中位 " : ""}${format(values[index])} tok/s`) : "无采样";
+  const inspect = (e: PointerEvent<SVGSVGElement>) => {
+    const pos = plotX(e);
+    if (pos == null) return;
+    const i = stack ? Math.floor((pos - left) / step) : Math.round(((pos - left) / plotWidth) * last);
+    setCursor(Math.max(0, Math.min(last, i)));
   };
-
-  if (view === "tps" || view === "cache") {
-    const values = points.map((pt) => {
-      if (view === "tps") return pt.outputTps.p50 ?? pt.outputTps.value;
-      if (pt.cacheHitRate.value === null) return null;
-      return pt.cacheHitRate.value <= 1 ? pt.cacheHitRate.value * 100 : pt.cacheHitRate.value;
-    });
-    const defined = values.filter((v): v is number => v !== null && Number.isFinite(v));
-    if (!defined.length) {
-      return <div className="na-kpi-sub">{view === "tps" ? "暂无 TPS 采样数据" : "暂无缓存命中采样数据"}</div>;
-    }
-    const p99Values = view === "tps"
-      ? points.map((pt) =>
-        typeof pt.outputTps.p99 === "number" && Number.isFinite(pt.outputTps.p99) && pt.outputTps.p99 > 0
-          ? pt.outputTps.p99
-          : null,
-      )
-      : points.map(() => null);
-    const p99Defined = p99Values.filter((v): v is number => v !== null);
-    const maxVal = view === "cache"
-      ? 100
-      : Math.max(10, Math.ceil(Math.max(...defined, ...p99Defined) * 1.15));
-    const strokeColor = view === "tps" ? "var(--na-chart-tps, #8b5cf6)" : "var(--na-chart-cache, #0ea5e9)";
-    const coords = points
-      .map((pt, i) => {
-        const val = values[i];
-        if (val === null || !Number.isFinite(val)) return null;
-        const x = padLeft + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
-        const y = bottom - (Math.max(0, val) / maxVal) * plotH;
-        const p99 = p99Values[i];
-        const p99Y = p99 !== null ? bottom - (Math.max(0, p99) / maxVal) * plotH : null;
-        const mean = view === "tps" && typeof pt.outputTps.mean === "number" && Number.isFinite(pt.outputTps.mean) && pt.outputTps.mean > 0
-          ? pt.outputTps.mean
-          : null;
-        return { x, y, val, p99, p99Y, mean, bucket: pt.bucket };
-      })
-      .filter((c): c is { x: number; y: number; val: number; p99: number | null; p99Y: number | null; mean: number | null; bucket: string } => c !== null);
-
-    const p99Pairs = view === "tps"
-      ? coords.filter((c): c is typeof c & { p99: number; p99Y: number } => c.p99 !== null && c.p99Y !== null)
-      : [];
-    const linePath = smoothSplinePath(coords);
-    const areaPath =
-      coords.length > 1
-        ? `${linePath} L ${coords[coords.length - 1]!.x.toFixed(1)} ${bottom} L ${coords[0]!.x.toFixed(1)} ${bottom} Z`
-        : "";
-    const p99LinePath = p99Pairs.length > 1
-      ? smoothSplinePath(p99Pairs.map((c) => ({ x: c.x, y: c.p99Y })))
-      : "";
-    const p99BandPath = p99Pairs.length > 1
-      ? `${p99LinePath} L ${[...p99Pairs].reverse().map((c) => `${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" L ")} Z`
-      : "";
-    const activeIdx = hoveredIdx !== null && coords.length > 0 ? Math.max(0, Math.min(hoveredIdx, coords.length - 1)) : -1;
-    const active = activeIdx >= 0 ? coords[activeIdx]! : null;
-    const activeHasDist = Boolean(view === "tps" && active && (active.p99 !== null || active.mean !== null));
-    const tipHalfW = activeHasDist ? 74 : 46;
-    const tipAnchorY = active ? Math.min(active.y, active.p99Y ?? active.y) : 0;
-
-    const onMove = (e: PointerEvent<SVGSVGElement>) => {
-      const rect = e.currentTarget.getBoundingClientRect();
-      if (!rect.width) return;
-      const pos = ((e.clientX - rect.left) / rect.width) * width;
-      let best = 0;
-      let bestD = Infinity;
-      for (let i = 0; i < coords.length; i += 1) {
-        const d = Math.abs(coords[i]!.x - pos);
-        if (d < bestD) {
-          bestD = d;
-          best = i;
-        }
-      }
-      setHoveredIdx(best);
-    };
-
-    return (
-      <svg
-        className="na-trend-chart"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label={view === "tps" ? "TPS 趋势" : "缓存命中率趋势"}
-        onPointerMove={onMove}
-        onPointerDown={onMove}
-        onPointerLeave={() => setHoveredIdx(null)}
-        onPointerCancel={() => setHoveredIdx(null)}
-      >
-        <defs>
-          <linearGradient id={`na-mtrend-${uid}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.34" />
-            <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
-          </linearGradient>
-        </defs>
-        {[0, 0.5, 1].map((ratio) => {
-          const y = bottom - plotH * ratio;
-          const label = view === "cache" ? `${Math.round(maxVal * ratio)}%` : `${Math.round(maxVal * ratio)}`;
-          return (
-            <g key={ratio}>
-              <line x1={padLeft} y1={y} x2={width - padRight} y2={y} stroke="var(--na-line)" strokeDasharray="3 3" />
-              <text x={padLeft - 6} y={y + 4} textAnchor="end" fontSize="10" fill="var(--na-muted)">
-                {label}
-              </text>
-            </g>
-          );
-        })}
-        {p99BandPath ? <path d={p99BandPath} fill={strokeColor} fillOpacity="0.11" /> : null}
-        {areaPath ? <path d={areaPath} fill={`url(#na-mtrend-${uid})`} /> : null}
-        {p99LinePath ? (
-          <path d={p99LinePath} fill="none" stroke={strokeColor} strokeOpacity="0.55" strokeWidth="1.4" strokeDasharray="3.5 3.5" strokeLinecap="round" />
-        ) : null}
-        <path d={linePath} fill="none" stroke={strokeColor} strokeWidth="2.3" strokeLinecap="round" />
-        {p99LinePath && !active ? (
-          <g transform={`translate(${width - padRight - 118}, ${padTop + 4})`} opacity="0.82">
-            <line x1="0" y1="4" x2="14" y2="4" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" />
-            <text x="18" y="7.5" fontSize="9.5" fill="var(--na-muted)">中位 P50</text>
-            <line x1="66" y1="4" x2="80" y2="4" stroke={strokeColor} strokeOpacity="0.65" strokeWidth="1.4" strokeDasharray="3 3" strokeLinecap="round" />
-            <text x="84" y="7.5" fontSize="9.5" fill="var(--na-muted)">P99</text>
-          </g>
-        ) : null}
-        {active ? (
-          <>
-            <line x1={active.x} x2={active.x} y1={tipAnchorY} y2={bottom} stroke={strokeColor} strokeDasharray="3 3" opacity={0.7} />
-            {active.p99Y !== null ? (
-              <circle cx={active.x} cy={active.p99Y} r="3.4" fill="var(--na-paper, #fff)" stroke={strokeColor} strokeWidth="1.8" opacity={0.9} />
-            ) : null}
-            <circle cx={active.x} cy={active.y} r="4.5" fill={strokeColor} stroke="var(--na-paper, #fff)" strokeWidth="2.4" />
-            <g transform={`translate(${Math.max(padLeft + tipHalfW, Math.min(width - padRight - tipHalfW, active.x))},${Math.max(2, tipAnchorY - 48)})`}>
-              <rect x={-tipHalfW} width={tipHalfW * 2} height="40" rx="8" fill="#181c30" opacity="0.95" />
-              <text y="16" textAnchor="middle" fill="#e0e7ff" fontSize="11" fontWeight="700">
-                {view === "cache"
-                  ? `${active.val.toFixed(1)}%`
-                  : activeHasDist
-                    ? `中位 ${active.val.toFixed(1)}${active.p99 !== null ? ` · P99 ${active.p99.toFixed(1)}` : ""}`
-                    : `${active.val.toFixed(1)} tok/s`}
-              </text>
-              <text y="31" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
-                {activeHasDist && active.mean !== null
-                  ? `${shortBucketLabel(active.bucket)} · 均 ${active.mean.toFixed(1)} tok/s`
-                  : shortBucketLabel(active.bucket)}
-              </text>
-            </g>
-          </>
-        ) : null}
-        {axisTickIndices(points.length).map((idx) => {
-          const x = padLeft + (points.length === 1 ? plotW / 2 : (idx / (points.length - 1)) * plotW);
-          return (
-            <text key={idx} x={x} y={height - 6} textAnchor="middle" fontSize="10" fill="var(--na-muted)">
-              {shortBucketLabel(points[idx]!.bucket)}
-            </text>
-          );
-        })}
-      </svg>
-    );
-  }
-
-  const keys = seriesKeys.length ? seriesKeys.slice(0, MULTI_HUE_SERIES.length) : ["total"];
-  const maxTotal = Math.max(1, ...points.map((pt) => pt.totalTokens));
-  const step = plotW / Math.max(1, points.length);
-  const barW = Math.max(5, Math.min(26, step * 0.66));
-  const activeIdx = hoveredIdx !== null ? Math.max(0, Math.min(hoveredIdx, points.length - 1)) : null;
-  const activePt = activeIdx !== null ? points[activeIdx]! : null;
-
-  const onMove = (e: PointerEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect.width) return;
-    const pos = ((e.clientX - rect.left) / rect.width) * width;
-    const rawIdx = Math.floor((pos - padLeft) / step);
-    setHoveredIdx(Math.max(0, Math.min(points.length - 1, rawIdx)));
-  };
-
+  const color = tps ? "var(--na-chart-tps)" : "var(--na-chart-cache)";
+  const singleDay = points.length > 1 && points[0].bucket.slice(0, 10) === points[last].bucket.slice(0, 10);
+  const tickIndices = trendTicks(points.length, plotWidth);
+  const dist = tps && points.some((p) => p.outputTps.mean != null || p.outputTps.p99 != null);
+  const hasP99 = p99.some((v) => v != null);
+  const labels = stack ? stack.labels : cache ? ["缓存命中率 (%)"] : ["TPS", "均值", "P99"];
+  const readings = stack?.values ?? values.map((v, i) => cache ? [v] : [v, points[i].outputTps.mean ?? null, p99[i]]);
   return (
-    <>
-      <svg
-        className="na-trend-chart"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label="Token 堆叠趋势"
-        onPointerMove={onMove}
-        onPointerDown={onMove}
-        onPointerLeave={() => setHoveredIdx(null)}
-        onPointerCancel={() => setHoveredIdx(null)}
-      >
-        {[0, 0.5, 1].map((ratio) => {
-          const y = bottom - plotH * ratio;
-          return (
+    <div className="na-trend-plot" ref={ref}>
+      {!point || (!hasP99 && !values.some((v) => v != null)) ? <div className="na-traj-empty">{point ? `暂无${title}采样` : "暂无趋势数据"}</div> : <>
+        <div className="na-trend-readout">
+          <span>{shortBucketLabel(point.bucket)}</span><strong>{activeValue}</strong>
+          {dist && <span>均值 {format(point.outputTps.mean)} · P99 {format(p99[index])}</span>}
+        </div>
+        <svg className="na-trend-chart" viewBox={`0 0 ${width} ${height}`} height={height}
+          role="slider" tabIndex={0} aria-readonly="true" aria-label={`${title}趋势`} aria-valuemin={0}
+          aria-valuemax={last} aria-valuenow={index} aria-valuetext={`${point.bucket} · ${activeValue}`}
+          onKeyDown={(e) => moveCursor(e, index, points.length, setCursor)} onBlur={() => setCursor(null)}
+          onPointerMove={inspect} onPointerDown={inspect} onPointerCancel={() => setCursor(null)}
+          onPointerLeave={(e) => { if (e.pointerType === "mouse") setCursor(null); }}>
+          {(max > 1 ? [0, 0.5, 1] : [0, 1]).map((ratio) => (
             <g key={ratio}>
-              <line x1={padLeft} y1={y} x2={width - padRight} y2={y} stroke="var(--na-line)" strokeDasharray="3 3" />
-              <text x={padLeft - 6} y={y + 4} textAnchor="end" fontSize="10" fill="var(--na-muted)">
-                {compactTokens(maxTotal * ratio)}
+              <line x1={left} x2={width - 10} y1={y(max * ratio)} y2={y(max * ratio)} stroke="var(--na-line)" />
+              <text x={left - 6} y={y(max * ratio) + 4} textAnchor="end">
+                {stack ? compactTokens(max * ratio) : `${Math.round(max * ratio)}${cache ? "%" : ""}`}
               </text>
             </g>
-          );
-        })}
-        {points.map((pt, idx) => {
-          const x = padLeft + idx * step + (step - barW) / 2;
-          let yCursor = bottom;
-          const series = pt.series;
-          const dimmed = activeIdx !== null && activeIdx !== idx;
-          if (!series || !seriesKeys.length) {
-            const h = Math.max(2, (pt.totalTokens / maxTotal) * plotH);
-            return (
-              <rect
-                key={pt.bucket}
-                x={x}
-                y={bottom - h}
-                width={barW}
-                height={h}
-                rx="3"
-                fill={MULTI_HUE_SERIES[0]}
-                opacity={dimmed ? 0.45 : 1}
-              />
-            );
-          }
-          return (
-            <g key={pt.bucket} opacity={dimmed ? 0.45 : 1}>
-              {keys.map((k, kIdx) => {
-                const val = series[k] ?? 0;
-                if (val <= 0) return null;
-                const h = Math.max(1.5, (val / maxTotal) * plotH);
-                yCursor -= h;
-                return (
-                  <rect
-                    key={k}
-                    x={x}
-                    y={Math.max(padTop, yCursor)}
-                    width={barW}
-                    height={h}
-                    rx="2"
-                    fill={MULTI_HUE_SERIES[kIdx % MULTI_HUE_SERIES.length]}
-                  />
-                );
-              })}
-            </g>
-          );
-        })}
-        {activePt && activeIdx !== null ? (
-          (() => {
-            const cx = padLeft + activeIdx * step + step / 2;
-            const topY = bottom - (activePt.totalTokens / maxTotal) * plotH;
-            return (
-              <g transform={`translate(${Math.max(padLeft + 48, Math.min(width - padRight - 48, cx))},${Math.max(2, topY - 46)})`}>
-                <rect x="-48" width="96" height="38" rx="8" fill="#181c30" opacity="0.95" />
-                <text y="16" textAnchor="middle" fill="#a5b4fc" fontSize="11.5" fontWeight="700">
-                  {compactTokens(activePt.totalTokens)}
-                </text>
-                <text y="30" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
-                  {shortBucketLabel(activePt.bucket)}
-                </text>
-              </g>
-            );
-          })()
-        ) : null}
-        {axisTickIndices(points.length).map((idx) => {
-          const x = padLeft + idx * step + step / 2;
-          return (
-            <text key={idx} x={x} y={height - 6} textAnchor="middle" fontSize="10" fill="var(--na-muted)">
-              {shortBucketLabel(points[idx]!.bucket)}
-            </text>
-          );
-        })}
-      </svg>
-      {seriesKeys.length > 0 ? (
-        <div className="na-trend-legend">
-          {keys.map((k, idx) => (
-            <span key={k} className="na-trend-legend-item">
-              <span className="na-trend-legend-dot" style={{ background: MULTI_HUE_SERIES[idx % MULTI_HUE_SERIES.length] }} />
-              {k}
-            </span>
           ))}
-        </div>
-      ) : null}
-    </>
+          {stack ? stack.values.map((row, i) => {
+            let total = 0;
+            return <g key={points[i].bucket} opacity={selected == null || selected === i ? 1 : 0.45}>
+              {row.map((v, j) => {
+                if (v <= 0) return null;
+                const base = y(total);
+                total += v;
+                return <rect key={j} x={x(i) - barWidth / 2} width={barWidth} y={y(total)}
+                  height={base - y(total)} fill={stack.colors[j]} />;
+              })}
+            </g>;
+          }) : <>
+            {tps && trendSegments(p99.map((v, i) => points[i].outputTps.p50 == null ? null : v)).map((part) => {
+              if (part.length < 2) return null;
+              const path = (series: (number | null)[], indices: number[]) => indices.map((i) => `${x(i)},${y(series[i]!)}`).join(" ");
+              return <polygon key={part[0]} points={`${path(p99, part)} ${path(values, [...part].reverse())}`} fill={color} opacity={0.09} />;
+            })}
+            {lineSeries(values, x, y, color)}
+            {tps && lineSeries(p99, x, y, color, true)}
+            {selected != null && <line x1={x(index)} x2={x(index)} y1={top} y2={bottom} stroke="var(--na-muted)" opacity={0.5} />}
+            {[values[index], p99[index]].map((v, i) => v != null && <circle key={i} cx={x(index)} cy={y(v)} r={4}
+              fill={i ? "var(--na-paper)" : color} stroke={i ? color : "var(--na-paper)"} strokeWidth={2} />)}
+          </>}
+          {tickIndices.map((i) => (
+            <text key={i} x={x(i)} y={height - 5} textAnchor={last === 0 ? "middle" : i === 0 ? "start" : i === last ? "end" : "middle"}>
+              {singleDay && /[ T]\d{2}:/.test(points[i].bucket) ? points[i].bucket.slice(11, 16) : shortBucketLabel(points[i].bucket)}
+            </text>
+          ))}
+        </svg>
+        {stack && <div className="na-trend-legend">
+          {stack.labels.map((label, i) => <span key={i} className="na-trend-legend-item">
+            <i className="na-trend-legend-dot" style={{ background: stack.colors[i] }} />{label}
+            <strong>{compactTokens(stack.values[index][i])}</strong>
+          </span>)}
+        </div>}
+        {hasP99 && <div className="na-trend-legend">实线 · TPS　虚线 · P99</div>}
+        <TrendTable points={points} labels={labels} values={readings} />
+      </>}
+    </div>
   );
 }

@@ -1,13 +1,15 @@
 // Monthly Token activity heatmap calendar with skin-harmonized tonal ramps,
-// quantile intensity scaling, token-only cells, and hover date tooltips.
+// quantile intensity scaling, dated cells (token-only in compact mode), and tooltips.
 // Reused in both Settings -> 用量统计 and the NexAgent New Session page.
 import { useEffect, useMemo, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight, Flame } from "lucide-react";
 import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
+import { shanghaiDate, untilShanghaiMidnight } from "../todo/calendar-model";
 
 export interface TokenActivityCalendarProps {
   days: readonly CliStatsCalendarDay[];
   streakDays?: number;
+  longestStreakDays?: number;
   activeDays?: number;
   /** Compact visual density for the New Session landing page. */
   compact?: boolean;
@@ -57,12 +59,23 @@ function formatSelectedDate(date: string | undefined, today: string): string {
   return `${parts.month}月${parts.day}日 ${parts.weekday}`;
 }
 
-function shanghaiTodayString(): string {
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
+export function useStatsToday() {
+  const [today, setToday] = useState(() => shanghaiDate());
+  useEffect(() => {
+    let timer: number;
+    const update = () => {
+      window.clearTimeout(timer);
+      setToday(shanghaiDate());
+      timer = window.setTimeout(update, untilShanghaiMidnight() + 100);
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  return today;
 }
 
 function buildLevelClassifier(records: readonly CliStatsCalendarDay[]): (record: CliStatsCalendarDay | undefined) => number {
@@ -98,6 +111,7 @@ function buildLevelClassifier(records: readonly CliStatsCalendarDay[]): (record:
 export function TokenActivityCalendar({
   days,
   streakDays = 0,
+  longestStreakDays = 0,
   activeDays: totalActiveDays,
   compact = false,
   selectedDate,
@@ -109,7 +123,7 @@ export function TokenActivityCalendar({
   );
   const first = records[0]?.date;
   const last = records.at(-1)?.date;
-  const shanghaiToday = useMemo(shanghaiTodayString, []);
+  const shanghaiToday = useStatsToday();
   const latestMonth = last?.slice(0, 7) ?? shanghaiToday.slice(0, 7);
 
   const [chosenMonth, setChosenMonth] = useState<string | null>(() =>
@@ -173,6 +187,7 @@ export function TokenActivityCalendar({
           ) : null}
         </div>
         <div className="na-tcal-badges">
+          {!compact && longestStreakDays > 0 && <span className="na-stats-badge">最长连续 {longestStreakDays} 天</span>}
           {!compact && typeof totalActiveDays === "number" && totalActiveDays > 0 ? (
             <span className="na-stats-badge">累计活跃 {totalActiveDays} 天</span>
           ) : null}
@@ -248,6 +263,7 @@ export function TokenActivityCalendar({
                 setSelected((cur) => (cur === date ? null : date));
               }}
             >
+              {!compact && <span className="na-tcal-day">{dayNum}</span>}
               {compactLabel ? <span className="na-tcal-val">{compactLabel}</span> : null}
               {isHovered ? (
                 <span className="na-tcal-tip" data-align={tooltipAlign} role="tooltip">

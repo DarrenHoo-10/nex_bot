@@ -26,7 +26,16 @@ struct SettingsView: View {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
                         pane(.memory) { scroll { SettingsMemoryPane(workspace: ws, active: category == .memory) } }
                         pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
-                        pane(.stats) { AgentStatsView(client: ws.client, devices: [], active: category == .stats, focusDate: ui.statsFocusDate, focusNonce: ui.statsFocusNonce) }
+                        pane(.stats) {
+                            AgentStatsView(
+                                client: ws.client, devices: [], active: category == .stats,
+                                focusDate: ui.statsFocusDate, focusNonce: ui.statsFocusNonce,
+                                onFocusConsumed: { [ui] nonce in
+                                    if nonce == ui.statsFocusNonce { ui.statsFocusDate = nil }
+                                }
+                            )
+                            .id(ui.settingsTick)
+                        }
                         pane(.connectors) { SettingsConnectorsPane(workspace: ws) }
                         pane(.secrets) { scroll { SecretsManagementView(workspace: ws, active: category == .secrets) } }
                         pane(.devices) { SettingsDevicesPane(workspace: ws) }
