@@ -139,6 +139,8 @@ public final class WorkspaceStore {
     }
 
     func clearLocalAssets() {
+        // Also purge the previous Core/privacy generation's statistics and pending responses.
+        client.statsCache.reset()
         cancelTodoRead()
         invalidateTodoList()
         publishedTodoRevision = nil
@@ -530,6 +532,7 @@ public final class WorkspaceStore {
             guard !unchanged else { return }
             if granted.token != client.token {
                 tokenGeneration += 1
+                client.statsCache.reset()
                 client = client.withToken(granted.token)
                 if started { openStream() }
             }

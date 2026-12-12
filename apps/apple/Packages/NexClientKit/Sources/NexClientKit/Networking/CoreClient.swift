@@ -17,6 +17,7 @@ final class RedirectRefuser: NSObject, URLSessionTaskDelegate, Sendable {
 public struct CoreClient: Sendable {
     public let origin: CoreOrigin
     public let token: String?
+    public let statsCache = CliStatsCache()
     let session: URLSession
     static let refuser = RedirectRefuser()
 

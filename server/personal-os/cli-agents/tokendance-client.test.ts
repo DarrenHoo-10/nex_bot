@@ -78,6 +78,35 @@ describe("TokenDanceClient", () => {
     expect(res.items).toEqual([]);
   });
 
+  it.each([200, 503])("distinguishes an empty trend from a failed trend (%i) without discarding the summary", async (status) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/trends/tokens")) return Response.json({ points: [] }, { status });
+      return Response.json(path.endsWith("/summary") ? { metrics: { totalTokens: 100_000 } } : {});
+    });
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const result = await client.getOverview({ nexUserId: "nex-1" }, { range: "30d" }, []);
+    expect(result.summary?.totalTokens).toBe(100_000);
+    expect(result.trendUnavailable).toBe(status !== 200);
+    expect(result.trendPoints).toEqual([]);
+  });
+
+  it("reuses today's summary only until Shanghai midnight even inside the GET cache TTL", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T15:59:58Z"));
+    let summaries = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (!new URL(String(url)).pathname.endsWith("/summary")) return Response.json({});
+      return Response.json({ metrics: { totalTokens: ++summaries === 1 ? 100_000 : 0 } });
+    });
+    const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
+    const today = () => client.getOverview({ nexUserId: "nex-1" }, { range: "today" }, []);
+    expect((await today()).summary?.totalTokens).toBe(100_000);
+    expect((await today()).summary?.totalTokens).toBe(100_000);
+    now.mockReturnValue(Date.parse("2026-12-01T16:00:01Z"));
+    expect((await today()).summary?.totalTokens).toBe(0);
+    expect(summaries).toBe(2);
+  });
+
   it("drops reset windows and stops presenting old samples as ready", async () => {
     const now = Date.parse("2026-12-01T02:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);

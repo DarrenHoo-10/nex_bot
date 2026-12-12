@@ -9,7 +9,8 @@ import type {
 } from "../../../shared/cli-stats";
 import { isFreshQuotaSample } from "../../../shared/cli-stats";
 import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate";
-import { fetchStatsOverview, fetchStatsQuotas } from "./api";
+import { useStatsCache, useStatsRequest } from "./stats-cache";
+import { useStatsToday } from "./TokenActivityCalendar";
 
 export const NEXAGENT_COMPANIONS_KEY = "nexagent.companions";
 
@@ -247,70 +248,27 @@ export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]) {
   return { ttftMs: null, recentTps: null, avgTps: null, streaming: false };
 }
 
-/** Shared workspace-level polling for cache hit rate and quotas. */
+/** Warm the exact same unfiltered queries the dashboard opens. The seven-day
+ * fallback only supplies composer metrics, never the dashboard's today value. */
 export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState {
-  const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
-  const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
-  const [tick, setTick] = useState(0);
-  const refreshedAt = useRef(0);
+  const cache = useStatsCache();
+  const day = useStatsToday();
+  const todayQuery = useMemo(() => ({ range: "today" as const, tzOffsetMinutes: -new Date().getTimezoneOffset() }), [day]);
+  const weekQuery = useMemo(() => ({ ...todayQuery, range: "7d" as const }), [todayQuery]);
+  const today = useStatsRequest(cache.overview, enabled, day, todayQuery);
+  const quotas = useStatsRequest(cache.quotas, enabled, day);
+  const summary = today.data?.summary;
+  const needsWeek = Boolean(today.data?.configured && (!summary ||
+    (summary.cacheHitRate.value == null && (summary.outputTps.p50 ?? summary.outputTps.value) == null)));
+  const week = useStatsRequest(cache.overview, enabled && needsWeek, day, weekQuery);
+  const overview = needsWeek ? week.data ?? today.data : today.data;
 
+  // A completed turn is an automatic refresh and respects the same deadlines as polling.
   const refresh = useCallback(() => {
-    refreshedAt.current = 0;
-    setTick((n) => n + 1);
-  }, []);
-
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    const controller = new AbortController();
-    const tzOffsetMinutes = -new Date().getTimezoneOffset();
-
-    const load = async () => {
-      try {
-        const [todayOv, quotaRes] = await Promise.all([
-          fetchStatsOverview({ range: "today", tzOffsetMinutes }, controller.signal).catch(() => null),
-          fetchStatsQuotas(undefined, controller.signal).catch(() => null),
-        ]);
-        if (!alive) return;
-        if (todayOv || quotaRes) refreshedAt.current = Date.now();
-        if (quotaRes) setQuotas(quotaRes);
-
-        const hasTodayData = Boolean(
-          todayOv?.configured &&
-            todayOv.summary &&
-            (todayOv.summary.cacheHitRate.value !== null ||
-              (todayOv.summary.outputTps.p50 ?? todayOv.summary.outputTps.value) !== null),
-        );
-        if (hasTodayData && todayOv) {
-          setOverview(todayOv);
-          return;
-        }
-        if (todayOv?.configured) {
-          const fallbackOv = await fetchStatsOverview({ range: "7d", tzOffsetMinutes }, controller.signal).catch(() => null);
-          if (!alive) return;
-          setOverview(fallbackOv ?? todayOv);
-        }
-      } catch {
-        // Silent fallback: telemetry never disrupts chat.
-      }
-    };
-
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      await load();
-      if (alive) timer = setTimeout(poll, 60_000);
-    };
-    const remaining = refreshedAt.current + 60_000 - Date.now();
-    if (refreshedAt.current && remaining > 0) timer = setTimeout(poll, remaining);
-    else void poll();
-    return () => {
-      alive = false;
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [enabled, tick]);
-
-  return useMemo(() => ({ overview, quotas, refresh }), [overview, quotas, refresh]);
+    today.refreshIfDue();
+    quotas.refreshIfDue();
+  }, [today.refreshIfDue, quotas.refreshIfDue]);
+  return useMemo(() => ({ overview, quotas: quotas.data, refresh }), [overview, quotas.data, refresh]);
 }
 
 interface LiveTracker {

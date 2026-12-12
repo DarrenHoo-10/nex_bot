@@ -104,7 +104,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <TeamSettings active={category === "team"}/>
         </section>
         <section id={`${sectionId}-stats`} hidden={category !== "stats"} aria-label="用量统计" className="preferences-panel preferences-panel-stats">
-          <StatsDashboard embedded active={category === "stats"} focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>
+          {category === "stats" && mobileDetail && <StatsDashboard embedded focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>}
         </section>
         <section id={`${sectionId}-about`} hidden={category !== "about"} aria-label="关于" className="preferences-panel">
           <AboutSettings/>

@@ -316,12 +316,16 @@ struct AgentSessionDetail: View {
             guard !CliLaunches.isLaunchKey(key) else { return }
             notes = (try? await model.notes(for: key)) ?? []
         }
-        .task(id: "\(key)|\(scenePhase == .active)") {
-            guard scenePhase == .active else { return }
+        .onChange(of: workspace.client.statsCache.generation) { _, _ in
+            statsOverview = nil
+            statsQuotas = nil
+        }
+        .task(id: "\(key)|\(scenePhase == .active)|\(workspace.client.statsCache.generation)") {
+            guard scenePhase == .active, !workspace.client.statsCache.accessDenied else { return }
             await refreshTelemetry()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                let quotas = try? await workspace.client.cliStatsQuotas()
+                let quotas = try? await workspace.client.cachedStatsQuotas()
                 if !Task.isCancelled { statsQuotas = quotas }
             }
         }
@@ -400,17 +404,18 @@ struct AgentSessionDetail: View {
 
     private func refreshTelemetry() async {
         let client = workspace.client
-        async let todayTask = try? client.cliStatsOverview(range: "today")
-        async let quotasTask = try? client.cliStatsQuotas()
+        let scope = client.statsCache.generation
+        async let todayTask = try? client.cachedStatsOverview()
+        async let quotasTask = try? client.cachedStatsQuotas()
         let (today, quotas) = await (todayTask, quotasTask)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
         if let quotas { statsQuotas = quotas }
         let hasToday = today?.configured == true && (today?.summary?.cacheHitRate.value != nil || today?.summary?.outputTps.value != nil)
         if hasToday {
             statsOverview = today
         } else if today?.configured == true {
-            let fallback = try? await client.cliStatsOverview(range: "7d")
-            guard !Task.isCancelled else { return }
+            let fallback = try? await client.cachedStatsOverview(range: "7d")
+            guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
             statsOverview = fallback ?? today
         }
     }

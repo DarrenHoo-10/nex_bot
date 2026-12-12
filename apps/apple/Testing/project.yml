@@ -64,6 +64,8 @@ targetTemplates:
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
       - path: ../Shared/AgentStatsView.swift
+      - path: ../Shared/AgentStatsChart.swift
+      - path: ../Shared/AgentTokenCalendarView.swift
       - path: ../Shared/AgentComposerTelemetry.swift
       - path: ../Shared/ComposerContextControl.swift
       - path: ../Shared/AgentNotifier.swift

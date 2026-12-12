@@ -467,9 +467,11 @@ struct AgentNewSessionPage: View {
         }
         .background(Theme.nexAgentCanvas)
         .modifier(newSessionLifecycle)
-        .task {
+        .task(id: client?.statsCache.generation) {
+            calendarDays = []
+            streakDays = 0
             guard let client else { return }
-            if let ov = try? await client.cliStatsOverview(range: "30d"), ov.configured {
+            if let ov = try? await client.cachedStatsOverview(), ov.configured, !Task.isCancelled {
                 calendarDays = ov.calendar
                 streakDays = ov.summary?.currentStreakDays ?? 0
             }
@@ -507,9 +509,11 @@ struct AgentNewSessionPage: View {
                     .toolbar(.visible, for: .navigationBar)
             }
         }
-        .task {
+        .task(id: client?.statsCache.generation) {
+            calendarDays = []
+            streakDays = 0
             guard let client else { return }
-            if let ov = try? await client.cliStatsOverview(range: "30d"), ov.configured {
+            if let ov = try? await client.cachedStatsOverview(), ov.configured, !Task.isCancelled {
                 calendarDays = ov.calendar
                 streakDays = ov.summary?.currentStreakDays ?? 0
             }

@@ -118,7 +118,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     setCompanionsEnabled(next);
     writeCompanionsEnabled(next);
   }, []);
-  const workspaceTelemetry = useWorkspaceTelemetry(active && !review);
+  const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams,
