@@ -759,11 +759,13 @@ struct AgentSessionList: View {
                     Text(searchError).font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6)
                 }
 
-                if !actionError.isEmpty {
+                if model.removalError != nil || !actionError.isEmpty {
                     HStack(spacing: 6) {
-                        Text(actionError).font(.caption).foregroundStyle(Theme.danger)
+                        Text(model.removalError ?? actionError).font(.caption).foregroundStyle(Theme.danger)
                         Spacer()
-                        Button { actionError = "" } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
+                        Button {
+                            if model.removalError != nil { model.removalError = nil } else { actionError = "" }
+                        } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
                     }
                     .padding(.horizontal, 6)
                 }
@@ -850,10 +852,11 @@ struct AgentSessionList: View {
             Button("取消", role: .cancel) { confirmingArchive = nil }
             Button("归档会话") {
                 confirmingArchive = nil
+                let title = model.displayTitle(for: target)
                 Task {
-                    actionBusy = true; defer { actionBusy = false }
                     do { try await model.archiveWorkbenchSession(target, archived: true) }
-                    catch { actionError = CliErrorText.text(for: error) }
+                    catch is CancellationError { return }
+                    catch { model.removalError = "归档「\(title)」：\(CliErrorText.text(for: error))" }
                 }
             }
         } message: { target in
@@ -865,10 +868,11 @@ struct AgentSessionList: View {
             Button("删除", role: .destructive) {
                 guard let target = confirmingDelete else { return }
                 confirmingDelete = nil
+                let title = model.displayTitle(for: target.session)
                 Task {
-                    actionBusy = true; defer { actionBusy = false }
                     do { try await model.deleteWorkbenchSession(target.session, expectedId: target.id, expectedVersion: target.version) }
-                    catch { actionError = CliErrorText.text(for: error) }
+                    catch is CancellationError { return }
+                    catch { model.removalError = "删除「\(title)」：\(CliErrorText.text(for: error))" }
                 }
             }
         } message: {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
-import type { CliDeviceView, CliSessionView } from "../../../shared/cli-agents";
-import { cliErrorText, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession } from "./api";
+import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
@@ -17,6 +17,9 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const changing = useRef(new Set<CliSessionKey>());
+  const [pendingRemoval, setPendingRemoval] = useState<ReadonlySet<CliSessionKey>>(() => new Set());
   const [status, setStatus] = useState(stream.status);
   const requests = useCliRequests(stream);
   const mergeRequests = requests.merge;
@@ -66,6 +69,43 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     }
   }, [mergeRequests]);
 
+  // A pending removal is only a directory filter. Snapshots and deltas must still update
+  // the underlying sessions, and a rejected deletion must not evict a cached transcript.
+  const removeFromDirectory = useCallback(async (action: "archive" | "delete", key: CliSessionKey, ref: WorkbenchRef, title: string) => {
+    const pending = changing.current;
+    const workers = action === "archive" ? teams.index.workerKeysByLead.get(key) ?? [] : [];
+    const keys = [key, ...workers];
+    if (keys.some(k => pending.has(k))) {
+      setActionError(`「${title}」有会话操作正在处理`);
+      return false;
+    }
+    for (const k of keys) pending.add(k);
+    setPendingRemoval(new Set(pending));
+    try {
+      // Core cascades a lead archive to its workers; only the lead needs a request.
+      if (action === "archive") await archiveWorkbenchSession(ref, true);
+      else await deleteWorkbenchSession(ref);
+      if (pending !== changing.current) return false;
+      versions.current.list++;
+      if (action === "delete") {
+        forgetTranscript(stream, key);
+        setSessions(rows => rows.filter(row => row.key !== key));
+      } else {
+        setSessions(rows => rows.map(row => row.key === key ? { ...row, archived: true } : row));
+      }
+      return true;
+    } catch (cause) {
+      if (pending === changing.current) setActionError(`${action === "archive" ? "归档" : "删除"}「${title}」：${cliErrorText(cause)}`);
+      return false;
+    } finally {
+      if (pending === changing.current) {
+        for (const k of keys) pending.delete(k);
+        setPendingRemoval(new Set(pending));
+        void reload();
+      }
+    }
+  }, [reload, stream, teams.index]);
+
   useEffect(() => {
     const off = stream.on((event) => {
       if (event.type === "status") {
@@ -107,8 +147,11 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       }
     });
     const release = stream.subscribeList();
+    setPendingRemoval(new Set());
+    setActionError("");
     void reload();
     return () => {
+      changing.current = new Set();
       currentRead.current?.abort();
       off();
       release();
@@ -142,5 +185,6 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [active, stream, reload]);
 
-  return { devices, sessions, setSessions, tree, teams, requests, loaded, error, setError, status, reload };
+  return { devices, sessions, setSessions, tree, teams, requests, loaded, error, setError, status, reload,
+    pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

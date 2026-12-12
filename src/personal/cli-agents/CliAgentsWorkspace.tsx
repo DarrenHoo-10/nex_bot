@@ -121,7 +121,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams } = useWorkbench(stream, active);
+  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams,
+    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
   /** What SessionList reads: display title, tree parent and the mutation handles. */
   const listMeta = useMemo(() => {
     const byId = new Map(tree.map((row) => [row.id, row]));
@@ -146,7 +147,11 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
-  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number }; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
+  const [selection, setSelectedKey] = useState<Selection>(() => {
+    const initial = readSelected();
+    return initial === "timeline" && !canViewTimeline ? null : initial;
+  });
+  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
       // the branch row exists first; the device session binds to it on start
@@ -169,21 +174,20 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     // enough, Core creates the row with this first change
     const id = value?.row?.id, version = value?.row?.version;
     const ref: WorkbenchRef = id && version !== undefined ? { id, expectedVersion: version } : { key: session.key };
+    if (action === "archive" || action === "delete") {
+      const completed = await removeFromDirectory(action, session.key, ref, listTitle(session, value?.row?.title));
+      if (completed) setSelectedKey(current => current === session.key ? null : current);
+      return {};
+    }
     if (action === "rename") await renameWorkbenchSession(ref, value?.title ?? "");
-    else if (action === "archive") await archiveWorkbenchSession(ref, true);
-    else if (action === "restore") await archiveWorkbenchSession(ref, false);
-    else if (action === "delete") await deleteWorkbenchSession(ref);
+    else await archiveWorkbenchSession(ref, false);
     void reload();
     return {};
-  }, [reload]);
-  const [selection, setSelectedKey] = useState<Selection>(() => {
-    const initial = readSelected();
-    return initial === "timeline" && !canViewTimeline ? null : initial;
-  });
+  }, [reload, removeFromDirectory]);
   useEffect(() => {
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
-  const selectedKey = selection === "timeline" ? null : selection;
+  const selectedKey = selection === "timeline" || (selection && pendingRemoval.has(selection)) ? null : selection;
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -239,8 +243,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   // sessions still starting show first; a started one keeps its placeholder until its first message is out
   const listed = useMemo(() => {
     const starting = new Set(launcher.launches.map((launch) => launch.target).filter(Boolean));
-    return [...launcher.launches.map(launchRow), ...sessions.filter((session) => !starting.has(session.key))];
-  }, [launcher.launches, sessions]);
+    return [...launcher.launches.map(launchRow), ...sessions.filter(session => !starting.has(session.key) && !pendingRemoval.has(session.key))];
+  }, [launcher.launches, sessions, pendingRemoval]);
   const groups = useMemo(() => groupSessions(devices, listed, true), [devices, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
@@ -438,26 +442,14 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         teams={teams.index}
         onWorkbenchAction={review ? undefined : {
           fork: (session, title) => runWorkbenchAction("fork", session, { title }),
-          rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row: { id: row?.id, version: row?.version } }); },
+          rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row }); },
           archive: async (session, row, archived) => {
             if (archived || session.archived || row?.archived) {
-              await runWorkbenchAction(archived ? "archive" : "restore", session, { row: { id: row?.id, version: row?.version } });
-              if (!archived && session.hidden) await hide(session, false).catch(() => undefined);
-            } else if (!archived && session.hidden) {
-              await hide(session, false);
+              await runWorkbenchAction(archived ? "archive" : "restore", session, { row });
             }
-            const workers = teams.index.workerKeysByLead.get(session.key) ?? [];
-            for (const workerKey of workers) {
-              const workerSession = sessions.find((entry) => entry.key === workerKey);
-              if (!workerSession) continue;
-              const workerRow = listMeta.get(workerKey);
-              await runWorkbenchAction(archived ? "archive" : "restore", workerSession, { row: { id: workerRow?.id, version: workerRow?.version } }).catch(() => undefined);
-            }
+            if (!archived && session.hidden) await hide(session, false);
           },
-          remove: async (session, row) => {
-            await runWorkbenchAction("delete", session, { row: { id: row?.id, version: row?.version } });
-            if (selectedKey === session.key) setSelectedKey(null);
-          },
+          remove: async (session, row) => { await runWorkbenchAction("delete", session, { row }); },
         }}
         onSelect={select}
         reloadSessions={reload}
@@ -487,6 +479,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
             {showDirectoryHeader && <button type="button" className="na-directory-brand" aria-label="切换到 NexBot" title="切换到 NexBot" onClick={onSwitchMode}><BrandMark agent size={23}/><strong>NexAgent</strong></button>}
             {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
           </header>}
+          {actionError && <div role="alert" className="cli-banner">
+            {actionError}
+            <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
+          </div>}
           {error ? (
             <div role="alert" className="cli-banner">
               {error}

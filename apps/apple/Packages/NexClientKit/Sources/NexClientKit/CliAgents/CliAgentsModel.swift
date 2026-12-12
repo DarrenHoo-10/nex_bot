@@ -62,6 +62,8 @@ public final class CliAgentsModel {
     public private(set) var teams: [CliTeamRunView] = []
     public private(set) var teamIndex: CliTeamIndex = .empty
     public private(set) var deletedKeys: Set<CliSessionKey> = []
+    private var pendingRemovals: [CliSessionKey: UUID] = [:]
+    public var removalError: String?
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)] = [:]
@@ -183,7 +185,7 @@ public final class CliAgentsModel {
     public var displaySessions: [CliSession] {
         let counts = pendingCounts
         let starting = Set(launches.compactMap(\.target))
-        return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
+        return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
     }
 
     /// The launch the selection points at, while it is being started.
@@ -358,7 +360,8 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
-        deletedKeys.removeAll(); setWorkbench([]); setTeams([])
+        deletedKeys.removeAll(); pendingRemovals.removeAll(); removalError = nil
+        setWorkbench([]); setTeams([])
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
@@ -1287,18 +1290,22 @@ public final class CliAgentsModel {
     }
 
     public func archiveWorkbenchSession(_ session: CliSession, archived: Bool) async throws {
+        if archived {
+            try await removeFromDirectory(session, deleting: false)
+            return
+        }
         // Legacy hidden-only session (not natively archived and not workbench-archived): restore directly via cliHide
         // so it works even when the device is offline or lacks `sessionManage`.
         let wbArchived = workbenchMeta[session.key]?.archived == true
-        if !archived && session.hidden && !session.archived && !wbArchived {
+        if session.hidden && !session.archived && !wbArchived {
             try await clientProvider().cliHide(key: session.key, hidden: false)
             await refresh()
             return
         }
         let row = workbenchMeta[session.key]
         do {
-            try await clientProvider().cliArchiveWorkbenchSession(id: row?.id, expectedVersion: row?.version, key: session.key, archived: archived)
-            if !archived && session.hidden {
+            try await clientProvider().cliArchiveWorkbenchSession(id: row?.id, expectedVersion: row?.version, key: session.key, archived: false)
+            if session.hidden {
                 try await clientProvider().cliHide(key: session.key, hidden: false)
             }
         } catch {
@@ -1309,13 +1316,46 @@ public final class CliAgentsModel {
     }
 
     public func deleteWorkbenchSession(_ session: CliSession, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {
-        let row = workbenchMeta[session.key]
+        try await removeFromDirectory(session, deleting: true, expectedId: expectedId, expectedVersion: expectedVersion)
+    }
+
+    // Keep incoming list updates behind a temporary filter. Only confirmed deletes may discard transcripts.
+    private func removeFromDirectory(_ session: CliSession, deleting: Bool, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {
+        let key = session.key
+        let workers = deleting ? [] : (teamIndex.workerKeysByLead[key] ?? [])
+        let keys = [key] + workers
+        guard authorized else { throw CancellationError() }
+        guard keys.allSatisfy({ pendingRemovals[$0] == nil }) else {
+            throw CoreError(kind: .http, message: "有会话操作正在处理", status: 409)
+        }
+        let ticket = UUID()
+        for item in keys { pendingRemovals[item] = ticket }
+        defer {
+            for item in keys where pendingRemovals[item] == ticket { pendingRemovals[item] = nil }
+        }
+        let row = workbenchMeta[key]
         let id = expectedId ?? row?.id
         let ver = expectedVersion ?? row?.version
-        try await clientProvider().cliDeleteWorkbenchSession(id: id, expectedVersion: ver, key: id == nil ? session.key : nil)
-        deletedKeys.insert(session.key)
-        discardTranscript(session.key)
-        if selectedKey == session.key { select(nil) }
+        do {
+            if deleting {
+                try await clientProvider().cliDeleteWorkbenchSession(id: id, expectedVersion: ver, key: id == nil ? key : nil)
+            } else {
+                try await clientProvider().cliArchiveWorkbenchSession(id: id, expectedVersion: ver, key: key, archived: true)
+            }
+        } catch {
+            guard authorized, pendingRemovals[key] == ticket else { throw CancellationError() }
+            Task { await refresh() }
+            throw error
+        }
+        guard authorized, pendingRemovals[key] == ticket else { throw CancellationError() }
+        if deleting {
+            deletedKeys.insert(key)
+            discardTranscript(key)
+            sessions.removeAll { $0.key == key }
+        } else if let index = sessions.firstIndex(where: { $0.key == key }) {
+            sessions[index].archived = true
+        }
+        if selectedKey == key { select(nil) }
         await refresh()
     }
 
