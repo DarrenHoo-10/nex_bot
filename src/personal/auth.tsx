@@ -168,7 +168,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
   if (status?.authenticated) return <Account.Provider key={status.sessionId} value={{ status, logout: async () => { setConfirmLogout(true); } }}>
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
     <div style={{ display: home ? "none" : "contents" }}>{children}</div>
-    {home && <HomePage signedIn login={<section className="login-card"><BrandMark size={56}/><h1>NexBot</h1><a className="home-button is-primary" href="#workspace">进入工作台</a></section>}/>}
+    {home && <HomePage signedIn/>}
     {confirmLogout && <LogoutConfirmation close={() => setConfirmLogout(false)} confirm={logout}/>}
   </Account.Provider>;
   const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <p role="status">正在检查登录状态…</p> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button></> : <form className="login-form" onSubmit={(event) => {
