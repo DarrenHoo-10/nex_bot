@@ -33,3 +33,9 @@
 ## 验证范围
 
 - 未在实体 Android 手机、实体 iPhone 或独立 Windows 虚拟机上手动执行覆盖安装；iPhone TestFlight 外部测试版本待 Apple 审核。
+
+## 后续热修复补充（Core & Web · `f5046deb`）
+
+- 包含 `b1073a36`（清除旧版三点高权重背景规则，修复 Codex/Antigravity/ZCode 思考图标透出纯色底块）、`ece346d1`（四端 Gemini 改为单向顺时针 360° 步进旋转）与 `f5046deb`（四端 Codex 改为单向顺时针 60° 步进、Windows Electron 主窗口放行 `clipboard-sanitized-write` 及 Web `copyText` 增加 `execCommand("copy")` 兜底修复「复制失败」）。
+- 已在 Mac Air 部署 `main-f5046deb-20261212`：8 个工作区业务哈希全部一致；公网 `https://bot.nexorai.com.cn` 首页与全部 17 项静态资源逐字节匹配，`/health` 200，`/api/state`、`/api/cli-agents` 与 WS `/api/cli-agents/stream` 匿名均返回 401。Windows 端与 Web 端刷新即生效。
+- 限制：Android 离线 APK、Windows 离线安装包与 Apple 原生客户端尚未重打 `0.9.90` 随包更新（本次仅热更 Core & Web 端）。
