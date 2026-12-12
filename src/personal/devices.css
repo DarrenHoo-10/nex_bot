@@ -30,6 +30,28 @@
   margin: 0;
 }
 
+.nb-dev-phone-access {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+}
+
+.nb-dev-phone-access > div {
+  display: grid;
+  flex: 1;
+  gap: 3px;
+  font-size: 14px;
+}
+
+.nb-dev-phone-access small {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
 .nb-devices-summary {
   display: flex;
   flex-wrap: wrap;

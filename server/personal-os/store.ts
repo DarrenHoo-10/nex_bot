@@ -874,6 +874,40 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(memoryLibrarySchema);
       this.insert("schema_migrations", { version: 93, checksum: hash(memoryLibrarySchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=94")) {
+      // Expand the platform CHECK while preserving the v18 session, v87 machine identity
+      // and the composite key referenced by the grant tables.
+      const schema = `CREATE TABLE devices_v94 (
+        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('windows','macos','linux','android')),
+        protocol_version TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('enrolling','bound','revoked')),
+        capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json)), last_seen_at INTEGER,
+        created_at INTEGER NOT NULL, revoked_at INTEGER, version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+        session_id TEXT, machine_id TEXT, UNIQUE (id, workspace_id, owner_user_id),
+        FOREIGN KEY (workspace_id, owner_user_id) REFERENCES memberships(workspace_id, user_id),
+        CHECK ((status = 'revoked') = (revoked_at IS NOT NULL)),
+        CHECK (platform != 'android' OR (session_id IS NOT NULL AND machine_id IS NULL))
+      ) STRICT;
+      INSERT INTO devices_v94 SELECT id,workspace_id,owner_user_id,name,platform,protocol_version,status,
+        capabilities_json,last_seen_at,created_at,revoked_at,version,session_id,machine_id FROM devices;
+      DROP TABLE devices;
+      ALTER TABLE devices_v94 RENAME TO devices;
+      CREATE UNIQUE INDEX android_session ON devices(session_id) WHERE platform='android' AND status='bound';`;
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          const before = this.get("SELECT COUNT(*) n FROM devices")!.n;
+          // Dropping the old table also drops its v5 sync triggers and any named indexes.
+          const dependents = this.all("SELECT sql FROM sqlite_schema WHERE tbl_name='devices' AND type IN ('index','trigger') AND sql IS NOT NULL");
+          this.db.exec(schema);
+          for (const { sql } of dependents) this.db.exec(String(sql));
+          if (this.get("SELECT COUNT(*) n FROM devices")!.n !== before || this.get("PRAGMA foreign_key_check")) throw new Error("设备表迁移校验失败");
+          this.insert("schema_migrations", { version: 94, checksum: hash(schema), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

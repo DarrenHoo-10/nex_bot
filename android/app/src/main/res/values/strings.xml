@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NexBot</string>
+    <string name="phone_control">NexBot 手机控制</string>
+    <string name="phone_service_description">仅操作你在 NexBot 中授权的应用。助手可读取界面、打开应用、滚动页面，并在你确认后点击、输入或截取当前窗口。可从通知撤销授权。</string>
 
     <string name="connect_title">连接你的个人 Agent</string>
     <string name="connect_subtitle">使用 NexorAI 账号登录，连接你的 Agent、消息与记忆。</string>

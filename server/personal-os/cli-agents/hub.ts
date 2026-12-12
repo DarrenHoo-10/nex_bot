@@ -2124,7 +2124,7 @@ export class CliAgentHub {
     "SELECT device_id FROM cli_agent_sessions ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions,
   )): CliDeviceView[] {
     const ids = new Set([...this.caps.keys(), ...sessionRows.map((row) => String(row.device_id))]);
-    return this.store.all("SELECT id,name FROM devices WHERE status!='revoked' ORDER BY created_at,id")
+    return this.store.all("SELECT id,name FROM devices WHERE status!='revoked' AND platform!='android' ORDER BY created_at,id")
       .filter((row) => ids.has(String(row.id)))
       .map((row) => {
         const id = String(row.id), live = this.caps.get(id);

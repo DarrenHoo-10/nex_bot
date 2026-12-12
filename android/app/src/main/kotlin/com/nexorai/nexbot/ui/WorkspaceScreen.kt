@@ -445,6 +445,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "contentProtection" -> setContentProtection(value == "1")
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
+                    "phoneState" -> {
+                        val access = (context.applicationContext as com.nexorai.nexbot.NexBotApp).phoneAccess
+                        reply(id, JSONObject().put("value", access.state()))
+                        return@launch
+                    }
+                    "phoneSettings" -> {
+                        val activity = context as? ComponentActivity ?: error("请在手机上设置")
+                        (activity.application as com.nexorai.nexbot.NexBotApp).phoneAccess.configure(activity)
+                    }
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
                     "ensureMicrophone" -> { ensureMicrophone(id); return@launch }
                     "updateState" -> { reply(id, JSONObject().put("value", updater.state)); return@launch }

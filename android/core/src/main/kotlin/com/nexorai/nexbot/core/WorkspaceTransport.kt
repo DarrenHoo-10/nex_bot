@@ -282,8 +282,8 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             require(method !in setOf("PATCH", "DELETE") || secretItemRoute.matches(path.substringBefore('?'))) { "不支持的请求方法" }
             require(path.startsWith("/api/") && !path.contains('\\') && !path.contains('#') && !path.any { it.code < 32 }) { "不支持的请求地址" }
             val route = path.substringBefore('?')
-            require(!route.contains('%') && !route.contains("..") && !route.contains("//")) { "不支持的请求地址" }
-            require(route !in setOf("/api/session", "/api/auth/start", "/api/auth/respond", "/api/auth/refresh")) { "登录由客户端管理" }
+            require(!route.contains('%') && !route.contains("..") && !route.contains("//") && !route.contains("/./") && route == route.trim()) { "不支持的请求地址" }
+            require(route !in setOf("/api/session", "/api/auth/start", "/api/auth/respond", "/api/auth/refresh", "/api/devices/phone")) { "登录和手机连接由客户端管理" }
         }
     }
 }

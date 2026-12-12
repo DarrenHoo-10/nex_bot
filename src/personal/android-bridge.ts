@@ -159,6 +159,8 @@ export function installAndroidBridge() {
     minimize: () => action("background"),
     workspaceReady: () => action("ready"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,
+    phoneState: () => action("phoneState"),
+    phoneSettings: () => action("phoneSettings"),
     openCliSocket: (): SocketLike => new NativeStreamSocket(),
     openDictationSocket: (): SocketLike => new NativeStreamSocket(true),
     updateState: () => action("updateState"),

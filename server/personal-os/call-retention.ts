@@ -44,7 +44,7 @@ export function pruneCoreCalls(store: CoreStore, at = Date.now()) {
     store.run("UPDATE memory_privacy_maintenance SET active=1 WHERE id=1");
     for (const c of calls) {
       if (c.retention_stage === 0) {
-        store.run(`UPDATE tool_calls SET arguments_json=CASE WHEN tool_name='device.computer'
+        store.run(`UPDATE tool_calls SET arguments_json=CASE WHEN tool_name IN ('device.computer','device.phone')
           THEN json_object('operation',json_extract(arguments_json,'$.operation')) ELSE '{}' END,
           canonical_envelope='{}',authorization_snapshot_json=NULL,result_json=?,result_artifact_id=NULL,
           target_id=CASE WHEN tool_name='web.fetch' THEN 'web.fetch' ELSE target_id END,

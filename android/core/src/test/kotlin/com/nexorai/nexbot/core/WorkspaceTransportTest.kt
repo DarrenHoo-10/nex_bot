@@ -11,7 +11,8 @@ import java.io.IOException
 
 class WorkspaceTransportTest {
     @Test fun `bridge rejects remote urls traversal and credential endpoints`() {
-        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh")) {
+        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh",
+            "/api/devices/phone", "/api/devices/phone?x=1", "/api/./devices/phone", "/api/devices/phone ")) {
             assertFailsWith<IllegalArgumentException>(path) { WorkspaceTransport.validate(path, "POST") }
         }
         assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/state", "DELETE") }

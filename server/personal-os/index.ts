@@ -178,7 +178,7 @@ export async function createPersonalApp(options: AppOptions) {
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
-      if (!temporary) { dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
+      if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
@@ -285,6 +285,11 @@ export async function createPersonalApp(options: AppOptions) {
     json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
+  const revokeClient = async (sessionId: string) => {
+    if (identity) return identity.revoke(sessionId); // onSessionLost also unbinds the phone.
+    clients.revoke(sessionId);
+    gateway.closePhoneSession(sessionId);
+  };
   gateway.leases = leases;
   gateway.vault = vault;
   gateway.externalChannel = runtime.externalChannel;
@@ -403,7 +408,7 @@ export async function createPersonalApp(options: AppOptions) {
     onReveal: (requestId) => cliSecrets.onReveal(requestId),
   };
   const tokendance = new TokenDanceClient(options.tokendance ?? tokendanceConfigFromEnv());
-  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().map((device) => {
+  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().filter((device) => device.platform !== "android").map((device) => {
     const ident = device.identity && typeof device.identity === "object" ? device.identity as Record<string, unknown> : null;
     const rawOwner = ident?.collectorOwner;
     return {
@@ -453,6 +458,17 @@ export async function createPersonalApp(options: AppOptions) {
   }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
+  runtime.phoneAllowed = task => {
+    if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
+    // A system notification can enter an existing owner chat. Require an actual client input.
+    const input = store.get(`SELECT t.authorized_session_id,i.sender_session_id,json_extract(i.content_json,'$.role') role
+      FROM tasks t JOIN conversation_inputs i ON i.task_id=t.id WHERE t.id=? AND i.status='accepted' ORDER BY i.input_seq DESC LIMIT 1`, task);
+    if (!input || input.role === "system") return false;
+    const sessions = new Set([String(input.authorized_session_id), String(input.sender_session_id)]);
+    for (const id of sessions) if (finance.hasSession(id) || !clients.authenticateTokenSession(id)?.client_name) return false;
+    return true;
+  };
+  gateway.phoneAllowed = runtime.phoneAllowed;
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
   runtime.onCancel = (taskId) => { gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
@@ -1193,7 +1209,7 @@ export async function createPersonalApp(options: AppOptions) {
             try {
               const parsed = JSON.parse(String(call.result_json));
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
-              if (call.tool_name === "device.computer" && Array.isArray(images)) {
+              if ((call.tool_name === "device.computer" || call.tool_name === "device.phone") && Array.isArray(images)) {
                 const imgs = images
                   .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
                   .slice(0, 1)
@@ -1225,7 +1241,12 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); cliRoutes.files.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/clients/revoke") {
+        const sessionId = text(data.sessionId, 100);
+        await revokeClient(sessionId);
+        cliStream.closeSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId);
+        changed(); json(response, 200, { ok: true }); return;
+      }
       if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
         const source = data.attachmentId !== undefined ? await loadPreviewAttachment(data.botId, data.attachmentId, data.path !== undefined, false) : undefined;
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
@@ -1243,7 +1264,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) await revokeClient(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
@@ -1487,6 +1508,12 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, gateway.pair(text(data.name, 80), String(session.id), platform, machineKey));
         return;
       }
+      if (url.pathname === "/api/devices/phone") {
+        if (request.method !== "POST" || session.user_id !== store.owner || !request.headers.authorization?.startsWith("Bearer ") || finance.hasSession(String(session.id)) || !session.client_name) throw new IdentityError(403, "请在 Android 客户端登录后授权");
+        if (store.get("SELECT 1 FROM devices WHERE session_id=? AND platform='android' AND status='revoked'", session.id)) throw new IdentityError(403, "手机授权已撤销，请重新登录");
+        response.setHeader("Cache-Control", "no-store");
+        json(response, 200, gateway.phoneTicket(String(session.id))); return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);
@@ -1504,8 +1531,7 @@ export async function createPersonalApp(options: AppOptions) {
         }
         if (sessionId && sessionId !== String(session.id)) {
           try {
-            if (identity) await identity.revoke(sessionId);
-            else clients.revoke(sessionId);
+            await revokeClient(sessionId);
           } catch { /* session may already be expired or revoked */ }
           cliStream.closeSession(sessionId);
           dictation.closeSession(sessionId);
@@ -1525,8 +1551,7 @@ export async function createPersonalApp(options: AppOptions) {
           }
           if (item.sessionId && item.sessionId !== String(session.id)) {
             try {
-              if (identity) await identity.revoke(item.sessionId);
-              else clients.revoke(item.sessionId);
+              await revokeClient(item.sessionId);
             } catch { /* ignore */ }
             cliStream.closeSession(item.sessionId);
             dictation.closeSession(item.sessionId);

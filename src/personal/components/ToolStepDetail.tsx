@@ -1,4 +1,5 @@
 import { type PreviewItem } from "../api";
+import { phoneOperationLabel } from "../../../shared/phone-control";
 
 export interface ToolStepBlock { label: string; text: string; mono?: boolean }
 
@@ -41,7 +42,7 @@ function corePatchLines(patch: unknown): string {
 
 // Saved-acknowledgement results ({saved:true,version:N}) say nothing the status dot does not, so succeeded memory writes hide them.
 const quietResults = new Set(["memory.write", "memory.core.update"]);
-const resultLabels: Record<string, string> = { "device.exec": "执行输出", "device.read": "文件内容", "device.computer": "界面反馈", "memory.search": "检索结果", "memory.read": "记忆内容", "memory.reflect": "综合结果", "attachment.read": "附件内容", "skill.read": "技能说明", "connector.call": "连接器返回" };
+const resultLabels: Record<string, string> = { "device.exec": "执行输出", "device.read": "文件内容", "device.computer": "界面反馈", "device.phone": "手机反馈", "memory.search": "检索结果", "memory.read": "记忆内容", "memory.reflect": "综合结果", "attachment.read": "附件内容", "skill.read": "技能说明", "connector.call": "连接器返回" };
 const computerOps: Record<string, string> = {
   tools: "查询界面能力", check_permissions: "检查系统权限", list_apps: "列出应用", list_windows: "列出窗口", launch_app: "启动应用",
   get_window_state: "观察窗口", get_desktop_state: "观察桌面", get_screen_size: "读取屏幕尺寸", get_cursor_position: "读取鼠标位置",
@@ -94,6 +95,7 @@ export function toolStepBlocks(tool: string, item: PreviewItem): ToolStepBlock[]
   else if (tool === "device.exec") push("执行命令", value("command"), true);
   else if (tool === "device.read") push("读取路径", value("path"), true);
   else if (tool === "device.computer") computerBlocks(fields, push);
+  else if (tool === "device.phone") push("手机操作", phoneOperationLabel(fields.operation));
   else if (tool === "image.generate") push("生图提示词", value("prompt"));
   if (!blocks.length) {
     const pretty = typeof args === "string" ? args.trim() : args !== undefined && args !== null ? JSON.stringify(args, null, 2) : "";
