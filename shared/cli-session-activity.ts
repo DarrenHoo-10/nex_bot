@@ -1,6 +1,12 @@
-import { normalizeCliTaskItem, type CliItem, type CliSessionState } from "../../../shared/cli-agents";
+import { normalizeCliTaskItem, truncateUtf8, type CliItem, type CliSessionState, type CliActivityEntry, type CliSessionActivity } from "./cli-agents.ts";
 
-export interface ActivityEntry { title: string; state: string }
+export type ActivityEntry = CliActivityEntry;
+
+export function boundedSessionActivity(items: readonly CliItem[], state: CliSessionState): CliSessionActivity {
+  const activity = sessionActivity(items, state, true);
+  const compact = (rows: ActivityEntry[]) => rows.slice(-64).map(row => ({ title: truncateUtf8(row.title, 200), state: row.state }));
+  return { todos: compact(activity.todos), agents: compact(activity.agents), jobs: compact(activity.jobs) };
+}
 type Fields = Record<string, unknown>;
 
 function fields(value: unknown): Fields {

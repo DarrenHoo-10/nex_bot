@@ -355,15 +355,26 @@ public enum CliBlock: Sendable, Hashable, Identifiable {
     }
 }
 
-public enum CliTranscriptRow: Identifiable {
-    case block(CliBlock)
-    case progress(id: String, blocks: [CliBlock], durationMs: Int? = nil)
+/// Only `items` become chat bubbles. `localDetails` exists exclusively for an old Core
+/// that sent the classic transcript instead of the conversation projection.
+public struct CliConversationTurn: Identifiable, Sendable {
+    public let id: String
+    public let info: CliTurnInfo
+    public let items: [CliItem]
+    public let localDetails: [CliItem]?
 
-    public var id: String {
-        switch self {
-        case .block(let block): block.id
-        case .progress(let id, _, _): id
-        }
+    public var conclusion: CliItem? {
+        items.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? items.last { $0.kind == .assistant }
+    }
+
+    public var showsProgress: Bool {
+        info.state == .running && !items.contains { $0.kind == .assistant && $0.replyPhase == "final" }
+    }
+
+    public var preview: String? {
+        guard showsProgress, info.provisionalId == nil,
+              let text = info.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
     }
 }
 
@@ -455,96 +466,96 @@ public enum CliTranscript {
         return rest > 0 ? "用时 \(hours)小时\(rest)分钟" : "用时 \(hours)小时"
     }
 
-    private static func blockTsBounds(_ blocks: [CliBlock]) -> (first: Int, last: Int) {
-        var first = 0, last = 0
-        func record(_ ts: Int) {
-            guard ts > 0 else { return }
-            if first == 0 || ts < first { first = ts }
-            if ts > last { last = ts }
-        }
-        for block in blocks {
-            switch block {
-            case .user(let item), .assistant(let item): record(item.ts)
-            case .activity(_, let items): for item in items { record(item.ts) }
-            case .notice: break
-            }
-        }
-        return (first, last)
-    }
-
-    public static func rows(_ items: [CliItem], active: Bool) -> [CliTranscriptRow] {
-        var rows: [CliTranscriptRow] = []
+    /// A conversation page is already classified. Group by the raw anchor, not by the first
+    /// bubble's id: the placeholder can disappear and the user can guide a turn mid-reply.
+    public static func conversation(_ items: [CliItem], active: Bool) -> [CliConversationTurn] {
+        var turns: [CliConversationTurn] = []
         var pending: [CliItem] = []
-        var marked = false
-        var turnStart = 0
-        func flush(closed: Bool, aborted: Bool = false, turnEnd: Int = 0) {
-            let blocks = group(pending)
-            let openedAt = turnStart
-            pending.removeAll(keepingCapacity: true)
-            turnStart = 0
-            guard closed else { rows.append(contentsOf: blocks.map(CliTranscriptRow.block)); return }
-            let interrupted: Bool
-            if case .notice(_, .error, _) = blocks.last { interrupted = true } else { interrupted = aborted }
-            let explicit = blocks.contains { block in
-                if case .assistant(let item) = block { return item.replyPhase == "final" }
-                return false
-            }
-            let tail = blocks.last { block in
-                switch block {
-                case .assistant(let item): item.replyPhase != "artifact"
-                case .activity: true
-                default: false
-                }
-            }
-            var progress: [CliBlock] = []
-            var anchorTs = openedAt > 0 ? openedAt : 0
-            func emitProgress(next: CliBlock? = nil) {
-                guard let last = progress.last else { return }
-                let bounds = blockTsBounds(progress)
-                let endTs: Int
-                if case .assistant(let item) = next, item.ts > 0 { endTs = item.ts }
-                else if turnEnd > 0 { endTs = turnEnd }
-                else { endTs = bounds.last }
-                let startTs = anchorTs > 0 && anchorTs <= endTs ? anchorTs : bounds.first
-                let durationMs = startTs > 0 && endTs > startTs ? endTs - startTs : nil
-                rows.append(.progress(id: "progress:" + last.id, blocks: progress, durationMs: durationMs))
-                progress.removeAll(keepingCapacity: true)
-            }
-            for block in blocks {
-                switch block {
-                case .activity: progress.append(block)
-                case .assistant(let item) where item.replyPhase != "artifact" && item.replyPhase != "final" &&
-                    (interrupted || explicit || block.id != tail?.id || item.replyPhase == "commentary"):
-                    progress.append(block)
-                default:
-                    emitProgress(next: block)
-                    rows.append(.block(block))
-                    switch block {
-                    case .user(let item), .assistant(let item):
-                        if item.ts > 0 { anchorTs = item.ts }
-                    default: break
+        func flush(live: Bool = false) {
+            guard let first = pending.first else { return }
+            defer { pending.removeAll(keepingCapacity: true) }
+            if let id = first.turnId, let info = pending.first(where: { $0.turnInfo != nil })?.turnInfo {
+                var visible = pending.filter { item in
+                    switch item.kind {
+                    case .assistant: item.replyPhase != "commentary"
+                    case .user: true
+                    case .notice: !item.text.isEmpty && item.taskEnd == nil
+                    case .turn, .tool, .thinking: false
                     }
                 }
+                if info.state == .failed && !visible.contains(where: { $0.kind == .notice && $0.level == .error }) {
+                    visible.append(CliItem(id: "failed:" + id, ts: info.endedAt ?? first.ts, kind: .notice, text: "执行失败", level: .error, turnId: id))
+                }
+                turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: nil))
+                return
             }
-            emitProgress()
+            let id = first.id
+            var details: [CliItem] = []
+            var visible: [CliItem] = []
+            let interrupted = pending.last.map { ($0.kind == .turn && $0.phase == .aborted) || ($0.kind == .user && isInterruptRecord($0.text)) } == true
+            let hasFinal = pending.contains { $0.kind == .assistant && $0.replyPhase == "final" }
+            let tail = pending.last { item in
+                item.kind != .turn && !(item.kind == .notice && item.level == .info) && !(item.kind == .assistant && item.replyPhase == "artifact")
+            }
+            let failed = tail?.kind == .notice && tail?.level == .error
+            let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
+            var provisionalId: String?
+            for var item in pending {
+                switch item.kind {
+                case .turn: continue
+                case .user:
+                    if isInterruptRecord(item.text) { continue }
+                case .tool, .thinking:
+                    details.append(item)
+                    continue
+                case .notice:
+                    guard !item.text.isEmpty, item.taskEnd == nil else { continue }
+                    if item.level == .info { details.append(item); continue }
+                case .assistant:
+                    if item.replyPhase != "final", item.replyPhase != "artifact" {
+                        guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
+                              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            details.append(item)
+                            continue
+                        }
+                        if live { provisionalId = item.id } else { item.replyPhase = "final" }
+                    }
+                }
+                item.turnId = id
+                visible.append(item)
+            }
+            if interrupted, let last = pending.last {
+                visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
+            }
+            if !visible.isEmpty || !details.isEmpty || live {
+                let info = CliTurnInfo(state: state, startedAt: first.ts, endedAt: live ? nil : pending.last?.ts,
+                                       hasDetails: !details.isEmpty, revision: "",
+                                       preview: live && !hasFinal ? details.last(where: { $0.kind == .assistant })?.text : nil,
+                                       provisionalId: provisionalId)
+                turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: details))
+            }
         }
         for item in items {
-            if item.kind == .turn {
-                flush(closed: true, aborted: item.phase == .aborted, turnEnd: item.phase == .started ? 0 : item.ts)
-                marked = item.phase == .started
-                turnStart = item.phase == .started && item.ts > 0 ? item.ts : 0
-                if item.phase == .aborted { rows.append(.block(.notice(id: item.id, level: .info, text: "已中断"))) }
-            } else {
-                if !marked && item.kind == .user && !item.queued && !item.id.hasPrefix("guide:") { flush(closed: true) }
+            if item.turnId != nil {
+                if pending.first?.turnId != item.turnId { flush() }
                 pending.append(item)
+                continue
             }
+            // Classic Cores delimit turns with markers, or (for older harnesses) a new prompt.
+            if item.kind == .turn {
+                if item.phase == .started { flush(); pending.append(item) }
+                else if !pending.isEmpty || turns.last?.info.state != .aborted { pending.append(item); flush() }
+                continue
+            }
+            if item.kind == .user {
+                if isCommandRecord(item.text) || item.text.drop(while: \.isWhitespace).hasPrefix("<subagent_notification>") { continue }
+                if isInterruptRecord(item.text) { pending.append(item); flush(); continue }
+                if !item.queued, pending.first?.kind != .turn, !item.id.hasPrefix("guide:") { flush() }
+            }
+            pending.append(item)
         }
-        flush(closed: !active)
-        return rows.enumerated().compactMap { index, row in
-            if index > 0, case .block(.notice(_, .info, "上下文已压缩")) = row,
-               case .block(.notice(_, .info, "上下文已压缩")) = rows[index - 1] { return nil }
-            return row
-        }
+        flush(live: active)
+        return turns
     }
 
     public static func completedReplies(_ items: [CliItem], active: Bool) -> Set<String> {
@@ -790,7 +801,16 @@ public enum CliTranscript {
         if let epoch, state.epoch > 0, epoch > state.epoch {
             return SyncState(epoch: epoch, items: page, more: more)
         }
+        // Projected snapshots replace *whole turns*, including the old provisional tail or
+        // placeholder even when its seq lies outside the new page's visible interval.
+        if let anchor = page.first?.turnId {
+            if more, let at = state.items.firstIndex(where: { $0.turnId == anchor }), at > 0 {
+                return SyncState(epoch: nextEpoch, items: Array(state.items[..<at]) + page, more: state.more)
+            }
+            return SyncState(epoch: nextEpoch, items: page, more: more)
+        }
         if page.isEmpty {
+            if state.items.first?.turnId != nil { return SyncState(epoch: nextEpoch, items: [], more: more) }
             return state.items.isEmpty
                 ? SyncState(epoch: nextEpoch, items: state.items, more: more)
                 : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
@@ -816,8 +836,32 @@ public enum CliTranscript {
         return SyncState(epoch: nextEpoch, items: next.items, more: nextMore)
     }
 
-    /// User messages in the list, to tell whether earlier turns are in view.
-    public static func userTurns(_ items: [CliItem]) -> Int { items.filter { $0.kind == .user }.count }
+    /// Match the prompts shown in the transcript, excluding CLI bookkeeping and interruptions.
+    public static func userTurns(_ items: [CliItem]) -> Int {
+        items.reduce(0) { count, item in
+            guard item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) else { return count }
+            return count + 1
+        }
+    }
+
+    /// A projected page already holds full turns. Never cut through one when closing a session.
+    static func cachedSuffix(_ items: [CliItem]) -> [CliItem] {
+        guard items.first?.turnId != nil else { return Array(items.suffix(200)) }
+        var turns = Set<String>()
+        for index in items.indices.reversed() {
+            if let id = items[index].turnId, turns.insert(id).inserted, turns.count > CoreClient.cliPageSize {
+                return Array(items[(index + 1)...])
+            }
+        }
+        return items
+    }
+
+    /// Keep the usual six-page prefetch only for classic pages unless the tail still has no prompt.
+    static func shouldLoadEarlierTurns(_ items: [CliItem], pages: Int) -> Bool {
+        guard !items.isEmpty, items.first?.turnId == nil, pages < 24 else { return false }
+        let turns = userTurns(items)
+        return turns == 0 || (turns < 3 && pages < 6)
+    }
 
     /// An older page goes in front; items already shown win over the page's copy.
     public static func prepend(_ existing: [CliItem], _ older: [CliItem]) -> [CliItem] {

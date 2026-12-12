@@ -138,6 +138,9 @@ final class CliAgentStreamTests: XCTestCase {
         XCTAssertEqual(statuses, [.connecting, .open])
         XCTAssertEqual(supply.requests.count, 1)
         XCTAssertEqual(socket.sentTypes().sorted(), ["sub.list", "sub.session"], "subscriptions made before the socket opened go out on open")
+        let session = socket.sentJSON.first { $0["type"] as? String == "sub.session" }
+        XCTAssertEqual(session?["sync"] as? Int, 2)
+        XCTAssertEqual(session?["view"] as? String, "conversation")
         await stream.subscribeSession("k1")
         await stream.subscribeSession("k2")
         XCTAssertEqual(socket.sentTypes().filter { $0 == "sub.session" }.count, 2, "k1 again does not send twice")
@@ -590,6 +593,38 @@ final class CliAgentsModelTests: XCTestCase {
         await eventually { await cache.load(Tail.self, scope: scope, key: slot) == nil }
     }
 
+    func testConversationKnownHashesRestoreTheAnchorWithoutRequestingDetailsFromAPreview() async {
+        struct Tail: Codable, Sendable { let marks: [String]; let items: [CliItem]; let epoch: Int; let view: String }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("turn-preview-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let scope = LocalContentCache.digest(UUID().uuidString), cache = LocalContentCache(root: folder)
+        let mark = String(repeating: "1", count: 64) + ":u"
+        let info = CliTurnInfo(state: .ended, startedAt: 1, endedAt: 2500, hasDetails: true, revision: "r1", pages: ["index.html"])
+        let user = CliItem(id: "u", ts: 2, kind: .user, text: "检查页面", seq: 2, turnId: "raw", turnInfo: info)
+        let tail = Tail(marks: [mark], items: [user], epoch: 4, view: "conversation")
+        await cache.authorize(scope)
+        await cache.enqueue(tail, scope: scope, key: "cli-tail:k")
+        await eventually { await cache.load(Tail.self, scope: scope, key: "cli-tail:k") != nil }
+        let r = await rig(scope: scope)
+        defer { r.model.stop() }
+        r.model.contentCache = cache
+        r.model.openSession("k")
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        let subscription = r.socket.sentJSON.first { $0["type"] as? String == "sub.session" }
+        XCTAssertEqual(subscription?["known"] as? [String], [mark])
+        XCTAssertEqual(r.model.transcript("k").items, [user])
+        XCTAssertFalse(r.model.transcript("k").loaded)
+        let target = CliAgentsModel.ExecutionTarget(key: "k", turnId: "raw", epoch: 4)
+        r.model.openDetails(target)
+        XCTAssertNil(r.model.executionDetail(target))
+        r.socket.push(["type": "items", "key": "k", "epoch": 4, "view": "conversation", "reset": true, "more": true,
+                       "snapshot": [mark], "items": []])
+        await eventually { r.model.transcript("k").loaded }
+        XCTAssertEqual(r.model.transcript("k").items.first?.turnInfo, info)
+        XCTAssertTrue(r.model.transcript("k").more)
+        XCTAssertTrue(r.core.recorded("/api/cli-agents/items").isEmpty)
+    }
+
     func testPrivacyInvalidationDiscardsInFlightListAndTranscript() async {
         let r = await rig { _ in .json(["sessions": [cliSessionJSON()], "teams": []], delay: 0.2) }
         defer { r.model.stop() }
@@ -679,6 +714,171 @@ final class CliAgentsModelTests: XCTestCase {
         r.socket.push(listMessage([cliSessionJSON()]))
         await eventually { r.model.pendingCounts.isEmpty }
         r.model.stop()
+    }
+
+    func testResetAfterInitialReadRecoversThePromptAbove54Operations() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        let tools: [[String: Any]] = (0..<54).map { i in
+            ["id": "t\(i)", "ts": i + 2, "seq": i + 2, "kind": "tool", "name": "Read", "input": "file", "status": "ok"]
+        }
+        let prompt: [String: Any] = ["id": "u", "ts": 1, "seq": 1, "kind": "user", "text": "检查登录流程"]
+        r.core.handle { req in
+            if req.path == "/api/cli-agents/items", req.query.contains("before=t14") {
+                return .json(["epoch": 1, "items": [prompt] + Array(tools.prefix(14)), "more": false])
+            }
+            return .json(["items": [], "more": false, "requests": []])
+        }
+        r.model.openSession("k")
+        await eventually { r.model.transcript("k").loaded }
+        r.socket.push(["type": "items", "key": "k", "epoch": 1, "reset": true, "more": true,
+                       "continues": true, "items": Array(tools[14..<34])])
+        r.socket.push(["type": "items", "key": "k", "epoch": 1, "items": Array(tools[34...])])
+        await eventually { r.model.transcript("k").items.first?.id == "u" }
+        XCTAssertEqual(r.model.transcript("k").items.count, 55)
+        let turns = CliTranscript.conversation(r.model.transcript("k").items, active: true)
+        XCTAssertEqual(turns.flatMap(\.items).map(\.id), ["u"])
+        XCTAssertEqual(turns.first?.localDetails?.count, 54)
+        XCTAssertFalse(r.model.transcript("k").more)
+        XCTAssertEqual(r.core.recorded("/api/cli-agents/items").count, 2)
+    }
+
+    func testConversationAndDetailsPageIndependentlyAndRefreshOnlyWhileOpen() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        let path = "/api/cli-agents/items"
+        let target = CliAgentsModel.ExecutionTarget(key: "k", turnId: "raw-anchor", epoch: 7)
+        func prompt(_ revision: String, provisional: Bool = false) -> [String: Any] {
+            var info: [String: Any] = ["state": "running", "startedAt": 1000, "hasDetails": true, "revision": revision]
+            if provisional { info["provisionalId"] = "a" } else { info["preview"] = "已检查登录流程" }
+            return ["id": "u", "turnId": "raw-anchor", "turnInfo": info, "ts": 1001, "seq": 2, "kind": "user", "text": "检查登录流程"]
+        }
+        let initial = prompt("v1", provisional: true)
+        let tools: [[String: Any]] = (0..<55).map { i in
+            ["id": "t\(i)", "ts": i + 1002, "kind": "tool", "name": "Read", "input": "file", "status": "ok"]
+        }
+        let draft: [String: Any] = ["id": "a", "turnId": "raw-anchor", "kind": "assistant", "ts": 1100, "seq": 60, "text": "已检查登录流程"]
+        r.core.handle { req in
+            if req.query.contains("view=detail") {
+                let older = req.query.contains("before=t4")
+                return .json(["epoch": 7, "view": "detail", "items": older ? Array(tools[..<4]) : Array(tools[4..<54]), "more": !older])
+            }
+            if req.query.contains("before=raw-anchor") {
+                let older: [String: Any] = ["id": "old", "kind": "assistant", "ts": 1, "seq": 1, "text": "此前的回复", "turnId": "prior",
+                                            "turnInfo": ["state": "ended", "startedAt": 1, "revision": "old", "hasDetails": false]]
+                return .json(["epoch": 7, "view": "conversation", "items": [older], "more": false])
+            }
+            return .json(["epoch": 7, "view": "conversation", "items": [initial, draft], "more": true])
+        }
+        r.model.openSession("k")
+        await eventually { r.model.transcript("k").loaded }
+        XCTAssertEqual(r.model.transcript("k").items.map(\.id), ["u", "a"])
+        XCTAssertEqual(r.core.recorded(path).map(\.query), ["key=k&view=conversation"])
+        XCTAssertFalse(r.model.transcript("k").loadingOlder)
+        await r.model.loadOlder("k")
+        XCTAssertEqual(r.model.transcript("k").items.map(\.id), ["old", "u", "a"])
+        XCTAssertEqual(r.core.recorded(path).last?.query, "key=k&view=conversation&before=raw-anchor")
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 7, "reset": true, "more": true,
+                       "continues": true, "items": [initial]])
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 7, "items": [draft]])
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 7, "removeIds": ["a"], "items": [prompt("v2")]])
+        await eventually { r.model.transcript("k").items.last?.turnInfo?.revision == "v2" }
+        XCTAssertEqual(r.model.transcript("k").items.map(\.id), ["old", "u"])
+        XCTAssertFalse(r.model.transcript("k").more)
+        XCTAssertEqual(r.core.recorded(path).count, 2, "no compact prefetch or hidden detail request")
+
+        r.model.openDetails(target)
+        await eventually { r.model.executionDetail(target)?.loading == false }
+        XCTAssertEqual(r.model.executionDetail(target)?.items.count, 50)
+        XCTAssertEqual(r.core.recorded(path).last?.query, "key=k&view=detail&turnId=raw-anchor&epoch=7")
+        r.model.loadOlderDetails(target)
+        await eventually { r.model.executionDetail(target)?.items.count == 54 }
+        XCTAssertEqual(r.core.recorded(path).last?.query, "key=k&view=detail&turnId=raw-anchor&epoch=7&before=t4")
+        r.core.handle { _ in .json(["epoch": 7, "view": "detail", "items": Array(tools[5...]), "more": true]) }
+        for revision in ["v3", "v4", "v5"] {
+            r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 7, "items": [prompt(revision)]])
+        }
+        await eventually { r.model.executionDetail(target)?.revision == "v5" }
+        XCTAssertEqual(r.model.executionDetail(target)?.items.map(\.id), (0..<55).map { "t\($0)" })
+        XCTAssertEqual(r.model.executionDetail(target)?.more, false)
+        XCTAssertEqual(r.core.recorded(path).count, 5)
+        XCTAssertEqual(r.socket.sentTypes().filter { $0 == "sub.session" }.count, 1)
+        r.model.closeDetails(target)
+        r.model.openDetails(target)
+        await eventually { r.model.executionDetail(target)?.items.count == 55 }
+        XCTAssertEqual(r.core.recorded(path).count, 5, "same revision can use the previously opened details")
+        r.model.closeDetails(target)
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 7, "items": [prompt("v6")]])
+        await eventually { r.model.transcript("k").items.last?.turnInfo?.revision == "v6" }
+        XCTAssertNil(r.model.executionDetail(target))
+        XCTAssertEqual(r.core.recorded(path).count, 5)
+    }
+
+    func testActivitySummaryIsOptInAndNeverReadsTheLogOrRunsOnClassicCore() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        let path = "/api/cli-agents/items"
+        r.core.handle { req in
+            if req.query.contains("view=activity") {
+                return .json(["view": "activity", "todos": [["title": "检查界面", "state": "进行中"]],
+                              "agents": [["title": "审阅", "state": "已完成"]], "jobs": [["title": "预览服务器", "state": "运行中"]]])
+            }
+            return .json(["epoch": 1, "items": [], "more": false])
+        }
+        r.model.openSession("k")
+        await eventually { r.model.transcript("k").loaded }
+        let classic = await r.model.sessionActivity("k", epoch: 1)
+        XCTAssertNil(classic)
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 2, "reset": true, "items": []])
+        await eventually { r.model.transcript("k").view == "conversation" }
+        let stale = await r.model.sessionActivity("k", epoch: 1)
+        XCTAssertNil(stale)
+        XCTAssertEqual(r.core.recorded(path).count, 1)
+        let activity = await r.model.sessionActivity("k", epoch: 2)
+        XCTAssertEqual(activity?.todos.first?.state, "进行中")
+        XCTAssertEqual(activity?.agents.first?.title, "审阅")
+        XCTAssertEqual(activity?.jobs.first?.title, "预览服务器")
+        r.model.closeSession("k")
+        let closed = await r.model.sessionActivity("k", epoch: 2)
+        XCTAssertNil(closed)
+        XCTAssertEqual(r.core.recorded(path).map(\.query), ["key=k&view=conversation", "view=activity&key=k"])
+    }
+
+    func testDetailRejectsWrongViewOrEpochAndDiscardsLateResponses() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        let target = CliAgentsModel.ExecutionTarget(key: "k", turnId: "marker", epoch: 3)
+        let marker: [String: Any] = ["id": "marker", "kind": "turn", "phase": "started", "ts": 1, "turnId": "marker",
+                                     "turnInfo": ["state": "running", "startedAt": 1, "hasDetails": true, "revision": "r"]]
+        r.core.handle { _ in .json(["view": "conversation", "epoch": 3, "items": [marker], "more": false]) }
+        r.model.openSession("k")
+        await eventually { r.model.transcript("k").loaded }
+        // An older Core ignoring view=detail must never be rendered as this turn's log.
+        r.core.handle { _ in .json(["items": [["id": "other", "ts": 2, "kind": "assistant", "text": "wrong"]], "epoch": 3]) }
+        r.model.openDetails(target)
+        await eventually { r.model.executionDetail(target)?.error != nil }
+        XCTAssertEqual(r.model.executionDetail(target)?.items, [])
+        r.core.handle { _ in .json(["view": "detail", "items": [marker], "epoch": 2]) }
+        r.model.retryDetails(target)
+        await eventually { r.model.executionDetail(target)?.error != nil }
+        XCTAssertEqual(r.model.executionDetail(target)?.items, [])
+        r.core.handle { _ in .json(["view": "detail", "epoch": 3, "items": [["id": "t", "ts": 2, "kind": "thinking", "text": "late"]]], delay: 0.2) }
+        r.model.retryDetails(target)
+        await eventually { r.core.recorded("/api/cli-agents/items").count == 4 }
+        r.model.closeDetails(target)
+        XCTAssertNil(r.model.executionDetail(target))
+        r.model.openDetails(target)
+        await eventually { r.core.recorded("/api/cli-agents/items").count == 5 }
+        r.socket.push(["type": "items", "key": "k", "view": "conversation", "epoch": 4, "reset": true, "items": [marker]])
+        await eventually { r.model.transcript("k").epoch == 4 }
+        XCTAssertNil(r.model.executionDetail(target))
+        let replacement = CliAgentsModel.ExecutionTarget(key: "k", turnId: "marker", epoch: 4)
+        r.model.openDetails(replacement)
+        await eventually { r.core.recorded("/api/cli-agents/items").count == 6 }
+        r.model.invalidateCachedTranscripts(waitForScope: true)
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(r.model.executionDetail(replacement))
+        XCTAssertTrue(r.model.transcripts.isEmpty)
     }
 
     func testTranscriptSubscriptionAndPaging() async {

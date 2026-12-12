@@ -147,6 +147,24 @@ describe("first send", () => {
 });
 
 describe("drafts and tabs", () => {
+  it("reuses the execution tab for a new turn, keeps it separate from chats and restores it after collapse", async () => {
+    await mount(emptyHost());
+    const key = parent.key;
+    await act(async () => latest.openExecution({ key, turnId: "one", epoch: 2 }));
+    const tab = latest.selected!.id;
+    await act(async () => latest.openExecution({ key, turnId: "two", epoch: 2 }));
+    expect(latest.tabs).toEqual([{ id: tab, title: "执行详情" }]);
+    expect(latest.execution).toMatchObject({ key, turnId: "two", epoch: 2 });
+    await act(async () => latest.select(null));
+    expect(latest.execution).toBeUndefined();
+    await open("");
+    expect(latest.draft).toBeDefined();
+    await act(async () => latest.select(tab));
+    expect(latest.execution?.turnId).toBe("two");
+    await act(async () => latest.close(tab));
+    expect(latest.execution).toBeUndefined();
+    expect(latest.draft).toBeDefined();
+  });
   it("keeps drafts independent and keeps them when switching tabs", async () => {
     await mount(emptyHost());
     await open("第一段");

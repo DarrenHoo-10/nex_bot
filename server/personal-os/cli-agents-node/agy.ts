@@ -23,7 +23,7 @@ import {
 } from "./agy-native.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
-import { allocateOverlaySeq, reconcileOverlayTurns } from "./session-ledger.ts";
+import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 
 const IDLE_MS = 5 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
@@ -33,7 +33,7 @@ export const AGY_WORKER_IDLE_MS = 60 * 60_000;
 export const AGY_SESSION_OPEN_MS = 120_000;
 const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
-const MAX_TAIL = 160;
+// Keep an unsaved turn intact for cursor paging; release it on native settlement.
 const MAX_RECENT_TURNS = 8;
 const MODEL_TTL = 60_000;
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
@@ -727,10 +727,6 @@ export class AgyRuntime {
         rawOutput: update.rawOutput,
       });
     } else return;
-    if (turn.items.length > MAX_TAIL) {
-      const removed = turn.items.splice(1, 1)[0];
-      for (const [id, item] of turn.calls) if (item === removed) turn.calls.delete(id);
-    }
     turn.version++;
   }
 
@@ -838,33 +834,38 @@ export class AgyRuntime {
     return `${file}:${info?.size ?? 0}:${info?.mtimeMs ?? 0}:${tail.map((turn) => `${turn.startedAt}:${turn.version}`).join(",")}`;
   }
 
+  /** Keep the line and native-id index only for the lifetime of the watch/read.
+   * An ACP text delta must not rescan the entire exported history. */
+  openHistory(id: string) {
+    let current: { path: string; ino: number; size: number; mtimeMs: number; reader: TranscriptReader } | undefined;
+    let closed = false;
+    return {
+      close: () => { closed = true; current?.reader.close(); current = undefined; },
+      page: async (options: { before?: string; limit: number }): Promise<ReaderPage> => {
+        const file = await agyTranscript(this.sessionDir(id), id);
+        const info = file ? await stat(file).catch(() => undefined) : undefined;
+        if (closed) return { items: [], more: false };
+        if (current && (!info || file !== current.path || info.ino !== current.ino || info.size < current.size ||
+          (info.size === current.size && info.mtimeMs !== current.mtimeMs))) {
+          current.reader.close();
+          current = undefined;
+        }
+        if (info) {
+          const reader = current?.reader ?? new TranscriptReader({ path: file, engine: "agy", watch: false });
+          current = { path: file, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, reader };
+        }
+        const reader = current?.reader;
+        return overlayPage(
+          async query => await reader?.page(query) ?? { items: [], more: false },
+          async () => await agyLastStep(this.sessionDir(id), id) ?? -1,
+          this.sessions.get(id), options,
+        );
+      },
+    };
+  }
+
   async page(id: string, options: { before?: string; limit?: number } = {}, limit = options.limit ?? 40): Promise<ReaderPage> {
-    const file = await agyTranscript(this.sessionDir(id), id);
-    const reader = file ? new TranscriptReader({ path: file, engine: "agy", watch: false }) : null;
-    try {
-      const session = this.sessions.get(id);
-      const tails = session?.tails;
-      if (!tails?.length) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      if (options.before !== undefined && !tails.some((turn) => turn.items.some((item) => item.id === options.before))) {
-        return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      }
-      const page = await reader?.page({ limit }) ?? { items: [], more: false };
-      const lastStep = (await agyLastStep(this.sessionDir(id), id)) ?? -1;
-      const { items, settled } = reconcileOverlayTurns(page.items, tails, {
-        persistedWatermark: lastStep,
-        hasOlderPersisted: page.more,
-      });
-      if (session && settled.size) session.tails = session.tails.filter((turn) => !settled.has(turn));
-      const at = options.before === undefined ? items.length : items.findIndex((item) => item.id === options.before);
-      if (at < 0) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      const slice = items.slice(Math.max(0, at - limit), at);
-      if (slice.length < limit && page.more && reader && page.items.length) {
-        const prefix = await reader.page({ before: page.items[0].id, limit: limit - slice.length });
-        return { items: [...prefix.items, ...slice], more: prefix.more };
-      }
-      return { items: slice, more: at > limit || page.more };
-    } finally {
-      reader?.close();
-    }
+    const history = this.openHistory(id);
+    try { return await history.page({ ...options, limit }); } finally { history.close(); }
   }
 }

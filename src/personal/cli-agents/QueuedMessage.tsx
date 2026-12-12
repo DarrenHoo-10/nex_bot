@@ -59,8 +59,10 @@ function QueueBubble({ entry, engine, steerLabel, onSteer, onEdit, onWithdraw, o
   const mutable = entry.version > 0 && conflictVersion !== entry.version && (entry.status === "pending" || entry.status === "failed");
   const stale = draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const statusDetail = engine === "codex" && entry.status === "failed" && entry.errorCode === "read_only"
-    ? "消息未发送，请检查 Codex 终端" : undefined;
+  const statusDetail = engine !== "codex" ? undefined
+    : entry.status === "uncertain" ? "Codex 投递待确认，请勿重复发送"
+    : entry.status === "failed" && entry.errorCode === "read_only" ? entry.errorMessage ?? "Codex 未就绪，请检查终端"
+    : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
 
   function closeEditor() {

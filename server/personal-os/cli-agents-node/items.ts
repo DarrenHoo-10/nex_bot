@@ -97,6 +97,8 @@ export interface ItemContext {
   /** emit the registered tool object itself instead of a copy (paging: later
    * results complete items that are already in the page) */
   shareTools?: boolean;
+  /** Backward history scans encounter a result before its call when they are in different blocks. */
+  pendingResults?: Map<string, Pick<ToolItem, "status" | "output">>;
 }
 
 /** Rewrite local Markdown image/video destinations only. Keep literal examples inside code intact. */
@@ -211,7 +213,10 @@ function registerTool(ctx: ItemContext, callId: string | undefined, item: ToolIt
 function completeTool(ctx: ItemContext, callId: string | undefined, status: "ok" | "error", text: string | undefined): ToolItem | null {
   if (!callId) return null;
   const tool = ctx.tools?.get(callId);
-  if (!tool) return null;
+  if (!tool) {
+    ctx.pendingResults?.set(callId, { status, ...(text ? { output: output(text) } : {}) });
+    return null;
+  }
   tool.status = status;
   if (text !== undefined && text !== "") tool.output = output(text);
   return ctx.shareTools ? tool : { ...tool };

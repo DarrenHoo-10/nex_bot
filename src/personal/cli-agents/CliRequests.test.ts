@@ -463,8 +463,9 @@ describe("hand over to an assistant", () => {
     try {
       await open(undefined, { bots, onOpenTopic });
       expect(container.textContent).not.toContain("Working on the task");
-      await click(container.querySelector(".message-progress > button"));
-      const [first, interim, last] = container.querySelectorAll('[data-testid="cli-assistant"]');
+      const [first, last] = container.querySelectorAll('[data-testid="cli-assistant"]');
+      await click(first.querySelector('button[aria-label="执行详情"]'));
+      const interim = container.querySelector(".na-execution")!;
       expect(interim.textContent).toContain("Working on the task");
       expect(interim.querySelector('button[title="复制"], button[title="分支到新会话"]')).toBeNull();
       expect(last.querySelector('button[title="复制"]')).not.toBeNull();

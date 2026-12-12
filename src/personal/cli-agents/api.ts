@@ -15,6 +15,8 @@ import {
   parseCliDeviceView,
   parseCliGitBranches,
   parseCliItems,
+  parseCliSessionActivity,
+  MAX_ITEMS_PER_MESSAGE,
   parseCliNamedWorktree,
   parseCliNamedWorktrees,
   parseCliRequestView,
@@ -163,22 +165,55 @@ function parseTranslationVerdicts(value: unknown): Record<string, CliTranslation
   return Object.keys(out).length ? out : undefined;
 }
 
+/** HTTP and the local preview contain whole turns, not necessarily one WS frame. */
+export function parseConversationItems(raw: unknown): CliItem[] | null {
+  if (!Array.isArray(raw)) return null;
+  const items: CliItem[] = [];
+  for (let i = 0; i < raw.length; i += MAX_ITEMS_PER_MESSAGE) {
+    const chunk = parseCliItems(raw.slice(i, i + MAX_ITEMS_PER_MESSAGE));
+    if (!chunk || chunk.some(item => !item.turnId || item.kind === "tool" || item.kind === "thinking")) return null;
+    items.push(...chunk);
+  }
+  return items;
+}
+
+export async function fetchSessionActivity(key: CliSessionKey, signal: AbortSignal) {
+  const data = await call<Record<string, unknown>>(`/items?key=${encodeURIComponent(key)}&view=activity`, undefined, "GET", signal);
+  const activity = data.view === "activity" && parseCliSessionActivity(data);
+  if (!activity) throw new CliApiError("工作区状态不可用");
+  return activity;
+}
+
+export async function fetchTurnDetails(key: CliSessionKey, turnId: string, epoch: number, before: string | undefined, signal: AbortSignal) {
+  const params = new URLSearchParams({ key, view: "detail", turnId, epoch: String(epoch) });
+  if (before) params.set("before", before);
+  const data = await call<Record<string, unknown>>(`/items?${params}`, undefined, "GET", signal);
+  if (data.view !== "detail" || data.epoch !== epoch || (data.key !== undefined && data.key !== key) || (data.turnId !== undefined && data.turnId !== turnId)) {
+    throw new CliApiError("本轮记录已变化");
+  }
+  const items = parseCliItems(data.items);
+  if (!items || items.some(item => item.turnId && item.turnId !== turnId)) throw new CliApiError("执行记录格式不对");
+  return { items, more: data.more === true };
+}
+
 export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   items: CliItem[];
+  view?: "conversation";
   more: boolean;
   epoch?: number;
   translationEnabled?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
-  const query = `?key=${encodeURIComponent(key)}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<{ items?: unknown; more?: unknown; epoch?: unknown; translationEnabled?: unknown; translationVerdicts?: unknown }>(`/items${query}`);
-  const items = parseCliItems(data.items);
-  if (!items) throw new CliApiError("记录格式不对");
-  const translationVerdicts = parseTranslationVerdicts(data.translationVerdicts);
+  const query = `?key=${encodeURIComponent(key)}&view=conversation${before ? `&before=${encodeURIComponent(before)}` : ""}`;
+  const data = await call<Record<string, unknown>>(`/items${query}`);
+  const items = data.view === "conversation" ? parseConversationItems(data.items) : parseCliItems(data.items);
   const epoch = typeof data.epoch === "number" && Number.isSafeInteger(data.epoch) && data.epoch >= 1 ? data.epoch : undefined;
+  if (!items || data.view === "detail" || (data.view === "conversation" && !epoch)) throw new CliApiError("记录格式不对");
+  const translationVerdicts = parseTranslationVerdicts(data.translationVerdicts);
   return {
     items,
     more: data.more === true,
+    ...(data.view === "conversation" ? { view: data.view } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
     ...(translationVerdicts ? { translationVerdicts } : {}),
@@ -506,6 +541,7 @@ export interface CliQueueEntry {
   updatedAt: number;
   revisesMessageId?: string;
   errorCode?: string;
+  errorMessage?: string;
 }
 
 export interface CliQueue {
@@ -573,6 +609,7 @@ function parseQueue(value: unknown): CliQueue | null {
         updatedAt: Number(entry.updatedAt) || 0,
         ...(typeof entry.revisesMessageId === "string" ? { revisesMessageId: entry.revisesMessageId } : {}),
         ...(typeof entry.errorCode === "string" ? { errorCode: entry.errorCode } : {}),
+        ...(typeof entry.errorMessage === "string" ? { errorMessage: entry.errorMessage } : {}),
       })),
   };
 }

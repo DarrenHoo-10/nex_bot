@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseCliItem, type CliItem } from "../../../shared/cli-agents.ts";
 import type { RowUpdate } from "./items.ts";
+import { ConversationIndex } from "./conversation-index.ts";
 import { TranscriptReader, type ReaderPage, type TranscriptReaderOptions } from "./reader.ts";
 
 let dir: string;
@@ -353,6 +354,53 @@ describe("TranscriptReader paging", () => {
   });
 });
 
+describe("device-local conversation index", () => {
+  it("keeps the whole turn across thousands of records and joins a distant tool result without sending its log", async () => {
+    const file = path.join(dir, "long-turn.jsonl");
+    const finalText = "完整正文".repeat(1024);
+    const lines = Array.from({ length: 22 }, (_, i) => userLine(i + 1));
+    const assistant = (uuid: string, part: object) => JSON.stringify({ type: "assistant", uuid, message: { content: [part] } });
+    lines.push(assistant("call", { type: "tool_use", id: "call-1", name: "Read", input: { file_path: "plan" } }));
+    for (let n = 0; n < 3200; n++) lines.push(assistant(`s${n}`, { type: "thinking", thinking: `internal ${n}` }));
+    lines.push(JSON.stringify({ type: "user", uuid: "result", message: { content: [{ type: "tool_result", tool_use_id: "call-1", content: "done" }] } }));
+    lines.push(assistant("answer", { type: "text", text: finalText }));
+    writeFileSync(file, lines.join("\n") + "\n");
+    const { reader } = make(file, "claude", { chunkBytes: 16384 });
+    await reader.start();
+    const index = new ConversationIndex({ reader }, false);
+    await index.load();
+    const first = index.snapshot();
+    expect(first.more).toBe(true);
+    expect(first.items.filter(item => item.turnInfo)).toHaveLength(20);
+    expect(first.items[0].turnId).toBe("u-0003");
+    expect(first.items.at(-1)).toMatchObject({ turnId: "u-0022", kind: "assistant", text: finalText });
+    expect(first.items.some(item => item.kind === "tool" || item.kind === "thinking")).toBe(false);
+    const older = await index.read({ view: "conversation", before: first.items[0].turnId });
+    expect(older.items.map(item => item.id)).toEqual(["u-0001", "u-0002"]);
+    expect(older.more).toBe(false);
+    const detail = { view: "detail", turnId: "u-0022" } as const;
+    let page = await index.read(detail);
+    expect(page.items).toHaveLength(50);
+    const ids: string[] = [];
+    for (;;) {
+      ids.unshift(...page.items.map(item => item.id));
+      if (!page.more) break;
+      page = await index.read({ ...detail, before: page.items[0].id });
+    }
+    expect(page.items[0]).toMatchObject({ id: "call:0", kind: "tool", status: "ok", output: "done" });
+    expect(ids).toEqual(["call:0", ...Array.from({ length: 3200 }, (_, i) => `s${i}:0`)]);
+    expect(await index.read({ ...detail, before: "unknown" })).toEqual({ items: [], more: false });
+    expect(await index.read({ view: "conversation", before: "unknown" })).toEqual({ items: [], more: false });
+    // Once the next turn seals the big one, its log can be reopened by the successor cursor.
+    appendFileSync(file, `${userLine(23)}\n`);
+    await reader.poll();
+    const tail = await reader.page({ limit: 1 });
+    expect(index.append(tail.items).removeIds).toBeUndefined();
+    expect((await index.read(detail)).items.at(-1)?.id).toBe("s3199:0");
+    index.close();
+  });
+});
+
 describe("TranscriptReader Codex", () => {
   it("reads a legacy rollout", async () => {
     const { reader } = make(fixture("codex-rollout-legacy.jsonl"), "codex");
@@ -374,6 +422,39 @@ describe("TranscriptReader Codex", () => {
     expect(page.items.filter((item) => item.kind === "user")).toHaveLength(1);
     expect(page.items.filter((item) => item.kind === "assistant")).toHaveLength(1);
     expect(page.items.find((item) => item.kind === "tool")).toMatchObject({ status: "ok" });
+  });
+
+  it("keeps the epoch for an append while closed but advances on a rewind while closed", async () => {
+    const file = path.join(dir, "reopen.jsonl");
+    writeFileSync(file, userLine(1) + "\n");
+    const first = make(file, "claude", { initialEpoch: 3 }).reader;
+    await first.start();
+    const beforeAppend = first.checkpoint;
+    first.close();
+    appendFileSync(file, userLine(2) + "\n");
+    const second = make(file, "claude", { initialEpoch: 3 }).reader;
+    await second.start(beforeAppend);
+    expect(second.epoch).toBe(3);
+    const beforeRewind = second.checkpoint;
+    second.close();
+    writeFileSync(file, userLine(3) + "\n");
+    const last = make(file, "claude", { initialEpoch: 3 }).reader;
+    expect(await last.start(beforeRewind)).toMatchObject({ items: [{ id: "u-0003" }] });
+    expect(last.epoch).toBe(4);
+  });
+
+  it("recognizes a split v2 marker and increments the resumed epoch just once", async () => {
+    const file = path.join(dir, "partial.jsonl");
+    writeFileSync(file, "");
+    const { reader, resets } = make(file, "codex", { initialEpoch: 4 });
+    await reader.start();
+    appendFileSync(file, '{"type":"event_msg","payload":{"type":"item_comp');
+    await reader.poll();
+    expect(reader.epoch).toBe(4);
+    appendFileSync(file, 'leted","item":{"type":"AgentMessage","text":"done","phase":"final_answer"}}}\n');
+    await reader.poll();
+    expect(reader.epoch).toBe(5);
+    expect(resets).toMatchObject([{ items: [{ kind: "assistant", text: "done", replyPhase: "final" }] }]);
   });
 
   it("switches to v2 and resets when the first item_completed event is appended", async () => {

@@ -50,7 +50,7 @@ import {
   type TranscriptImage,
 } from "./items.ts";
 import type { ReaderPage } from "./reader.ts";
-import { allocateOverlaySeq, reconcileOverlayTurns } from "./session-ledger.ts";
+import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 import {
   ZcodeAppServer,
   ZcodeProtocolError,
@@ -76,7 +76,7 @@ import {
 const IDLE_MS = 5 * 60_000;
 const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
-const MAX_TAIL = 160;
+// Keep an unsaved turn intact for cursor paging; release it on native settlement.
 const MAX_RECENT_TURNS = 8;
 const MODEL_TTL = 60_000;
 const MAX_IMAGE = 5 * 1024 * 1024;
@@ -1407,7 +1407,6 @@ export class ZcodeRuntime {
           turn.lastText = next;
           turn.items.push(next);
         }
-        this.trimTail(turn);
         turn.version += 1;
         this.options.onStreamChunk?.(session.id, { model: session.model, text: delta, turnStartedAt: turn.startedAt });
       }
@@ -1457,7 +1456,6 @@ export class ZcodeRuntime {
         const preview = asZcodeString(payload.stdoutTail) || asZcodeString(payload.stderrTail);
         if (preview) updateToolItem(item, { rawOutput: preview });
       }
-      this.trimTail(turn);
       turn.version += 1;
       return;
     }
@@ -1486,13 +1484,6 @@ export class ZcodeRuntime {
         else turn.error = safeError(message || "ZCode 执行失败");
       }
       this.endTurn(session, turn);
-    }
-  }
-
-  private trimTail(turn: Turn): void {
-    if (turn.items.length > MAX_TAIL) {
-      const removed = turn.items.splice(1, 1)[0];
-      for (const [id, item] of turn.calls) if (item === removed) turn.calls.delete(id);
     }
   }
 
@@ -1708,31 +1699,6 @@ export class ZcodeRuntime {
 
   async page(id: string, options: { before?: string; limit?: number } = {}, limit = options.limit ?? PAGE_SIZE): Promise<ReaderPage> {
     const db = this.dbFor(id);
-    const session = this.sessions.get(id);
-    const tails = session?.tails;
-    if (!tails?.length) return db.page(id, { ...options, limit });
-    if (options.before !== undefined && !tails.some((turn) => turn.items.some((item) => item.id === options.before))) {
-      return db.page(id, { ...options, limit });
-    }
-
-    const persisted = await db.page(id, { limit });
-    const lastSequence = db.lastSequence(id);
-    const { items, settled } = reconcileOverlayTurns(persisted.items, tails, {
-      persistedWatermark: lastSequence,
-      hasOlderPersisted: persisted.more,
-    });
-
-    if (session && settled.size) {
-      session.tails = session.tails.filter((turn) => !settled.has(turn));
-    }
-
-    const at = options.before === undefined ? items.length : items.findIndex((item) => item.id === options.before);
-    if (at < 0) return db.page(id, { ...options, limit });
-    const slice = items.slice(Math.max(0, at - limit), at);
-    if (slice.length < limit && persisted.more && persisted.items.length) {
-      const prefix = await db.page(id, { before: persisted.items[0]!.id, limit: limit - slice.length });
-      return { items: [...prefix.items, ...slice], more: prefix.more };
-    }
-    return { items: slice, more: at > limit || persisted.more };
+    return overlayPage(query => db.page(id, query), () => db.lastSequence(id), this.sessions.get(id), { ...options, limit });
   }
 }

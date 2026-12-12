@@ -23,7 +23,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -852,6 +852,10 @@ CREATE TABLE personal_connector_deliveries (
         ) BEGIN UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1; END;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 89, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=90")) this.transaction(() => {
+      this.db.exec(cliConversationSchema);
+      this.insert("schema_migrations", { version: 90, checksum: hash(cliConversationSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

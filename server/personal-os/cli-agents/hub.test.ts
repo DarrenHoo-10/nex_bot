@@ -627,6 +627,79 @@ describe("transcript cache", () => {
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_items")?.n)).toBe(1);
   });
 
+  it("requests full conversation turns and lazily reads only the chosen turn's execution log", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "feed", { cap: { ...CAP, features: ["conversation"] } });
+    device.sessions([wire("a")], { full: true });
+    const hub = f.app.cliHub, key = keyOf(device, "a"), url = `cli-agents/items?key=${encodeURIComponent(key)}`;
+    await until(() => hub.session(key)?.online);
+    const turnInfo = { state: "ended", startedAt: 1, endedAt: 60, hasDetails: true, revision: "r1" };
+    const prompt = { id: "question", kind: "user", text: "private question", ts: 1, seq: 1, turnId: "start", turnInfo };
+    const final = { ...item(7, "full result"), replyPhase: "final", ts: 59, seq: 56, turnId: "start" };
+    const tool = { id: "process", kind: "tool", name: "Read", input: "source.ts", status: "ok", output: "detail only", ts: 2, seq: 2 };
+    device.onOp = message => message.op === "read" ? { ok: true, result: {
+      view: message.args.view, epoch: 4, more: false, items: message.args.view === "detail" ? [tool] : [prompt, final],
+    } } : defaultOp(message);
+    expect((await f.call(url + "&view=conversation")).data).toMatchObject({ view: "conversation", epoch: 4, items: [prompt, final] });
+    expect(device.ops("read").map(m => m.args)).toEqual([{ ref: "claude:a", view: "conversation", limit: 20 }]);
+    expect(hub.cachedReply(key, final.id)?.text).toBe("full result");
+    expect(hub.translationSource(key, final.id, "full result")).toBe("full result");
+    expect((await f.call(url + "&view=detail")).status).toBe(400);
+    expect((await f.call(url + "&view=detail&turnId=start&epoch=3")).status).toBe(404);
+    expect(device.ops("read")).toHaveLength(1);
+    const detail = url + "&view=detail&turnId=start&epoch=4";
+    expect((await f.call(detail)).data).toMatchObject({ view: "detail", items: [tool] });
+    expect(device.ops("read")[1].args).toMatchObject({ turnId: "start", view: "detail", limit: 50, epochFloor: 4 });
+    expect(hub.cachedPage(key).items).toEqual([]);
+    const activity = { todos: [{ title: "check", state: "进行中" }], jobs: [], agents: [] };
+    device.onOp = () => ({ ok: true, result: { items: [], epoch: 4, more: false, activity } });
+    expect((await f.call(url + "&view=activity")).data).toEqual({ view: "activity", ...activity });
+    expect(device.ops("read").at(-1)?.args).toEqual({ ref: "claude:a", activity: true, epochFloor: 4 });
+    const bodies = f.app.store.all("SELECT body FROM cli_agent_conversation WHERE session_key=?", key);
+    expect(bodies).toHaveLength(2);
+    expect(JSON.stringify(bodies)).not.toMatch(/private question|full result|detail only/);
+    device.kill();
+    await until(() => !hub.session(key)?.online);
+    expect((await f.call(url + "&view=conversation")).data.items).toEqual([prompt, final]);
+    expect((await f.call(detail)).data.items).toEqual([tool]);
+    expect((await f.call(url + "&view=detail&turnId=other&epoch=4")).status).not.toBe(200);
+  });
+
+  it("caches complete snapshots, keeps prior turns across live updates and clears both views on rewind", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "checkpoint", { cap: { ...CAP, features: ["conversation"] } });
+    const hub = f.app.cliHub, key = keyOf(device, "a");
+    device.sessions([wire("a")], { full: true });
+    await until(() => hub.session(key)?.online);
+    const prompt = (id: string, seq: number) => ({ id, ts: seq, seq, kind: "user", text: "hello", turnId: id,
+      turnInfo: { state: "running", startedAt: seq, revision: id, hasDetails: true } });
+    const push = (data: Record<string, unknown>) => hub.fromDevice(device.id, { type: "cli.items", ref: "claude:a", epoch: 3, view: "conversation", ...data });
+    push({ reset: true, items: [prompt("old", 1)] });
+    push({ reset: true, continues: true, items: [prompt("a", 2)] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual(["old"]);
+    push({ items: [{ ...item(3), seq: 3, turnId: "a" }] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual([item(3).id, "a"]);
+    push({ items: [prompt("b", 4)] });
+    push({ items: [{ ...prompt("b", 4), text: "newer" }] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual(["b", item(3).id, "a"]);
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:a", epoch: 4, reset: true, items: [item(9)] });
+    push({ reset: true, items: [prompt("old", 1)] });
+    expect(hub.cachedReply(key, item(3).id)).toBeUndefined();
+    expect(hub.recentItems(key)).toEqual([item(9)]);
+  });
+
+  it("never issues an unscoped log read to a legacy executor", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "legacy-feed");
+    device.sessions([wire("a")], { full: true });
+    const key = keyOf(device, "a");
+    await until(() => f.app.cliHub.session(key)?.online);
+    await expect(f.app.cliHub.items("t", key, undefined, { view: "detail", turnId: "u" })).rejects.toMatchObject({ code: "invalid" });
+    expect(device.ops("read")).toHaveLength(0);
+    await f.app.cliHub.items("t", key, undefined, { view: "conversation" });
+    expect(device.ops("read")[0].args).toEqual({ ref: "claude:a", limit: 40 });
+  });
+
   it("retries an oversized older page with the same cursor and a smaller limit", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "large-history");
@@ -839,6 +912,37 @@ describe("operations", () => {
     expect(odd).toMatchObject({ status: 409, data: { code: "unknown" } });
   });
 
+  it("does not settle unconfirmed Codex input until a valid late receipt arrives", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-receipt");
+    device.sessions([wire("a", { engine: "codex", liveIn: "nexbot", sendVia: "terminal", terminal: "t" })], { full: true });
+    const hub = f.app.cliHub, key = keyOf(device, "a", "codex");
+    await until(() => hub.session(key)?.online);
+    const settled = vi.fn();
+    const off = hub.onOpSettled(settled);
+    const unconfirmed = { turn: 1, started: false, delivery: "unconfirmed" };
+    device.onOp = () => ({ ok: true, result: unconfirmed });
+    await expect(hub.send("t", key, "once")).rejects.toMatchObject({ code: "unknown" });
+    const opId = device.ops("send")[0].opId;
+    const status = () => f.app.store.get("SELECT status FROM cli_agent_ops WHERE id=?", opId)?.status;
+    expect(status()).toBe("unknown");
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: false, error: { code: "unknown" } });
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: {} });
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: unconfirmed });
+    expect(status()).toBe("unknown");
+    expect(settled).not.toHaveBeenCalled();
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: { ...unconfirmed, delivery: "confirmed" } });
+    expect(status()).toBe("succeeded");
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(device.ops("send")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
+    await expect(hub.send("t", key, "queued")).resolves.toMatchObject({ nativeQueued: true });
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    await expect(hub.op("t", device.id, key, "steer", { ref: "codex:a", text: "guide" })).rejects.toMatchObject({ code: "unknown" });
+    expect(f.app.store.get("SELECT status FROM cli_agent_ops WHERE op='steer'")?.status).toBe("unknown");
+    off();
+  });
+
   it("rejects a second mutating op on a busy session", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "busy");
@@ -915,6 +1019,36 @@ describe("operations", () => {
     device.kill();
     await expect(read).rejects.toMatchObject({ code: "device_offline" });
     expect(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_ops")?.n).toBe(0);
+  });
+
+  it("resumes Codex watch and read at the cached epoch and refreshes a missing final tail only for active viewers", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "resume");
+    const ref = "codex:a", key = keyOf(device, "a", "codex"), hub = f.app.cliHub;
+    device.sessions([wire("a", { engine: "codex" })], { full: true });
+    await until(() => hub.session(key)?.online);
+    hub.fromDevice(device.id, { type: "cli.items", ref, reset: true, epoch: 2, items: [{ ...item(1), seq: 1 }] });
+    const off = hub.subscribe(key, () => undefined);
+    await until(() => device.ops("watch").length === 1);
+    expect(device.ops("watch")[0].args).toMatchObject({ ref, epochFloor: 2 });
+    const end = { type: "cli.turn", ref, turn: 1, reason: "end", endedAt: 1500 };
+    hub.fromDevice(device.id, end);
+    hub.fromDevice(device.id, end);
+    await until(() => device.ops("watch").length === 2);
+    expect(device.ops("watch")[1].args).toMatchObject({ ref, epochFloor: 2 });
+    hub.fromDevice(device.id, { type: "cli.items", ref, epoch: 2, items: [{ ...item(2, "final"), seq: 2, ts: 1500 }] });
+    device.onOp = () => ({ ok: true, result: { items: [item(3, "stale")], more: false, epoch: 1 } });
+    expect(await hub.items("t", key)).toMatchObject({ epoch: 2, items: [{ text: "hello 1" }, { text: "final" }] });
+    expect(device.ops("read")[0].args).toMatchObject({ ref, epochFloor: 2 });
+    device.onOp = () => ({ ok: true, result: { items: [{ ...item(4), seq: 1 }], more: false, epoch: 3 } });
+    await hub.items("t", key);
+    hub.fromDevice(device.id, { type: "cli.items", ref, epoch: 2, items: [{ ...item(3), seq: 3 }] });
+    expect(hub.cachedPage(key)).toMatchObject({ epoch: 3, items: [{ id: item(4).id }] });
+    device.onOp = defaultOp;
+    off();
+    hub.fromDevice(device.id, { ...end, turn: 2, endedAt: 2000 });
+    await until(() => device.ops("unwatch").length === 1);
+    expect(device.ops("watch")).toHaveLength(2);
   });
 
   it("sends watch for the first subscriber, unwatch for the last, and watch again after a reconnect", async () => {

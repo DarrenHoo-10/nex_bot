@@ -1,6 +1,6 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { isCliCommandRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem } from "../../../shared/cli-agents";
+import { isCliCommandRecord, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
@@ -17,7 +17,12 @@ function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
 /** Fast structural check so unchanged items keep their object identity across resets and polls. */
 export function sameCliItem(a: CliItem, b: CliItem): boolean {
   if (a === b) return true;
-  if (a.kind !== b.kind || a.id !== b.id || a.ts !== b.ts || a.seq !== b.seq) return false;
+  if (a.kind !== b.kind || a.id !== b.id || a.ts !== b.ts || a.seq !== b.seq || a.turnId !== b.turnId) return false;
+  const left = a.turnInfo, right = b.turnInfo;
+  if (left !== right && (!left || !right || left.revision !== right.revision || left.state !== right.state ||
+    left.startedAt !== right.startedAt || left.endedAt !== right.endedAt || left.hasDetails !== right.hasDetails ||
+    left.preview !== right.preview || left.activity !== right.activity || left.provisionalId !== right.provisionalId ||
+    !sameStringList(left.pages, right.pages) || !sameStringList(left.files, right.files))) return false;
   switch (a.kind) {
     case "user":
       return b.kind === "user" && a.text === b.text && a.queued === b.queued && a.queuedByUser === b.queuedByUser && sameStringList(a.images, b.images);
@@ -117,6 +122,7 @@ export interface TranscriptSyncState {
   epoch: number;
   items: CliItem[];
   more: boolean;
+  view?: "conversation";
 }
 
 export interface TranscriptDelta {
@@ -124,12 +130,14 @@ export interface TranscriptDelta {
   removeIds?: readonly string[];
   epoch?: number;
   more?: boolean;
+  view?: "conversation";
 }
 
 export interface TranscriptSnapshot {
   items: readonly CliItem[];
   more: boolean;
   epoch?: number;
+  view?: "conversation";
 }
 
 function seqBounds(items: readonly CliItem[]): { min: number; max: number } | null {
@@ -151,6 +159,11 @@ export function applyTranscriptDelta(state: TranscriptSyncState, delta: Transcri
   if (delta.epoch !== undefined && state.epoch > 0 && delta.epoch < state.epoch) return state;
   const nextEpoch = delta.epoch !== undefined ? Math.max(state.epoch, delta.epoch) : state.epoch;
   const nextMore = delta.more !== undefined ? delta.more : state.more;
+  const previousView = state.view ?? (state.items[0]?.turnId ? "conversation" : undefined);
+  const view = delta.view ?? (delta.items[0]?.turnId ? "conversation" : previousView);
+  if (view === "conversation" && (previousView !== view || (state.epoch > 0 && nextEpoch > state.epoch))) {
+    state = { view, items: [], epoch: nextEpoch, more: false };
+  }
 
   const removed = delta.removeIds?.length ? new Set(delta.removeIds) : null;
   let out: CliItem[] | null = null;
@@ -201,7 +214,7 @@ export function applyTranscriptDelta(state: TranscriptSyncState, delta: Transcri
   }
 
   if (!out && nextEpoch === state.epoch && nextMore === state.more) return state;
-  return { epoch: nextEpoch, items: out ?? state.items, more: nextMore };
+  return { epoch: nextEpoch, items: out ?? state.items, more: nextMore, ...(view ? { view } : {}) };
 }
 
 /** Applies an authoritative newest-page snapshot (HTTP `fetchItems`, WS `snapshot`, or WS `reset`).
@@ -221,6 +234,31 @@ export function applyTranscriptSnapshot(state: TranscriptSyncState, snapshot: Tr
     const prev = existingById.get(item.id);
     return prev && sameCliItem(prev, item) ? prev : item;
   });
+
+  // Projected pages are authoritative for whole turns. An activity can remove
+  // the trailing provisional reply or replace the first visible item itself;
+  // reconciling just the visible seq interval would resurrect those records.
+  const projected = snapshot.view === "conversation" || !!page[0]?.turnId;
+  if (projected) {
+    const sameFeed = (state.view === "conversation" || !!state.items[0]?.turnId) && nextEpoch === state.epoch;
+    const first = sameFeed && page.length ? state.items.findIndex(item => item.turnId === page[0]!.turnId) : -1;
+    const merged = first > 0 ? [...state.items.slice(0, first), ...page] : page;
+    if (sameFeed && page.length) {
+      const bounds = seqBounds(page);
+      if (bounds) {
+        const covered = new Set(page.map(item => item.turnId));
+        // A delayed same-epoch refresh must not hide a newer live turn. A
+        // shorter reset for the *same* turn must still retract tentative text.
+        const after = state.items.filter(item => (item.seq ?? 0) > bounds.max && !covered.has(item.turnId));
+        if (after.length && after.length === state.items.length) return state;
+        merged.push(...after);
+      }
+    }
+    const more = first > 0 ? state.more : snapshot.more;
+    if (sameFeed && state.more === more && merged.length === state.items.length && merged.every((item, i) => item === state.items[i])) return state;
+    return { epoch: nextEpoch, items: merged, more, view: "conversation" };
+  }
+  if (state.view === "conversation") return { epoch: nextEpoch, items: page, more: snapshot.more };
 
   if (snapshot.epoch !== undefined && state.epoch > 0 && snapshot.epoch > state.epoch) {
     return { epoch: snapshot.epoch, items: page, more: snapshot.more };
@@ -264,9 +302,22 @@ export function applyTranscriptSnapshot(state: TranscriptSyncState, snapshot: Tr
   return { epoch: nextEpoch, items: next.items, more: nextMore };
 }
 
-/** User messages in the list, to tell whether earlier turns are in view. */
-export function userTurns(items: readonly CliItem[]): number {
-  return items.reduce((count, item) => count + (normalizeCliTaskItem(item).kind === "user" ? 1 : 0), 0);
+/** Count prompts, excluding CLI bookkeeping and the interruption notice. */
+export function userTurns(items: readonly CliItem[], hidden?: ReadonlySet<string>): number {
+  let turns = 0;
+  for (const item of items) {
+    if (item.kind !== "user" || hidden?.has(item.id) || normalizeCliTaskItem(item).kind !== "user") continue;
+    if (!isCliCommandRecord(item.text) && !isInterruptRecord(item.text)) turns++;
+  }
+  return turns;
+}
+
+/** Six pages normally cover three turns. Only spend the extended budget while
+ * the entire loaded tail lacks a prompt. Even promptless logs stay bounded. */
+export function shouldLoadEarlierTurns(items: readonly CliItem[], pages: number, hidden?: ReadonlySet<string>): boolean {
+  if (!items.length || items[0]?.turnId || pages >= 24) return false;
+  const turns = userTurns(items, hidden);
+  return turns === 0 || (turns < 3 && pages < 6);
 }
 
 /** Puts an older page in front. Items already shown win over the page's copy. */
@@ -392,79 +443,82 @@ export function groupItems(items: readonly CliItem[]): Block[] {
   return blocks;
 }
 
-export type TranscriptRow = Block | { kind: "progress"; id: string; blocks: Block[]; durationMs?: number };
-
-function blockTsBounds(blocks: readonly Block[]): { first: number; last: number } {
-  let first = 0, last = 0;
-  const record = (ts: number) => {
-    if (ts <= 0) return;
-    if (first === 0 || ts < first) first = ts;
-    if (ts > last) last = ts;
-  };
-  for (const block of blocks) {
-    if (block.kind === "user" || block.kind === "assistant") record(block.item.ts);
-    else if (block.kind === "activity") for (const item of block.items) record(item.ts);
-  }
-  return { first, last };
+export interface ConversationTurn {
+  id: string;
+  info: CliTurnInfo;
+  blocks: Block[];
+  conclusion?: string;
+  /** Old Core supplies these inline. Never request its unscoped detail endpoint. */
+  legacyDetails?: CliItem[];
 }
 
-/** A recorded turn can contain steering messages. For older logs without turn
- * markers, the next user prompt or the session becoming idle closes the turn. */
-export function transcriptRows(items: readonly CliItem[], active: boolean): TranscriptRow[] {
-  const rows: TranscriptRow[] = [];
+/** Keep Core's projection intact, including multiple users, tentative replies and
+ * artifacts. Only classify raw records when an older Core ignored `view`. */
+export function conversationTurns(items: readonly CliItem[], active: boolean): ConversationTurn[] {
+  const turns: ConversationTurn[] = [];
   let pending: CliItem[] = [];
-  let marked = false;
-  let turnStart = 0;
-  function flush(closed: boolean, aborted = false, turnEnd = 0) {
-    const blocks = groupItems(pending);
-    const openedAt = turnStart;
+  let marker: CliItem | undefined;
+  let projectedId: string | undefined;
+  let previous: Block | undefined;
+  function finish(live: boolean, end?: Extract<CliItem, { kind: "turn" }>) {
+    const id = projectedId ?? marker?.id ?? pending[0]?.id ?? end?.id;
+    const rows = pending;
+    const startedAt = marker?.ts || rows[0]?.ts || 0;
     pending = [];
-    turnStart = 0;
-    if (!closed) { rows.push(...blocks); return; }
-    const last = blocks.at(-1);
-    const interrupted = aborted || (last?.kind === "notice" && last.level === "error");
-    const explicit = blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
-    const tail = [...blocks].reverse().find(block => block.kind === "activity" || (block.kind === "assistant" && block.item.replyPhase !== "artifact"));
-    let progress: Block[] = [];
-    let anchorTs = openedAt > 0 ? openedAt : 0;
-    function emitProgress(next?: Block) {
-      if (!progress.length) return;
-      const bounds = blockTsBounds(progress);
-      const endTs = next?.kind === "assistant" && next.item.ts > 0 ? next.item.ts : (turnEnd > 0 ? turnEnd : bounds.last);
-      const startTs = anchorTs > 0 && anchorTs <= endTs ? anchorTs : bounds.first;
-      const durationMs = startTs > 0 && endTs > startTs ? endTs - startTs : undefined;
-      rows.push({ kind: "progress", id: "progress:" + progress[progress.length - 1].id, blocks: progress, ...(durationMs ? { durationMs } : {}) });
-      progress = [];
-    }
-    for (const block of blocks) {
-      if (block.kind === "activity" || (block.kind === "assistant" && block.item.replyPhase !== "artifact" &&
-          block.item.replyPhase !== "final" && (interrupted || explicit || block !== tail || block.item.replyPhase === "commentary"))) {
-        progress.push(block);
-      } else {
-        emitProgress(block);
-        rows.push(block);
-        if ((block.kind === "user" || block.kind === "assistant") && block.item.ts > 0) anchorTs = block.item.ts;
+    marker = undefined;
+    projectedId = undefined;
+    if (!id || (!rows.length && end?.phase !== "aborted")) return;
+    let info = rows.find(item => item.turnInfo)?.turnInfo;
+    let legacyDetails: CliItem[] | undefined;
+    let visible = rows;
+    if (!info) {
+      const last = rows.at(-1);
+      const aborted = end?.phase === "aborted" || (last?.kind === "user" && isInterruptRecord(last.text));
+      const state = aborted ? "aborted" : last?.kind === "notice" && last.level === "error" ? "failed" : live ? "running" : "ended";
+      const explicit = rows.some(item => item.kind === "assistant" && item.replyPhase === "final");
+      const tail = [...rows].reverse().find(item => item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.replyPhase !== "artifact"));
+      legacyDetails = [];
+      visible = [];
+      let preview: string | undefined;
+      for (const [index, item] of rows.entries()) {
+        const next = rows[index + 1];
+        const beforeLocalMessage = live && next?.kind === "user" && (next.id.startsWith("outbox:") || next.id.startsWith("guide:"));
+        if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.replyPhase !== "artifact" && item.replyPhase !== "final" &&
+          (explicit || (item !== tail && !beforeLocalMessage) || item.replyPhase === "commentary" || state === "aborted" || state === "failed"))) {
+          legacyDetails.push(item);
+          if (item.kind === "assistant" && item.text.trim()) preview = item.text;
+        } else visible.push(item);
       }
+      info = { state, startedAt, endedAt: live ? undefined : end?.ts || last?.ts, preview, hasDetails: !!legacyDetails.length, revision: "" };
     }
-    emitProgress();
-  }
-  for (const item of items) {
-    if (item.kind === "turn") {
-      flush(true, item.phase === "aborted", item.phase === "started" ? 0 : item.ts);
-      marked = item.phase === "started";
-      turnStart = item.phase === "started" && item.ts > 0 ? item.ts : 0;
-      if (item.phase === "aborted") rows.push({ kind: "notice", id: item.id, level: "info", text: "已中断" });
-    } else {
-      if (!marked && item.kind === "user" && !item.queued && !item.id.startsWith("guide:")) flush(true);
-      pending.push(item);
+    const blocks = groupItems(visible).filter(block => block.kind !== "activity" && !(block.kind === "assistant" && block.item.replyPhase === "commentary"));
+    const first = blocks[0];
+    if (first?.kind === "notice" && first.text === "上下文已压缩" && previous?.kind === "notice" && previous.text === first.text) blocks.shift();
+    if (info.state === "aborted" && !blocks.some(block => block.kind === "notice" || (block.kind === "user" && isInterruptRecord(block.item.text)))) {
+      blocks.push({ kind: "notice", level: "info", id: `aborted:${id}`, text: "已中断" });
     }
+    if (info.state === "failed" && !blocks.some(block => block.kind === "notice" && block.level === "error")) {
+      blocks.push({ kind: "notice", level: "error", id: `failed:${id}`, text: "执行失败" });
+    }
+    previous = blocks.at(-1) ?? previous;
+    const replies = blocks.filter(block => block.kind === "assistant");
+    const conclusion = replies.filter(block => block.item.replyPhase !== "artifact").at(-1) ?? replies.at(-1);
+    turns.push({ id, info, blocks, conclusion: conclusion?.id, legacyDetails });
   }
-  flush(!active);
-  return rows.filter((row, index) => {
-    const previous = rows[index - 1];
-    return !(row.kind === "notice" && row.level === "info" && row.text === "上下文已压缩" &&
-      previous?.kind === "notice" && previous.level === row.level && previous.text === row.text);
-  });
+  for (const raw of items) {
+    const item = normalizeCliTaskItem(raw);
+    if (item.turnId) {
+      if (projectedId !== item.turnId) finish(false);
+      projectedId = item.turnId;
+    } else if (item.kind === "turn") {
+      if (item.phase === "started") { finish(false); marker = item; }
+      else finish(false, item);
+      continue;
+    } else if (!projectedId && !marker && item.kind === "user" && !item.queued && !item.id.startsWith("guide:") && !isInterruptRecord(item.text)) finish(false);
+    pending.push(item);
+  }
+  finish(active);
+  return turns;
 }
 
 /** First line of a tool's input, cut for a one-line summary. */
@@ -473,16 +527,9 @@ export function toolSummary(input: string, max = 120): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
-/** What the activity disclosure needs: the step count, failures and whether
- * a tool is still running. Thinking counts as a step but never as running. */
-export function activityStats(items: readonly ActivityItem[]) {
-  const steps = items.map((item) => ({ tool_name: item.kind === "tool" ? item.name : "thinking", status: item.kind === "tool" && item.status === "error" ? "failed" : "ok" }));
-  return { stepCount: items.length, steps, live: items.some((item) => item.kind === "tool" && item.status === "running") };
-}
-
 /** The id the next older page ends before, or undefined with nothing loaded. */
 export function oldestId(items: readonly CliItem[]): string | undefined {
-  return items[0]?.id;
+  return items[0]?.turnId ?? items[0]?.id;
 }
 
 /** The last assistant block of each reply: its conclusion. Only it carries copy and branch;

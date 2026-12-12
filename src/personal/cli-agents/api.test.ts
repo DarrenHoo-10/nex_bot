@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
 import { CLI_ERROR_TEXT } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
+import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -89,6 +89,29 @@ describe("search, launch options and attachments", () => {
     vi.stubGlobal("fetch", fetchMock);
     return fetchMock;
   };
+
+  it("requests the conversation projection but accepts a classic page from an older Core", async () => {
+    const user = { kind: "user", id: "u", ts: 1, text: "检查" };
+    const projected = { ...user, turnId: "start:1", turnInfo: { state: "running", startedAt: 1, hasDetails: true, revision: "r1" } };
+    const mock = capture({ view: "conversation", items: [projected], epoch: 3, more: true });
+    expect(await fetchItems(key, "raw/1")).toMatchObject({ view: "conversation", items: [projected], epoch: 3, more: true });
+    expect(mock.mock.calls[0][0]).toBe(`/api/cli-agents/items?key=${encodeURIComponent(key)}&view=conversation&before=raw%2F1`);
+    capture({ items: [user], more: false });
+    expect(await fetchItems(key)).toEqual({ items: [user], more: false });
+  });
+
+  it("scopes detail reads by turn and epoch, rejecting classic, wrong-turn and rewound pages", async () => {
+    const signal = new AbortController().signal;
+    const mock = capture({ view: "detail", epoch: 7, items: [], more: false });
+    await fetchTurnDetails(key, "anchor:1", 7, "t/2", signal);
+    const [path, init] = mock.mock.calls[0];
+    expect(Object.fromEntries(new URL(path, "https://local").searchParams)).toEqual({ key, view: "detail", turnId: "anchor:1", epoch: "7", before: "t/2" });
+    expect(init?.signal).toBe(signal);
+    for (const other of [{}, { view: "detail", epoch: 6 }, { view: "detail", epoch: 7, turnId: "other" }]) {
+      capture({ items: [], ...other });
+      await expect(fetchTurnDetails(key, "anchor:1", 7, undefined, signal)).rejects.toBeInstanceOf(CliApiError);
+    }
+  });
 
   it("searches with the query encoded, passes the abort signal and keeps only well-formed hits", async () => {
     const fetchMock = capture({ hits: [{ key, snippet: "…部署 main…" }, { key: "not a key", snippet: "x" }, { key, snippet: 5 }, null] });

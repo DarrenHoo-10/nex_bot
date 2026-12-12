@@ -85,14 +85,36 @@ extension CoreClient {
     /// Core refuses a message over this many UTF-8 bytes.
     public static let cliMaxSendBytes = 32 * 1024
     public static let cliMaxAttachBytes = 8 * 1024 * 1024
-    public static let cliPageSize = 40
+    public static let cliPageSize = 20 // complete conversation turns
+    public static let cliDetailPageSize = 50 // process records
 
     /// `GET /api/cli-agents`: computers, sessions and pending requests. A malformed row is dropped, not fatal.
     public func cliSnapshot() async throws -> CliSnapshot { try await get(Self.cliBase) }
 
-    /// The newest page of a session's transcript, or the page before the item `before`.
+    /// The newest 20 turns or the page before a raw turn anchor. Older Cores ignore `view`.
     public func cliItems(key: CliSessionKey, before: String? = nil) async throws -> CliItemsPage {
-        var query = [("key", key)]
+        var query = [("key", key), ("view", "conversation")]
+        if let before { query.append(("before", before)) }
+        return try await get(Self.cliBase + "/items", query: query, timeout: 30)
+    }
+
+    /// The Git inspector needs status labels, not the underlying tool history.
+    public func cliActivity(key: CliSessionKey) async throws -> CliSessionActivity {
+        struct Row: Decodable, Sendable { let title: String; let state: String }
+        struct Summary: Decodable, Sendable { let view: String; let todos: [Row]; let agents: [Row]; let jobs: [Row] }
+        let summary: Summary = try await get(Self.cliBase + "/items", query: [("view", "activity"), ("key", key)], timeout: 30)
+        guard summary.view == "activity" else { throw CoreError(kind: .http, message: "活动读取失败") }
+        func entries(_ rows: [Row], _ kind: String) -> [CliSessionActivity.Entry] {
+            rows.enumerated().map { index, row in
+                CliSessionActivity.Entry(id: "\(kind):\(index):\(row.title)", title: row.title, state: row.state)
+            }
+        }
+        return CliSessionActivity(todos: entries(summary.todos, "todo"), agents: entries(summary.agents, "agent"), jobs: entries(summary.jobs, "job"))
+    }
+
+    /// Unlike conversation pages, detail pages use the oldest *record* id as the cursor.
+    public func cliTurnDetails(key: CliSessionKey, turnId: String, epoch: Int, before: String? = nil) async throws -> CliItemsPage {
+        var query = [("key", key), ("view", "detail"), ("turnId", turnId), ("epoch", String(epoch))]
         if let before { query.append(("before", before)) }
         return try await get(Self.cliBase + "/items", query: query, timeout: 30)
     }

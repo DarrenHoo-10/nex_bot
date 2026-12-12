@@ -182,8 +182,9 @@ else {
       saved = { ...saved, origin: targetOrigin }; repointed = true;
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
     }
+    const titleBarOverlay = { color: "#00000000", symbolColor: "#536174", height: 44 };
     window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
-      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay: { color: "#00000000", symbolColor: "#536174", height: 36 } } : {}),
+      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
       // Shell-owned chrome also works with older Core UI and the offline login page.
@@ -191,7 +192,7 @@ else {
       window.webContents.on("dom-ready", () => { void window.webContents.insertCSS(chromeCss).catch(() => {}); });
       ipcMain.on("client:chrome-theme", (event, dark) => {
         try { validate(event); } catch { return; }
-        if (typeof dark === "boolean") window.setTitleBarOverlay({ color: "#00000000", symbolColor: dark ? "#dce5f1" : "#536174" });
+        if (typeof dark === "boolean") window.setTitleBarOverlay({ ...titleBarOverlay, symbolColor: dark ? "#dce5f1" : titleBarOverlay.symbolColor });
       });
     }
     const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");

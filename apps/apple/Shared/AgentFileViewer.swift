@@ -48,12 +48,14 @@ struct AgentFileLinks: ViewModifier {
 
     func body(content: Content) -> some View {
         let sessionKey = key
+        let sessionItems = model.transcript(sessionKey).items
         content
             .environment(\.chatLocalFileLinks, true)
             .environment(\.agentOpenFile, AgentOpenFileAction(model: model, key: sessionKey) { ref in target = AgentFileTarget(key: sessionKey, ref: ref) })
             .environment(\.openURL, OpenURLAction { url in
                 guard let ref = ChatLinks.fileRef(from: url) else { return .systemAction }
-                target = AgentFileTarget(key: sessionKey, ref: ref)
+                let resolved = CliFileRefs.resolvingBareName(ref, in: sessionItems)
+                target = AgentFileTarget(key: sessionKey, ref: resolved)
                 return .handled
             })
             .sheet(item: $target) { target in
@@ -90,32 +92,21 @@ enum AgentFileTools {
         return edit.contains { lower.hasPrefix($0) }
     }
 
-    /// The HTML pages each turn (the blocks since the last user message) wrote or changed, most recent
-    /// first, keyed by the turn's final reply: its page cards (web `htmlPagesByReply`).
-    static func pagesByReply(_ blocks: [CliBlock], tails: Set<String>) -> [String: [String]] {
-        var byReply: [String: [String]] = [:]
+    /// Delivered pages are part of the conversation, even if there is no textual final reply.
+    /// Never open the process log to discover them. Only classic Cores need local extraction.
+    static func pages(for turn: CliConversationTurn) -> [String] {
+        guard let details = turn.localDetails else { return turn.info.pages ?? [] }
         var pages: [String] = []
-        for block in blocks {
-            switch block {
-            case .user:
-                pages = []
-            case .activity(_, let items):
-                for item in items where item.kind == .tool && item.status != .error && isEdit(item.name) {
-                    for line in item.input.split(whereSeparator: \.isNewline) {
-                        guard let ref = CliFileRefs.parse(String(line), loose: true) else { continue }
-                        let lower = ref.path.lowercased()
-                        guard lower.hasSuffix(".html") || lower.hasSuffix(".htm") else { continue }
-                        pages.removeAll { $0.lowercased() == lower }
-                        pages.append(ref.path)
-                    }
-                }
-            case .assistant(let item):
-                if tails.contains(item.id), !pages.isEmpty { byReply[item.id] = Array(pages.reversed()) }
-            case .notice:
-                break
+        for item in details where item.kind == .tool && item.status == .ok && isEdit(item.name) {
+            for line in item.input.split(whereSeparator: \.isNewline) {
+                guard let ref = CliFileRefs.parse(String(line), loose: true) else { continue }
+                let lower = ref.path.lowercased()
+                guard lower.hasSuffix(".html") || lower.hasSuffix(".htm") else { continue }
+                pages.removeAll { $0.lowercased() == lower }
+                pages.append(ref.path)
             }
         }
-        return byReply
+        return Array(pages.reversed().prefix(20))
     }
 
     /// Every path of a multi-file edit (a Codex patch lists one per line), nil unless each line is one.

@@ -12,7 +12,8 @@
 // monotonic `seq`, turns never teleport to the bottom, never collide on identical text,
 // never truncate later persisted turns, and converge live->persisted via atomic
 // `{ epoch, removeIds, items }` deltas instead of `reset: true`.
-import type { CliItem } from "../../../shared/cli-agents.ts";
+import { MAX_ITEMS_PER_MESSAGE, type CliItem } from "../../../shared/cli-agents.ts";
+import type { ReaderPage } from "./reader.ts";
 
 export const OVERLAY_SEQ_STRIDE = 1000;
 export const OVERLAY_SEQ_OFFSET = 500;
@@ -210,6 +211,53 @@ export function reconcileOverlayTurns<T extends OverlayTurn>(
   return { items: merged, settled };
 }
 
+/** Shared AGY/ZCode cursor. A live turn may be much longer than a raw page.
+ * When walking past its prompt, seek back to the actual base watermark; paging
+ * immediately before a suppressed partial export would repeat that same turn. */
+export async function overlayPage<T extends OverlayTurn>(
+  read: (options: { before?: string; limit: number }) => Promise<ReaderPage>,
+  watermark: () => number | Promise<number>,
+  session: { tails: T[] } | undefined,
+  options: { before?: string; limit: number },
+): Promise<ReaderPage> {
+  const tails = session?.tails;
+  const { before, limit } = options;
+  if (!tails?.length || (before && !tails.some(turn => turn.items.some(item => item.id === before)))) return read(options);
+  const active = tails.at(-1)!;
+  if (!active.completed) {
+    const end = before === undefined ? active.items.length : active.items.findIndex(item => item.id === before);
+    if (end >= limit) {
+      return { items: active.items.slice(end - limit, end), more: end > limit || active.baseUnit >= 0 || tails.length > 1 };
+    }
+  }
+  let persisted = await read({ limit });
+  const visited = new Set<string>();
+  while (!active.completed && persisted.more && persisted.items.length) {
+    const first = persisted.items[0];
+    if ((persistedUnitOf(first) ?? -1) <= active.baseUnit || visited.has(first.id)) break;
+    visited.add(first.id);
+    // These are part of the still-live export. Only the page that crosses its
+    // base is needed; the complete live overlay already holds this tail.
+    persisted = await read({ before: first.id, limit: MAX_ITEMS_PER_MESSAGE });
+  }
+  const persistedWatermark = await watermark();
+  // The runtime can finish while the older pages are in flight; settle against
+  // the actual latest page, never against a stale slice near the base.
+  if (visited.size && active.completed) persisted = await read({ limit });
+  const { items, settled } = reconcileOverlayTurns(persisted.items, tails, {
+    persistedWatermark, hasOlderPersisted: persisted.more,
+  });
+  if (session && settled.size) session.tails = session.tails.filter(turn => !settled.has(turn));
+  const at = before === undefined ? items.length : items.findIndex(item => item.id === before);
+  if (at < 0) return read(options);
+  const slice = items.slice(Math.max(0, at - limit), at);
+  if (slice.length < limit && persisted.more && persisted.items.length) {
+    const prefix = await read({ before: persisted.items[0].id, limit: limit - slice.length });
+    return { items: [...prefix.items, ...slice], more: prefix.more };
+  }
+  return { items: slice, more: at > limit || persisted.more };
+}
+
 export interface SessionDiffUpdate {
   epoch: number;
   items: CliItem[];
@@ -227,15 +275,20 @@ const MAX_TRACKED_EMITTED = 500;
  * at the SAME epoch — never `reset: true`. `epoch` increments ONLY on genuine persisted
  * truncation/rewind. */
 export class SessionStreamDiff {
-  private epoch = 1;
+  private epoch: number;
   private initialized = false;
   private readonly hasOverlays: boolean;
   private readonly emitted = new Map<string, { json: string; seq: number; overlay: boolean }>();
   private maxPersistedSeq = 0;
 
-  constructor(options: { hasOverlays?: boolean } = {}) {
+  constructor(options: { hasOverlays?: boolean; initialEpoch?: number; checkpoint?: number } = {}) {
+    this.epoch = options.initialEpoch ?? 1;
     this.hasOverlays = options.hasOverlays ?? false;
+    this.maxPersistedSeq = options.checkpoint ?? 0;
   }
+
+  /** No raw items or transient overlay ids survive a closed subscription. */
+  get checkpoint(): number { return this.maxPersistedSeq; }
 
   get currentEpoch(): number {
     return this.epoch;
@@ -259,16 +312,17 @@ export class SessionStreamDiff {
       if (!overlay && seq > nextMaxPersistedSeq) nextMaxPersistedSeq = seq;
     }
 
-    if (!this.initialized) {
-      this.initialized = true;
-      this.resetTracking(nextMap, nextMaxPersistedSeq);
-      return { epoch: this.epoch, items: deduped, reset: true, ...(more ? { more: true } : {}) };
-    }
-
     // Genuine rewind/truncation: persisted high-water mark shrank or all items disappeared.
     const persistedShrank =
       (this.maxPersistedSeq > 0 && nextMaxPersistedSeq > 0 && nextMaxPersistedSeq < this.maxPersistedSeq) ||
       (this.maxPersistedSeq > 0 && deduped.length === 0);
+
+    if (!this.initialized) {
+      this.initialized = true;
+      if (persistedShrank) this.epoch += 1;
+      this.resetTracking(nextMap, more && !nextMaxPersistedSeq ? this.maxPersistedSeq : nextMaxPersistedSeq);
+      return { epoch: this.epoch, items: deduped, reset: true, ...(more ? { more: true } : {}) };
+    }
 
     // Fallback check when items lack `seq` (legacy source): check prefix continuity only for non-sequenced items.
     const hasSeq = minNextSeq < Number.POSITIVE_INFINITY;

@@ -47,8 +47,10 @@ struct AgentQueuedBubble: View {
         if message.uploading { return "正在上传附件" }
         switch status {
         case "claimed": return "投递中"
-        case "uncertain": return "待确认"
-        case "failed": return codex && message.entry?.errorCode == "read_only" ? "请检查 Codex 终端" : "发送失败"
+        case "uncertain": return codex ? "Codex 投递待确认，请勿重复发送" : "待确认"
+        case "failed":
+            guard codex && message.entry?.errorCode == "read_only" else { return "发送失败" }
+            return message.entry?.errorMessage ?? "Codex 未就绪，请检查终端"
         case "pending": return "排队中"
         default: return ""
         }

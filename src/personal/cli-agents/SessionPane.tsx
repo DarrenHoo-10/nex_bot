@@ -3,7 +3,7 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
+import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
@@ -46,6 +46,7 @@ export interface SessionPaneProps {
   onBranchReply?(itemId: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   onTerminalOpen?():void;
+  onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
   compact?:boolean;
@@ -84,7 +85,7 @@ const queuePauseReasons: Record<string, string> = {
 };
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -345,9 +346,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
   const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
   const deliveryLabel = uploadPreview ? "正在上传附件" : "";
-  const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
+  const tailTurn = items.at(-1)?.turnId;
+  const projectedRunning = session.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
+  const progress = startFailure || deliveryLabel ? "" : session.online && (session.state === "running" || projectedRunning) ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
-  const working = useMemo(() => progressLabel && !compact ? { label: progressLabel } : undefined, [progressLabel, compact]);
+  const working = useMemo(() => progressLabel ? { label: progressLabel, awaiting: awaitingActive } : undefined, [progressLabel, awaitingActive]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
@@ -540,6 +543,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           aria-label="Git 工作区" aria-controls={workspaceId} aria-expanded={workspaceOpen}
           title={workspaceOpen?"收起 Git 工作区":"展开 Git 工作区"} onClick={()=>{setTeamOpen(false);setWorkspaceOpen(open=>!open)}}>
           <List size={18}/>
+        </button>}
+        {onSideRestore && <button type="button" className="na-side-restore" title="展开侧边栏" aria-label="展开侧边栏" aria-expanded={false} onClick={onSideRestore}>
+          <PanelRightOpen size={17}/>
         </button>}
       </header>
       {!compact && workerBinding ? (

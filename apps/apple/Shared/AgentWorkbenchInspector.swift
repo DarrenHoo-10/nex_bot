@@ -6,12 +6,14 @@ enum AgentWorkbenchTab: String, CaseIterable, Identifiable {
     case git = "信息"
     case notes = "笔记"
     case sideChats = "侧聊"
+    case execution = "执行详情"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .git: "arrow.triangle.branch"
         case .notes: "note.text"
         case .sideChats: "bubble.left.and.bubble.right"
+        case .execution: "clock.arrow.circlepath"
         }
     }
 }
@@ -29,13 +31,14 @@ struct AgentWorkbenchInspector: View {
     @Binding var tab: AgentWorkbenchTab
     @Binding var noteDraft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(AgentWorkbenchTab.allCases) { item in
+                ForEach(AgentWorkbenchTab.allCases.filter { $0 != .execution || executionTarget != nil }) { item in
                     Button { tab = item } label: {
                         HStack(spacing: 4) {
                             Image(systemName: item.icon).font(.system(size: 11))
@@ -72,6 +75,11 @@ struct AgentWorkbenchInspector: View {
                     AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes)
                 case .sideChats:
                     AgentSideChatsPane(model: model, session: session)
+                case .execution:
+                    if let executionTarget {
+                        AgentExecutionDetails(model: model, session: session, target: executionTarget)
+                            .id(executionTarget)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -96,8 +104,55 @@ private struct AgentGitInfoPane: View {
     @State private var filesExpanded = true
     @Environment(\.agentOpenFile) private var openFile
 
+    private struct ActivityScope: Equatable {
+        let key: CliSessionKey
+        let epoch: Int
+        let stream: Int
+    }
+    private struct ActivityQuery: Equatable {
+        let scope: ActivityScope
+        let turn: String?
+        let revision: String?
+        let state: CliSessionState
+    }
+    @State private var activityQuery: ActivityQuery?
+    @State private var activityTask: Task<Void, Never>?
+    @State private var remoteActivity = CliSessionActivity.empty
+
+    private var latestActivity: ActivityQuery? {
+        let t = model.transcript(session.key)
+        guard t.loaded, t.view == "conversation", session.online, session.state != .stopped else { return nil }
+        let last = t.items.last { $0.turnInfo != nil }
+        let scope = ActivityScope(key: session.key, epoch: t.epoch, stream: model.streamRevision)
+        return ActivityQuery(scope: scope, turn: last?.turnId, revision: last?.turnInfo?.revision, state: session.state)
+    }
+
     private var activity: CliSessionActivity {
-        CliSessionActivity.extract(items: model.transcript(session.key).items, state: session.state, online: session.online)
+        let t = model.transcript(session.key)
+        if t.view == nil { return CliSessionActivity.extract(items: t.items, state: session.state, online: session.online) }
+        guard let latest = latestActivity, latest.scope == activityQuery?.scope else { return .empty }
+        return remoteActivity
+    }
+
+    private func watchActivity(_ query: ActivityQuery?) {
+        let first = query?.scope != activityQuery?.scope
+        if first || query == nil {
+            activityTask?.cancel(); activityTask = nil
+            remoteActivity = .empty
+        }
+        activityQuery = query
+        guard query != nil, activityTask == nil else { return }
+        // Don't restart the throttle for each tool. Sample the latest revision once the
+        // interval has elapsed and allow at most one additional read after an in-flight one.
+        activityTask = Task { @MainActor in
+            if !first { try? await Task.sleep(for: .milliseconds(800)) }
+            guard !Task.isCancelled, let request = activityQuery else { return }
+            let value = await model.sessionActivity(request.scope.key, epoch: request.scope.epoch)
+            guard !Task.isCancelled, request.scope == activityQuery?.scope else { return }
+            if let value { remoteActivity = value }
+            activityTask = nil
+            if request != activityQuery { watchActivity(activityQuery) }
+        }
     }
 
     private var device: CliDevice? {
@@ -270,19 +325,22 @@ private struct AgentGitInfoPane: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
                 }
 
-                if !activity.todos.isEmpty {
-                    activityCard(title: "待办", symbol: "checklist", entries: activity.todos)
+                let visibleActivity = activity
+                if !visibleActivity.todos.isEmpty {
+                    activityCard(title: "待办", symbol: "checklist", entries: visibleActivity.todos)
                 }
-                if !activity.agents.isEmpty {
-                    activityCard(title: "子代理", symbol: "person.2", entries: activity.agents)
+                if !visibleActivity.agents.isEmpty {
+                    activityCard(title: "子代理", symbol: "person.2", entries: visibleActivity.agents)
                 }
-                if !activity.jobs.isEmpty {
-                    activityCard(title: "后台任务", symbol: "bolt.horizontal", entries: activity.jobs)
+                if !visibleActivity.jobs.isEmpty {
+                    activityCard(title: "后台任务", symbol: "bolt.horizontal", entries: visibleActivity.jobs)
                 }
             }
             .padding(12)
         }
         .task(id: session.key) { await load() }
+        .onChange(of: latestActivity, initial: true) { _, query in watchActivity(query) }
+        .onDisappear { watchActivity(nil) }
         .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
             var enabled = false
             while !Task.isCancelled {
@@ -780,10 +838,13 @@ private struct AgentSideChatBody: View {
     let onSend: () -> Void
 
     var body: some View {
-        let all = model.transcript(side.key).items
-        let items = all.filter { $0.kind == .user || $0.kind == .assistant }
-        let blocks = CliTranscript.group(all)
-        let pages = AgentFileTools.pagesByReply(blocks, tails: CliTranscript.replyTails(blocks))
+        let transcript = model.transcript(side.key)
+        let turns = CliTranscript.conversation(transcript.items, active: side.state == .running || side.state == .waiting)
+        let items = turns.flatMap(\.items).filter { $0.kind == .user || $0.kind == .assistant }
+        let pages = Dictionary(uniqueKeysWithValues: turns.compactMap { turn -> (String, [String])? in
+            guard transcript.loaded, let reply = turn.items.last(where: { $0.kind == .assistant }) else { return nil }
+            return (reply.id, AgentFileTools.pages(for: turn))
+        })
         let cards = model.shownCards(side.key)
         VStack(spacing: 0) {
             ScrollView {
@@ -808,7 +869,7 @@ private struct AgentSideChatBody: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     AgentByline(engine: side.engine, ts: item.ts)
                                     MarkdownText(source: item.text, fontSize: 13)
-                                    if let paths = pages[item.id] { AgentPageCards(paths: paths) }
+                                    if let paths = pages[item.id], !paths.isEmpty { AgentPageCards(paths: paths) }
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)

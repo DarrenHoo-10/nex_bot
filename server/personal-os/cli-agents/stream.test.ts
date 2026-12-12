@@ -79,7 +79,7 @@ const defaultOp = (message: Record<string, any>) => {
   return { ok: true, result: {} };
 };
 
-async function connectDevice(origin: string, call: (route: string, data?: unknown, token?: string) => Promise<{ data: Record<string, any> }>, token: string | undefined, name: string): Promise<Device> {
+async function connectDevice(origin: string, call: (route: string, data?: unknown, token?: string) => Promise<{ data: Record<string, any> }>, token: string | undefined, name: string, features?: string[]): Promise<Device> {
   const pair = (await call("devices", { name }, token)).data as { deviceId: string; token: string };
   const ws = new WebSocket(origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
   cleanups.push(() => { ws.terminate(); });
@@ -102,7 +102,7 @@ async function connectDevice(origin: string, call: (route: string, data?: unknow
   const failed = new Promise<never>((_, reject) => ws.on("error", reject));
   ws.on("open", () => ws.send(JSON.stringify({
     type: "hello", policyVersion: 1, read: true, exec: true, computer: false, platform: "macos",
-    identity: { hostname: name, supported: ["device.info"] }, cliAgents: CAP,
+    identity: { hostname: name, supported: ["device.info"] }, cliAgents: features ? { ...CAP, features } : CAP,
   })));
   await Promise.race([until(() => device.msgs.find((m) => m.type === "bound"), "bound"), failed]);
   return device;
@@ -374,6 +374,75 @@ describe("list and transcript", () => {
     const browser = await connectBrowser(f.origin, { cookie: OWNER });
     browser.send({ type: "sub.session", key });
     expect(await browser.find("error")).toMatchObject({ code: "not_found", message: key });
+  });
+
+  it("displays the watch's answer without waiting for a slow initial read or replaying that read", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f.origin, f.call, undefined, "slow", ["conversation"]);
+    device.sessions([wire("a")], { full: true });
+    const key = `${device.id}:claude:a`;
+    await until(() => f.app.cliHub.session(key)?.online, "listed");
+    const client = await connectBrowser(f.origin, { cookie: OWNER });
+    device.onOp = message => message.op === "read" ? undefined : defaultOp(message);
+    client.send({ type: "sub.session", key, view: "conversation", known: [], sync: 2 });
+    const read = await until(() => device.ops("read")[0], "concurrent read");
+    const info = { state: "ended", startedAt: 1, endedAt: 2, hasDetails: true, revision: "end" };
+    const answer = { ...item(1, "final"), seq: 1, turnId: "t", turnInfo: info, replyPhase: "final" };
+    const frame = { view: "conversation", epoch: 1, more: false, items: [answer] };
+    device.send({ type: "cli.items", ref: "claude:a", reset: true, ...frame });
+    expect(await client.find("items")).toMatchObject({ ...frame, reset: true, snapshot: [expect.any(String)] });
+    device.send({ type: "cli.reply", opId: read.opId, ok: true, result: { ...frame, items: [{ ...answer, text: "stale" }] } });
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 1, view: "conversation", items: [{ ...item(2), turnId: "next", turnInfo: info }] });
+    await client.find("items", m => m.items[0]?.turnId === "next");
+    expect(client.count("items")).toBe(2);
+    expect(f.app.cliHub.cachedReply(key, answer.id)?.text).toBe("final");
+  });
+
+  it("shares one watch but isolates execution logs from the conversation even with a legacy viewer", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f.origin, f.call, undefined, "turns", ["conversation"]);
+    device.sessions([wire("a")], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 1, "listed");
+    const key = `${device.id}:claude:a`;
+    const turnInfo = { state: "running", startedAt: 1000, hasDetails: true, revision: "running", activity: "正在执行命令" };
+    const prompt = { kind: "user", id: "u", ts: 1000, seq: 1, text: "check", turnId: "u", turnInfo };
+    const tool = { kind: "tool", id: "op", ts: 1001, seq: 2, name: "Bash", input: "private command", status: "running" };
+    device.onOp = message => message.op !== "read" ? defaultOp(message) : { ok: true, result: message.args.view
+      ? { view: "conversation", items: [prompt], more: false, epoch: 1 } : { items: [tool], more: false, epoch: 1 } };
+    const client = await connectBrowser(f.origin, { cookie: OWNER });
+    client.send({ type: "sub.session", key, sync: 2, view: "conversation", known: [] });
+    const first = await client.find("items", m => m.reset === true);
+    expect(first).toMatchObject({ view: "conversation", items: [prompt] });
+    expect(device.ops("watch")[0].args.view).toBe("conversation");
+    expect(device.ops("read")[0].args).toMatchObject({ view: "conversation", limit: 20 });
+    const old = await connectBrowser(f.origin, { cookie: OWNER });
+    old.send({ type: "sub.session", key, sync: 2 });
+    expect(await old.find("items")).toMatchObject({ items: [tool] });
+    expect(device.ops("watch").at(-1)?.args.view).toBe("both");
+    device.send({ type: "cli.items", ref: "claude:a", items: [{ ...tool, status: "ok" }], epoch: 1 });
+    device.send({ type: "cli.items", ref: "claude:a", view: "conversation", items: [{ ...item(3, "answer"), seq: 3, turnId: "u", replyPhase: "final" }], epoch: 1 });
+    await client.find("items", m => m.items[0]?.text === "answer");
+    await old.find("items", m => m.items[0]?.status === "ok");
+    expect(JSON.stringify(client.msgs)).not.toContain("private command");
+    expect(old.msgs.some(m => m.view === "conversation")).toBe(false);
+    old.send({ type: "unsub.session", key });
+    await until(() => device.ops("watch").at(-1)?.args.view === "conversation", "only compact viewer remains");
+    expect(device.ops("read").some(op => op.args.view === "detail")).toBe(false);
+  });
+
+  it("forwards a newer epoch even when the reset repeats the first page verbatim", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f.origin, f.call, undefined, "epoch");
+    device.sessions([wire("a")], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 1, "listed");
+    const key = `${device.id}:claude:a`;
+    const items = [{ ...item(1, "same"), seq: 10 }];
+    device.onOp = message => message.op === "read" ? { ok: true, result: { items, more: false, epoch: 1 } } : defaultOp(message);
+    const client = await connectBrowser(f.origin, { cookie: OWNER });
+    client.send({ type: "sub.session", key, sync: 2 });
+    await client.find("items", m => m.reset && m.epoch === 1);
+    device.send({ type: "cli.items", ref: "claude:a", epoch: 2, reset: true, items });
+    expect(await client.find("items", m => m.epoch === 2)).toMatchObject({ reset: true, items });
   });
 
   it("delivers atomic removeIds deltas to sync: 2 subscribers while downgrading legacy subscribers to reset snapshots", async () => {

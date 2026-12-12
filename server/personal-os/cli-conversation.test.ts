@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import { parseCliItems, type CliItem } from "../../shared/cli-agents.ts";
+import { conversationPage, projectConversation } from "./cli-conversation.ts";
+
+const user = (i: number): CliItem => ({ kind: "user", id: `u${i}`, text: `prompt ${i}`, ts: i, seq: i });
+const action = (i: number): CliItem => ({ kind: "tool", id: `t${i}`, name: "Bash", input: "internal command", output: `private output ${i}`, status: "ok", ts: i, seq: i });
+const answer = (i: number): CliItem => ({ kind: "assistant", id: `a${i}`, text: `answer ${i}`, ts: i, seq: i });
+
+describe("conversation and execution are separate feeds", () => {
+  it("returns 20 complete turns even if the last one is thousands of steps long", () => {
+    const raw = Array.from({ length: 20 }, (_, i) => [user(i * 2 + 1), answer(i * 2 + 2)]).flat();
+    const turns = projectConversation([...raw, user(41), ...Array.from({ length: 1200 }, (_, i) => action(i + 42)), answer(1242)], false);
+    const body = conversationPage(turns, { view: "conversation" });
+    expect(body.items).toHaveLength(40);
+    expect(body.more).toBe(true);
+    expect(body.items.slice(-2).map(i => i.id)).toEqual(["u41", "a1242"]);
+    expect(JSON.stringify(body)).not.toContain("private output");
+    expect(parseCliItems(body.items)).toEqual(body.items);
+    const prior = conversationPage(turns, { view: "conversation", before: body.items[0].turnId });
+    expect(prior.items.map(i => i.id)).toEqual(["u1", "a2"]);
+    expect(prior.more).toBe(false);
+    const details = conversationPage(turns, { view: "detail", turnId: "u41" });
+    expect(details.items).toHaveLength(50);
+    expect(details.items.at(-1)?.id).toBe("t1241");
+    expect(details.more).toBe(true);
+    expect(conversationPage(turns, { view: "detail", turnId: "u41", before: details.items[0].id }).items.at(-1)?.id).toBe("t1191");
+    expect(conversationPage(turns, { view: "detail", turnId: "u1" }).items).toEqual([]);
+    expect(conversationPage(turns, { view: "detail", turnId: "missing" }).items).toEqual([]);
+  });
+
+  it("keeps steering and the real final answer visible, with one temporary process conclusion", () => {
+    const raw: CliItem[] = [
+      { kind: "turn", id: "first", phase: "started", ts: 1 }, user(2),
+      { kind: "assistant", id: "old", ts: 3, text: "checking", replyPhase: "commentary" },
+      { kind: "assistant", id: "new", ts: 4, text: "found the cause", replyPhase: "commentary" },
+      user(5), { kind: "thinking", id: "thought", text: "internal text", ts: 6 },
+      { kind: "tool", id: "op", name: "Bash", input: "not public", status: "running", ts: 7 },
+    ];
+    const [open] = projectConversation(raw, true);
+    expect(open.items.map(i => i.id)).toEqual(["u2", "u5"]);
+    expect(open.items[0].turnInfo).toMatchObject({ state: "running", preview: "found the cause", activity: "正在执行命令", hasDetails: true });
+    expect(JSON.stringify(open.items)).not.toMatch(/not public|internal text|checking/);
+    const final: CliItem = { kind: "assistant", id: "final", text: "ready", ts: 8, replyPhase: "final" };
+    const [streaming] = projectConversation([...raw, final], true);
+    expect(streaming.items.at(-1)).toEqual({ ...final, turnId: "first" });
+    expect(streaming.items[0].turnInfo?.preview).toBeUndefined();
+    const [closed] = projectConversation([...raw, final, { kind: "turn", id: "end", phase: "ended", ts: 9 }], false);
+    expect(closed.items.map(i => i.id)).toEqual(["u2", "u5", "final"]);
+    expect(closed.items[0].turnInfo).toMatchObject({ state: "ended", startedAt: 1, endedAt: 9 });
+    expect(closed.details.map(i => i.id)).toEqual(["old", "new", "thought", "op"]);
+  });
+
+  it("promotes the same tentative ID, or demotes it when another step follows", () => {
+    const raw: CliItem[] = [user(1), answer(2)];
+    const [running] = projectConversation(raw, true);
+    expect(running.items[0].turnInfo?.provisionalId).toBe("a2");
+    const [closed] = projectConversation(raw, false);
+    expect(closed.items.at(-1)).toMatchObject({ id: "a2", replyPhase: "final" });
+    expect(closed.items[0].turnInfo?.provisionalId).toBeUndefined();
+    const [continued] = projectConversation([...raw, action(3)], true);
+    expect(continued.items.map(i => i.id)).toEqual(["u1"]);
+    expect(continued.items[0].turnInfo?.preview).toBe("answer 2");
+    expect(continued.details.map(i => i.id)).toEqual(["a2", "t3"]);
+    const [changed] = projectConversation([...raw, { ...action(3), ts: 4 }], true);
+    expect(changed.items[0].turnInfo?.revision).not.toBe(continued.items[0].turnInfo?.revision);
+  });
+
+  it("keeps a named file link resolvable without sending the list of all files read", () => {
+    const [turn] = projectConversation([user(1),
+      { kind: "tool", id: "read", name: "Read", input: "config/extra.json", ts: 2, status: "ok" },
+      { kind: "tool", id: "edit", name: "Edit", input: "app/src/auth.ts", ts: 3, status: "ok" },
+      { kind: "assistant", id: "answer", text: "改动见 `auth.ts`。", replyPhase: "final", ts: 4 },
+    ], false);
+    expect(turn.items[0].turnInfo?.files).toEqual(["app/src/auth.ts"]);
+    expect(JSON.stringify(turn.items)).not.toContain("extra.json");
+  });
+
+  it("retains deliverables without the write log and never promotes an interrupted comment", () => {
+    const raw: CliItem[] = [user(1),
+      { kind: "tool", id: "write", name: "apply_patch", input: "docs/preview.html", ts: 2, status: "ok" },
+      { kind: "assistant", id: "image", replyPhase: "artifact", text: "![image](result.png)", ts: 3 },
+      answer(4), { kind: "user", id: "stop", text: "[Request interrupted by user]", ts: 5 },
+    ];
+    const [interrupted, failed] = projectConversation([...raw, user(6), { kind: "notice", id: "error", level: "error", text: "failed", ts: 7 }], false);
+    expect(interrupted.items[0].turnInfo).toMatchObject({ state: "aborted", pages: ["docs/preview.html"] });
+    expect(interrupted.items.map(i => i.id)).toEqual(["u1", "image", "stop"]);
+    expect(interrupted.items.at(-1)).toMatchObject({ kind: "notice", text: "已中断" });
+    expect(failed.items[0].turnInfo?.state).toBe("failed");
+    expect(failed.items.at(-1)?.kind).toBe("notice");
+  });
+});

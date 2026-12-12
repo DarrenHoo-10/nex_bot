@@ -217,6 +217,32 @@ public enum CliFileRefs {
         return CliFileRef(path: value, line: line, endLine: end, column: column.flatMap { $0 > 0 ? $0 : nil })
     }
 
+    /// Resolve only a bare name, preserving the line selection and all explicit paths. Look up
+    /// the most recent match on tap, without searching the filesystem or fetching a process log.
+    public static func resolvingBareName(_ ref: CliFileRef, in items: [CliItem]) -> CliFileRef {
+        guard !ref.path.contains(where: isSeparator), !ref.path.hasPrefix("~") else { return ref }
+        let name = ref.path.lowercased()
+        func match(_ raw: String) -> CliFileRef? {
+            guard raw.contains(where: isSeparator), let path = parse(raw, loose: true)?.path,
+                  fileName(path).lowercased() == name else { return nil }
+            var resolved = ref
+            resolved.path = path
+            return resolved
+        }
+        for item in items.reversed() {
+            if let info = item.turnInfo {
+                for candidate in (info.files ?? []) + (info.pages ?? []) {
+                    if let resolved = match(candidate) { return resolved }
+                }
+            } else if item.kind == .tool {
+                for line in item.input.split(whereSeparator: \.isNewline).reversed() {
+                    if let resolved = match(String(line)) { return resolved }
+                }
+            }
+        }
+        return ref
+    }
+
     /// `path` resolved against `base` (a folder) in the folder's own style; absolute and `~` paths stay as they are.
     public static func resolve(base: String?, path: String) -> String {
         guard let base, !base.isEmpty, !isAbsolute(path) else { return path }

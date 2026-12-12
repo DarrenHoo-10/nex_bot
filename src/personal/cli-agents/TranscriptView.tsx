@@ -1,18 +1,19 @@
-import { MoreContent } from "../components/MoreContent";
+import { createPortal } from "react-dom";
+import { formatWorkDuration } from "../components/MoreContent";
+import { ExecutionDock, ExecutionDetails, toolCategory } from "./ExecutionDetails";
 import { applyTranscriptHighlights, clearTranscriptHighlights, SessionFindBar, useSessionFindShortcut } from "../components/SessionFindBar";
 import { searchTranscriptEntries, type SearchableEntry } from "../transcript-search";
-import { transcriptRows } from "./transcript";
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CLI_AGENT_MESSAGE_TOOL, canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
+import { canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
 import { localImageURL } from "./composer-additions";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Blocks, Brain, Check, ChevronDown, ChevronRight, Copy, FilePenLine, FileText, GitBranch, Languages, LoaderCircle, MessageSquare, MessageSquareText, Quote, Search, SquareTerminal, Wrench, X, type LucideIcon } from "lucide-react";
+import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, MessageSquareText, Quote, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -23,12 +24,12 @@ import { isLaunchKey } from "./launch-key";
 import { localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, toolSummary, userTurns, type ActivityItem, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
-import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { PageCards } from "./PageCard";
@@ -63,170 +64,11 @@ export function withoutHidden(blocks: readonly Block[], hidden: ReadonlySet<stri
   return out;
 }
 
-/** Earlier turns load on their own until this many user messages are in view. */
-const MIN_TURNS_IN_VIEW = 3;
-const MAX_AUTO_PAGES = 6;
 /** Scrolling this close to the top loads the next older page. */
 const OLDER_SCROLL_PX = 160;
 
 // AgentDesktop imports this page, so its message renderer is loaded lazily.
 const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
-
-type ToolCategory = "shell" | "read" | "edit" | "search" | "mcp" | "message" | "thinking" | "other";
-
-function toolCategory(item: ActivityItem): ToolCategory {
-  if (item.kind === "thinking") return "thinking";
-  if (item.name === CLI_AGENT_MESSAGE_TOOL) return "message";
-  const name = item.name.toLowerCase();
-  if (/^(bash|shell|exec|terminal|command|run_command|device\.exec)/.test(name)) return "shell";
-  if (/^(read|view|cat|ls|list|glob|file_read|read_file)/.test(name)) return "read";
-  // Codex reports its file changes as `apply_patch`
-  if (/^(edit|write|multiedit|notebookedit|patch|apply_patch|replace|create|edit_file|write_file)/.test(name)) return "edit";
-  if (/^(grep|search|find|websearch|web_search|ripgrep)/.test(name)) return "search";
-  if (/^(mcp|connector\.)/.test(name)) return "mcp";
-  return "other";
-}
-
-const CATEGORY_ICON: Record<ToolCategory, LucideIcon> = {
-  shell: SquareTerminal,
-  read: FileText,
-  edit: FilePenLine,
-  search: Search,
-  mcp: Blocks,
-  message: MessageSquare,
-  thinking: Brain,
-  other: Wrench,
-};
-
-const CATEGORY_DONE_LABEL: Record<ToolCategory, string> = {
-  shell: "运行了命令",
-  read: "读取了文件",
-  edit: "编辑了文件",
-  search: "搜索了内容",
-  mcp: "调用了工具集成",
-  message: "收到协作者消息",
-  thinking: "思考过程",
-  other: "执行了操作",
-};
-
-const CATEGORY_LIVE_LABEL: Record<ToolCategory, string> = {
-  shell: "正在执行命令",
-  read: "正在执行读取",
-  edit: "正在执行编辑",
-  search: "正在执行搜索",
-  mcp: "正在执行工具集成",
-  message: "正在接收协作者消息",
-  thinking: "正在执行思考",
-  other: "正在执行操作",
-};
-
-function activityHeading(items: readonly ActivityItem[], live: boolean): { icon: LucideIcon; label: string } {
-  const categories = [...new Set(items.map(toolCategory))];
-  const primary: ToolCategory = categories.length === 1 ? categories[0] : (categories.find((c) => c !== "thinking") ?? "other");
-  if (categories.length === 1) {
-    return {
-      icon: CATEGORY_ICON[primary],
-      label: live ? CATEGORY_LIVE_LABEL[primary] : CATEGORY_DONE_LABEL[primary],
-    };
-  }
-  return {
-    icon: CATEGORY_ICON[primary],
-    label: live ? `正在执行 · ${items.length} 项操作` : `执行了 ${items.length} 项操作`,
-  };
-}
-
-function Activity({ items }: { items: ActivityItem[] }) {
-  const stats = activityStats(items);
-  const failed = items.filter((item) => item.kind === "tool" && item.status === "error").length;
-  const heading = activityHeading(items, stats.live);
-  const HeadIcon = heading.icon;
-  return (
-    <details data-testid="tool-activity" data-live={stats.live || undefined} className="na-activity">
-      <summary className="na-activity-summary">
-        <HeadIcon size={14} strokeWidth={1.75} className="na-activity-icon" aria-hidden="true" />
-        <span className="na-activity-label">{heading.label}</span>
-        {failed > 0 ? <span className="na-activity-failed">· {failed} 项失败</span> : null}
-        <ChevronDown size={13} strokeWidth={1.75} className="na-activity-chevron" aria-hidden="true" />
-      </summary>
-      <div className="na-activity-list cli-steps">
-        {items.map((item) => {
-          const category = toolCategory(item);
-          const StepIcon = CATEGORY_ICON[category];
-          if (item.kind === "thinking") {
-            return (
-              <details key={item.id} className="cli-step na-step">
-                <summary>
-                  <StepIcon size={13.5} strokeWidth={1.75} className="na-step-icon" aria-hidden="true" />
-                  <span className="na-step-line">思考过程</span>
-                  <ChevronRight size={13} className="na-step-chevron" aria-hidden="true" />
-                </summary>
-                <div className="na-step-card">
-                  <div className="na-step-card-head">思考</div>
-                  <div className="na-step-card-body">
-                    <pre className="na-step-output">{item.text}</pre>
-                  </div>
-                </div>
-              </details>
-            );
-          }
-          if (category === "message") {
-            const sender = item.input.trim() || "协作者";
-            const body = item.output?.trim() ?? "";
-            const preview = toolSummary(body);
-            return (
-              <details key={item.id} className="cli-step na-step is-peer-message">
-                <summary>
-                  <StepIcon size={13.5} strokeWidth={1.75} className="na-step-icon" aria-hidden="true" />
-                  <span className="na-step-line">{preview ? `${sender} · ${preview}` : sender}</span>
-                  <ChevronRight size={13} className="na-step-chevron" aria-hidden="true" />
-                </summary>
-                <div className="na-step-card">
-                  <div className="na-step-card-head">来自 {sender}</div>
-                  {body ? (
-                    <div className="na-step-card-body">
-                      <pre className="na-step-output na-step-message">{body}</pre>
-                    </div>
-                  ) : null}
-                </div>
-              </details>
-            );
-          }
-          const isShell = category === "shell";
-          const inputText = item.input.trim();
-          const line = toolSummary(item.input) || item.name;
-          const lineRef = category === "read" || category === "edit" ? parseFileRef(line, { loose: true }) : undefined;
-          // a Codex patch lists every changed path, one per line
-          const inputRefs = category === "edit" && inputText.includes("\n") ? inputText.split("\n").map((entry) => parseFileRef(entry.trim(), { loose: true })) : undefined;
-          const cardTitle = isShell ? "Shell" : item.name;
-          const outputText = item.output?.trim() ?? "";
-          return (
-            <details key={item.id} className="cli-step na-step" data-status={item.status}>
-              <summary>
-                <StepIcon size={13.5} strokeWidth={1.75} className="na-step-icon" aria-hidden="true" />
-                <code className="na-step-line">{item.status === "error" && isShell ? `Command failed (${line})` : lineRef ? <FileRefInline fileRef={lineRef}>{line}</FileRefInline> : line}</code>
-                <ChevronRight size={13} className="na-step-chevron" aria-hidden="true" />
-              </summary>
-              <div className="na-step-card">
-                <div className="na-step-card-head">{cardTitle}</div>
-                <div className="na-step-card-body">
-                  {inputText ? <pre className="na-step-input">{isShell ? `$ ${inputText}` : inputRefs?.every(Boolean)
-                    ? inputRefs.map((ref, index) => <span key={index}>{index ? "\n" : ""}<FileRefInline fileRef={ref!}>{ref!.path}</FileRefInline></span>)
-                    : inputText}</pre> : null}
-                  {outputText ? <pre className="na-step-output">{outputText}</pre> : null}
-                </div>
-                <div className="na-step-card-foot" data-status={item.status}>
-                  {item.status === "ok" ? <><Check size={12} strokeWidth={2.2} aria-hidden="true" />成功</>
-                    : item.status === "error" ? <><X size={12} strokeWidth={2.2} aria-hidden="true" />失败</>
-                    : <><LoaderCircle size={12} className="na-busy-icon" aria-hidden="true" />运行中</>}
-                </div>
-              </div>
-            </details>
-          );
-        })}
-      </div>
-    </details>
-  );
-}
 
 /** The HTML pages each turn wrote or changed, keyed by the turn's final reply (its page cards). */
 export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<string>): Map<string, string[]> {
@@ -255,8 +97,9 @@ export const CORE_STREAM_STABLE_MS = 1500;
 
 interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
 
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after }: {
+export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after, execution }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
+  execution?: ReactNode;
   /** shown under the text, above copy and branch (the turn's page cards) */
   after?: ReactNode;
 }) {
@@ -360,6 +203,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
         {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
         <span>{branching ? "分支中…" : "分支"}</span>
       </button>}
+      {execution}
     </div>}
   </>;
 }
@@ -372,17 +216,6 @@ function Byline({ engine, ts }: { engine?: CliEngine; ts?: number }) {
       {ts && ts > 0 ? <time>{new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time> : null}
     </div>
   );
-}
-
-function progressTimestamp(blocks: readonly Block[]): number | undefined {
-  let latest = 0;
-  for (const block of blocks) {
-    if (block.kind === "assistant" && block.item.ts > latest) latest = block.item.ts;
-    else if (block.kind === "activity") {
-      for (const item of block.items) if (item.ts > latest) latest = item.ts;
-    }
-  }
-  return latest > 0 ? latest : undefined;
 }
 
 interface BlockViewProps {
@@ -401,7 +234,7 @@ interface BlockViewProps {
   coreVerdict?: CliTranslationVerdictRecord;
   onBranch?: (messageId: string) => void;
   branching?: boolean;
-  progress?: ReactNode;
+  execution?: ReactNode;
   canAnnotate?: boolean;
   notes?: Note[];
   onNotes?: (notes: Note[]) => void;
@@ -429,7 +262,7 @@ const BlockView = memo(function BlockView({
   coreVerdict,
   onBranch,
   branching = false,
-  progress,
+  execution,
   canAnnotate = false,
   notes = NO_NOTES,
   onNotes,
@@ -478,6 +311,7 @@ const BlockView = memo(function BlockView({
       const reply = (
         <ReplyText
           actions={actions}
+          execution={execution}
           onBranch={handleBranch}
           branching={branching}
           source={block.item.text}
@@ -490,18 +324,11 @@ const BlockView = memo(function BlockView({
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
-          {progress}
           {wrapAnnotated(reply)}
         </div>
       );
     }
-    case "activity":
-      return wrapAnnotated(
-        <div className="cli-msg is-activity" {...findAttrs}>
-          {byline ? <Byline engine={engine} ts={block.items[0]?.ts}/> : null}
-          <Activity items={block.items} />
-        </div>,
-      );
+    case "activity": return null;
     case "notice": {
       const teamCard = parseTeamCard(block.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
@@ -572,18 +399,13 @@ export function liveWorkingCommand(items: readonly CliItem[]): string | undefine
     if (item.kind === "user") break;
     if (!latestItem) latestItem = item;
     if (item.kind === "tool" && item.status === "running") {
-      const category = toolCategory(item);
-      const summary = toolSummary(category === "message" ? (item.output ?? item.input) : item.input);
-      switch (category) {
-        case "shell": return summary ? `运行 ${summary}` : "运行命令";
-        case "read": return summary ? `读取 ${summary}` : "读取文件";
-        case "edit": return summary ? `编辑 ${summary}` : "编辑文件";
-        case "search": return summary ? `搜索 ${summary}` : "搜索内容";
-        case "message": {
-          const sender = item.input.trim() || "协作者";
-          return summary ? `${sender} · ${summary}` : `接收 ${sender} 消息`;
-        }
-        default: return summary ? `${item.name} · ${summary}` : item.name;
+      switch (toolCategory(item)) {
+        case "shell": return "运行命令";
+        case "read": return "读取文件";
+        case "edit": return "编辑文件";
+        case "search": return "搜索内容";
+        case "message": return "接收协作消息";
+        default: return "调用工具";
       }
     }
   }
@@ -606,15 +428,19 @@ function LiveWorkingCommand({ text }: { text: string }) {
  * Codex uses classic ChatGPT blossom with damped 60° step; Antigravity uses Google Gemini sparkle with damped 90° step;
  * ZCode and default engines use the NexAgent companion with attentive blink and subtle thinking glance.
  * The agent's name heads it only when nothing of this reply is shown yet. */
-export function WorkingRow({ engine, label, command, byline }: { engine?: CliEngine; label: string; command?: string; byline: boolean }) {
+export function WorkingRow({ engine, label, command, byline, preview, onOpen }: {
+  engine?: CliEngine; label: string; command?: string; byline: boolean; preview?: string; onOpen?(): void;
+}) {
   const activeEngine = engine ?? "claude";
   const displayCommand = command?.trim() || label;
   return (
     <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
       {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
-      <div className="na-working-indicator">
+      {preview && <div className="na-working-preview">{preview}</div>}
+      <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
+        title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
         {activeEngine === "claude" ? (
-          <div className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
+          <span className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
             <span className="na-claude-halo" aria-hidden="true" />
             <span className="na-claude-halo-inner" aria-hidden="true" />
             <span className="na-claude-mark" aria-hidden="true">
@@ -622,9 +448,9 @@ export function WorkingRow({ engine, label, command, byline }: { engine?: CliEng
                 <path fill="currentColor" d={CLAUDE_OFFICIAL_STARBURST_PATH} />
               </svg>
             </span>
-          </div>
+          </span>
         ) : activeEngine === "codex" ? (
-          <div className="na-working-dots" data-kind="codex-step" role="status" aria-label={label}>
+          <span className="na-working-dots" data-kind="codex-step" role="status" aria-label={label}>
             <span className="na-codex-halo" aria-hidden="true" />
             <span className="na-codex-halo-inner" aria-hidden="true" />
             <span className="na-codex-mark" aria-hidden="true">
@@ -632,39 +458,29 @@ export function WorkingRow({ engine, label, command, byline }: { engine?: CliEng
                 <path fill="currentColor" d={CODEX_CHATGPT_BLOSSOM_PATH} />
               </svg>
             </span>
-          </div>
+          </span>
         ) : activeEngine === "agy" ? (
-          <div className="na-working-dots" data-kind="agy-gemini" role="status" aria-label={label}>
+          <span className="na-working-dots" data-kind="agy-gemini" role="status" aria-label={label}>
             <span className="na-agy-halo" aria-hidden="true" />
             <span className="na-agy-halo-inner" aria-hidden="true" />
             <span className="na-agy-mark" aria-hidden="true">
               <GeminiSparkleSvg />
             </span>
-          </div>
+          </span>
         ) : (
-          <div className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
+          <span className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
             <span className="na-companion-halo" aria-hidden="true" />
             <span className="na-companion-halo-inner" aria-hidden="true" />
             <span className="na-companion-mark" aria-hidden="true">
               <NexAgentCompanionSvg />
             </span>
-          </div>
+          </span>
         )}
         {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
-      </div>
+        {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
+      </button>
     </div>
   );
-}
-
-/** Which assistant blocks head their reply: the first one after each user message. */
-export function replyHeads(blocks: readonly Block[]): { heads: Set<string>; replying: boolean } {
-  const heads = new Set<string>();
-  let replying = false;
-  for (const block of blocks) {
-    if (block.kind === "user") replying = false;
-    else if (block.kind === "assistant" && !replying) { heads.add(block.id); replying = true; }
-  }
-  return { heads, replying };
 }
 
 /** How long after sending a message may still be edited and resent once the turn is no longer active. */
@@ -842,7 +658,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -861,6 +677,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   useEffect(() => {
     const byName = new Map<string, string>();
     for (const item of items) {
+      for (const path of item.turnInfo?.pages ?? []) byName.set(fileName(path).toLowerCase(), path);
+      for (const path of item.turnInfo?.files ?? []) byName.set(fileName(path).toLowerCase(), path);
       if (item.kind !== "tool") continue;
       for (const line of item.input.split("\n")) {
         const ref = parseFileRef(line.trim(), { loose: true });
@@ -880,8 +698,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const listRef = useRef<HTMLDivElement>(null);
   const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const itemsRef = useRef(transcript.items);
-  itemsRef.current = transcript.items;
   const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
   latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
   const position = useRef<ReadingPosition | undefined>(undefined);
@@ -919,7 +735,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (streamResets.current === resetAtStart) {
         setPreview(null);
         setTranscript((current) => {
-          let next = applyTranscriptSnapshot(current, { items: page.items, more: page.more, epoch: page.epoch });
+          let next = applyTranscriptSnapshot(current, page);
           for (const delta of pushed) next = applyTranscriptDelta(next, delta);
           return next;
         });
@@ -949,7 +765,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
     setTranslationEnabled(memory?.translationEnabled);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
-    setOlderError("");
     setError("");
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
     const scope = localCacheScope();
@@ -986,15 +801,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
     if (memory || !scope) open(memory);
     else void readTail(scope, sessionKey).then(open);
-    let batch: { items: CliItem[]; more?: boolean; epoch?: number } | undefined;
-    const acceptPage = (items: CliItem[], more: boolean, epoch?: number) => {
+    let batch: { items: CliItem[]; more?: boolean; epoch?: number; view?: "conversation" } | undefined;
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation") => {
       clearTimeout(fallback);
       streamResets.current++;
       fetchedAt.current = Date.now();
       setPreview(null);
       setError("");
       setLoading(false);
-      setTranscript(current => applyTranscriptSnapshot(current, { items, more, epoch }));
+      setTranscript(current => applyTranscriptSnapshot(current, { items, more, epoch, view }));
     };
     const off = stream.on((event) => {
       if (event.type === "status") batch = undefined;
@@ -1024,20 +839,22 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         const tail: StoredTail = {
           marks: message.snapshot,
           items: rebuilt,
+          view: message.view,
           ...(message.epoch !== undefined ? { epoch: message.epoch } : {}),
           translationEnabled: previous?.translationEnabled,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        acceptPage(rebuilt, message.more === true, message.epoch);
+        acceptPage(rebuilt, message.more === true, message.epoch, message.view);
         return;
       }
       if (message.reset) {
-        batch = { items: [], more: message.more, epoch: message.epoch };
+        batch = { items: [], more: message.more, epoch: message.epoch, view: message.view };
       }
       if (!batch) {
         const delta: TranscriptDelta = {
           items: message.items,
+          view: message.view,
           ...(message.removeIds?.length ? { removeIds: message.removeIds } : {}),
           ...(message.epoch !== undefined ? { epoch: message.epoch } : {}),
           ...(message.more !== undefined ? { more: message.more } : {}),
@@ -1050,7 +867,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (message.continues) return;
       const page = batch;
       batch = undefined;
-      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch);
+      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch, page.view ?? message.view);
     });
     return () => {
       const last = latestTranscript.current;
@@ -1098,28 +915,37 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
 
   const olderBusy = useRef(false);
   const loadOlder = useCallback(async () => {
-    const before = oldestId(itemsRef.current);
-    const scroller = scrollRef.current;
-    if (!before || !scroller || olderBusy.current) return;
+    const { items, epoch, view } = latestTranscript.current;
+    const before = oldestId(items);
+    if (!before || !scrollRef.current || olderBusy.current) return;
     const mine = generation.current;
+    const stillCurrent = () => generation.current === mine && latestTranscript.current.sessionKey === sessionKey
+      && latestTranscript.current.epoch === epoch && oldestId(latestTranscript.current.items) === before;
     olderBusy.current = true;
     setLoadingOlder(true);
     setOlderError("");
     try {
       const page = await fetchItems(sessionKey, before);
-      if (generation.current !== mine || oldestId(itemsRef.current) !== before) return;
-      const shownIds = new Set(itemsRef.current.map(item => item.id));
-      if (page.more && page.items.every(item => shownIds.has(item.id))) {
+      if (!stillCurrent()) return;
+      if (page.view !== view || (page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
+        setOlderError("会话记录已变化，请重试");
+        return;
+      }
+      const shownIds = new Set(latestTranscript.current.items.map(item => item.turnId ?? item.id));
+      if (page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
         setOlderError("历史游标未前进，请重试");
         return;
       }
+      const older = view === "conversation" ? page.items.filter(item => !shownIds.has(item.turnId ?? item.id)) : page.items;
       scroll.capturePrependAnchor();
-      setTranscript((current) => ({ ...current, items: prependItems(current.items, page.items), more: page.more }));
+      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === before
+        ? { ...current, items: prependItems(current.items, older), more: page.more }
+        : current);
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
       }
     } catch (cause) {
-      if (generation.current === mine && oldestId(itemsRef.current) === before) {
+      if (stillCurrent()) {
         setOlderError(cliErrorText(cause, "更早的记录读取失败"));
       }
     } finally {
@@ -1189,15 +1015,17 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }, [scroll.detach]);
 
-  // A page is 40 items, which one busy turn can fill: earlier turns load until a few are in view.
   const autoLoads = useRef(0);
-  useEffect(() => { autoLoads.current = 0; }, [sessionKey]);
   useEffect(() => {
-    if (loading || loadingOlder || !more || error || olderError || autoLoads.current >= MAX_AUTO_PAGES) return;
-    if (userTurns(items) >= MIN_TURNS_IN_VIEW) return;
+    autoLoads.current = 0;
+    setOlderError("");
+  }, [stream, sessionKey, transcript.epoch]);
+  useEffect(() => {
+    if (loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
+    if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current, hidden)) return;
     autoLoads.current++;
     void loadOlder();
-  }, [items, more, loading, loadingOlder, error, olderError, loadOlder]);
+  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder, hidden]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const { itemsWithPending, tailPending } = useMemo(() => {
@@ -1230,8 +1058,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const id = requestAnimationFrame(syncActiveTurn);
     return () => cancelAnimationFrame(id);
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
-  const rows = useMemo(() => transcriptRows(outbox.timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [outbox.timeline, active, hidden]);
-  const { heads } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
+  const dock = useContext(ExecutionDock);
+  const turns = useMemo(() => conversationTurns(outbox.timeline, active), [outbox.timeline, active]);
+  const visibleRows = useMemo(() => withoutHidden(turns.flatMap(turn => turn.blocks), hidden), [turns, hidden]);
+  const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
+  const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
+    ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
   const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
@@ -1253,8 +1085,22 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
     return () => clearTimeout(timer);
   }, [editable.next]);
-  const workingCommand = useMemo(() => (working ? liveWorkingCommand(itemsWithPending) : undefined), [working, itemsWithPending]);
-  const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
+  const latestTurn = turns.at(-1);
+  const liveTurn = latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
+  const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
+  const awaitingNext = working?.awaiting && (echoShown || settledPending.length > 0 || latestTurn?.legacyDetails !== undefined);
+  const showWorking = working && !hasFinal && (liveTurn || !latestTurn || awaitingNext || preview !== null);
+  const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
+  const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
+  function executionLink(turn: ConversationTurn) {
+    if (!dock || preview !== null) return null;
+    const { startedAt, endedAt, hasDetails } = turn.info;
+    const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
+    if (!hasDetails) return duration ? <span className="na-duration">{duration}</span> : null;
+    return <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
+      {duration ?? "执行详情"}<ChevronRight size={12} aria-hidden="true"/>
+    </button>;
+  }
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
   const [findOpen, setFindOpen] = useState(false);
@@ -1304,12 +1150,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         if (id && el.textContent) domTextById.set(id, el.textContent);
       }
     }
-    const pushBlock = (out: SearchableEntry[], block: Block, progressId?: string) => {
+    const pushBlock = (out: SearchableEntry[], block: Block) => {
       switch (block.kind) {
         case "user": {
           if (isInterruptRecord(block.item.text)) return;
           const text = unwrapPastedContent(block.item.text);
-          if (text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text });
+          if (text.trim()) out.push({ id: block.id, text });
           return;
         }
         case "assistant": {
@@ -1318,38 +1164,18 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           const domText = domTextById.get(block.id);
           const altText = supplied || (domText && domText !== text ? domText : undefined);
           if (text.trim() || altText?.trim()) {
-            out.push({ id: block.id, ...(progressId ? { progressId } : {}), text, ...(altText ? { altText } : {}) });
+            out.push({ id: block.id, text, ...(altText ? { altText } : {}) });
           }
           return;
         }
-        case "activity": {
-          const parts: string[] = [];
-          for (const item of block.items) {
-            if (item.kind === "thinking") {
-              if (item.text.trim()) parts.push(item.text);
-            } else {
-              const line = [item.name, item.input, item.output ?? ""].filter((s) => s.trim()).join("\n");
-              if (line) parts.push(line);
-            }
-          }
-          if (parts.length) {
-            out.push({ id: block.id, ...(progressId ? { progressId } : {}), activityId: block.id, text: parts.join("\n") });
-          }
-          return;
-        }
+        case "activity": return;
         case "notice": {
-          if (block.text.trim()) out.push({ id: block.id, ...(progressId ? { progressId } : {}), text: block.text });
+          if (block.text.trim()) out.push({ id: block.id, text: block.text });
         }
       }
     };
     const entries: SearchableEntry[] = [];
-    for (const row of visibleRows) {
-      if (row.kind === "progress") {
-        for (const block of row.blocks) pushBlock(entries, block, row.id);
-      } else {
-        pushBlock(entries, row);
-      }
-    }
+    for (const row of visibleRows) pushBlock(entries, row);
     return entries;
   }, [findOpen, findQuery, visibleRows, translations]);
 
@@ -1391,22 +1217,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           if (el.dataset.findId === activeId) { activeEl = el; break; }
         }
       }
-      if (activeEl) {
-        let cur: HTMLElement | null = activeEl;
-        while (cur && cur !== scroller) {
-          if (cur.tagName === "DETAILS") (cur as HTMLDetailsElement).open = true;
-          cur = cur.parentElement;
-        }
-        if (activeFindMatch?.activityId) {
-          const outer = activeEl.querySelector<HTMLDetailsElement>("details.na-activity");
-          if (outer) outer.open = true;
-          for (const step of activeEl.querySelectorAll<HTMLDetailsElement>("details.cli-step")) {
-            if (searchTranscriptEntries([{ id: "step", text: step.textContent ?? "" }], findQuery).length > 0) {
-              step.open = true;
-            }
-          }
-        }
-      }
       const anchor = applyTranscriptHighlights(scroller, findMatchedIds, activeId, findQuery);
       const last = lastScrolledFindRef.current;
       if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
@@ -1418,11 +1228,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => cancelAnimationFrame(raf);
   }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
-  function renderBlock(block: Block, folded: boolean, showByline: boolean, progress?: ReactNode) {
+  function renderBlock(block: Block, turn: ConversationTurn, showByline: boolean) {
     const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
     const sameSource = preview === null && block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
-    const complete = sameSource && completed.has(block.id);
-    const settled = sameSource && translatable.has(block.id);
+    const complete = sameSource && (block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
+    const settled = sameSource && (translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
 
     const hasCore = sameSource && translationEnabled === true && !localOnly;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
@@ -1430,10 +1240,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" || guide.uncertain ? "待确认"
       : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
-    const conclusion = !folded && complete && tails.has(block.id);
+    const conclusion = complete && block.id === turn.conclusion && block.id !== turn.info.provisionalId;
     const isFindHit = findOpen && findMatchedIds.has(block.id);
     const isFindActive = findOpen && activeFindMatch?.id === block.id;
-    const pagePaths = !folded && preview === null ? turnPages.get(block.id) : undefined;
+    const pagePaths = preview === null && block.id === turn.conclusion ? turn.info.pages ?? turnPages.get(block.id) : undefined;
     return (
       <BlockView
         key={block.id}
@@ -1452,7 +1262,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         onBranch={conclusion ? onBranch : undefined}
         branching={branching}
         byline={showByline}
-        progress={progress}
+        execution={conclusion ? executionLink(turn) : undefined}
         canAnnotate={!!onNotes && !localOnly}
         notes={notes}
         onNotes={onNotes}
@@ -1467,52 +1277,37 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }
   const renderedRows: ReactNode[] = [];
   let seenAssistant = false;
-  for (let i = 0; i < visibleRows.length; i++) {
-    const row = visibleRows[i]!;
-    if (row.kind === "progress") {
-      const next = visibleRows[i + 1];
-      if (next && next.kind === "assistant" && heads.has(next.id)) continue;
-      const showByline = !seenAssistant;
-      seenAssistant = true;
-      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id} onDetach={scroll.detach}>{() => row.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
-      renderedRows.push(showByline
-        ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
-        : disclosure);
-      continue;
-    }
-    const queued = outbox.bubbles.get(row.id);
-    if (queued) {
-      renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
-        onEditingChange={open => outbox.setEditor(queued.id, open)} />);
-      continue;
-    }
-    if (row.kind === "user") {
-      seenAssistant = false;
-      renderedRows.push(renderBlock(row, false, false));
-      continue;
-    }
-    if (row.kind === "activity") {
-      const showByline = !seenAssistant;
-      seenAssistant = true;
-      renderedRows.push(renderBlock(row, false, showByline));
-      continue;
-    }
-    let attachedProgress: ReactNode;
-    let showByline = false;
-    if (row.kind === "assistant") {
-      showByline = !seenAssistant;
-      if (heads.has(row.id)) {
-        const previous = visibleRows[i - 1];
-        if (previous?.kind === "progress") {
-          attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id} onDetach={scroll.detach}>{() => previous.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
-        }
+  const visible = new Set(visibleRows);
+  for (const turn of turns) {
+    seenAssistant = false;
+    for (const row of turn.blocks) {
+      if (!visible.has(row)) continue;
+      const queued = outbox.bubbles.get(row.id);
+      if (queued) {
+        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
+          onEditingChange={open => outbox.setEditor(queued.id, open)} />);
+        continue;
       }
-      seenAssistant = true;
+      if (row.kind === "user") seenAssistant = false;
+      renderedRows.push(renderBlock(row, turn, row.kind === "assistant" && !seenAssistant));
+      if (row.kind === "assistant") seenAssistant = true;
     }
-    renderedRows.push(renderBlock(row, false, showByline, attachedProgress));
+    // Tool-only or interrupted turns have no reply footer to host their files or detail link.
+    if (!turn.conclusion && preview === null && (!turn.blocks.length || turn.blocks.some(row => visible.has(row)))) {
+      const pages = turn.info.pages;
+      const link = turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
+      if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
+        {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
+        {link && <div className="na-reply-actions">{link}</div>}
+      </div>);
+    }
   }
   return (
     <SessionFileContext.Provider value={openFile}>
+      {dock?.host && selectedDetail && createPortal(selectedTurn ? (
+        <ExecutionDetails key={JSON.stringify([sessionKey, transcript.epoch, selectedTurn.id, transcript.view])}
+          stream={stream} target={selectedDetail} turn={selectedTurn} back={dock.back}/>
+      ) : <div className="cli-empty">{loading ? "正在读取…" : "本轮记录已变化"}</div>, dock.host)}
       {!compact && findOpen ? (
         <SessionFindBar
           query={findQuery}
@@ -1538,9 +1333,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {queueNotice}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {working ? <WorkingRow engine={engine} label={working.label} command={workingCommand} byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
-          {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-          {!loading && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size ? <div className="cli-empty">暂无记录</div> : null}
+          {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
+            preview={liveTurn?.info.provisionalId ? undefined : liveTurn?.info.preview}
+            onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
+            byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
+          {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
+          {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>

@@ -19,6 +19,20 @@ final class CliFilesTests: XCTestCase {
         XCTAssertEqual(CliFileRefs.parse("docs/My%20File.md", loose: true), CliFileRef(path: "docs/My File.md"))
     }
 
+    func testBareNamesUseProjectedFilePathsNotJustHTMLCards() {
+        let info = CliTurnInfo(state: .ended, startedAt: 2, hasDetails: true, revision: "done",
+                               pages: ["web/index.html"], files: [#"D:\repo\src\Items.ts"#, "https://example.test/notes.md"])
+        let raw = CliItem(id: "read", ts: 1, kind: .tool, input: "old/items.ts")
+        let rows = [raw, CliItem(id: "prompt", ts: 2, kind: .user, turnId: "turn", turnInfo: info)]
+        let bare = CliFileRef(path: "items.ts", line: 7, endLine: 9, column: 3)
+        XCTAssertEqual(CliFileRefs.resolvingBareName(bare, in: rows), CliFileRef(path: #"D:\repo\src\Items.ts"#, line: 7, endLine: 9, column: 3))
+        XCTAssertEqual(CliFileRefs.resolvingBareName(bare, in: [raw]).path, "old/items.ts")
+        XCTAssertEqual(CliFileRefs.resolvingBareName(CliFileRef(path: "index.html"), in: rows).path, "web/index.html")
+        for path in ["notes.md", "src/items.ts", "./items.ts", "~/items.ts"] {
+            XCTAssertEqual(CliFileRefs.resolvingBareName(CliFileRef(path: path), in: rows).path, path)
+        }
+    }
+
     func testLeavesOtherTextAlone() {
         for value in ["https://x.com/a.ts", "mailto:a@b.c", "javascript:alert(1)", "#heading", "docs/", "v1.2.3",
                       "example.com", "C:12", "foo", "file://host/share/a.txt", "git add src/a.ts"] {

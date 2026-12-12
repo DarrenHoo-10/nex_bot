@@ -315,6 +315,157 @@ describe("read and watch", () => {
     expect(t.messages.filter((m) => m.type === "cli.items")).toEqual([]);
   });
 
+  it("keeps a Codex v2 epoch through unwatch, cold read, rewatch and a late final answer", async () => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "legacy", 0);
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    const append = (payload: object) => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload }) + "\n");
+    await t.start();
+    expect(await t.call("watch", { ref })).toMatchObject({ ok: true });
+    expect(pushes()[0]).toMatchObject({ epoch: 1, reset: true });
+    append({ type: "item_completed", item: { type: "UserMessage", id: "question", content: [{ type: "text", text: "prompt" }] } });
+    await until(() => pushes().some(m => m.reset && m.epoch === 2));
+    await t.call("unwatch", { ref });
+    expect(await t.call("read", { ref })).toMatchObject({ ok: true, result: { epoch: 2 } });
+    t.messages.length = 0;
+    await t.call("watch", { ref });
+    expect(pushes()[0]).toMatchObject({ epoch: 2, reset: true });
+    append({ type: "item_completed", item: { type: "AgentMessage", id: "answer", text: "done", phase: "final_answer" } });
+    append({ type: "task_complete", turn_id: "t" });
+    await until(() => pushes().some(m => m.items.some(i => i.kind === "turn" && i.phase === "ended")));
+    expect(pushes().every(m => m.epoch === 2)).toBe(true);
+    expect(pushes().flatMap(m => m.items).map(i => i.id)).toEqual(["question", "answer", "t:ended"]);
+    expect(await t.call("read", { ref, before: "answer" })).toMatchObject({ result: { epoch: 2, items: [{ id: "question" }] } });
+    await t.call("unwatch", { ref });
+    expect(await t.call("read", { ref, epochFloor: 7 })).toMatchObject({ result: { epoch: 7 } });
+    await t.call("watch", { ref, epochFloor: 7 });
+    expect(pushes().at(-1)).toMatchObject({ reset: true, epoch: 7 });
+    writeFileSync(file, "");
+    await until(() => pushes().some(m => m.reset && m.epoch === 8 && !m.items.length));
+  });
+
+  it("routes compact and mixed watches independently, retracts a provisional answer and finalizes on idle alone", async () => {
+    const id = CID(1), ref = `claude:${id}` as const;
+    const file = claudeTranscript(id, "first question");
+    claudeLive(4242, id, "busy");
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    const assistant = (uuid: string, part: object) => appendFileSync(file, JSON.stringify({ type: "assistant", uuid, message: { content: [part] } }) + "\n");
+    await t.start();
+    await until(() => t.sessions().some(row => row.nativeId === id && row.state === "running"));
+    expect(await t.call("watch", { ref, view: "conversation", epochFloor: 6 })).toMatchObject({ ok: true });
+    expect(pushes()).toMatchObject([{ view: "conversation", reset: true, epoch: 6, items: [{ turnId: "u-0001", turnInfo: { state: "running" } }] }]);
+    assistant("draft", { type: "text", text: "tentative" });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "draft:0")));
+    assistant("tool", { type: "tool_use", id: "tool-id", name: "Read", input: { file_path: "private.txt" } });
+    await until(() => pushes().some(frame => frame.removeIds?.includes("draft:0")));
+    expect(pushes().at(-1)).toMatchObject({ items: [{ id: "u-0001", turnInfo: { hasDetails: true } }], removeIds: ["draft:0"] });
+    expect(pushes().every(frame => frame.view === "conversation" && frame.epoch === 6 && frame.items.every(item => item.kind !== "tool"))).toBe(true);
+    expect(await t.call("read", { ref, view: "detail", turnId: "u-0001", epochFloor: 6 })).toMatchObject({
+      ok: true, result: { view: "detail", epoch: 6, more: false, items: [{ id: "draft:0" }, { id: "tool:0" }] },
+    });
+    assistant("answer", { type: "text", text: "the answer" });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "answer:0")));
+    claudeLive(4242, id, "idle");
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.state === "ended")));
+    expect(pushes().at(-1)?.items).toMatchObject([{ id: "u-0001" }, { id: "answer:0", replyPhase: "final" }]);
+    t.messages.length = 0;
+    await t.call("watch", { ref, view: "both" });
+    expect(pushes().map(frame => [frame.view, frame.reset, frame.epoch])).toEqual([[undefined, true, 6], ["conversation", true, 6]]);
+    expect(pushes()[0].items.some(item => item.kind === "tool")).toBe(true);
+    expect(pushes()[1].items.some(item => item.kind === "tool")).toBe(false);
+    t.messages.length = 0;
+    assistant("comment", { type: "thinking", thinking: "not a primary item" });
+    await until(() => pushes().length >= 2);
+    expect(pushes().filter(frame => frame.view).flatMap(frame => frame.items.map(item => item.id))).toEqual(["u-0001"]);
+    expect(pushes().find(frame => !frame.view)?.items[0].kind).toBe("thinking");
+    t.messages.length = 0;
+    await t.call("watch", { ref });
+    expect(pushes()).toMatchObject([{ reset: true, epoch: 6 }]);
+    expect(pushes()[0].view).toBeUndefined();
+  });
+
+  it("does not leak a delayed database reset into a switched view or a closed subscription", async () => {
+    const ref = `claude:${CID(1)}` as const;
+    claudeTranscript(CID(1), "fixture");
+    let unblock: (() => void) | undefined;
+    const db = {
+      marker: async () => "one",
+      page: async () => {
+        await new Promise<void>(resolve => { unblock = resolve; });
+        return { items: [{ id: "q", kind: "user" as const, ts: 1, seq: 1, text: "question" }], more: false };
+      },
+    };
+    const t = setup({ drivers: [{ id: "claude", watchSource: () => ({ db, chat: { threadId: "one" } }), read: () => db.page() }] });
+    await t.start();
+    const pushes = () => t.messages.filter(m => m.type === "cli.items");
+    const raw = t.call("watch", { ref });
+    await until(() => !!unblock);
+    const compact = t.call("watch", { ref, view: "conversation" });
+    unblock!();
+    await Promise.all([raw, compact]);
+    expect(pushes()).toMatchObject([{ reset: true, epoch: 1, view: "conversation", items: [{ turnId: "q" }] }]);
+    await t.call("unwatch", { ref });
+    t.messages.length = 0;
+    unblock = undefined;
+    const pending = t.call("watch", { ref, view: "both" });
+    await until(() => !!unblock);
+    await t.call("unwatch", { ref });
+    (unblock as (() => void) | undefined)?.();
+    await pending;
+    expect(pushes()).toEqual([]);
+  });
+
+  it("summarizes activity beyond the latest raw page only for an inspector read, without sending the trace", async () => {
+    const id = CID(1), ref = `claude:${id}` as const;
+    const file = claudeTranscript(id, "question");
+    claudeLive(4242, id, "busy");
+    const entries: object[] = [{ type: "tool_use", id: "plan", name: "TodoWrite", input: { todos: [{ content: "next task", status: "in_progress" }] } }];
+    for (let n = 0; n < 65; n++) entries.push({ type: "thinking", thinking: "private progress" });
+    appendFileSync(file, entries.map((part, i) => JSON.stringify({ type: "assistant", uuid: `a-${i}`, message: { content: [part] } })).join("\n") + "\n");
+    const t = setup();
+    await t.start();
+    await until(() => t.sessions().some(row => row.nativeId === id && row.state === "running"));
+    await t.call("watch", { ref, view: "conversation", epochFloor: 3 });
+    t.messages.length = 0;
+    const reply = await t.call("read", { ref, activity: true, epochFloor: 3 });
+    expect(reply).toMatchObject({ ok: true, result: { epoch: 3, items: [], more: false, activity: { todos: [{ title: "next task", state: "进行中" }], agents: [], jobs: [] } } });
+    expect(JSON.stringify(reply)).not.toContain("private progress");
+    expect(t.messages.some(message => message.type === "cli.items")).toBe(false);
+  });
+
+  it("fragments an intact marked Codex turn, then resets compact only at the rewind epoch", async () => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "legacy", 0);
+    const events: object[] = [{ type: "task_started", turn_id: "t" }];
+    for (let n = 0; n < 205; n++) {
+      events.push({ type: "item_completed", item: { type: "UserMessage", id: `u${n}`, content: [{ type: "text", text: `user ${n}` }] } });
+      events.push({ type: "item_completed", item: { type: "Reasoning", id: `p${n}`, summary: ["internal"] } });
+    }
+    events.push({ type: "task_complete", turn_id: "t" });
+    appendFileSync(file, events.map(payload => JSON.stringify({ type: "event_msg", payload })).join("\n") + "\n");
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    await t.start();
+    await t.call("watch", { ref, view: "conversation" });
+    expect(pushes()).toHaveLength(2);
+    expect(pushes()[0]).toMatchObject({ reset: true, continues: true, view: "conversation", epoch: 1 });
+    expect(pushes()[1].continues).toBeUndefined();
+    expect(pushes().every(frame => frame.view === "conversation")).toBe(true);
+    const primary = pushes().flatMap(frame => frame.items);
+    expect(primary).toHaveLength(205);
+    expect(primary.every(item => item.kind === "user" && item.turnId === "t:started")).toBe(true);
+    expect(await t.call("read", { ref, view: "conversation" })).toMatchObject({ ok: false, error: { code: "too_large" } });
+    expect(await t.call("read", { ref, view: "detail", turnId: "t:started", limit: 1 })).toMatchObject({ result: { items: [{ id: "p204" }], more: true } });
+    writeFileSync(file, "");
+    await until(() => pushes().some(frame => frame.epoch === 2));
+    expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
+    await t.call("unwatch", { ref });
+    await t.call("watch", { ref, view: "conversation" });
+    expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
+  });
+
   it("answers not_found for an unknown session and invalid for a garbled message", async () => {
     const t = setup();
     await t.start();
@@ -1284,7 +1435,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {

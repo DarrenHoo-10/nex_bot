@@ -1,5 +1,6 @@
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import type { CodexInputBlock } from "../codex-delivery.ts";
 
 // The focused menu option also starts with ›. Accept an *empty composer*, not a
 // generic chevron, banner, status, or previously painted prompt in scrollback.
@@ -7,7 +8,10 @@ const EMPTY_COMPOSER = /^›(?:\s+(?:Explain this codebase|Summarize recent comm
 const IDLE_STATUS = /^(?:\d{1,3}% (?:context )?left\b|(?:gpt-|o[1-9]\b|codex-)[\w.:-]*(?:\s+[^·]*)?\s+·\s+\S)/i;
 const SHORTCUTS = /^(?:← for agents\s*·\s*)?\? for shortcuts$/i;
 const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
-const DIALOG = /(?:^|\n)\s*(?:›\s*)?\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter continue\s*·\s*esc back|esc to cancel|do you trust|trust this folder|folder access|agent command center|update available/i;
+// A numbered list in the last answer is not a picker. A focused option,
+// explicit modal action or an overlay is still a veto even above a stale box.
+const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
+const SELECTION = /^\s*(?:text selection|selection mode|selecting text)\b|esc to (?:exit|clear) selection|(?:ctrl\+c|enter) to copy\b/im;
 
 function idleStatus(rows: string[], cols: number): boolean {
   if (!rows.length || rows.length > 4) return false;
@@ -22,16 +26,22 @@ function idleStatus(rows: string[], cols: number): boolean {
   return IDLE_STATUS.test(rows.map((line) => line.trimStart()).join(" "));
 }
 
-export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | "working" = "idle"): string | null {
+type ComposerCheck = { frame: string } | { frame: null; reason: CodexInputBlock };
+
+export function inspectCodexComposer(screen: string, cols: number, mode: "idle" | "working" = "idle"): ComposerCheck {
   const lines = screen.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
   // A chevron inside an indented draft continuation is not a second input box.
   const box = lines.findLastIndex((line) => line.startsWith("›"));
   const bottom = lines.slice(-12).join("\n");
-  if (box < 0 || !EMPTY_COMPOSER.test(lines[box]) || DIALOG.test(bottom) || (mode === "idle" && /esc to interrupt/i.test(bottom))) return null;
+  if (SELECTION.test(bottom)) return { frame: null, reason: "selection" };
+  if (DIALOG.test(bottom) || (box >= 0 && lines.slice(box + 1).some(line => /^\s*\d+[.)]\s/.test(line)))) return { frame: null, reason: "dialog" };
+  if (mode === "idle" && /esc to interrupt/i.test(bottom)) return { frame: null, reason: "working" };
+  if (box < 0) return { frame: null, reason: "unrecognized" };
+  if (!EMPTY_COMPOSER.test(lines[box])) return { frame: null, reason: "draft" };
 
   const footer = lines.slice(box + 1);
   const last = footer.pop();
-  if (!last) return null;
+  if (!last) return { frame: null, reason: "unrecognized" };
   const withoutBadge = last.replace(WARNING_BADGE, "");
   if (withoutBadge) footer.push(withoutBadge);
   const shortcuts = SHORTCUTS.test(footer.at(-1)?.trimStart() ?? "");
@@ -39,14 +49,18 @@ export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | 
 
   // Only known footer rows may follow an empty box. Never skip intervening text:
   // a multiline draft can itself start with the placeholder or contain a status line.
-  if (footer.length ? !idleStatus(footer, cols) : !shortcuts) return null;
-  return lines.slice(box).join("\n");
+  if (footer.length ? !idleStatus(footer, cols) : !shortcuts) return { frame: null, reason: "unrecognized" };
+  return { frame: lines.slice(box).join("\n") };
+}
+
+export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | "working" = "idle"): string | null {
+  return inspectCodexComposer(screen, cols, mode).frame;
 }
 
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
  * the same file open across submission: old records, a replacement file, an
  * assistant echo and a terminal draft are not evidence of this send. */
-export async function codexReceipt(file: string | null | undefined) {
+export async function codexReceipt(file: string | null | undefined, expectedThread?: string) {
   if (!file) return null;
   let handle: FileHandle | undefined;
   try {
@@ -71,7 +85,7 @@ export async function codexReceipt(file: string | null | undefined) {
           const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
           const end = data.lastIndexOf(10);
           if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
-            const match = matchesCodexInput(line, text, activeThread);
+            const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
             if (match === "turn_changed") return false;
             if (match) return true;
           }
@@ -86,20 +100,29 @@ export async function codexReceipt(file: string | null | undefined) {
   }
 }
 
-function matchesCodexInput(line: string, text: string, activeThread?: string): boolean | "turn_changed" {
+function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean): boolean | "turn_changed" {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== "event_msg") return false;
-    if (activeThread) {
-      if (payload?.thread_id && payload.thread_id !== activeThread) return false;
-      // A new ordinary turn carrying identical text is not a receipt for guidance into the old one.
-      if (["task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted"].includes(payload?.type)) return "turn_changed";
-    }
+    if (thread && payload?.thread_id && payload.thread_id !== thread) return "turn_changed";
+    // Never borrow an identical message from a later turn or another user input.
+    // An ordinary send can open a turn; a steer must stay in the current one.
+    if (["task_complete", "turn_complete", "turn_aborted", "thread_rolled_back"].includes(payload?.type) ||
+        (steer && ["task_started", "turn_started"].includes(payload?.type))) return "turn_changed";
     const item = payload?.item;
-    const content = payload?.type === "user_message" ? payload.message
-      : payload?.type === "item_completed" && item?.type === "UserMessage" && Array.isArray(item.content)
-        ? item.content.filter((part: { type?: string } | null) => part?.type?.toLowerCase() === "text").map((part: { text?: string }) => part.text).join("\n") : undefined;
-    return typeof content === "string" && content.replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n");
+    const completed = payload?.type === "item_completed" && item?.type === "UserMessage";
+    if (!completed && payload?.type !== "user_message") return false;
+    let content = completed ? item.content : payload.message;
+    if (completed && Array.isArray(content)) {
+      const parts: string[] = [];
+      for (const part of content) {
+        if (typeof part?.type !== "string" || !/^(?:input_)?text$/i.test(part.type) || typeof part.text !== "string") return "turn_changed";
+        parts.push(part.text);
+      }
+      content = parts.join("\n");
+    }
+    if (typeof content !== "string") return "turn_changed";
+    return content.replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n") ? true : "turn_changed";
   } catch {
     return false;
   }

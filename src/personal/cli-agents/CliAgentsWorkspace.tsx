@@ -2,7 +2,8 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
@@ -256,6 +257,20 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: reload }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);
+  const windowsChrome = desktop?.platform === "win32";
+  const [collapsedTabId, setCollapsedTabId] = useState<string>();
+  const collapsedTab = !sideChats.selected && collapsedTabId
+    ? sideChats.tabs.find(tab => tab.id === collapsedTabId) : undefined;
+  const [executionHost, setExecutionHost] = useState<HTMLDivElement | null>(null);
+  const mobileExecution = !!sideChats.execution && !sidebarList;
+  function collapseSide() {
+    if (windowsChrome || (sideChats.execution && !mobileExecution)) setCollapsedTabId(sideChats.selected?.id);
+    sideChats.select(mobileExecution ? sideChats.execution?.source ?? null : null);
+  }
+  const activeTab = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (windowsChrome || sideChats.execution) activeTab.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [windowsChrome, sideChats.selected?.id, sideChats.execution]);
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
@@ -386,7 +401,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
       if (showingSettings) return;
       if (closeTopLayer()) return;
       if (forking) { setForking(null); return; }
-      if (sideChats.selected) { sideChats.select(null); return; }
+      if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
       if (!sidebarList && mobileView === "pane") { setMobileView("list"); return; }
       if (listBack.current?.()) return;
@@ -469,11 +484,12 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
             </div>
           ) : null}
           <CliFileOpenContext.Provider value={openFile}>
+          <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
           <div className="cli-body" ref={bodyRef} data-side={sideChats.selected?(sideFile?"file":"open"):undefined}
             data-side-sized={sideChats.selected && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
-            <div className="cli-content glass">
+            <div className="cli-content glass" inert={mobileExecution}>
               {creating ? (
                 <NewSessionComposer
                   key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
@@ -508,7 +524,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
-                  sideCount={sideChats.selected?0:sideChats.tabs.filter(t=>t.id!==sideChats.terminalId).length}
+                  onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
+                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onBack={() => setMobileView("list")}
@@ -549,7 +566,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 <div className="cli-placeholder">选择一个会话</div>
               )}
             </div>
-            {sideChats.selected && selected && !creating && <aside className="na-side" aria-label="右侧工作区">
+            {sideChats.selected && selected && !creating && <aside className="na-side" data-execution={mobileExecution ? "page" : sideChats.execution ? "tab" : undefined} aria-label={mobileExecution ? "执行详情" : "右侧工作区"}>
               <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
                 onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
                 onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
@@ -563,7 +580,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   if(!box||!side)return;
                   resizeSide(box.right-(side.width+(e.key==="ArrowLeft"?24:-24)));saveSideWidth();
                 }}/>
-              <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
+              {mobileExecution ? <header className="na-execution-head">
+                <button className="icon-button" type="button" aria-label="返回对话" onClick={collapseSide}><ArrowLeft size={18}/></button>
+                <strong>执行详情</strong>
+              </header> : <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
                 if(!(e.target instanceof HTMLButtonElement) || e.target.getAttribute("role")!=="tab")return;
                 if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
                 const tabs=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -571,12 +591,23 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 const next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;
                 e.preventDefault();tabs[next].click();tabs[next].focus();
               }}>
-                {sideChats.tabs.map(t=><div key={t.id} className="na-chat-tab" data-active={t.id===sideChats.selected?.id}>
-                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:"page" in t&&t.page?<CodeXml size={13}/>:"file" in t?<FileText size={13}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
-                  <button aria-label={t.id===sideChats.terminalId?"关闭远程终端":"关闭标签："+t.title} disabled={t.id===sideDraft?.id && sideDraft.busy} onClick={()=>sideChats.close(t.id)}><X size={12}/></button>
-                </div>)}
+                {sideChats.tabs.map(t => {
+                  const active = t.id === sideChats.selected?.id;
+                  const terminal = t.id === sideChats.terminalId;
+                  return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active}>
+                    <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
+                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : "page" in t && t.page ? <CodeXml size={13}/> : "file" in t ? <FileText size={13}/> : <MessageSquare size={13}/>}
+                      <span>{t.title}</span>
+                    </button>
+                    <button aria-label={terminal ? "关闭远程终端" : "关闭标签：" + t.title} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                  </div>;
+                })}
               </div>{canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
-              <button className="na-side-hide" aria-label={terminalActive?"收起侧边栏":"关闭侧边会话"} title="收起侧边栏" onClick={()=>sideChats.select(null)}><PanelLeftOpen size={15}/></button></header>
+              <button type="button" className="na-side-hide" aria-label={windowsChrome || terminalActive || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
+                title="收起侧边栏" aria-expanded={windowsChrome || undefined} onClick={collapseSide}>
+                {windowsChrome ? <PanelRightClose size={17}/> : <PanelLeftOpen size={15}/>}
+              </button></header>}
+              {sideChats.execution && <div className="na-execution-host" ref={setExecutionHost} />}
               {terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
               {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
                   deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
@@ -589,6 +620,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}
             </aside>}
           </div>
+          </ExecutionDock.Provider>
           </CliFileOpenContext.Provider>
           {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
           </>}

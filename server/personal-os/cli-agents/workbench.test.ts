@@ -291,6 +291,31 @@ describe("queue delivery", () => {
     expect(device.ops("send")).toHaveLength(2);
   });
 
+  it("persists only fixed Codex blockers, drops them on edit, and never revives a withdrawn entry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-blocked");
+    const key = keyOf(device, "blocked", "codex");
+    device.sessions([runningWire("blocked", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    let message = "Codex 输入框可能有草稿";
+    device.onOp = () => ({ ok: false, error: { code: "read_only", message } });
+    const request = { key, text: "keep this", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    await f.call("cli-agents/send", request);
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    await until(() => queue()?.pauseReason === "failed");
+    const failed = queue()!.entries[0];
+    expect(failed).toMatchObject({ text: request.text, status: "failed", errorCode: "read_only", errorMessage: message });
+    const edited = f.app.cliWorkbench.editEntry({ entryId: failed.id, expectedVersion: failed.version }, "new draft");
+    expect(edited.errorMessage).toBeUndefined();
+    f.app.cliWorkbench.withdrawEntry({ entryId: failed.id, expectedVersion: edited.version });
+    message = "private screen text";
+    await f.call("cli-agents/send", { key, text: "second", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(queue()?.entries).toHaveLength(1);
+    expect(queue()?.entries[0].errorMessage).toBeUndefined();
+    expect((await f.call("cli-agents/send", request)).data.status).toBe("withdrawn");
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["keep this", "second"]);
+  });
+
   it("steers a running turn and sends normally after that turn ends", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "steer");
@@ -496,6 +521,48 @@ describe("idempotency and races", () => {
 });
 
 describe("uncertain outcomes", () => {
+  it("keeps an ambiguous Codex paste paused through retries and malformed late replies; a late queue ACK is not a turn", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-receipt");
+    const key = keyOf(device, "target", "codex");
+    device.sessions([runningWire("target", { engine: "codex", state: "idle", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key), "managed Codex");
+    const unconfirmed = { turn: 0, started: false, delivery: "unconfirmed" };
+    device.onOp = () => ({ ok: true, result: unconfirmed });
+    const request = { key, text: "once", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("uncertain");
+    const entry = () => f.app.cliWorkbench.queueForSessionKey(key)?.entries[0];
+    const reply = (fields: object) => f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ...fields });
+    for (const fields of [{ ok: false, error: { code: "unknown" } }, { ok: true, result: {} }, { ok: true, result: unconfirmed }]) {
+      reply(fields);
+      f.app.cliWorkbench.reconcileUncertainForSession(key);
+      expect(entry()?.status).toBe("uncertain");
+      expect((await f.call("cli-agents/send", request)).data.status).toBe("uncertain");
+    }
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    reply({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
+    expect(entry()?.status).toBe("sent");
+    expect((await f.call("cli-agents/send", request)).data).toMatchObject({ status: "sent", nativeQueued: true, delivery: "unconfirmed" });
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("never turns an older failed + unknown op into a retryable Codex entry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "old-unknown");
+    const key = keyOf(device, "unknown", "codex");
+    device.sessions([runningWire("unknown", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const request = { key, text: "ambiguous", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("uncertain");
+    f.app.store.run("UPDATE cli_agent_ops SET status='failed',error_code='unknown' WHERE id=?", data.operationId);
+    expect(f.app.cliWorkbench.reconcileUncertainForSession(key)).toBe(false);
+    expect((await f.call("cli-agents/send", request)).data.status).toBe("uncertain");
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
   it("marks a dispatch whose receipt never came uncertain and never re-sends it", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "receipt");
@@ -518,7 +585,7 @@ describe("uncertain outcomes", () => {
     // the device answers the op late; resume settles the head from the op row
     answered = true;
     const opId = queue.entries.find((e: any) => e.status === "uncertain").id;
-    device.send({ type: "cli.reply", opId: sent.data.operationId, ok: true, result: {} });
+    device.send({ type: "cli.reply", opId: sent.data.operationId, ok: true, result: { turn: 0, started: false } });
     await f.call("cli-agents/queue/resume", { key });
     await until(() => {
       const view = (f.app.cliWorkbench as any).queueForWorkbench(queue.workbenchId);

@@ -424,9 +424,8 @@ private struct LiveWorkingCommandText: View {
             }
         }
         .onChange(of: text) { _, next in
-            guard next != displayedText else { return }
             swapTask?.cancel()
-            if reduceMotion {
+            if reduceMotion || next.hasPrefix(displayedText) {
                 displayedText = next
                 swapOpacity = 1.0
                 swapOffsetY = 0
@@ -458,59 +457,69 @@ private struct LiveWorkingCommandText: View {
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
-    var command: String? = nil
     var byline = false
+    var preview: String? = nil
+    var openDetails: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var displayCommand: String {
-        let trimmed = command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? label : trimmed
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if byline { AgentByline(engine: engine) }
-            HStack(spacing: 9) {
-                if engine == .claude {
-                    if reduceMotion {
-                        ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
-                } else if engine == .codex {
-                    if reduceMotion {
-                        CodexStepBlossom(size: 21, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
-                } else if engine == .agy {
-                    if reduceMotion {
-                        GeminiStepSparkle(size: 22, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
+            if let preview {
+                Text(verbatim: preview)
+                    .font(.system(size: 14)).lineSpacing(3).foregroundStyle(Theme.nexAgentInk)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let openDetails {
+                Button(action: openDetails) { indicator }
+                    .buttonStyle(.plain).help("执行详情")
+                    .accessibilityLabel(label + "，执行详情")
+            } else { indicator }
+        }
+    }
+
+    private var indicator: some View {
+        HStack(spacing: 9) {
+            if engine == .claude {
+                if reduceMotion {
+                    ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
                 } else {
-                    if reduceMotion {
-                        NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
-                LiveWorkingCommandText(text: displayCommand)
+            } else if engine == .codex {
+                if reduceMotion {
+                    CodexStepBlossom(size: 21, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            } else if engine == .agy {
+                if reduceMotion {
+                    GeminiStepSparkle(size: 22, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            } else {
+                if reduceMotion {
+                    NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
             }
-            .padding(.vertical, 5)
-            .padding(.horizontal, 2)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(displayCommand)
+            LiveWorkingCommandText(text: label)
         }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 2)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
     }
 }
 

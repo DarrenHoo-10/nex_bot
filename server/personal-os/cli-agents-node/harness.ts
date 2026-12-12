@@ -114,6 +114,11 @@ export interface HarnessSessionSource {
 export interface PageableChat {
   marker(id: string): Promise<string>;
   page(id: string, options?: { before?: string; limit?: number }): Promise<{ items: CliItem[]; more: boolean }>;
+  /** Optional subscription-scoped cursor/index for file-backed managed chats. */
+  openHistory?(id: string): {
+    page(options: { before?: string; limit: number }): Promise<{ items: CliItem[]; more: boolean }>;
+    close(): void;
+  };
   imageSource?(id: string, itemId: string, locator: string): Promise<TranscriptImage | undefined> | TranscriptImage | undefined;
 }
 

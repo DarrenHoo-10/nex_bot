@@ -378,6 +378,26 @@ describe("parseCliSessionView", () => {
   });
 });
 
+describe("conversation transport", () => {
+  it("keeps the projection and its turn identity across both hops", () => {
+    const ref = `claude:${UUID}`, key = `dev1:${ref}`;
+    const turnInfo = { state: "running", startedAt: 2, hasDetails: true, revision: "r2", preview: "checking", activity: "正在读取文件", pages: ["a.html"] };
+    const items = [{ id: "u", ts: 2, kind: "user", text: "hello", turnId: "q", turnInfo }];
+    const view = "conversation";
+    expect(parseCliOpArgs("watch", { ref, view: "both" })).toEqual({ ref, view: "both" });
+    expect(parseCliOpArgs("read", { ref, view: "detail", turnId: "q", before: "call" })).toEqual({ ref, view: "detail", turnId: "q", before: "call" });
+    expect(parseCliOpArgs("read", { ref, view: "detail" })).toBeNull();
+    expect(parseCliOpArgs("read", { ref, activity: true })).toEqual({ ref, activity: true });
+    expect(parseCliOpArgs("read", { ref, activity: true, view })).toBeNull();
+    const activity = { todos: [{ title: "check", state: "待处理" }], agents: [], jobs: [] };
+    expect(parseCliOpResult("read", { items: [], more: false, activity })).toMatchObject({ activity });
+    expect(parseCliOpResult("read", { view, items, more: false })).toEqual({ view, items, more: false });
+    expect(parseDeviceCliMessage({ type: "cli.items", ref, view, items })).toMatchObject({ view, items });
+    expect(parseServerMessage({ type: "items", key, view, items })).toMatchObject({ view, items });
+    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(SUMMARY_MAX + 1) } })).toBeNull();
+  });
+});
+
 describe("parseCliItem / parseCliItems", () => {
   it("round trips every kind", () => {
     for (const entry of ALL_ITEMS) expect(parseCliItem(entry), entry.kind).toEqual(entry);
@@ -488,6 +508,10 @@ describe("parseCliOpArgs", () => {
     expect(parseCliOpArgs("read", { ref })).toEqual({ ref });
     expect(parseCliOpArgs("read", { ref, before: "a1:2", limit: 40 })).toEqual({ ref, before: "a1:2", limit: 40 });
     expect(parseCliOpArgs("watch", { ref })).toEqual({ ref });
+    expect(parseCliOpArgs("watch", { ref, epochFloor: 2 })).toEqual({ ref, epochFloor: 2 });
+    expect(parseCliOpArgs("read", { ref, epochFloor: 2, before: "a1:2" })).toEqual({ ref, epochFloor: 2, before: "a1:2" });
+    expect(parseCliOpArgs("watch", { ref, epochFloor: 0 })).toBeNull();
+    expect(parseCliOpArgs("read", { ref, epochFloor: 1.5 })).toBeNull();
     expect(parseCliOpArgs("unwatch", { ref, junk: 1 })).toEqual({ ref });
     expect(parseCliOpArgs("start", { engine: "codex", cwd: "D:\\work" })).toEqual({ engine: "codex", cwd: "D:\\work" });
     expect(parseCliOpArgs("start", { engine: "claude", cwd: "/home/me", cols: 100, rows: 30 })).toEqual({

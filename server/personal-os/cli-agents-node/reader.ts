@@ -23,6 +23,7 @@ export interface TranscriptReaderOptions {
   transcript?: HarnessTranscriptStrategy;
   /** id prefix for records without a native id; defaults to the file name */
   segment?: string;
+  initialEpoch?: number;
   onItems?: (items: CliItem[], epoch: number) => void;
   /** the file shrank, was replaced, or turned out to be a v2 Codex file */
   onReset?: (page: ReaderPage, epoch: number) => void;
@@ -41,6 +42,7 @@ const DEFAULT_CHUNK = 1024 * 1024;
 const LOOKAHEAD_LINES = 200;
 const ID_CACHE_MAX = 20_000;
 const LINE_SEQ_STRIDE = 64;
+const TURN_MARK = Buffer.from("task_started");
 
 function yieldLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -60,6 +62,10 @@ export class TranscriptReader {
   private started = false;
   private generation = 0;
   private alternateFormat = false;
+  private turnMarkers = false;
+
+  /** Only explicit Codex turns can span several ordinary user prompts. */
+  get hasTurnMarkers(): boolean { return this.turnMarkers; }
 
   // line-start index over complete lines
   private starts: number[] = [];
@@ -90,14 +96,19 @@ export class TranscriptReader {
 
   /** Monotonic generation of this file reader (>= 1); increments only on truncation/rotation/format reset. */
   get epoch(): number {
-    return this.generation + 1;
+    return (this.opts.initialEpoch ?? 1) + this.generation;
+  }
+
+  /** Keep just the file identity and high-water mark while a subscription is closed, never the transcript. */
+  get checkpoint() {
+    return { ino: this.ino, bytes: this.offset, alternateFormat: this.alternateFormat };
   }
 
   /** Loads the newest page, then follows the file. */
-  async start(): Promise<ReaderPage> {
+  async start(previous?: TranscriptReader["checkpoint"]): Promise<ReaderPage> {
     if (this.started) throw new Error("reader already started");
     this.started = true;
-    const page = await this.load();
+    const page = await this.load(previous);
     if (this.closed) return page;
     if (this.opts.watch !== false) {
       try {
@@ -161,6 +172,58 @@ export class TranscriptReader {
     return this.buildPage(options.before, limit, new Map());
   }
 
+  /** Device-local history walk. Unlike raw wire pages, blocks never overlap and need
+   * no lookahead limit: keep unmatched results while walking back to their calls.
+   * Each block is chronological; the consumer stops at a complete turn boundary. */
+  async *history(before?: string): AsyncGenerator<ReaderPage> {
+    const generation = this.generation;
+    await this.ensureIndex();
+    if (this.closed || generation !== this.generation) return;
+    const last = before === undefined ? this.starts.length - 1 : await this.findLine(before);
+    if (last < 0) return;
+    const results: NonNullable<ReaderContext["pendingResults"]> = new Map();
+    for (let end = last + 1; end > 0;) {
+      if (this.closed || generation !== this.generation) return;
+      let start = end - 1;
+      const right = this.starts[end] ?? this.lineStart;
+      while (start > 0 && end - start < 256 && right - this.starts[start - 1] <= this.chunk) start--;
+      const lines = await this.readLines(start, end);
+      if (this.closed || generation !== this.generation || !lines.length) return;
+      const tools = new Map<string, ToolItem>();
+      const ctx = this.ctxFor(tools, true);
+      ctx.pendingResults = new Map();
+      const mapped = this.mapLines(lines, ctx);
+      for (const [callId, tool] of tools) {
+        const result = results.get(callId);
+        if (result) {
+          Object.assign(tool, result);
+          results.delete(callId);
+        } else if (tool.status === "running" && this.started && before === undefined && !this.tools.has(callId)) {
+          // A late result may refer to a call older than the 40-item raw startup page.
+          this.tools.set(callId, { ...tool });
+        }
+      }
+      for (const [id, result] of ctx.pendingResults) if (!results.has(id)) results.set(id, result);
+      const items: CliItem[] = [];
+      const seen = new Set<string>();
+      let found = before === undefined || end !== last + 1;
+      for (const { item, offset } of mapped) {
+        if (!found && item.id === before) {
+          found = true;
+          break;
+        }
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        this.remember(item.id, offset);
+        items.push(item);
+      }
+      if (!found) return;
+      if (items.length || !start) yield { items, more: start > 0 };
+      end = start;
+      await yieldLoop();
+    }
+  }
+
   /** Re-open exactly the native record that advertised this image, including after a restart. */
   async imageSource(itemId: string, locator: string): Promise<TranscriptImage | undefined> {
     await this.ensureIndex();
@@ -189,7 +252,7 @@ export class TranscriptReader {
   // -------------------------------------------------------------------------
   // loading and resetting
 
-  private async load(): Promise<ReaderPage> {
+  private async load(previous?: TranscriptReader["checkpoint"]): Promise<ReaderPage> {
     this.starts = [];
     this.lineStart = 0;
     this.scanPos = 0;
@@ -207,10 +270,15 @@ export class TranscriptReader {
       return { items: [], more: false };
     }
     this.ino = info.ino;
-    const mark = this.transcript?.alternateFormatMark;
-    if (mark) this.alternateFormat = await this.detectMarker(mark, 0, info.size);
-    await this.ensureIndex();
+    // Index and classify the same bytes: a first v2 record can arrive while the initial page is loading.
+    this.alternateFormat = false;
+    this.turnMarkers = false;
+    await this.ensureIndex(true);
     if (generation !== this.generation) return { items: [], more: false };
+    if (previous && this.scanPos >= info.size && (this.lineStart < previous.bytes ||
+      (previous.ino !== 0 && this.ino !== 0 && previous.ino !== this.ino) || previous.alternateFormat !== this.alternateFormat)) {
+      this.generation += 1;
+    }
     this.offset = this.lineStart;
     return this.buildPage(undefined, PAGE_SIZE, this.tools);
   }
@@ -248,10 +316,10 @@ export class TranscriptReader {
   // -------------------------------------------------------------------------
   // index
 
-  private ensureIndex(): Promise<void> {
+  private ensureIndex(classify = !this.started): Promise<void> {
     if (this.indexing) return this.indexing;
     const generation = this.generation;
-    const mark = this.transcript?.alternateFormatMark;
+    const mark = classify ? this.transcript?.alternateFormatMark : undefined;
     const run = (async () => {
       let handle: FileHandle | null = null;
       try {
@@ -262,10 +330,13 @@ export class TranscriptReader {
           if (generation !== this.generation) return;
           const { bytesRead } = await handle.read(buf, 0, buf.length, this.scanPos);
           if (bytesRead === 0 || generation !== this.generation) break;
-          if (!this.started && mark && !this.alternateFormat) {
-            const data = Buffer.concat([carry, buf.subarray(0, bytesRead)]);
-            this.alternateFormat = data.includes(mark);
-            carry = Buffer.from(data.subarray(Math.max(0, data.length - mark.length + 1)));
+          const checkTurns = this.opts.engine === "codex" && !this.turnMarkers;
+          if ((mark && !this.alternateFormat) || checkTurns) {
+            const block = buf.subarray(0, bytesRead);
+            const data = carry.length ? Buffer.concat([carry, block]) : block;
+            if (mark && !this.alternateFormat) this.alternateFormat = data.includes(mark);
+            if (checkTurns) this.turnMarkers = data.includes(TURN_MARK);
+            carry = Buffer.from(data.subarray(1 - Math.max(mark?.length ?? 0, TURN_MARK.length)));
           }
           let from = 0;
           for (;;) {
@@ -374,7 +445,7 @@ export class TranscriptReader {
   }
 
   /** Maps lines in order. Assigns deterministic byte-offset `seq` when the harness didn't supply a native `seq`. */
-  private mapLines(lines: { text: string; offset: number }[], ctx: ReaderContext, onRow?: (u: RowUpdate) => void): { item: CliItem; offset: number }[] {
+  private mapLines(lines: { text: string; offset: number }[], ctx: ReaderContext, onRow?: (u: RowUpdate) => void, live = false): { item: CliItem; offset: number }[] {
     const out: { item: CliItem; offset: number }[] = [];
     for (const line of lines) {
       const mapped = this.mapLine(line.text, line.offset, ctx);
@@ -386,7 +457,9 @@ export class TranscriptReader {
         if (item.seq === undefined) {
           item.seq = line.offset * LINE_SEQ_STRIDE + Math.min(i, LINE_SEQ_STRIDE - 1) + 1;
         }
-        out.push({ item, offset: line.offset });
+        // Assign seq on the registered call itself, but never mutate a previously
+        // emitted live object when a result updates it later.
+        out.push({ item: live && item.kind === "tool" ? { ...item } : item, offset: line.offset });
       }
     }
     return out;
@@ -499,15 +572,15 @@ export class TranscriptReader {
         const buf = Buffer.alloc(this.chunk);
         const { bytesRead } = await handle.read(buf, 0, buf.length, from);
         if (bytesRead === 0 || generation !== this.generation) break;
+        const data = Buffer.concat([this.partial, buf.subarray(0, bytesRead)]);
         const mark = this.transcript?.alternateFormatMark;
-        if (mark && !this.alternateFormat && buf.subarray(0, bytesRead).includes(mark)) {
+        if (mark && !this.alternateFormat && data.includes(mark, Math.max(0, this.partial.length - mark.length + 1))) {
           await handle.close();
           handle = null;
           this.alternateFormat = true;
           await this.reset();
           return;
         }
-        const data = Buffer.concat([this.partial, buf.subarray(0, bytesRead)]);
         const base = this.offset;
         const last = data.lastIndexOf(10);
         if (last < 0) {
@@ -524,11 +597,14 @@ export class TranscriptReader {
           s = e + 1;
         }
         this.offset = base + complete.length;
-        const ctx = this.ctxFor(this.tools, false);
+        const ctx = this.ctxFor(this.tools, true);
         ctx.compact = this.tailCompact;
-        const mapped = this.mapLines(lines, ctx, this.opts.onRow);
+        const mapped = this.mapLines(lines, ctx, this.opts.onRow, true);
         this.tailCompact = ctx.compact;
-        for (const entry of mapped) this.remember(entry.item.id, entry.offset);
+        for (const { item, offset } of mapped) {
+          if (item.kind === "turn" && item.phase === "started") this.turnMarkers = true;
+          if (item.kind !== "tool" || !this.ids.has(item.id)) this.remember(item.id, offset);
+        }
         for (let i = 0; i < mapped.length; i += MAX_ITEMS_PER_MESSAGE) {
           this.opts.onItems?.(mapped.slice(i, i + MAX_ITEMS_PER_MESSAGE).map((entry) => entry.item), this.epoch);
         }

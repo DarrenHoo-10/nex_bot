@@ -563,7 +563,19 @@ export class CliAgentRoutes {
     if (!key) return cliErrorResult("invalid");
     const before = request.search.get("before") ?? undefined;
     if (before !== undefined && (before.length < 1 || before.length > 200)) return cliErrorResult("invalid");
-    const page = await this.hub.items(request.sessionId, key, before);
+    const view = request.search.get("view") ?? undefined;
+    if (view === "activity") {
+      if (before || request.search.has("turnId")) return cliErrorResult("invalid");
+      const activity = await this.hub.sessionActivity(request.sessionId, key);
+      return { status: 200, body: { view, ...activity } };
+    }
+    if (view !== undefined && view !== "conversation" && view !== "detail") return cliErrorResult("invalid");
+    const turnId = request.search.get("turnId") ?? undefined;
+    const epoch = request.search.has("epoch") ? Number(request.search.get("epoch")) : undefined;
+    if (view === "detail" && (!turnId || turnId.length > 200)) return cliErrorResult("invalid");
+    if (epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 1)) return cliErrorResult("invalid");
+    const page = await this.hub.items(request.sessionId, key, before, { view, turnId, epoch });
+    if (view === "detail") return { status: 200, body: { ...page, key, turnId } };
     const translation = this.translation.settings();
     const translationVerdicts = this.translation.verdictsForItems(key, page.items);
     // An untouched setting keeps the browser's local translation behavior.

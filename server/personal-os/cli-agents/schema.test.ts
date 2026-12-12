@@ -4,7 +4,7 @@
 // what is under test — not just a fresh install.
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { cliAgentNotesSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentWorkbenchSchema, cliItemsSeqSchema } from "./schema.ts";
+import { cliAgentNotesSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentWorkbenchSchema, cliConversationSchema, cliItemsSeqSchema } from "./schema.ts";
 
 describe("engine CHECK migration", () => {
   it("copies every row and accepts a third engine afterwards", () => {
@@ -99,6 +99,26 @@ describe("notes table (migration 56)", () => {
     expect(db.prepare("SELECT num,sel_start,version FROM cli_agent_notes WHERE id='n2'").get()).toMatchObject({ num: 1, sel_start: null, version: 1 });
     db.exec("PRAGMA foreign_keys=ON");
     expect(() => db.prepare("INSERT INTO cli_agent_notes (id,workbench_id,message_id,content,created_at,updated_at) VALUES (?,?,?,?,?,?)").run("n3", "missing", "m", "enc", 1, 1)).toThrow();
+    db.close();
+  });
+});
+
+describe("conversation cache (migration 90)", () => {
+  it("leaves legacy history intact and removes both views with the owning session", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("PRAGMA foreign_keys=ON");
+    db.exec(cliAgentSchema);
+    db.exec(cliAgentSessionsRebuild);
+    db.exec(cliItemsSeqSchema);
+    db.exec(`INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+      VALUES('d:codex:a','d','codex','a','cfg','cwd','idle',10,1,10);
+      INSERT INTO cli_agent_items(session_key,item_id,ts,body) VALUES('d:codex:a','q',1,'legacy');`);
+    db.exec(cliConversationSchema);
+    db.exec(`INSERT INTO cli_agent_conversation(session_key,item_id,turn_id,ts,seq,epoch,body) VALUES('d:codex:a','q','t',1,1,2,'compact')`);
+    expect(db.prepare("SELECT body FROM cli_agent_items").get()?.body).toBe("legacy");
+    db.exec("DELETE FROM cli_agent_sessions");
+    expect(db.prepare("SELECT * FROM cli_agent_conversation").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM cli_agent_items").all()).toEqual([]);
     db.close();
   });
 });

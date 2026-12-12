@@ -133,7 +133,7 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
 type Bridge = {
-  platform?: "android";
+  platform?: "android" | "win32";
   saveFile?(name: string, content: string): Promise<unknown>;
   saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;

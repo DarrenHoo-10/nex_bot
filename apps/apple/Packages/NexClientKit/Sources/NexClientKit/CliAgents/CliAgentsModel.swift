@@ -11,7 +11,14 @@ public protocol CliNotifying: AnyObject {
 @MainActor @Observable
 public final class CliAgentsModel {
     public struct Transcript: Sendable, Equatable {
-        public var epoch = 0
+        public var epoch = 0 {
+            didSet {
+                if epoch != oldValue { automaticPages = 0; olderError = nil }
+            }
+        }
+        fileprivate var automaticPages = 0
+        public fileprivate(set) var view: String?
+        fileprivate var oldestCursor: String? { view == "conversation" ? items.first?.turnId : items.first?.id }
         public var items: [CliItem] = []
         public var more = false
         public var loaded = false
@@ -24,7 +31,21 @@ public final class CliAgentsModel {
 
         /// A disk preview omits tools and thinking; it must not participate in page reconciliation.
         fileprivate var snapshotBase: CliTranscript.SyncState {
-            loaded ? .init(epoch: epoch, items: items, more: more) : .init(epoch: 0, items: [], more: false)
+            loaded ? .init(epoch: epoch, items: items, more: more) : .init()
+        }
+
+        fileprivate mutating func reset(items: [CliItem], more: Bool, epoch: Int?, view: String?) {
+            // A server upgrade (or rollback) can change the cursor and projection without changing epoch.
+            let base = self.view == view ? snapshotBase : CliTranscript.SyncState()
+            if self.view != view || (epoch != nil && self.epoch != epoch) {
+                automaticPages = 0; olderError = nil; translationVerdicts = [:]
+            }
+            let next = CliTranscript.applySnapshot(base, items: items, more: more, epoch: epoch)
+            self.view = view
+            self.epoch = next.epoch
+            self.items = next.items
+            self.more = next.more
+            loaded = true; error = nil
         }
     }
 
@@ -42,7 +63,7 @@ public final class CliAgentsModel {
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
-    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], more: Bool?, epoch: Int?, removeIds: [String]?)] = [:]
+    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
     /// user records already present before dispatch until the session subscription closes.
@@ -101,14 +122,22 @@ public final class CliAgentsModel {
         var items: [CliItem]
         var epoch: Int?
         var translationEnabled: Bool?
+        var view: String?
 
         var persistable: StoredTail {
-            let saved = items.indices.filter { items[$0].kind != .tool && items[$0].kind != .thinking }
+            if view == "conversation", !items.contains(where: { $0.kind == .tool || $0.kind == .thinking || $0.replyPhase == "commentary" }) { return self }
+            // A legacy Core sent its entire process log. Keep only conversation records on disk,
+            // and keep a known hash only alongside the exact original record it described.
+            let visible = Set(CliTranscript.conversation(items, active: false).flatMap(\.items).map(\.id))
+            let saved = items.indices.filter { items[$0].kind == .turn || visible.contains(items[$0].id) }
             return StoredTail(marks: marks.count == items.count ? saved.map { marks[$0] } : [],
-                              items: saved.map { items[$0] }, epoch: epoch, translationEnabled: translationEnabled)
+                              items: saved.map { items[$0] }, epoch: epoch, translationEnabled: translationEnabled, view: view)
         }
     }
     @ObservationIgnored private var cachedTails: [CliSessionKey: StoredTail] = [:]
+    private var visibleDetails: [CliSessionKey: ExecutionDetail] = [:]
+    @ObservationIgnored private var detailTasks: [CliSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var recentDetails: [CliSessionKey: [StoredDetail]] = [:]
     @ObservationIgnored private var openGeneration: [CliSessionKey: UUID] = [:]
     @ObservationIgnored private var pendingSnapshots = Set<CliSessionKey>()
     @ObservationIgnored private var readingFirstPage = Set<CliSessionKey>()
@@ -296,6 +325,8 @@ public final class CliAgentsModel {
         listBatch = nil
         fragments.removeAll()
         cachedTails.removeAll()
+        for task in detailTasks.values { task.cancel() }
+        detailTasks.removeAll(); visibleDetails.removeAll(); recentDetails.removeAll()
         for key in subscribed.keys where transcripts[key]?.loadingOlder == true { transcripts[key]?.loadingOlder = false }
         terminal?.handle(.status(.idle))
         terminal = nil
@@ -458,6 +489,7 @@ public final class CliAgentsModel {
             if let cached, !cached.items.isEmpty, transcripts[key] == nil {
                 var preview = Transcript()
                 preview.items = cached.items
+                preview.view = cached.view
                 preview.translationEnabled = cached.translationEnabled ?? false
                 transcripts[key] = preview
             }
@@ -482,7 +514,10 @@ public final class CliAgentsModel {
         queues[key] = nil
         queueAnchors[key] = nil
         telemetries[key] = nil
-        if let scope = authorizedScope { Task { await contentCache.remove(scope: scope, key: "cli-tail:" + key) } }
+        clearDetails(key)
+        if let scope = authorizedScope {
+            Task { await contentCache.remove(scope: scope, key: "cli-tail:" + key) }
+        }
     }
 
     public func closeSession(_ key: CliSessionKey) {
@@ -493,21 +528,24 @@ public final class CliAgentsModel {
             openGeneration[key] = nil
             pendingSnapshots.remove(key)
             readingFirstPage.remove(key)
+            clearDetails(key)
             let prior = cachedTails.removeValue(forKey: key)
             if var cached = transcripts[key], cached.loaded {
                 cached.loadingOlder = false
+                cached.automaticPages = 0
                 cached.olderError = nil
-                if cached.items.count > 200 {
-                    cached.items = Array(cached.items.suffix(200))
+                let suffix = CliTranscript.cachedSuffix(cached.items)
+                if suffix.count < cached.items.count {
+                    cached.items = suffix
                     let kept = Set(cached.items.map(\.id))
                     cached.translationVerdicts = cached.translationVerdicts.filter { kept.contains($0.key) }
                     cached.more = true
                 }
                 if authorized, let scope = authorizedScope {
                     // Keep the last live deltas, but never attach server marks to unverified item versions.
-                    let hasCurrentTail = prior.map { !$0.items.isEmpty && cached.items.suffix($0.items.count).elementsEqual($0.items) } ?? false
+                    let hasCurrentTail = prior.map { $0.view == cached.view && $0.epoch == cached.epoch && !$0.items.isEmpty && cached.items.suffix($0.items.count).elementsEqual($0.items) } ?? false
                     if !hasCurrentTail {
-                        let tail = StoredTail(marks: [], items: cached.items, epoch: cached.epoch, translationEnabled: cached.translationEnabled)
+                        let tail = StoredTail(marks: [], items: cached.items, epoch: cached.epoch, translationEnabled: cached.translationEnabled, view: cached.view)
                         Task {
                             guard authorized, scope == authorizedScope, closedTranscripts[key] != nil else { return }
                             await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
@@ -536,26 +574,17 @@ public final class CliAgentsModel {
             let page = try await clientProvider().cliItems(key: key)
             guard authorized, openGeneration[key] == generation else { return }
             var t = transcript(key)
+            guard page.view == nil || page.view == "conversation", (page.epoch ?? t.epoch) >= t.epoch else { return }
             // A reset that arrived while the HTTP read was in flight is newer, even at the same epoch.
-            if pendingSnapshots.remove(key) != nil {
-                let synced = CliTranscript.applySnapshot(
-                    t.snapshotBase,
-                    items: page.items,
-                    more: page.more,
-                    epoch: page.epoch
-                )
-                t.epoch = synced.epoch
-                t.items = synced.items
-                t.more = synced.more
-                t.loaded = true
-            }
+            let first = pendingSnapshots.remove(key) != nil
+            if first { t.reset(items: page.items, more: page.more, epoch: page.epoch, view: page.view) }
             t.translationEnabled = page.translationEnabled
             if !page.translationVerdicts.isEmpty {
                 t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
             }
             t.error = nil
-            if transcripts[key] != t { transcripts[key] = t }
-            await fillEarlierTurns(key)
+            publishTranscript(t, key: key, savePage: first)
+            if t.view == nil { await fillEarlierTurns(key) }
         } catch {
             guard authorized, openGeneration[key] == generation else { return }
             var t = transcript(key)
@@ -581,19 +610,31 @@ public final class CliAgentsModel {
         Task { if openGeneration[key] == generation { await loadTranscript(key) } }
     }
 
-    /// A page is 40 items, which one busy turn can fill: earlier pages load until a few turns are in view.
-    func fillEarlierTurns(_ key: CliSessionKey) async {
+    public func loadOlder(_ key: CliSessionKey) async {
+        await fillEarlierTurns(key, manual: true)
+    }
+
+    /// HTTP, cached snapshots and ordinary resets share one budget. A manual
+    /// read can start the same loop, but remains available after the limit.
+    private func fillEarlierTurns(_ key: CliSessionKey, manual: Bool = false) async {
         guard let generation = openGeneration[key] else { return }
-        for _ in 0..<6 {
-            let t = transcript(key)
-            guard authorized, openGeneration[key] == generation, t.loaded, !t.loadingOlder, t.more, t.error == nil, t.olderError == nil, CliTranscript.userTurns(t.items) < 3 else { return }
-            await loadOlder(key)
+        var requested = manual
+        while authorized, openGeneration[key] == generation, !Task.isCancelled {
+            var t = transcript(key)
+            guard t.loaded, t.more, !t.loadingOlder, let before = t.oldestCursor else { return }
+            if !requested {
+                guard t.view == nil, t.error == nil, t.olderError == nil,
+                      CliTranscript.shouldLoadEarlierTurns(t.items, pages: t.automaticPages) else { return }
+                t.automaticPages += 1
+            }
+            requested = false
+            await loadOlderPage(key, transcript: t, before: before, generation: generation)
+            if t.view == "conversation" { return }
         }
     }
 
-    public func loadOlder(_ key: CliSessionKey) async {
-        var t = transcript(key)
-        guard authorized, let generation = openGeneration[key], t.loaded, t.more, !t.loadingOlder, let first = t.items.first else { return }
+    private func loadOlderPage(_ key: CliSessionKey, transcript current: Transcript, before: String, generation: UUID) async {
+        var t = current
         t.loadingOlder = true
         t.olderError = nil
         transcripts[key] = t
@@ -603,13 +644,23 @@ public final class CliAgentsModel {
             }
         }
         do {
-            let page = try await clientProvider().cliItems(key: key, before: first.id)
-            guard authorized, openGeneration[key] == generation else { return }
+            let page = try await clientProvider().cliItems(key: key, before: before)
+            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
             var next = transcript(key)
-            guard next.epoch == t.epoch, next.items.first?.id == first.id else { return }
-            let merged = CliTranscript.prepend(next.items, page.items)
+            guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
+            let sameEpoch = next.view == nil ? (page.epoch == nil || next.epoch == 0 || page.epoch == next.epoch) : page.epoch == next.epoch
+            guard page.view == next.view, sameEpoch else {
+                transcripts[key]?.olderError = "会话记录已变化，请重试"
+                return
+            }
+            let shown = Set(next.items.compactMap(\.turnId))
+            let older = next.view == nil ? page.items : page.items.filter { item in
+                guard let id = item.turnId else { return false }
+                return !shown.contains(id)
+            }
+            let merged = CliTranscript.prepend(next.items, older)
             if page.more && merged.count == next.items.count {
-                transcripts[key]?.olderError = "历史游标未前进，请重试"
+                transcripts[key]?.olderError = "更早的记录读取失败，请重试"
                 return
             }
             next.items = merged
@@ -619,9 +670,184 @@ public final class CliAgentsModel {
             }
             transcripts[key] = next
         } catch {
-            guard openGeneration[key] == generation, subscribed[key] != nil, transcript(key).items.first?.id == first.id else { return }
+            guard authorized, openGeneration[key] == generation, subscribed[key] != nil, !Task.isCancelled,
+                  transcript(key).epoch == t.epoch, transcript(key).view == t.view, transcript(key).oldestCursor == before else { return }
             transcripts[key]?.olderError = CliErrorText.text(for: error, fallback: "更早的记录读取失败")
         }
+    }
+
+    private func publishTranscript(_ next: Transcript, key: CliSessionKey, savePage: Bool = false) {
+        guard transcripts[key] != next else { return }
+        let previous = transcripts[key]
+        transcripts[key] = next
+        if previous?.epoch != next.epoch || previous?.view != next.view { clearDetails(key) }
+        if let detail = visibleDetails[key] {
+            if let info = turnInfo(detail.target) {
+                let priorRevision = previous?.items.first { $0.turnId == detail.target.turnId && $0.turnInfo != nil }?.turnInfo?.revision
+                if priorRevision != info.revision, detail.revision != info.revision {
+                    requestDetails(detail.target, coalesce: true)
+                }
+            } else { closeDetails(detail.target) }
+        }
+        // Known snapshots are saved with their server hashes below. HTTP and ordinary resets
+        // can only be previews; never pair their versions with another snapshot's marks.
+        if savePage, next.view == "conversation", let scope = authorizedScope, let generation = openGeneration[key] {
+            let tail = StoredTail(marks: [], items: CliTranscript.cachedSuffix(next.items), epoch: next.epoch,
+                                  translationEnabled: next.translationEnabled, view: next.view)
+            Task {
+                guard authorized, openGeneration[key] == generation, transcript(key).epoch == next.epoch else { return }
+                await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
+            }
+        }
+    }
+
+    /// Called only by the mounted Git inspector. A closed or re-authorized session cannot
+    /// consume the response that was in flight for its predecessor.
+    public func sessionActivity(_ key: CliSessionKey, epoch: Int) async -> CliSessionActivity? {
+        guard authorized, let generation = openGeneration[key], let t = transcripts[key],
+              t.loaded, t.view == "conversation", t.epoch == epoch else { return nil }
+        let result = try? await clientProvider().cliActivity(key: key)
+        guard !Task.isCancelled, authorized, generation == openGeneration[key],
+              transcript(key).view == "conversation", transcript(key).epoch == epoch else { return nil }
+        return result
+    }
+
+    // MARK: On-demand execution details (one HTTP reader per open pane, never a subscription)
+
+    public struct ExecutionTarget: Hashable, Sendable, Codable {
+        public let key: CliSessionKey
+        public let turnId: String
+        public let epoch: Int
+        public init(key: CliSessionKey, turnId: String, epoch: Int) {
+            self.key = key; self.turnId = turnId; self.epoch = epoch
+        }
+    }
+
+    public struct ExecutionDetail: Sendable {
+        public let target: ExecutionTarget
+        public fileprivate(set) var items: [CliItem] = []
+        public fileprivate(set) var revision: String?
+        public fileprivate(set) var more = false
+        public fileprivate(set) var loading = false
+        public fileprivate(set) var error: String?
+        fileprivate var failedOlder = false
+    }
+
+    // Command input and output stay in memory; the persistent cache is for the conversation only.
+    private struct StoredDetail: Sendable {
+        let target: ExecutionTarget
+        let revision: String
+        let items: [CliItem]
+        let more: Bool
+    }
+
+    private func turnInfo(_ target: ExecutionTarget) -> CliTurnInfo? {
+        guard authorized, openGeneration[target.key] != nil, let t = transcripts[target.key],
+              t.loaded, t.view == "conversation", t.epoch == target.epoch else { return nil }
+        return t.items.first { $0.turnId == target.turnId && $0.turnInfo != nil }?.turnInfo
+    }
+
+    public func executionDetail(_ target: ExecutionTarget) -> ExecutionDetail? {
+        guard let detail = visibleDetails[target.key], detail.target == target, turnInfo(target) != nil else { return nil }
+        return detail
+    }
+
+    public func openDetails(_ target: ExecutionTarget) {
+        guard turnInfo(target) != nil else { return }
+        if let current = visibleDetails[target.key] {
+            guard current.target != target else { return }
+            closeDetails(current.target)
+        }
+        visibleDetails[target.key] = ExecutionDetail(target: target)
+        requestDetails(target)
+    }
+
+    public func closeDetails(_ target: ExecutionTarget) {
+        guard visibleDetails[target.key]?.target == target else { return }
+        detailTasks.removeValue(forKey: target.key)?.cancel()
+        visibleDetails[target.key] = nil
+    }
+
+    private func clearDetails(_ key: CliSessionKey) {
+        if let detail = visibleDetails[key] { closeDetails(detail.target) }
+        recentDetails[key] = nil
+    }
+
+    public func loadOlderDetails(_ target: ExecutionTarget) { requestDetails(target, older: true) }
+    public func retryDetails(_ target: ExecutionTarget) { requestDetails(target, older: executionDetail(target)?.failedOlder == true) }
+
+    private func requestDetails(_ target: ExecutionTarget, older: Bool = false, coalesce: Bool = false) {
+        let key = target.key
+        guard let generation = openGeneration[key], detailTasks[key] == nil, var detail = executionDetail(target) else { return }
+        let before = older ? detail.items.first?.id : nil
+        if older && (!detail.more || before == nil) { return }
+        detail.loading = true; detail.error = nil
+        visibleDetails[key] = detail
+        detailTasks[key] = Task {
+            if coalesce { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled, openGeneration[key] == generation, let info = turnInfo(target) else { return }
+            do {
+                try await readDetails(target, info: info, before: before)
+            } catch {
+                if !Task.isCancelled, openGeneration[key] == generation, turnInfo(target)?.revision == info.revision {
+                    visibleDetails[key]?.failedOlder = older
+                    visibleDetails[key]?.error = "执行详情读取失败"
+                }
+            }
+            guard !Task.isCancelled, openGeneration[key] == generation, let current = turnInfo(target) else { return }
+            detailTasks[key] = nil
+            visibleDetails[key]?.loading = false
+            // A burst during either a tail or an older-page read schedules only one trailing read.
+            if current.revision != info.revision || (older && current.revision != visibleDetails[key]?.revision) {
+                requestDetails(target, coalesce: true)
+            }
+        }
+    }
+
+    private enum DetailReadError: Error { case invalidPage }
+
+    private func readDetails(_ target: ExecutionTarget, info: CliTurnInfo, before: String?) async throws {
+        let key = target.key
+        guard var detail = executionDetail(target) else { return }
+        if !info.hasDetails {
+            visibleDetails[key] = ExecutionDetail(target: target, revision: info.revision)
+            return
+        }
+        if detail.revision == nil, let saved = recentDetails[key]?.first(where: { $0.target == target && $0.revision == info.revision }) {
+            visibleDetails[key] = ExecutionDetail(target: target, items: saved.items, revision: saved.revision, more: saved.more)
+            return
+        }
+        let page = try await clientProvider().cliTurnDetails(key: key, turnId: target.turnId, epoch: target.epoch, before: before)
+        // A new step in the same turn schedules a trailing read. Waiting until
+        // the revision stops changing would starve an actively streaming log.
+        guard !Task.isCancelled, executionDetail(target) != nil else { return }
+        guard page.view == "detail", page.epoch == target.epoch, !page.more || !page.items.isEmpty,
+              page.items.allSatisfy({ $0.turnId == nil || $0.turnId == target.turnId }) else { throw DetailReadError.invalidPage }
+        let incoming = CliTranscript.dedupe(page.items)
+        if let before {
+            guard detail.items.first?.id == before else { return }
+            let merged = CliTranscript.prepend(detail.items, incoming)
+            if page.more && merged.count == detail.items.count { throw DetailReadError.invalidPage }
+            detail.items = merged; detail.more = page.more
+        } else {
+            // An overlap retains earlier reads. Across a gap expose the older-page control rather
+            // than splicing a discontinuous log or implicitly fetching the whole turn.
+            if page.more, let first = incoming.first, let index = detail.items.firstIndex(where: { $0.id == first.id }), index > 0 {
+                detail.items = CliTranscript.prepend(incoming, Array(detail.items[..<index]))
+            } else {
+                detail.items = incoming; detail.more = page.more
+            }
+            detail.revision = info.revision
+        }
+        visibleDetails[key] = detail
+        guard let revision = detail.revision, turnInfo(target)?.revision == revision else { return }
+        let limit = 2 * CoreClient.cliDetailPageSize
+        let saved = StoredDetail(target: target, revision: revision, items: Array(detail.items.suffix(limit)), more: detail.more || detail.items.count > limit)
+        var recent = recentDetails[key] ?? []
+        recent.removeAll { $0.target == target }
+        recent.insert(saved, at: 0)
+        recent = Array(recent.prefix(3))
+        recentDetails[key] = recent
     }
 
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
@@ -1387,62 +1613,68 @@ public final class CliAgentsModel {
             if let newDevices, devices != newDevices { devices = newDevices }
             settleLaunches()
             evaluateNotifications()
-        case .cachedItems(let key, let items, let more, let snapshot, let epoch):
-            guard authorized, let scope = authorizedScope, let generation = openGeneration[key] else { return }
-            let prior = cachedTails[key]
+        case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view):
+            fragments[key] = nil
+            guard authorized, let scope = authorizedScope, let generation = openGeneration[key], view == nil || view == "conversation" else { return }
+            var t = transcript(key)
+            if let epoch, epoch < t.epoch { return }
+            let prior = cachedTails[key].flatMap { $0.view == view ? $0 : nil }
             let cached = Dictionary(zip(prior?.marks ?? [], prior?.items ?? []), uniquingKeysWith: { _, last in last })
             let changed = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
             let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
             guard combined.count == snapshot.count else { reloadTranscript(key); return }
-            var t = transcript(key)
-            if let epoch, epoch < t.epoch { return }
-            let first = pendingSnapshots.remove(key) != nil
-            let synced = CliTranscript.applySnapshot(t.snapshotBase, items: combined, more: more, epoch: epoch)
-            t.epoch = synced.epoch
-            t.items = synced.items
-            t.more = synced.more
-            t.loaded = true
-            t.error = nil
+            pendingSnapshots.remove(key)
+            t.reset(items: combined, more: more, epoch: epoch, view: view)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
-            if transcripts[key] != t { transcripts[key] = t }
-            let tail = StoredTail(marks: snapshot, items: combined, epoch: epoch, translationEnabled: t.translationEnabled)
+            publishTranscript(t, key: key)
+            let tail = StoredTail(marks: snapshot, items: combined, epoch: epoch, translationEnabled: t.translationEnabled, view: view)
             cachedTails[key] = tail
             Task {
                 guard authorized, openGeneration[key] == generation else { return }
                 await stream?.updateSessionKnown(key, known: snapshot)
                 guard authorized, openGeneration[key] == generation else { return }
                 await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
-                if first, openGeneration[key] == generation { await fillEarlierTurns(key) }
+                if view == nil, more, openGeneration[key] == generation { await fillEarlierTurns(key) }
                 if openGeneration[key] == generation { await refreshTranslationEnabled(key) }
             }
-        case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds):
+        case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds, let view):
             guard authorized, openGeneration[key] != nil else { return }
-            if reset || fragments[key] == nil { fragments[key] = ([], more, epoch, removeIds) }
+            if reset || fragments[key] == nil { fragments[key] = ([], reset, more, epoch, [], view) }
             fragments[key]?.items.append(contentsOf: items)
-        case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds):
-            let batch = fragments.removeValue(forKey: key)
-            let reset = startsPage || batch != nil
-            let items = startsPage ? tail : (batch?.items ?? []) + tail
-            let more = startsPage ? tailMore : batch?.more ?? tailMore
-            let epoch = startsPage ? tailEpoch : batch?.epoch ?? tailEpoch
-            let removeIds = startsPage ? tailRemoveIds : batch?.removeIds ?? tailRemoveIds
+            fragments[key]?.removeIds?.append(contentsOf: removeIds ?? [])
+        case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds, let tailView):
             guard authorized, let generation = openGeneration[key] else { return }
+            if startsPage { fragments[key] = nil }
+            let batch = fragments.removeValue(forKey: key)
+            let reset = startsPage || batch?.reset == true
+            let items = (batch?.items ?? []) + tail
+            let more = batch?.more ?? tailMore
+            let epoch = batch?.epoch ?? tailEpoch
+            let view = batch?.view ?? tailView
+            let removeIds = (batch?.removeIds ?? []) + (tailRemoveIds ?? [])
             var t = transcript(key)
-            if let epoch, epoch < t.epoch { return }
+            guard view == nil || view == "conversation", (epoch ?? t.epoch) >= t.epoch else { return }
+            if let tailEpoch, tailEpoch != epoch { reloadTranscript(key); return }
+            if let tailView, tailView != view { reloadTranscript(key); return }
             let first = reset && pendingSnapshots.remove(key) != nil
-            let synced = reset
-                ? CliTranscript.applySnapshot(t.snapshotBase, items: items, more: more ?? false, epoch: epoch)
-                : CliTranscript.applyDelta(t.snapshotBase, items: items, removeIds: removeIds, epoch: epoch, more: more)
-            t.epoch = synced.epoch
-            t.items = synced.items
-            t.more = synced.more
-            t.loaded = true; t.error = nil
-            if transcripts[key] != t { transcripts[key] = t }
-            if first {
+            if reset {
+                t.reset(items: items, more: more ?? false, epoch: epoch, view: view)
+            } else {
+                // Never apply a compact delta to a classic tail, a preview or a different incarnation.
+                if (t.loaded && t.view != view) || (view != nil && (!t.loaded || epoch != t.epoch)) {
+                    reloadTranscript(key); return
+                }
+                let synced = CliTranscript.applyDelta(t.snapshotBase, items: items, removeIds: removeIds, epoch: epoch, more: more)
+                t.epoch = synced.epoch; t.items = synced.items; t.more = synced.more
+                t.loaded = true; t.error = nil
+            }
+            publishTranscript(t, key: key, savePage: reset)
+            let prefetch = view == nil && reset && t.more
+            if first || prefetch {
                 Task {
-                    guard openGeneration[key] == generation else { return }
-                    await fillEarlierTurns(key)
-                    if openGeneration[key] == generation { await refreshTranslationEnabled(key) }
+                    guard authorized, openGeneration[key] == generation else { return }
+                    if prefetch { await fillEarlierTurns(key) }
+                    if first, openGeneration[key] == generation { await refreshTranslationEnabled(key) }
                 }
             }
         case .requests(let key, let list):

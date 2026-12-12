@@ -22,6 +22,7 @@ import {
   type CliWorkbenchSessionView,
   parseCliKey,
 } from "../../../shared/cli-agents.ts";
+import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import type { CliImages } from "./images.ts";
@@ -100,6 +101,7 @@ class DispatchFailure extends Error {
   constructor(
     readonly opId: string | null,
     readonly code: CliErrorCode,
+    readonly hint?: string,
   ) {
     super(code);
   }
@@ -506,8 +508,7 @@ export class CliAgentWorkbench {
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
     } else {
-      this.store.run("UPDATE cli_agent_outbox SET status='failed',error_code=?,version=version+1,updated_at=? WHERE id=?", failure.code, now(), entryId);
-      this.pause(workbenchId, "failed");
+      this.failEntry(workbenchId, entryId, failure);
       this.pushQueue(workbenchId);
     }
     return this.submitResult(this.entryRow(entryId), failure.opId);
@@ -597,12 +598,25 @@ export class CliAgentWorkbench {
       );
       return null;
     } catch (error) {
-      if (error instanceof TrackedOpError) return new DispatchFailure(error.opId, error.error.code);
+      if (error instanceof TrackedOpError) {
+        const hint = ref.startsWith("codex:") && error.error.code === "read_only" && isCodexInputHint(error.error.message) ? error.error.message : undefined;
+        return new DispatchFailure(error.opId, error.error.code, hint);
+      }
       if (error instanceof CliOpError) return new DispatchFailure(null, error.code);
       return new DispatchFailure(null, "unknown");
     } finally {
       if (interruptWaiting) this.interruptingForSteer.delete(key);
     }
+  }
+
+  private failEntry(workbenchId: string, entryId: string, failure: DispatchFailure) {
+    // Store only the allowlisted hint alongside the encrypted message. Editing
+    // the entry replaces this body, so a later attempt cannot inherit the hint.
+    const body = failure.hint ? this.entryBody(this.entryRow(entryId)) : null;
+    const annotated = body && typeof body.text === "string" ? this.store.encrypt(JSON.stringify({ ...body, errorMessage: failure.hint })) : null;
+    this.store.run("UPDATE cli_agent_outbox SET status='failed',error_code=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=? AND status IN ('pending','claimed')",
+      failure.code, annotated, now(), entryId);
+    this.pause(workbenchId, "failed");
   }
 
   private entryOpId(entryId: string): string | null {
@@ -843,12 +857,14 @@ export class CliAgentWorkbench {
   }
 
   private entryView(row: Row): CliQueueEntryView {
+    const body = this.entryBody(row);
     const view: CliQueueEntryView = {
       id: String(row.id),
       seq: Number(row.seq),
       clientMessageId: String(row.client_message_id),
       delivery: row.delivery as CliQueueEntryView["delivery"],
-      text: this.entryText(row),
+      text: typeof body.text === "string" ? body.text : "",
+      ...(row.status === "failed" && row.error_code === "read_only" && isCodexInputHint(body.errorMessage) ? { errorMessage: body.errorMessage } : {}),
       status: String(row.status) as CliQueueStatus,
       version: Number(row.version),
       createdAt: Number(row.created_at),
@@ -945,8 +961,7 @@ export class CliAgentWorkbench {
       // nothing left Core: the entry goes back to pending and waits
       this.store.run("UPDATE cli_agent_outbox SET status='pending',version=version+1,updated_at=? WHERE id=?", now(), head.id);
     } else {
-      this.store.run("UPDATE cli_agent_outbox SET status='failed',error_code=?,version=version+1,updated_at=? WHERE id=?", failure.code, now(), head.id);
-      this.pause(workbenchId, "failed");
+      this.failEntry(workbenchId, String(head.id), failure);
     }
     this.pushQueue(workbenchId);
   }
@@ -1016,7 +1031,7 @@ export class CliAgentWorkbench {
     const rows = this.store.all("SELECT DISTINCT workbench_id FROM cli_agent_outbox WHERE op_id=? AND status='uncertain'", event.opId);
     for (const row of rows) {
       const workbenchId = String(row.workbench_id);
-      if (this.reconcileUncertain(workbenchId)) {
+      if (this.reconcileUncertain(workbenchId, event)) {
         this.pushQueue(workbenchId);
         if (!this.queueState(workbenchId).paused) this.pump(workbenchId);
       }
@@ -1026,15 +1041,20 @@ export class CliAgentWorkbench {
   /** An uncertain entry whose op row settled while nobody watched moves to its
    * real outcome; nobody is ever re-sent here. Still-unknown ops remain
    * `uncertain` until a late reply arrives. */
-  private reconcileUncertain(workbenchId: string): boolean {
+  private reconcileUncertain(workbenchId: string, event?: CliOpSettledEvent): boolean {
     let changed = false;
     for (const row of this.store.all("SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND status='uncertain' AND op_id IS NOT NULL", workbenchId)) {
       const op = this.store.get("SELECT status,error_code FROM cli_agent_ops WHERE id=?", String(row.op_id));
-      if (!op || op.status === "sent" || op.status === "unknown") continue;
+      // Older Core versions recorded an explicit unknown reply as failed +
+      // unknown. It is not a definite failure and must not become editable.
+      if (!op || (op.status !== "succeeded" && (op.status !== "failed" || !op.error_code || op.error_code === "unknown"))) continue;
+      const result = event?.ok && event.opId === row.op_id && event.op === "send" ? event.result as DispatchOutcome : undefined;
       const settled = op.status === "succeeded" ? "sent" : "failed";
+      const body = result?.nativeQueued === true ? this.entryBody(row) : null;
+      const acknowledged = body && typeof body.text === "string" ? this.store.encrypt(JSON.stringify({ ...body, nativeQueued: true })) : null;
       const updated = Number(this.store.run(
-        "UPDATE cli_agent_outbox SET status=?,error_code=?,version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
-        settled, settled === "failed" ? (op.error_code ?? "unknown") : null, now(), row.id,
+        "UPDATE cli_agent_outbox SET status=?,error_code=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
+        settled, settled === "failed" ? op.error_code : null, acknowledged, now(), row.id,
       ).changes);
       if (updated) changed = true;
       if (settled === "failed") this.pause(workbenchId, "failed");

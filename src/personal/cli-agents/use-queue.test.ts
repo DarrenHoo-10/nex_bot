@@ -112,6 +112,16 @@ describe("a queued message in the transcript", () => {
     expect(container.querySelector("button")).toBeNull();
   });
 
+  it("distinguishes a blocked Codex composer from an uncertain receipt", async () => {
+    const props = { ...actions(), engine: "codex" };
+    await showQueued({ ...props, entry: entry({ status: "failed", errorCode: "read_only", errorMessage: "Codex 输入框可能有草稿" }) });
+    expect(container.querySelector("output")?.textContent).toBe("Codex 输入框可能有草稿");
+    expect(buttons("编辑排队消息")).toHaveLength(1);
+    await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
+    expect(container.querySelector("output")?.textContent).toBe("Codex 投递待确认，请勿重复发送");
+    expect(container.querySelector("button")).toBeNull();
+  });
+
   it("keeps the draft copyable but not writable if delivery wins the edit race", async () => {
     const props = actions();
     await showQueued(props);

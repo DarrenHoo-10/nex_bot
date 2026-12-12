@@ -38,6 +38,7 @@ export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[
     const bubbles = new Map<string, CliQueueEntry>();
     const inserts = new Map<number, CliItem[]>();
     const matched = new Set<string>();
+    const replaced = new Set<string>();
     let users: Array<{ item: Extract<CliItem, { kind: "user" }>; text: string }> | undefined;
     for (const entry of tracked.rows) {
       if (guided.has(entry.id)) continue;
@@ -50,6 +51,10 @@ export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[
         const record = users.find(({ item, text: body }) => item.ts >= entry.createdAt && body === text && !matched.has(item.id));
         if (record) {
           matched.add(record.item.id);
+          // Do not move the anchor (and its metadata) into a different turn
+          // just because the message was originally queued during that turn.
+          if (record.item.turnId && !editing.has(entry.id)) continue;
+          replaced.add(record.item.id);
           if (!editing.has(entry.id)) recorded = record.item;
         }
       }
@@ -66,7 +71,7 @@ export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[
     items.forEach((item, index) => {
       const before = inserts.get(index);
       if (before) timeline.push(...before);
-      if (!matched.has(item.id)) timeline.push(item);
+      if (!replaced.has(item.id)) timeline.push(item);
     });
     timeline.push(...(inserts.get(items.length) ?? []));
     return { bubbles, timeline };

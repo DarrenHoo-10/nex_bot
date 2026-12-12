@@ -231,6 +231,26 @@ public enum CliToolStatus: String, Sendable, Hashable, Codable { case running, o
 public enum CliNoticeLevel: String, Sendable, Hashable, Codable { case info, error }
 public enum CliTurnPhase: String, Sendable, Hashable, Codable { case started, ended, aborted }
 
+/// Sent once per projected turn, on its first visible item (which can change during streaming).
+public struct CliTurnInfo: Sendable, Hashable, Codable {
+    public enum State: String, Sendable, Hashable, Codable { case running, ended, aborted, failed }
+    public var state: State
+    public var startedAt: Int
+    public var endedAt: Int?
+    public var hasDetails: Bool
+    public var revision: String
+    public var preview: String?
+    public var activity: String?
+    public var pages: [String]?
+    public var files: [String]?
+    public var provisionalId: String?
+
+    public var durationMs: Int? {
+        guard state != .running, let endedAt, startedAt > 0, endedAt >= startedAt else { return nil }
+        return endedAt - startedAt
+    }
+}
+
 public struct CliTaskEnd: Sendable, Hashable, Codable {
     public var id: String
     public var state: String
@@ -256,22 +276,27 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var replyPhase: String?
     public var phase: CliTurnPhase
     public var taskEnd: CliTaskEnd?
+    public var turnId: String?
+    public var turnInfo: CliTurnInfo?
 
     public init(id: String, ts: Int, kind: CliItemKind, text: String = "", images: [String] = [], queued: Bool = false, name: String = "",
                 input: String = "", status: CliToolStatus = .running, output: String? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
-                taskEnd: CliTaskEnd? = nil, seq: Int? = nil) {
+                taskEnd: CliTaskEnd? = nil, seq: Int? = nil, turnId: String? = nil, turnInfo: CliTurnInfo? = nil) {
         self.id = id; self.ts = ts; self.seq = seq; self.kind = kind; self.text = text; self.images = images; self.queued = queued; self.name = name
+        self.turnId = turnId; self.turnInfo = turnInfo
         self.queuedByUser = nil
         self.input = input; self.status = status; self.output = output; self.level = level; self.phase = phase; self.taskEnd = taskEnd
     }
 
-    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, level, phase, replyPhase, taskEnd }
+    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, level, phase, replyPhase, taskEnd, turnId, turnInfo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         ts = try c.decode(Int.self, forKey: .ts)
         seq = try c.decodeIfPresent(Int.self, forKey: .seq)
+        turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
+        turnInfo = try c.decodeIfPresent(CliTurnInfo.self, forKey: .turnInfo)
         kind = try c.decode(CliItemKind.self, forKey: .kind)
         text = ""; images = []; queued = false; queuedByUser = nil; name = ""; input = ""; status = .running; output = nil; level = .info; phase = .started; taskEnd = nil
         switch kind {
@@ -305,7 +330,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
                 text = ""
             }
         case .turn:
-            phase = try c.decode(CliTurnPhase.self, forKey: .phase)
+            phase = try c.decodeIfPresent(CliTurnPhase.self, forKey: .phase) ?? .started
         }
     }
 
@@ -669,14 +694,16 @@ public struct CliItemsPage: Sendable, Decodable {
     public var items: [CliItem]
     public var more: Bool
     public var epoch: Int?
+    public var view: String?
     public var translationEnabled: Bool
     public var translationVerdicts: [String: CliTranslationVerdict]
-    public init(items: [CliItem], more: Bool, epoch: Int? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
-        self.items = items; self.more = more; self.epoch = epoch; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
+    public init(items: [CliItem], more: Bool, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, epoch, translationEnabled, translationVerdicts }
+    enum CodingKeys: String, CodingKey { case items, more, epoch, view, translationEnabled, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        view = try c.decodeIfPresent(String.self, forKey: .view)
         items = (try? c.decodeIfPresent(LossyList<CliItem>.self, forKey: .items))?.values ?? []
         more = (try? c.decodeIfPresent(Bool.self, forKey: .more)) == true
         epoch = try? c.decodeIfPresent(Int.self, forKey: .epoch)
@@ -766,6 +793,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public var delivery: String? = nil
     public var revisesMessageId: String? = nil
     public var errorCode: String? = nil
+    public var errorMessage: String? = nil
 
     /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
     public static func echoText(_ text: String) -> String {
@@ -793,9 +821,9 @@ public enum CliServerMessage: Sendable {
     case list(devices: [CliDevice], sessions: [CliSession])
     case listFragment(devices: [CliDevice]?, sessions: [CliSession])
     case listDelta(upserts: [CliSession], removes: [CliSessionKey], devices: [CliDevice]?, summarySettingsChanged: Bool)
-    case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?)
-    case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?)
-    case cachedItems(key: CliSessionKey, items: [CliItem], more: Bool, snapshot: [String], epoch: Int?)
+    case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)
+    case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)
+    case cachedItems(key: CliSessionKey, items: [CliItem], more: Bool, snapshot: [String], epoch: Int?, view: String?)
     case termOpened(req: String, sid: UInt32, cols: Int, rows: Int, observe: Bool)
     case termSize(sid: UInt32, cols: Int, rows: Int)
     case termClosed(sid: UInt32, reason: String)
@@ -809,7 +837,7 @@ public enum CliServerMessage: Sendable {
     private struct Envelope: Decodable { let type: String }
     private struct ListBody: Decodable { let devices: LossyList<CliDevice>; let sessions: LossyList<CliSession>; let continues: Bool? }
     private struct DeltaBody: Decodable { let summarySettingsChanged: Bool?; let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>?; let continues: Bool? }
-    private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let epoch: Int?; let removeIds: [String]?; let reset: Bool?; let more: Bool?; let continues: Bool?; let snapshot: [String]? }
+    private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let epoch: Int?; let removeIds: [String]?; let reset: Bool?; let more: Bool?; let continues: Bool?; let snapshot: [String]?; let view: String? }
     private struct OpenedBody: Decodable { let req: String; let sid: UInt32; let cols: Int; let rows: Int; let observe: Bool }
     private struct SizeBody: Decodable { let sid: UInt32; let cols: Int; let rows: Int }
     private struct ClosedBody: Decodable { let sid: UInt32; let reason: String }
@@ -846,9 +874,9 @@ public enum CliServerMessage: Sendable {
                               summarySettingsChanged:delta.summarySettingsChanged ?? legacySignal)
         }
         case "items": return body(ItemsBody.self).map {
-            if let snapshot = $0.snapshot { return .cachedItems(key: $0.key, items: $0.items.values, more: $0.more == true, snapshot: snapshot, epoch: $0.epoch) }
-            if $0.continues == true { return .itemFragment(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds) }
-            return .items(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds)
+            if $0.continues == true { return .itemFragment(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view) }
+            if let snapshot = $0.snapshot { return .cachedItems(key: $0.key, items: $0.items.values, more: $0.more == true, snapshot: snapshot, epoch: $0.epoch, view: $0.view) }
+            return .items(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view)
         }
         case "term.opened": return body(OpenedBody.self).map { .termOpened(req: $0.req, sid: $0.sid, cols: $0.cols, rows: $0.rows, observe: $0.observe) }
         case "term.size": return body(SizeBody.self).map { .termSize(sid: $0.sid, cols: $0.cols, rows: $0.rows) }

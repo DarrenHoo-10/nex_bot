@@ -326,12 +326,20 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
   if (!itemCols.has("item_json") || !itemCols.has("item_id")) return;
   const optional = (cols: Set<string>, name: string) => cols.has(name) ? name : `NULL AS ${name}`;
   const order = (cols: Set<string>, key: "turn_id" | "item_id") => cols.has("rollout_ordinal") ? `rollout_ordinal DESC, ${key} DESC` : "rowid DESC";
-  const itemQuery = `SELECT rowid AS _rowid, item_id, item_json, ${["item_type", "rollout_ordinal", "created_at_ms"].map(k => optional(itemCols, k)).join(", ")} FROM thread_items WHERE thread_id=?`;
-  function* mapped(rows: Iterable<Row>, fallbackTs: number, baseSeq: number) {
-    const list = [...rows];
-    const total = list.length;
-    for (let revIdx = 0; revIdx < total; revIdx++) {
-      const row = list[revIdx]!;
+  const itemQuery = `SELECT item_id, item_json, ${["item_type", "rollout_ordinal", "created_at_ms"].map(k => optional(itemCols, k)).join(", ")} FROM thread_items WHERE thread_id=?`;
+  const itemOrd = itemCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,-1)" : "rowid";
+  const anchor = before ? db.prepare(`SELECT ${optional(itemCols, "turn_id")}, ${itemOrd} AS ord FROM thread_items WHERE thread_id=? AND item_id=? LIMIT 1`).get(threadId, before) : undefined;
+  function* mapped(turnId: string | null, fallbackTs: number, baseSeq: number) {
+    // A turn can span many raw pages. Count just the prefix for stable forward
+    // seq, then stream its rows instead of materializing all JSON on every poll.
+    const scope = turnId ? " AND turn_id=?" : itemCols.has("turn_id") ? " AND (turn_id IS NULL OR turn_id='')" : "";
+    const seek = anchor && (text(anchor.turn_id) ?? null) === turnId;
+    const where = scope + (seek ? ` AND (${itemOrd},item_id)<=(?,?)` : "");
+    const args = [threadId, ...(turnId ? [turnId] : []), ...(seek ? [anchor.ord, before!] : [])];
+    let forwardIdx = Number(db.prepare(`SELECT COUNT(*) AS n FROM thread_items WHERE thread_id=?${where}`).get(...args)?.n ?? 0);
+    const rows = db.prepare(`${itemQuery}${where} ORDER BY ${order(itemCols, "item_id")}`).iterate(...args);
+    for (const row of rows) {
+      forwardIdx--;
       let item: Row;
       try { item = JSON.parse(String(row.item_json)); } catch { continue; }
       if (!item || typeof item !== "object") continue;
@@ -341,7 +349,6 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
         input: item.arguments ?? item.input ?? item.params ?? { command: item.command },
         output: item.aggregated_output ?? item.aggregatedOutput ?? item.output ?? item.stdout,
       });
-      const forwardIdx = total - 1 - revIdx;
       const produced = codexThreadItemToItems(item, { imageRef: imageLocator, segment: threadId, offset: num(row.rollout_ordinal) ?? 0 }, epochMs(row.created_at_ms) ?? fallbackTs);
       for (let sub = produced.length - 1; sub >= 0; sub--) {
         yield { ...produced[sub]!, seq: baseSeq + 1 + forwardIdx * 16 + Math.min(sub, 15) };
@@ -349,10 +356,9 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
     }
   }
   if (turnCols.has("turn_id")) {
-    const perTurn = itemCols.has("turn_id") ? db.prepare(`${itemQuery} AND turn_id=? ORDER BY ${order(itemCols, "item_id")}`) : null;
     // Jump to the anchor's turn when possible. Still match the emitted id
     // below: markers are synthetic, and older schemas may supply an id in JSON.
-    const anchorTurn = before && (text(perTurn && db.prepare("SELECT turn_id FROM thread_items WHERE thread_id=? AND item_id=?").get(threadId, before)?.turn_id) ?? /^(.*):(?:started|ended|aborted)$/.exec(before)?.[1]);
+    const anchorTurn = before && (text(anchor?.turn_id) ?? /^(.*):(?:started|ended|aborted)$/.exec(before)?.[1]);
     const ordinal = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,-1)" : "rowid";
     const boundary = anchorTurn && db.prepare(`SELECT ${ordinal} AS ord,turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?`).get(threadId, anchorTurn);
     const seqOrd = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,rowid)" : "rowid";
@@ -365,11 +371,10 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
       const start = epochMs(turn.started_at) ?? 0;
       const phase = turn.status === "interrupted" ? "aborted" : turn.status === "completed" || turn.status === "failed" ? "ended" : null;
       if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: epochMs(turn.completed_at) ?? start, phase, seq: turnBase + 999_999 };
-      if (perTurn) yield* mapped(perTurn.iterate(threadId, turnId), start, turnBase);
+      if (itemCols.has("turn_id") && before !== `${turnId}:started`) yield* mapped(turnId, start, turnBase);
       yield { kind: "turn", id: `${turnId}:started`, ts: start, phase: "started", seq: turnBase };
     }
   }
   // Items without a turn precede all turns in the forward timeline.
-  const loose = db.prepare(`${itemQuery} ${itemCols.has("turn_id") ? "AND (turn_id IS NULL OR turn_id='')" : ""} ORDER BY ${order(itemCols, "item_id")}`);
-  yield* mapped(loose.iterate(threadId), 0, 1);
+  yield* mapped(null, 0, 1);
 }

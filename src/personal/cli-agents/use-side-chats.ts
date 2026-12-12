@@ -7,6 +7,12 @@ import {discardComposerDraft} from "./Composer";
 import {resolveFileRef,type FileRef} from "../../../shared/cli-files";
 import {fileTabTitle,type FileTabTarget} from "./FileTab";
 
+export interface ExecutionTarget {
+  key: CliSessionKey;
+  turnId: string;
+  epoch: number;
+}
+
 interface Draft {
   id:string; parent:CliSessionKey; source:CliSessionView; quote:string; message:string;
   model:string; effort:string; target?:CliSessionKey; sent?:boolean; busy?:boolean;
@@ -40,6 +46,9 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   // file viewer tabs, kept per main session like side chats
   const [files,setFiles]=useState<(FileTabTarget&{parent:CliSessionKey;title?:string})[]>([]);
   const terminalId="terminal:"+parent;
+  // One reusable execution tab per main workspace, never a chat or a draft.
+  const executionId="execution:"+parent;
+  const [executions,setExecutions]=useState<(ExecutionTarget & {parent:CliSessionKey;source?:string})[]>([]);
   const sending=useRef(new Set<string>());
   const attempts=useRef(new Map<string,Attempt>());
   const parentRef=useRef(parent);
@@ -54,17 +63,27 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     : (host?.meta.get(key)?.kind==="side" ? host.meta.get(key)?.parent ?? undefined : nativeSide(key));
   const remote=sessions.filter(s=>parent!==null && sideOf(s.key)===parent);
   const remoteTitle=(key:CliSessionKey)=>(review?.records[key]?.title ?? host?.meta.get(key)?.title) || byKey.get(key)?.title || "侧边聊天";
+  const target=executions.find(entry=>entry.parent===parent && byKey.has(entry.key));
+  const execution=active===executionId ? target : undefined;
   const tabs=[
     ...remote.filter(s=>!closed.includes(s.key) && !local.some(d=>d.target===s.key)).map(s=>({id:s.key,title:remoteTitle(s.key)})),
     ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||"侧边聊天"})),
     ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
-    ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[])
+    ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[]),
+    ...(target?[{id:executionId,title:"执行详情"}]:[])
   ];
   const selected=tabs.find(t=>t.id===active);
   const file=files.find(f=>f.id===active && f.parent===parent);
-  const isChatTab=(t:{id:string;file?:boolean})=>t.id!==terminalId && !t.file;
+  const isChatTab=(t:{id:string;file?:boolean})=>t.id!==terminalId && t.id!==executionId && !t.file;
   const draft=local.find(d=>d.id===active);
-  const session=draft ? (draft.sent ? sessions.find(s=>s.key===draft.target) : undefined) : remote.find(s=>s.key===active);
+  // Keep the source compact pane subscribed while its own detail tab is visible.
+  const session=execution?.source ? byKey.get(execution.key) : draft ? (draft.sent ? sessions.find(s=>s.key===draft.target) : undefined) : remote.find(s=>s.key===active);
+  function openExecution(next: ExecutionTarget) {
+    if(!parent || (next.key!==parent && next.key!==session?.key))return;
+    const source=next.key===parent ? undefined : active ?? undefined;
+    setExecutions(current=>[...current.filter(entry=>entry.parent!==parent),{...next,parent,source}]);
+    setActive(executionId);
+  }
   function patch(id:string,delta:Partial<Draft>) {
     setDrafts(current=>current.map(d=>d.id===id?{...d,...delta}:d));
   }
@@ -108,6 +127,15 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     setActive(id);
   }, []);
   function close(id:string) {
+    if(id===executionId) {
+      setExecutions(current=>current.filter(entry=>entry.parent!==parent));
+      if(active===id)setActive(target?.source ?? tabs.filter(tab=>tab.id!==id).at(-1)?.id ?? null);
+      return;
+    }
+    if(target?.source===id) {
+      setExecutions(current=>current.filter(entry=>entry.parent!==parent));
+      if(active===executionId)setActive(null);
+    }
     if(files.some(f=>f.id===id)) {
       setFiles(current=>current.filter(f=>f.id!==id));
       if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
@@ -195,5 +223,5 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   function titleFile(id:string,title:string) {
     setFiles(current=>current.some(f=>f.id===id && f.title!==title)?current.map(f=>f.id===id?{...f,title}:f):current);
   }
-  return {selected,tabs,draft,session,file,open,openFile,titleFile,openTerminal,terminalId,close,send,patch,select:setActive,changeSession};
+  return {selected,tabs,draft,session,file,open,openFile,titleFile,openTerminal,terminalId,execution,executionId,openExecution,close,send,patch,select:setActive,changeSession};
 }

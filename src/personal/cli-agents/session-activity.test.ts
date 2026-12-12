@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { CliItem } from "../../../shared/cli-agents";
-import { sessionActivity } from "./session-activity";
+import { sessionActivity, boundedSessionActivity } from "../../../shared/cli-session-activity";
 
 function tool(name: string, data: unknown, status: "running" | "ok" | "error", output?: string): CliItem {
   return { kind: "tool", id: name, name, ts: 1, input: JSON.stringify(data), status, output };
 }
 
 describe("session activity", () => {
+  it("returns only bounded activity labels to the inspector, without the log", () => {
+    const titles = Array.from({ length: 80 }, () => ({ content: "a".repeat(280), status: "pending" }));
+    const result = boundedSessionActivity([tool("TodoWrite", { todos: titles }, "ok", "private output")], "running");
+    expect(result.todos).toHaveLength(64);
+    expect(result.todos[0].title.length).toBeLessThanOrEqual(200);
+    expect(JSON.stringify(result)).not.toContain("private output");
+  });
+
   it("shows a plan until the last remaining step is completed or the turn ends", () => {
     const plan = (status: string) => tool("TodoWrite", { todos: [{ content: "验证", status }] }, "ok");
     expect(sessionActivity([plan("in_progress")], "running", true).todos).toHaveLength(1);

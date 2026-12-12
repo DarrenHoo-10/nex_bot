@@ -12,6 +12,7 @@ const fixture = vi.hoisted(() => ({
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
   fetchItems: vi.fn(),
+  fetchTurnDetails: vi.fn(),
   fetchQueue: vi.fn(),
   fetchGit: vi.fn(),
   fetchSummarySettings: vi.fn(),
@@ -126,6 +127,7 @@ beforeEach(() => {
   for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
+  fixture.fetchTurnDetails.mockReset().mockResolvedValue({ items: [], more: false });
   fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "", paused: false, entries: [] });
   fixture.fetchSummarySettings.mockReset().mockResolvedValue({available:false});
   fixture.fetchSessionSummary.mockReset().mockResolvedValue({});
@@ -212,7 +214,7 @@ describe("session list", () => {
       expect(text()).toContain("磁盘预览");
       expect(fixture.fetchItems).not.toHaveBeenCalled();
       await act(async () => socket.open());
-      expect(socket.messages()).toContainEqual({ type: "sub.session", key: row.key, known: [mark], sync: 2 });
+      expect(socket.messages()).toContainEqual({ type: "sub.session", key: row.key, known: [mark], sync: 2, view: "conversation" });
       await act(async () => socket.push({ type: "items", key: row.key, reset: true, snapshot: [], items: [] }));
       expect(text()).not.toContain("磁盘预览");
       expect(text()).toContain("暂无记录");
@@ -407,6 +409,73 @@ describe("session list", () => {
 });
 
 describe("session pane", () => {
+  it("recovers the first prompt above 54 operations after a cached subscription receives a fragmented reset", async () => {
+    const row = session({ state: "running" });
+    const key = row.key;
+    const steps = Array.from({ length: 54 }, (_, i) => ({
+      ...toolItem("t" + i, i + 2), name: i % 2 ? "Read" : "Bash", seq: i + 2,
+    }));
+    const prompt = { ...userItem("u1", 1, "检查登录流程"), seq: 1 };
+    fixture.fetchItems.mockResolvedValueOnce({ items: [prompt, ...steps.slice(0, 14)], more: false, epoch: 1 });
+    authorizeLocalCache({ cursor: 1, coreId: "core", bootId: "boot", privacyEpoch: 3 }, "owner");
+    queueLocalCache(localCacheScope(), `cli-tail:${key}`, { items: [userItem("old", 1, "磁盘预览")], marks: [""] });
+    try {
+      await mount({ devices: [device()], sessions: [row] }, key);
+      await act(async () => {
+        socket.open();
+        socket.push({ type: "items", key, reset: true, more: true, epoch: 1, items: steps.slice(14, 34), continues: true });
+      });
+      expect(fixture.fetchItems).not.toHaveBeenCalled();
+      expect(text()).toContain("磁盘预览");
+      await act(async () => socket.push({ type: "items", key, epoch: 1, items: steps.slice(34) }));
+      expect(fixture.fetchItems.mock.calls).toEqual([[key, "t14"]]);
+      expect(transcript().querySelector("[data-testid=cli-user]")?.textContent).toContain("检查登录流程");
+      expect(transcript().textContent).not.toMatch(/54 项操作|ls -la/);
+      expect(transcript().querySelector(".cli-step, .message-progress")).toBeNull();
+      await click(button("执行详情", transcript()));
+      expect(container.querySelectorAll(".na-execution .cli-step")).toHaveLength(54);
+      expect(button("加载更早的记录")).toBeNull();
+      await act(async () => socket.push({ type: "items", key, epoch: 1, reset: true, more: true, items: steps.slice(14) }));
+      expect(transcript().querySelectorAll("[data-testid=cli-user]")).toHaveLength(1);
+      expect(button("加载更早的记录")).toBeNull();
+      expect(fixture.fetchItems).toHaveBeenCalledTimes(1);
+    } finally { clearLocalCache(); }
+  });
+
+  it("continues past six tool-only pages and stops when it finds the prompt", async () => {
+    const key = "dev1:claude:s1";
+    for (let i = 7; i > 0; i--) {
+      fixture.fetchItems.mockResolvedValueOnce({ items: [toolItem("t" + i, i)], more: true });
+    }
+    fixture.fetchItems.mockResolvedValueOnce({ items: [userItem("u", 0, "这轮的提问")], more: true });
+    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, key);
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(8);
+    expect(fixture.fetchItems).toHaveBeenLastCalledWith(key, "t1");
+    expect(text()).toContain("这轮的提问");
+    expect(button("加载更早的记录")?.disabled).toBe(false);
+  });
+
+  it("discards a delayed older page after a rewind even if the cursor id was reused", async () => {
+    const key = "dev1:claude:s1";
+    const items = [toolItem("t", 2)];
+    let finishOldRead!: () => void;
+    fixture.fetchItems
+      .mockResolvedValueOnce({ items, more: true, epoch: 1 })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishOldRead = () => resolve({ items: [userItem("old", 1, "已撤回的提问")], more: false, epoch: 1 });
+      }))
+      .mockResolvedValueOnce({ items: [userItem("new", 1, "新的提问")], more: false, epoch: 2 });
+    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, key);
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "items", key, items, reset: true, more: true, epoch: 2 });
+    });
+    await act(async () => finishOldRead());
+    expect(text()).toContain("新的提问");
+    expect(text()).not.toContain("已撤回的提问");
+    expect(fixture.fetchItems.mock.calls).toEqual([[key], [key, "t"], [key, "t"]]);
+  });
+
   it("retries the same older cursor while keeping the visible transcript", async () => {
     const key = "dev1:claude:s1";
     const current = [1, 2, 3].map(index => ({ kind: "user", id: "u" + index, ts: index, text: "已加载 " + index }));
@@ -902,13 +971,12 @@ describe("session pane", () => {
     expect(replies.map((reply) => !!reply.querySelector(".na-byline"))).toEqual([true, true]);
     expect(replies[0].textContent).toContain("看完了");
     expect(text()).not.toContain("先看看");
-    const byline = replies[0].querySelector(".na-byline")!;
-    const progressBefore = replies[0].querySelector(".message-progress")!;
-    expect(byline.compareDocumentPosition(progressBefore) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await click(container.querySelector(".message-progress > button"));
-    const progress = container.querySelector(".message-progress")!;
-    expect(progress.textContent).toContain("先看看");
-    expect(progress.querySelector(".na-byline, [aria-label='复制']")).toBeNull();
+    expect(transcript().querySelector(".message-progress")).toBeNull();
+    await click(button("执行详情", replies[0].querySelector(".na-reply-actions")!));
+    const details = container.querySelector(".na-execution")!;
+    expect(details.textContent).toContain("先看看");
+    expect(details.querySelector(".na-byline, [aria-label='复制']")).toBeNull();
+    expect(transcript().textContent).not.toContain("先看看");
     // the running turn already has a reply: the working indicator follows it without another name, with live status text beside it
     const working = container.querySelector("[data-testid=cli-transcript] [data-testid=cli-working]")!;
     expect(working.querySelector(".na-byline")).toBeNull();
@@ -917,42 +985,136 @@ describe("session pane", () => {
     expect(working.textContent).not.toContain("Claude Code");
   });
 
-  it("shows the active running tool command beside the working indicator", async () => {
-    fixture.fetchItems.mockResolvedValue({ more: false, items: [
-      { kind: "user", id: "u1", ts: 1, text: "帮我检查一下" },
-      { kind: "tool", id: "t1", ts: 2, name: "Bash", input: "git status --short", status: "running" },
-    ] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
-    const cmd = container.querySelector("[data-testid=cli-working] .na-working-cmd");
-    expect(cmd?.textContent).toBe("运行 git status --short");
+  it("keeps legacy commands in the execution tab, updating open operations without another request", async () => {
+    const running = { ...toolItem("t1", 2, "running"), input: "git status --short" };
+    const row = session({ state: "running" });
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [userItem("u", 1), running] });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    expect(transcript().querySelector(".na-working-cmd")?.textContent).toBe("运行命令");
+    expect(transcript().textContent).not.toContain("git status");
+    await click(button("执行详情", transcript()));
+    const details = container.querySelector(".na-execution")!;
+    const first = details.querySelector("details")!;
+    expect(first.open).toBe(false);
+    expect(first.querySelector("summary")?.textContent).toContain("git status --short");
+    await click(first.querySelector("summary"));
+    await act(async () => socket.push({ type: "items", key: row.key, items: [
+      { ...running, status: "ok", output: "完成" }, assistantItem("a1", 3, "变更已确认"), toolItem("t2", 4, "running"),
+    ] }));
+    expect(first.open).toBe(true);
+    expect(first.textContent).toContain("完成");
+    expect(details.querySelectorAll("details")).toHaveLength(2);
+    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("变更已确认");
+    expect(transcript().querySelector("details")).toBeNull();
+    expect(fixture.fetchTurnDetails).not.toHaveBeenCalled();
   });
 
-  it("only changes each operation list when its own summary is clicked", async () => {
-    const running = toolItem("t1", 1, "running");
-    fixture.fetchItems.mockResolvedValue({ more: false, items: [running] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+  it("uses turn cursors and moves the live detail entry into the final footer without a second inline log", async () => {
+    const row = session({ state: "running" });
+    const key = row.key, turnId = "anchor:1";
+    const info = { state: "running", revision: "rev1", startedAt: 1000, hasDetails: true, preview: "已定位登录入口", activity: "正在读取 login.ts" };
+    const user = { ...userItem("u1", 1000, "检查登录"), seq: 2, turnId, turnInfo: info };
+    const steer = { ...userItem("u2", 2000, "先看日志"), seq: 3, turnId };
+    const page = { view: "conversation", epoch: 2, more: true };
+    fixture.fetchItems.mockResolvedValueOnce({ ...page, items: [user, steer] }).mockResolvedValueOnce({ ...page, more: false,
+      items: [{ ...userItem("older", 100, "更早的问题"), seq: 1, turnId: "anchor:0", turnInfo: { ...info, state: "ended", hasDetails: false } }] });
+    fixture.fetchTurnDetails.mockResolvedValueOnce({ items: [{ ...toolItem("step", 4000), output: "命中错误分支" }], more: true })
+      .mockResolvedValueOnce({ items: [assistantItem("before", 3000, "直接对比")], more: false });
+    await mount({ devices: [device()], sessions: [row] }, key);
     await act(async () => socket.open());
-    const lists = () => [...container.querySelectorAll<HTMLDetailsElement>("[data-testid=tool-activity]")];
-    const activity = lists()[0];
-    expect(activity.open).toBe(false);
-    expect(activity.querySelector("summary")?.textContent).toContain("正在执行");
-    await click(activity.querySelector("summary"));
-    expect(activity.open).toBe(true);
-    await click(container.querySelector("textarea"));
-    expect(activity.open).toBe(true);
-
-    await act(async () => socket.push({ type: "items", key: "dev1:claude:s1", items: [
-      { ...running, status: "ok", output: "完成" }, assistantItem("a1", 2), toolItem("t2", 3, "running"),
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(1);
+    expect(fixture.fetchTurnDetails).not.toHaveBeenCalled();
+    expect(transcript().textContent).toMatch(/检查登录[\s\S]*先看日志[\s\S]*已定位登录入口[\s\S]*正在读取 login.ts/);
+    await click(button("加载更早的记录", transcript()));
+    expect(fixture.fetchItems).toHaveBeenLastCalledWith(key, turnId);
+    await click(button("执行详情", transcript()));
+    expect(fixture.fetchTurnDetails).toHaveBeenCalledWith(key, turnId, 2, undefined, expect.any(AbortSignal));
+    const panel = container.querySelector(".na-execution")!;
+    expect(panel.querySelector("time")?.textContent).toMatch(/\d\d:\d\d:\d\d/);
+    await click(button("加载更早的记录", panel));
+    expect(fixture.fetchTurnDetails).toHaveBeenLastCalledWith(key, turnId, 2, "step", expect.any(AbortSignal));
+    expect(panel.textContent).toMatch(/直接对比[\s\S]*ls -la/);
+    const input = panel.querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "错误分支");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(panel.textContent).not.toContain("直接对比");
+    expect(panel.textContent).toContain("命中错误分支");
+    await click(button("收起侧边栏"));
+    expect(container.querySelector(".na-execution")).toBeNull();
+    await click(button("展开侧边栏"));
+    expect(fixture.fetchTurnDetails).toHaveBeenCalledTimes(2);
+    await act(async () => socket.push({ type: "items", key, ...page, items: [
+      { ...user, turnInfo: { ...info, state: "ended", endedAt: 13000 } },
+      { ...assistantItem("a1", 12000, "已修复登录"), turnId, seq: 6, replyPhase: "final" },
     ] }));
-    const [first, second] = lists();
-    expect(first).toBe(activity);
-    expect(first.open).toBe(true);
-    expect(first.querySelector("summary")?.textContent).not.toContain("正在执行");
-    expect(second.open).toBe(false);
-    await click(second.querySelector("summary"));
-    expect([first.open, second.open]).toEqual([true, true]);
-    await click(first.querySelector("summary"));
-    expect([first.open, second.open]).toEqual([false, true]);
+    expect(transcript().textContent).not.toMatch(/正在读取 login.ts|已定位登录入口|错误分支/);
+    expect(transcript().querySelector(".na-working")).toBeNull();
+    const footer = transcript().querySelector(".na-reply-actions")!;
+    expect(footer.textContent).toContain("用时 12秒");
+    expect(button("复制", footer)).not.toBeNull();
+    await click(button("执行详情", footer));
+    expect(container.querySelectorAll(".na-chat-tab")).toHaveLength(1);
+    await click(button("关闭标签：执行详情"));
+    expect(container.querySelector(".na-side")).toBeNull();
+  });
+
+  it("updates a tentative reply by ID, moving it into the preview only on a later operation", async () => {
+    const row = session({ state: "running" });
+    const turnId = "raw:1", key = row.key;
+    const info = { state: "running", startedAt: 1, hasDetails: false, revision: "r1", provisionalId: "a" };
+    const page = { view: "conversation", epoch: 1, more: false };
+    const user = { ...userItem("u", 1), turnId, turnInfo: info };
+    const reply = { ...assistantItem("a", 2, "发现"), turnId };
+    fixture.fetchItems.mockResolvedValueOnce({ ...page, items: [user, reply] });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    const node = transcript().querySelector("[data-testid=cli-assistant]");
+    expect(node?.textContent).toContain("发现");
+    await act(async () => { socket.open(); socket.push({ type: "items", key, ...page, items: [{ ...reply, text: "发现一处问题" }] }); });
+    expect(transcript().querySelector("[data-testid=cli-assistant]")).toBe(node);
+    expect(node?.textContent).toContain("发现一处问题");
+    await act(async () => socket.push({ type: "items", key, ...page, removeIds: ["a"], items: [{ ...user, turnInfo: {
+      ...info, revision: "r2", provisionalId: undefined, preview: "发现一处问题", hasDetails: true,
+    } }] }));
+    expect(transcript().querySelector("[data-testid=cli-assistant]")).toBeNull();
+    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("发现一处问题");
+  });
+
+  it("coalesces detail refreshes only while the turn is open and aborts a stale read on mobile back", async () => {
+    const row = session({ state: "running" });
+    const key = row.key;
+    const feed = (revision: string) => ({ view: "conversation", epoch: 3, more: false, items: [{
+      ...userItem("u", 1), turnId: "anchor", turnInfo: { startedAt: 1, hasDetails: true, state: "running", revision },
+    }] });
+    fixture.fetchItems.mockResolvedValue(feed("1"));
+    let finish!: (value: unknown) => void;
+    fixture.fetchTurnDetails.mockResolvedValueOnce({ items: [assistantItem("p", 2, "第一次检查")], more: false })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await mount({ devices: [device()], sessions: [row] }, key, { sidebarList: false });
+    await act(async () => socket.open());
+    await click(container.querySelector(".cli-row-main"));
+    await click(button("执行详情", transcript()));
+    expect(container.querySelector('.na-side[data-execution="page"]')?.textContent).toContain("第一次检查");
+    expect(container.querySelector(".na-side-tabs")).toBeNull();
+    vi.useFakeTimers();
+    try {
+      const push = (revision: string) => act(async () => socket.push({ type: "items", key, ...feed(revision) }));
+      await push("2");
+      await push("3");
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      expect(fixture.fetchTurnDetails).toHaveBeenCalledTimes(2);
+      const signal = fixture.fetchTurnDetails.mock.calls[1][4] as AbortSignal;
+      await click(button("返回对话"));
+      expect(signal.aborted).toBe(true);
+      await act(async () => finish({ items: [assistantItem("bad", 3, "过期内容")], more: false }));
+      await push("4");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(fixture.fetchTurnDetails).toHaveBeenCalledTimes(2);
+      expect(text()).not.toContain("过期内容");
+      expect(transcript().querySelector(".cli-bubble")).not.toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it("does not claim delivery when the computer could not see the message arrive", async () => {

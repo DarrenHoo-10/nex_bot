@@ -1,0 +1,93 @@
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CliAgentBridge } from "./bridge.ts";
+import { FakeHc } from "./fake-hc.ts";
+
+const id = "019a0000-0000-7000-8000-000000000037";
+const empty = "  1. first point\n  2. second point\n› Ask a follow-up question\n  GPT-6.2 · fixture\n  ? for shortcuts";
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+
+// A restored fake terminal and an isolated rollout. No real CLI, daemon,
+// user configuration, personal hooks or external service.
+async function fixture(labelled: boolean) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "cli-codex-fallback-"));
+  const home = path.join(root, "codex");
+  const day = new Date().toISOString().slice(0, 10).split("-");
+  const folder = path.join(home, "sessions", ...day);
+  mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, `rollout-${day.join("-")}T00-00-00-${id}.jsonl`);
+  writeFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id, cwd: root, source: "cli", cli_version: "0.177.3" } }) + "\n");
+  const record = (message: string) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "user_message", thread_id: id, message } }) + "\n");
+  const hc = new FakeHc();
+  const { address } = await hc.run({ cwd: root, argv: [path.join(root, "codex.exe"), "resume", id], labels: {
+    nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id, "nexbot.codex-home": home, "nexbot.codex-version": "0.177.3",
+    ...(labelled ? { "nexbot.codex-first-input": "1" } : {}),
+  } });
+  const terminal = hc.terminals.get(address)!;
+  terminal.screen = empty;
+  terminal.status = { state: "idle", app: "codex" };
+  const fallback = vi.fn(async () => false);
+  const bridge = new CliAgentBridge({
+    dir: root, hc, binary: null, homedir: root, claudeDirs: [path.join(root, "claude")], codexHomes: [home],
+    env: { CODEX_HOME: home, ANTIGRAVITY_CLI_CONFIG_DIR: path.join(root, "agy") },
+    pluginDir: null, screenPromptMs: 0, hibernate: false, resolveCli: async () => null,
+    discovery: { codex: { writer: () => "no" }, coalesceMs: 0 }, codexDaemon: { detect: async () => false },
+    managedCodexQueue: fallback, codexQueueEmpty: async () => false, codexInputReadyMs: 600, codexReceiptMs: 100,
+    systemProxy: async () => ({}), endProcess: async pid => hc.killPid(pid),
+  });
+  cleanups.push(async () => { await bridge.detach(); rmSync(root, { recursive: true, force: true }); });
+  const replies: Extract<DeviceCliMessage, { type: "cli.reply" }>[] = [];
+  await bridge.prepare();
+  bridge.setScope("https://core.test", "fixture");
+  bridge.link({ json(message) { if (message.type === "cli.reply") replies.push(message); return true; }, binary: () => true });
+  await vi.waitFor(() => expect(bridge.sessions().some(row => row.terminal === address)).toBe(true), { timeout: 3000 });
+  const call = async (opId: string, text: string) => {
+    bridge.handle({ type: "cli.op", opId, op: "send", args: { ref: `codex:${id}`, text }, deadlineMs: 10_000 });
+    await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
+    return replies.shift()!;
+  };
+  return { hc, terminal, call, record, fallback };
+}
+
+describe("managed Codex terminal fallback", () => {
+  it.each([true, false])("guards later pastes even after a receipt; first-input label: %s", async labelled => {
+    const { hc, terminal, call, record } = await fixture(labelled);
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
+    expect(await call("initial", "first")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    terminal.screen = "› private draft\n  ? for shortcuts";
+    expect(await call("draft", "follow-up")).toMatchObject({ ok: false, error: { code: "read_only", message: "Codex 输入框可能有草稿" } });
+    terminal.screen = empty + "\n  Enter to confirm · Esc to cancel";
+    expect(await call("modal", "another")).toMatchObject({ ok: false, error: { code: "read_only", message: "请先处理 Codex 终端提示" } });
+    expect(terminal.sent).toEqual([{ terminal: terminal.address, text: "first", if: "idle" }]);
+    expect(terminal.pressed).toEqual([]);
+  });
+
+  it("ignores a late record during preflight and never writes twice on an identical operation", async () => {
+    const { hc, terminal, call, record, fallback } = await fixture(true);
+    const read = hc.read.bind(hc);
+    let frames = 0;
+    hc.read = async address => {
+      if (++frames === 2) record("same");
+      return read(address);
+    };
+    const reply = await call("once", "same");
+    expect(reply).toMatchObject({ ok: true, result: { delivery: "unconfirmed", started: false } });
+    record("same");
+    expect(await call("once", "same")).toEqual(reply);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(terminal.sent).toHaveLength(1);
+    hc.drafts.add(terminal.address);
+    expect(await call("ambiguous", "later")).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(terminal.sent).toHaveLength(1);
+    expect(terminal.pressed).toEqual([]);
+  });
+});
