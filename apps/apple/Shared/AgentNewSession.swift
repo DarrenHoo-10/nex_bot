@@ -355,7 +355,8 @@ struct AgentNewSessionPage: View {
         guard worktreeOn, worktreeTab == .named else { return nil }
         return activeNamed.first { $0.id == selectedNamedId }
     }
-    private var repoRoot: String { branchInfo?.repoRoot ?? branchInfo?.worktrees.first?.path ?? dir?.path ?? "" }
+    private var gitRoot: String? { branchInfo?.repoRoot ?? branchInfo?.worktrees.first?.path }
+    private var repoRoot: String { gitRoot ?? dir?.path ?? "" }
     private var rawWorktrees: [CliGitWorktree] {
         let live = worktreeBranchInfo?.worktrees ?? []
         return live.isEmpty ? (branchInfo?.worktrees ?? []) : live
@@ -1350,7 +1351,7 @@ struct AgentNewSessionPage: View {
         let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
-                                                branch: wtBranch,
+                                                repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: chosenPermissions, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,

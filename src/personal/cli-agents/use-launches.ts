@@ -16,6 +16,8 @@ export interface LaunchRequest {
   deviceId: string;
   engine: CliEngine;
   cwd: string;
+  /** Main checkout for grouping the pending row, not the directory to launch in. */
+  repoRoot?: string;
   /** a new worktree on this branch; absent runs in `cwd` itself */
   branch?: string;
   /** base branch to create the new worktree from (only with `branch`) */
@@ -73,8 +75,7 @@ export function launchRow(launch: Launch): CliSessionView {
     nativeId: launch.key.split(":")[2] ?? launch.id,
     configDir: "",
     cwd: launch.cwd,
-    // a new worktree belongs to the repository it is made from
-    repoRoot: launch.cwd,
+    repoRoot: launch.repoRoot,
     title: title || "新会话",
     ...(launch.branch || launch.switchBranch ? { gitBranch: launch.branch || launch.switchBranch } : {}),
     ...(launch.permissions ? { permissions: launch.permissions } : {}),

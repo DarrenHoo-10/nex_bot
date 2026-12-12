@@ -1738,6 +1738,36 @@ describe("new session", () => {
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
   });
 
+  it("keeps a named worktree under its main project from the pending row through handoff", async () => {
+    const checkout = String.raw`D:\checkouts\login-fix`;
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } });
+    fixture.fetchBranches.mockImplementation(async (_device: string, cwd: string) => ({
+      git: true, current: cwd === checkout ? "topic" : "main", branches: ["main", "topic"], repoRoot: ALPHA,
+      worktrees: [{ path: ALPHA, branch: "main" }, { path: checkout, branch: "topic" }],
+      namedWorktrees: [{ id: "wt", deviceId: "dev1", repoRoot: ALPHA, path: checkout, name: "登录修复", branch: "topic", createdAt: 1, updatedAt: 1 }],
+    }));
+    let started!: (value: { key: string }) => void;
+    fixture.startSession.mockReturnValue(new Promise(resolve => { started = resolve; }));
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await typeInto(page.querySelector("textarea")!, "检查新登录页");
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    await click([...page.querySelectorAll("label")].find(label => label.textContent === "Worktree")!.querySelector("input"));
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    const projects = () => [...container.querySelectorAll<HTMLElement>(".na-folder strong")].map(header => header.title);
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", checkout, {});
+    expect(projects()).toEqual([ALPHA]);
+    expect(container.querySelector(".na-project")?.textContent).toContain("检查新登录页");
+
+    const real = session({ nativeId: "topic", cwd: checkout, repoRoot: ALPHA, title: "登录页检查" });
+    await act(async () => { started({ key: real.key }); });
+    await flush();
+    await act(async () => { socket.open(); socket.push({ type: "list.delta", upserts: [real], removes: [] }); });
+    await flush();
+    expect(projects()).toEqual([ALPHA]);
+    expect(container.querySelector(".na-project")?.textContent).toContain(real.title);
+  });
+
   it("lets the user name a new worktree (or leave blank for a random name) and lists only named worktrees in MRU order without directory picking", async () => {
     const olderWt = "/work/.nexbot-worktrees/alpha/feat-older";
     const newerWt = "/work/.nexbot-worktrees/alpha/feat-long-term";

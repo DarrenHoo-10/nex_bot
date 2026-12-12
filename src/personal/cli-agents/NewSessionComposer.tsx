@@ -193,7 +193,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setWorktreeDirtyAction(undefined);
   };
 
-  const repoRoot = branchInfo?.repoRoot ?? branchInfo?.worktrees?.[0]?.path ?? dir?.path ?? "";
+  const gitRoot = branchInfo?.repoRoot ?? branchInfo?.worktrees?.[0]?.path;
+  const repoRoot = gitRoot ?? dir?.path ?? "";
   const rawWorktrees = worktreeBranchInfo?.worktrees ?? branchInfo?.worktrees ?? [];
   const canUseNamedWorktrees = canPickBranch;
 
@@ -234,7 +235,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     if (canChoosePermissions && selectedPermissions) saveNewSessionPermission(engine, selectedPermissions);
     const trimmedWorktreeName = newWorktreeName.trim();
     onLaunch({
-      deviceId, engine, cwd: launchCwd, message, files, attach: features.includes("attach"),
+      deviceId, engine, cwd: launchCwd, repoRoot: selectedNamed?.repoRoot ?? gitRoot,
+      message, files, attach: features.includes("attach"),
       ...(dir.create && !selectedNamed && !creatingNewWorktree ? { createDir: true } : {}),
       ...(creatingNewWorktree
         ? {

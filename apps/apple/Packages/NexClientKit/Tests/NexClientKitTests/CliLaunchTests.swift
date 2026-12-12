@@ -29,6 +29,16 @@ final class CliLaunchLogicTests: XCTestCase {
         XCTAssertEqual(CliLaunches.row(switched).gitBranch, "dev")
     }
 
+    func testWorktreePlaceholderUsesMainProjectWithoutChangingLaunchDirectory() {
+        let request = CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/checkouts/topic", repoRoot: "/work/app")
+        let row = CliLaunches.row(CliLaunches.make(request, now: 1))
+        XCTAssertEqual(row.cwd, "/checkouts/topic")
+        XCTAssertEqual(CliSessions.projectRoot(row), "/work/app")
+
+        let legacy = CliLaunchRequest(deviceId: "d1", engine: .codex, cwd: "/work/.nexbot-worktrees/app/topic")
+        XCTAssertEqual(CliSessions.projectRoot(CliLaunches.row(CliLaunches.make(legacy, now: 2))), "/work/app")
+    }
+
     func testCatalogAndCapabilityDecode() throws {
         let json = #"{"models":[{"id":"auto/claude-opus-5-5[1m]","label":"Opus 5.5","efforts":["low","high"]},{"label":"no id"},{"id":"opus","label":"Opus"}],"current":"opus","currentEffort":"high"}"#
         let catalog = try JSONDecoder().decode(CliModelCatalog.self, from: Data(json.utf8))
