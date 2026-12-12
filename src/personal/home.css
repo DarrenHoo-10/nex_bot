@@ -153,11 +153,16 @@
 
 .home-showcase {
   --home-blue: #fff;
-  background-color: #204dda;
+  /* Kept well below the plush's shadow tone (#0639c2) in OKLCH lightness so the NexBot mascot's edges separate, as the NexAgent green does.
+     A soft-light grain gives the blue a matte surface; the base is darkened so the blended average stays near #14215e. */
+  background-color: #0f1a4f;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px;
+  background-blend-mode: soft-light;
   color: #fff;
   transition: background-color .45s;
 }
-.home-showcase[data-mode="NexAgent"] { background-color: #07644d; }
+.home-showcase[data-mode="NexAgent"] { background-color: #07644d; background-image: none; }
 .home-stage {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.23fr);
@@ -189,7 +194,9 @@
 .home-switch button:hover { background: #ffffff1f; }
 .home-switch button[aria-pressed="true"] { color: #121929; background: #fff; }
 .home-switch button:active { transform: scale(.96); }
-#home-description { grid-row: 3; }
+.home-description { grid-row: 3; display: grid; }
+.home-description > * { grid-area: 1 / 1; }
+.home-description-sizer { visibility: hidden; }
 .home-showcase .home-features { margin-top: 36px; display: grid; gap: 22px; }
 .home-features li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px; }
 .home-features svg { margin-top: 3px; stroke-width: 1.8; }

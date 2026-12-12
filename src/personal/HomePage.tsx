@@ -154,6 +154,18 @@ function releaseDate(published?: string) {
 
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
 
+function ModeCopy({ mode }: { mode: typeof modes[number] }) {
+  return <>
+    <h2>{mode.title}</h2>
+    <ul className="home-features">
+      {mode.features.map(({ icon: Icon, title, text }) => <li key={title}>
+        <Icon size={22} aria-hidden="true"/>
+        <div><h3>{title}</h3><p>{text}</p></div>
+      </li>)}
+    </ul>
+  </>;
+}
+
 function ProductFeatures() {
   const [mode, setMode] = useState(modes[0]);
   return <section id="features" className="home-showcase" data-mode={mode.name} aria-label="功能">
@@ -164,14 +176,12 @@ function ProductFeatures() {
           <span aria-hidden="true"><BrandMark size={25} agent={item.name === "NexAgent"}/></span>{item.name}
         </button>)}
       </div>
-      <div id="home-description" aria-live="polite" aria-atomic="true">
-        <h2>{mode.title}</h2>
-        <ul className="home-features">
-          {mode.features.map(({ icon: Icon, title, text }) => <li key={title}>
-            <Icon size={22} aria-hidden="true"/>
-            <div><h3>{title}</h3><p>{text}</p></div>
-          </li>)}
-        </ul>
+      {/* The other modes' copy sits hidden in the same grid cell, so the column keeps the tallest height and the switch does not jump between modes. */}
+      <div className="home-description">
+        {modes.filter(item => item !== mode).map(item => <div key={item.name} className="home-description-sizer" aria-hidden="true">
+          <ModeCopy mode={item}/>
+        </div>)}
+        <div id="home-description" aria-live="polite" aria-atomic="true"><ModeCopy mode={mode}/></div>
       </div>
       <figure className="home-scene" key={mode.name}>
         <ShowcasePortrait agent={mode.name === "NexAgent"}/>
