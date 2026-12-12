@@ -14,6 +14,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ERROR_TEXT,
@@ -73,12 +74,13 @@ import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
 import { lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
+import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
-import { ScreenPromptError, ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
+import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
 import { stopHerdrCoreIfIdle, sweepIdleHerdrCores, type IdleStopOutcome } from "./hc-sweep.ts";
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
@@ -133,7 +135,7 @@ export interface HcLike {
   /** presses keys (`enter`, `esc`, `1`...); answers approval dialogs read off the screen */
   keys?(terminal: string, keys: string[]): Promise<unknown>;
   /** `send` that fails with kind `hc_draft` instead of merging into a local draft */
-  sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void>; giveUpMs?: number }): Promise<HcSendResult>;
+  sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void>; giveUpMs?: number; signal?: AbortSignal }): Promise<HcSendResult>;
   interrupt(terminal: string, params?: { timeout?: number }): Promise<{ outcome: string }>;
   attach(params: HcAttachParams, options?: { autoAck?: boolean }): Promise<TermStream>;
   subscribe(params?: { labels?: Record<string, string> }): Promise<HcSnapshot>;
@@ -317,7 +319,7 @@ const STALE_SWEEP_MS = 10_000;
 /** herdr-core's refusal of a holder whose binary differs from its own (an update replaced the file). */
 const STALE_CORE_BUILD = /not current for core build/i;
 /** Ops that mean someone is using the session now; background reads and scans do not count. */
-const USER_OPS: ReadonlySet<CliOp> = new Set<CliOp>(["continue", "send", "steer", "interrupt", "answer", "attach"]);
+const USER_OPS: ReadonlySet<CliOp> = new Set<CliOp>(["continue", "send", "steer", "compact", "interrupt", "answer", "attach"]);
 /** herdr-core events after which the list of terminals may differ; status, title and size do not matter here */
 const TERMINAL_CHANGES = new Set(["created", "lost", "restarted", "finished", "removed"]);
 const REGISTER_GRACE_MS = 5000;
@@ -352,6 +354,8 @@ export class CliAgentBridge {
   private readonly pendingReplies = new Map<string, StoredReply>();
   private readonly activeStarts = new Map<string, Promise<CliOpResult["start"]>>();
   private readonly busyRefs = new Set<string>();
+  /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
+  private readonly compactions = new Map<string, AbortController>();
   private readonly tasks = new Set<Promise<unknown>>();
   private engines: Array<{ engine: CliEngine; version: string | null }> = [];
   private agyNeedsUpdate = false;
@@ -656,6 +660,7 @@ export class CliAgentBridge {
   /** The herdr-core session follows the Core and workspace this device belongs to. Call before `link()`. */
   setScope(origin: string, workspaceId: string): void {
     if (this.scope.origin === origin && this.scope.workspaceId === workspaceId) return;
+    this.cancelCompactions();
     this.ledger?.close();
     this.ledger = undefined;
     this.transcriptEpochs.clear();
@@ -671,6 +676,7 @@ export class CliAgentBridge {
   /** Core accepted the device: report every session and start watching terminals. */
   link(link: BridgeLink): void {
     if (this.detached) return;
+    if (this.link_ && this.link_ !== link) this.cancelCompactions();
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = link;
@@ -695,6 +701,7 @@ export class CliAgentBridge {
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = null;
+    this.cancelCompactions();
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
@@ -719,6 +726,7 @@ export class CliAgentBridge {
     if (this.detached) return;
     this.detached = true;
     this.link_ = null;
+    this.cancelCompactions();
     this.streams.closeAll("detached");
     this.closeWatches();
     this.ledger?.close();
@@ -1383,6 +1391,7 @@ export class CliAgentBridge {
       if (TERMINAL_CHANGES.has(event.type)) this.scheduleRefresh();
     });
     hc.on("state", (state) => {
+      if (this.hc === hc && state.status !== "ready") this.cancelCompactions();
       if (state.status === "ready") {
         this.hcStatus = "ready";
         this.hcError = "";
@@ -1879,8 +1888,10 @@ export class CliAgentBridge {
         return this.exclusive((args as CliOpArgs["send"]).ref, () => this.opSend(args as CliOpArgs["send"], Date.now() + budget));
       case "steer":
         return this.exclusive((args as CliOpArgs["steer"]).ref, () => this.opSteer(args as CliOpArgs["steer"], Date.now() + budget));
+      case "compact":
+        return this.opCompact(message.args, Date.now() + Math.min(budget, message.deadlineMs) - 100);
       case "interrupt":
-        return this.exclusive((args as CliOpArgs["interrupt"]).ref, () => this.opInterrupt(args as CliOpArgs["interrupt"]));
+        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args), true);
       case "answer":
         return this.opAnswer(args as CliOpArgs["answer"], budget);
       case "git":
@@ -1923,8 +1934,9 @@ export class CliAgentBridge {
     }
   }
 
-  private async exclusive<T>(ref: string, work: () => Promise<T>): Promise<T> {
-    if (this.busyRefs.has(ref)) throw new OpFailure("busy");
+  private async exclusive<T>(ref: string, work: () => Promise<T>, interrupt = false): Promise<T> {
+    if (this.busyRefs.has(ref) || (!interrupt && this.compactions.has(ref))) throw new OpFailure("busy");
+    if (interrupt) this.compactions.get(ref)?.abort();
     this.busyRefs.add(ref);
     try {
       return await work();
@@ -2927,6 +2939,132 @@ export class CliAgentBridge {
     const sent = await this.driver(row.engine)?.sendOutside?.(args, row, steer);
     if (sent) return sent;
     throw new OpFailure("not_in_terminal");
+  }
+
+  private cancelCompactions(): void {
+    for (const op of this.compactions.values()) op.abort();
+  }
+
+  private async opCompact(args: CliOpArgs["compact"], deadline: number): Promise<CliOpResult["compact"]> {
+    if (this.busyRefs.has(args.ref) || this.compactions.has(args.ref)) throw new OpFailure("busy");
+    const op = new AbortController();
+    this.compactions.set(args.ref, op);
+    const stopped = new Promise<never>((_, reject) => {
+      op.signal.addEventListener("abort", () => reject(new OpFailure("unknown", "无法确认压缩结果，请先检查会话记录")), { once: true });
+    });
+    try {
+      // The bridge's outer deadline only stops waiting. Also invalidate a late
+      // beforeSend callback and cancel polling on timeout, Stop or disconnect.
+      const result = await withDeadline(Promise.race([this.sendCompact(args, deadline, op.signal), stopped]), Math.max(1, deadline - Date.now()));
+      this.scheduleRefresh();
+      this.track(this.refreshSessions());
+      return result;
+    } finally {
+      op.abort();
+      this.compactions.delete(args.ref);
+    }
+  }
+
+  /** A native command, never a prompt. In particular, no opSend routing, queue,
+   * automatic resume or fallback, and never use an ordinary user-message ACK. */
+  private async sendCompact({ ref, requestedAt, instructions }: CliOpArgs["compact"], deadline: number, signal: AbortSignal): Promise<CliOpResult["compact"]> {
+    const link = this.link_, hc = this.hc;
+    if (!link || this.detached) throw new OpFailure("device_offline");
+    const { engine, nativeId, configDir } = this.session(ref);
+    if (engine !== "claude" && engine !== "codex") throw new OpFailure("invalid");
+    const address = this.terminalOf(ref);
+    if (!hc || hc.state().status !== "ready") throw new OpFailure("hc_unavailable");
+    const gate = this.terminals.get(address)?.firstCodexInput;
+    const file = this.discovery.transcriptFor(ref);
+    if (!file) throw new OpFailure("read_only", "无法读取会话记录，请稍后重试");
+    const check = (idle: boolean) => {
+      signal.throwIfAborted();
+      if (Date.now() >= deadline) throw new DeadlineError();
+      if (this.detached || this.link_ !== link || this.hc !== hc || hc.state().status !== "ready") throw new OpFailure("device_offline");
+      const row = this.discovery.get(ref), owner = this.terminals.get(address);
+      if (!row || row.liveIn !== "nexbot" || row.terminal !== address || row.sendVia !== "terminal" || row.configDir !== configDir ||
+          row.archived || this.addressFor(ref) !== address || this.discovery.transcriptFor(ref) !== file || owner?.nativeId !== nativeId ||
+          owner.firstCodexInput !== gate || this.modelPathStale(owner)) throw new OpFailure("stopped");
+      if (idle && (row.state !== "idle" || row.waitingFor || this.hooks?.pendingFor(ref) || this.codexQuestions.hasPendingFor(ref) ||
+          (engine === "codex" && this.codexDaemons.hasPendingFor(nativeId)))) throw new OpFailure("busy", "请先等待会话空闲并处理终端提示");
+    };
+    let pid: number | null | undefined;
+    const inspect = async (idle: boolean) => {
+      check(idle);
+      const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+      check(idle);
+      const label = term.labels["nexbot.native"], home = term.labels["nexbot.codex-home"];
+      if (term.state !== "live" || term.address !== address || (pid !== undefined && pid !== term.pid) || term.labels.nexbot !== "1" ||
+          term.labels["nexbot.engine"] !== engine || (label !== nativeId && !(engine === "codex" && label === PENDING_NATIVE_ID)) ||
+          (home && normalizeDir(home, this.platform) !== normalizeDir(configDir, this.platform))) throw new OpFailure("stopped");
+      pid = term.pid;
+      const failed = compactScreenFailure(screen.text);
+      if (!idle) return { failed, frame: "" };
+      const status = term.status;
+      const state = status && typeof status === "object" && "state" in status ? status.state : status;
+      if ((state !== "idle" && state !== "done") || parsePromptScreen(screen.text)) throw new OpFailure("busy", "终端尚未空闲，请稍后重试");
+      if (engine === "codex") {
+        const composer = inspectCodexComposer(screen.text, term.cols);
+        if (composer.frame === null) throw new OpFailure("read_only", CODEX_INPUT_HINTS[composer.reason]);
+        return { failed, frame: composer.frame };
+      }
+      if (!emptyClaudePrompt(screen.text)) throw new OpFailure("read_only", "请确认 Claude 输入框为空");
+      return { failed, frame: "" };
+    };
+    const first = await inspect(true);
+    const poll = await compactReceipt(file, engine, nativeId, requestedAt, signal).catch(() => {
+      throw new OpFailure("read_only", "无法核对压缩记录，请稍后重试");
+    });
+    check(true);
+    if (!poll) return { skipped: true };
+    const text = engine === "claude" && instructions?.trim() ? `/compact ${instructions.trim()}` : "/compact";
+    const giveUpMs = Math.max(1, Math.min(DRAFT_GIVE_UP_MS, Math.floor((deadline - Date.now()) / 2)));
+    const skipped = new Error("already compacted");
+    const unknown = new OpFailure("unknown", "无法确认压缩结果，请先检查会话记录，不要重复操作");
+    const failed = new OpFailure("invalid", "压缩失败，请检查终端后重试");
+    let attempted = false, previousFailure = first.failed;
+    try {
+      await hc.sendGuarded({ terminal: address, text, if: "idle" }, { signal, giveUpMs, beforeSend: async () => {
+        await delay(200, undefined, { signal });
+        const latest = await inspect(true);
+        if (latest.frame !== first.frame) throw new OpFailure("busy", "终端输入框已变化，请稍后重试");
+        previousFailure = latest.failed;
+        const prior = await poll(true).catch(() => "unknown" as const);
+        check(true);
+        if (prior === "complete") throw skipped;
+        if (prior) throw new OpFailure("busy", "会话已变化，请稍后重试");
+        if (Date.now() + giveUpMs >= deadline) throw new DeadlineError();
+        attempted = true;
+      } });
+    } catch (error) {
+      if (error === skipped) return { skipped: true };
+      if (!attempted) throw error;
+      if (error instanceof HcError && (error.kind === "blocked" || error.kind === "status_mismatch" ||
+          (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)))) {
+        throw new OpFailure("busy", "终端未就绪，压缩命令未发送");
+      }
+      // hc_draft also covers a timeout racing a successful paste.
+      throw unknown;
+    }
+    let nextScreen = Date.now() + 1000;
+    try {
+      for (;;) {
+        const result = await poll();
+        check(false);
+        if (result === "complete") return { skipped: false };
+        if (result === "failed") throw failed;
+        if (result === "unknown") throw unknown;
+        if (Date.now() >= nextScreen) {
+          const current = await inspect(false);
+          if (current.failed && !previousFailure) throw failed;
+          previousFailure = current.failed;
+          nextScreen = Date.now() + 1500;
+        }
+        await delay(300, undefined, { signal });
+      }
+    } catch (error) {
+      throw error === failed ? failed : unknown;
+    }
   }
 
   /** Only submit to a stable empty composer. No probe keystrokes, daemon fallback or second Enter. */

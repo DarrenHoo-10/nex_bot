@@ -7,6 +7,14 @@ const action = (i: number): CliItem => ({ kind: "tool", id: `t${i}`, name: "Bash
 const answer = (i: number): CliItem => ({ kind: "assistant", id: `a${i}`, text: `answer ${i}`, ts: i, seq: i });
 
 describe("conversation and execution are separate feeds", () => {
+  it("keeps a confirmed compaction beside the final response without the command or its instructions", () => {
+    const turns = projectConversation([user(1), answer(2), { kind: "user", id: "cmd", text: "/compact 保留设计", ts: 3 },
+      { kind: "notice", id: "n", level: "info", text: "上下文已压缩 · 527K → 38K", ts: 4 }], false);
+    expect(turns).toHaveLength(1);
+    expect(turns[0].items.map(i => i.id)).toEqual(["u1", "a2", "n"]);
+    expect(turns[0].details).toEqual([]);
+  });
+
   it("returns 20 complete turns even if the last one is thousands of steps long", () => {
     const raw = Array.from({ length: 20 }, (_, i) => [user(i * 2 + 1), answer(i * 2 + 2)]).flat();
     const turns = projectConversation([...raw, user(41), ...Array.from({ length: 1200 }, (_, i) => action(i + 42)), answer(1242)], false);

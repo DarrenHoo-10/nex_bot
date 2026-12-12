@@ -114,8 +114,11 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
 
 export interface ContextTelemetryPopoverProps {
   usage: CliContextUsage | undefined;
+  heading?: string;
   modelName?: string;
   telemetry?: ComposerTelemetryData;
+  onCompact?(): void;
+  compactOutstanding?: boolean;
 }
 
 function formatTick(tokens: number): string {
@@ -128,11 +131,11 @@ function formatTick(tokens: number): string {
 
 function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "high" | "full" {
   if (!usage?.window) return "none";
-  const share = Math.min(1, usage.used / usage.window);
+  const share = usage.used / usage.window;
   return share >= 0.9 ? "full" : share >= 0.7 ? "high" : "low";
 }
 
-export function ContextTelemetryPopover({ usage, modelName, telemetry }: ContextTelemetryPopoverProps) {
+export function ContextTelemetryPopover({ usage, heading = "上下文窗口", modelName, telemetry, onCompact, compactOutstanding }: ContextTelemetryPopoverProps) {
   const [providerId, setProviderId] = useState<string>(telemetry?.preferredProviderId ?? telemetry?.providers[0]?.id ?? "");
   const [hoveredWindow, setHoveredWindow] = useState<string | null>(null);
 
@@ -143,8 +146,10 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
     }
   }, [telemetry?.providers, telemetry?.preferredProviderId, providerId]);
 
-  const share = usage?.window ? Math.min(1, usage.used / usage.window) : null;
-  const pct = share !== null ? Math.round(share * 100) : 0;
+  const share = usage?.window ? usage.used / usage.window : null;
+  const pct = (share ?? 0) * 100;
+  const fillPct = Math.min(100, pct);
+  const percentText = `${Math.round(pct)}%`;
   const level = contextLevel(usage);
 
   const activeProvider = useMemo(() => {
@@ -182,11 +187,11 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
       <div className="na-tube-col" aria-hidden="true">
         <div className="na-tube-head">
           <span className="na-tube-tag">CTX</span>
-          <span className="na-tube-pct">{share === null ? "--" : `${pct}%`}</span>
+          <span className="na-tube-pct">{share === null ? "--" : percentText}</span>
         </div>
         <div className="na-tube-stage">
           <div className="na-tube-glass">
-            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, pct)}%` }}>
+            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, fillPct)}%` }}>
               <span className="na-tube-meniscus" />
               <span className="na-tube-bubble na-tb-1" />
               <span className="na-tube-bubble na-tb-2" />
@@ -208,28 +213,25 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
 
       <div className="na-ctx-main">
         <div className="na-ctx-top">
-          <b>上下文窗口</b>
+          <b>{heading}</b>
           {usage ? (
-            <strong>{share !== null ? `${pct}%` : formatCompactTokens(usage.used)}</strong>
+            <strong>{share !== null ? percentText : formatCompactTokens(usage.used)}</strong>
           ) : null}
         </div>
 
-        {usage ? (
-          <>
-            {share !== null ? (
-              <div className="na-context-bar na-ctx-bar">
-                <span style={{ width: `${Math.max(2, share * 100)}%` }} />
-              </div>
-            ) : null}
+        {share !== null && <div className="na-context-bar na-ctx-bar">
+          <span style={{ width: `${Math.max(2, fillPct)}%` }} />
+        </div>}
+        <div className="na-ctx-usage">
+          {usage ? (
             <small className="na-ctx-sub">
               {share === null
                 ? `已用 ${formatCompactTokens(usage.used)} tokens`
                 : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
             </small>
-          </>
-        ) : (
-          <small role="status" className="na-ctx-empty">暂无记录</small>
-        )}
+          ) : <small role="status" className="na-ctx-empty">暂无记录</small>}
+          {onCompact && <button type="button" className="na-ctx-compact" aria-label="压缩上下文" disabled={compactOutstanding} onClick={onCompact}>压缩</button>}
+        </div>
 
         {hasTelemetryDetails ? (
           <div className="na-ctx-rows">

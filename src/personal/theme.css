@@ -5258,6 +5258,52 @@
     font-variant-numeric: tabular-nums;
     color: var(--na-ink);
   }
+  .na-stage .cli-app .na-ctx-usage {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .na-stage .cli-app .na-ctx-usage .na-ctx-compact {
+    position: relative;
+    flex: none;
+    width: 44px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    text-align: center;
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--na-send-fg);
+    background: var(--na-send-bg);
+  }
+  .na-stage .cli-app .na-ctx-compact::after {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+  .na-stage .cli-app .na-ctx-compact:enabled:hover { opacity: 0.85; }
+  .na-stage .cli-app .na-ctx-compact:disabled { opacity: 0.5; cursor: default; }
+  .na-stage .cli-app .na-compact-status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 32px;
+    color: var(--na-muted);
+    font-size: 12px;
+  }
+  .na-stage .cli-app .na-compact-status button {
+    background: transparent;
+    border: 0;
+    padding: 8px 6px;
+    color: var(--na-ink);
+    cursor: pointer;
+  }
+  .na-stage .cli-app .na-compact-status button:enabled:hover { text-decoration: underline; }
+  .na-stage .cli-app .na-compact-status button:disabled { opacity: 0.5; cursor: default; }
   .na-stage .cli-app .na-ctx-sub,
   .na-stage .cli-app .na-ctx-empty {
     padding: 0;

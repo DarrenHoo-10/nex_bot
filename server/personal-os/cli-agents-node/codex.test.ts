@@ -311,6 +311,17 @@ describe("CodexScanner window and segments", () => {
     expect((await scan(scanner)).map((r) => r.nativeId)).toEqual([ID(2)]);
   });
 
+  it("does not display a stale pre-compaction measurement until Codex reports the new usage", async () => {
+    const usage = (total_tokens: number) => ({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { total_tokens } } } });
+    const boundary = { type: "compacted", payload: { replacement_history: [] } };
+    rollout(ID(9), [meta(ID(9)), usage(500000), boundary, event("task_complete")]);
+    rollout(ID(10), [meta(ID(10)), usage(500000), boundary, usage(32000), event("task_complete")]);
+    const rows = await scan(new CodexScanner(home, writerOf("no")));
+    expect(rows.find(r => r.nativeId === ID(9))).toBeDefined();
+    expect(rows.find(r => r.nativeId === ID(9))?.context).toBeUndefined();
+    expect(rows.find(r => r.nativeId === ID(10))?.context?.used).toBe(32000);
+  });
+
   it("scans back past large trailing lines to recover token_count context usage", async () => {
     rollout(ID(9), [
       meta(ID(9)),

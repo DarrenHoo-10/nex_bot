@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
-import { claudeUsed, claudeWindow } from "./context-usage.ts";
+import { claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
@@ -490,12 +490,16 @@ export async function parseTranscriptEdges(
       if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
     }
     let lastTs: number | undefined;
+    let compacted = false;
     for (const rec of tail) {
       if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
       if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
       else if (rec.type === "agent-name" && typeof rec.agentName === "string") entry.agentName = rec.agentName.trim() || undefined;
       else if (rec.type === "mode" && typeof rec.mode === "string") entry.mode = rec.mode;
-      else if (rec.type === "assistant") {
+      else if (rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
+        compacted = true;
+        entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
+      } else if (rec.type === "assistant") {
         const model = text(asRec(rec.message)?.model);
         if (model && model !== "<synthetic>") entry.model = model;
         // a subagent's request counts against its own context, not the session's
@@ -510,12 +514,12 @@ export async function parseTranscriptEdges(
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
     }
     // Large trailing attachment/system records can push the latest assistant record past EDGE_BYTES.
-    if (tailFrom > 0 && tailBuf && (!entry.contextUsed || !entry.model)) {
+    if (tailFrom > 0 && tailBuf && ((!compacted && !entry.contextUsed) || !entry.model)) {
       const firstNl = tailBuf.indexOf(0x0a);
       let carry: Buffer = firstNl >= 0 ? tailBuf.subarray(0, firstNl) : tailBuf;
       let cursor = tailFrom;
       const stopAt = Math.max(0, size - MAX_CONTEXT_LOOKBACK);
-      while (cursor > stopAt && (!entry.contextUsed || !entry.model)) {
+      while (cursor > stopAt && ((!compacted && !entry.contextUsed) || !entry.model)) {
         const nextFrom = Math.max(stopAt, cursor - CONTEXT_SCAN_STEP);
         const chunk = await readRange(handle, nextFrom, cursor - nextFrom);
         const combined = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
@@ -530,12 +534,16 @@ export async function parseTranscriptEdges(
         const recs = jsonLines(parseSlice, false);
         for (let i = recs.length - 1; i >= 0; i -= 1) {
           const rec = recs[i];
+          if (!entry.contextUsed && !compacted && rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
+            compacted = true;
+            entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
+          }
           if (rec.type !== "assistant") continue;
           if (!entry.model) {
             const model = text(asRec(rec.message)?.model);
             if (model && model !== "<synthetic>") entry.model = model;
           }
-          if (!entry.contextUsed && rec.isSidechain !== true) {
+          if (!entry.contextUsed && !compacted && rec.isSidechain !== true) {
             const used = claudeUsed(asRec(rec.message)?.usage);
             if (used) entry.contextUsed = used;
           }

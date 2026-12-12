@@ -720,10 +720,15 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"];
+
+export function canCompactSession(session: CliSessionView, features?: readonly string[]): boolean {
+  return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
+    session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex");
+}
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -1004,6 +1009,7 @@ export const CLI_OPS = [
   "start",
   "continue",
   "send",
+  "compact",
   "steer",
   "interrupt",
   "answer",
@@ -1065,6 +1071,7 @@ export interface CliOpArgs {
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode };
   send: { ref: CliSessionRef; text: string };
+  compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
   steer: { ref: CliSessionRef; text: string };
@@ -1227,6 +1234,8 @@ export interface CliOpResult {
   /** `held`: an idle Claude session outside nex_bot's terminals did not take the message in; Claude Code
    * holds it until someone allows it on that computer (with `unconfirmed`). */
   send: { turn: number; started: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean };
+  /** `skipped` means the device observed a compact boundary while the request was queued. */
+  compact: { skipped: boolean };
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
@@ -1262,6 +1271,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   start: 30_000,
   continue: 30_000,
   send: 70_000,
+  compact: 300_000,
   steer: 70_000,
   interrupt: 10_000,
   answer: 10_000,
@@ -1289,6 +1299,7 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "start",
   "continue",
   "send",
+  "compact",
   "steer",
   "interrupt",
   "answer",
@@ -1333,6 +1344,7 @@ export const CLI_QUEUE_STATUSES: readonly CliQueueStatus[] = [
 
 export interface CliQueueEntryView {
   id: string;
+  command?: "compact";
   clientMessageId?: string;
   delivery?: CliDeliveryAction;
   seq: number;
@@ -1870,6 +1882,7 @@ function queueEntry(value: unknown): CliQueueEntryView {
     text: str(o.text, MAX_SEND_TEXT),
     clientMessageId: optStr(o, "clientMessageId", 128, 1),
     delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY_ACTIONS) : undefined,
+    command: present(o, "command") ? oneOf(o.command, ["compact"] as const) : undefined,
     status: oneOf(o.status, CLI_QUEUE_STATUSES),
     version: int(o.version, 0, COUNTER_MAX),
     createdAt: int(o.createdAt, 0, COUNTER_MAX),
@@ -2131,6 +2144,13 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
     return { ref: ref(o.ref), text };
   },
+  compact: (o) => {
+    const session = ref(o.ref);
+    if (!session.startsWith("claude:") && !session.startsWith("codex:")) fail();
+    const instructions = optStr(o, "instructions", 4096, 1);
+    if (instructions && (!session.startsWith("claude:") || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(instructions))) fail();
+    return pick({ ref: session, requestedAt: int(o.requestedAt, 1, COUNTER_MAX), instructions });
+  },
   steer: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
@@ -2188,6 +2208,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       nativeQueued: optBool(o, "nativeQueued"),
       held: optBool(o, "held"),
     }),
+  compact: (o) => ({ skipped: bool(o.skipped) }),
   steer: (o) => pick({ accepted: bool(o.accepted), started: optBool(o, "started"), delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY) : undefined }),
   interrupt: (o) => ({ outcome: str(o.outcome, CLI_LIMITS.reason) }),
   // a device that answers with an empty result still counts as delivered
@@ -2571,7 +2592,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           opId: str(o.opId, CLI_LIMITS.opId, 1),
           op,
           args,
-          deadlineMs: int(o.deadlineMs, 1, CLI_LIMITS.deadlineMs),
+          deadlineMs: int(o.deadlineMs, 1, op === "compact" ? CLI_OP_TIMEOUT_MS.compact : CLI_LIMITS.deadlineMs),
         } as CoreCliMessage;
       }
       case "cli.term.open":
@@ -2794,7 +2815,12 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
  * line, its arguments, its local output or the caveat Claude Code writes before them. */
 const CLI_COMMAND_RECORD = /^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>\s*)+$/;
 export function isCliCommandRecord(text: string): boolean {
-  return CLI_COMMAND_RECORD.test(text);
+  return CLI_COMMAND_RECORD.test(text) || /^\/compact(?:[ \t][^\r\n]*)?$/i.test(text.trim());
+}
+
+export const CLI_COMPACT_TEXT = "上下文已压缩";
+export function isCliCompactNotice(text: string): boolean {
+  return text === CLI_COMPACT_TEXT || text.startsWith(`${CLI_COMPACT_TEXT} · `);
 }
 
 /** The line Claude Code records when the user stops a turn ("[Request interrupted by user]", or "… for tool use"

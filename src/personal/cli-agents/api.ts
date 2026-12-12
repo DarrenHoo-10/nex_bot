@@ -540,6 +540,7 @@ export interface CliWorkbenchSession {
 
 export interface CliQueueEntry {
   id: string;
+  command?: "compact";
   clientMessageId?: string;
   delivery?: "send" | "queue" | "steer";
   seq: number;
@@ -595,9 +596,9 @@ export function parseWorkbenchRows(value: unknown): CliWorkbenchSession[] {
   return Array.isArray(value) ? value.map(parseWorkbench).filter((row): row is CliWorkbenchSession => row !== null) : [];
 }
 
-function parseQueue(value: unknown): CliQueue | null {
+function queueResponse({ queue: value }: { queue: unknown }): CliQueue {
   const row = value && typeof value === "object" ? value as Record<string, unknown> : null;
-  if (!row || typeof row.workbenchId !== "string" || typeof row.sessionKey !== "string") return null;
+  if (!row || typeof row.workbenchId !== "string" || typeof row.sessionKey !== "string") throw new CliApiError("队列状态读取失败");
   const entries = Array.isArray(row.entries) ? row.entries : [];
   return {
     workbenchId: row.workbenchId,
@@ -609,6 +610,7 @@ function parseQueue(value: unknown): CliQueue | null {
       .map((entry) => ({
         id: String(entry.id),
         seq: Number(entry.seq) || 0,
+        command: entry.command === "compact" ? "compact" : undefined,
         clientMessageId: typeof entry.clientMessageId === "string" ? entry.clientMessageId : undefined,
         delivery: entry.delivery === "queue" || entry.delivery === "send" || entry.delivery === "steer" ? entry.delivery : undefined,
         text: typeof entry.text === "string" ? entry.text : "",
@@ -624,10 +626,11 @@ function parseQueue(value: unknown): CliQueue | null {
 }
 
 export async function fetchQueue(key: CliSessionKey): Promise<CliQueue> {
-  const data = await call<Record<string, unknown>>(`/queue?key=${encodeURIComponent(key)}`, undefined, "GET");
-  const queue = parseQueue(data.queue);
-  if (!queue) throw new CliApiError("队列状态读取失败");
-  return queue;
+  return queueResponse(await call(`/queue?key=${encodeURIComponent(key)}`, undefined, "GET"));
+}
+
+export async function compactSession(key: CliSessionKey, options: { instructions?: string } | { retryEntryId: string; expectedVersion: number }): Promise<CliQueue> {
+  return queueResponse(await call("/compact", { key, requestId: crypto.randomUUID(), ...options }));
 }
 
 export async function fetchGit(key: CliSessionKey): Promise<CliGitInfo> {

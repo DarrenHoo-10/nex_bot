@@ -77,6 +77,64 @@ it.each(["codex", "claude"] as const)("finds a %s skill by partial name and desc
   expect(onSend).toHaveBeenCalledWith(invocation + "\n\n分析这个项目");
 });
 
+it.each(["claude", "codex"] as const)("picks /compact before skills load and submits it separately on %s", async engine => {
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  if (engine === "claude") fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ engine, nativeId: "compact-picker" }), features: engine === "claude" ? ["compact", "skills"] : ["compact"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  const first = () => container.querySelector<HTMLButtonElement>("[data-skill-result]")!;
+  for (const query of ["/", "/comp", "/压缩", "/上下文"]) {
+    await type(query);
+    expect(first().textContent).toContain("/compact");
+    expect(first().textContent).toContain("压缩上下文");
+  }
+  await act(async () => first().click());
+  expect(area().value).toBe("");
+  expect(container.querySelector(".na-skill-chip")?.textContent).toBe("压缩上下文 ×");
+  if (engine === "claude") expect(area().placeholder).toBe("希望保留什么？（选填）");
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-skill-chip")!.click());
+  await type(engine === "claude" ? "/压缩" : "/comp");
+  await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+  expect(container.querySelector(".na-skill-chip")).not.toBeNull();
+  expect(onCompact).not.toHaveBeenCalled();
+  if (engine === "claude") await type("保留接口约定");
+  await submit();
+  expect(onCompact).toHaveBeenCalledWith(engine === "claude" ? "保留接口约定" : undefined);
+  expect(container.querySelector(".na-skill-chip")).toBeNull();
+  expect(area().value).toBe("");
+  await type("/compact 保留接口约定");
+  await submit();
+  expect(onCompact).toHaveBeenCalledTimes(engine === "claude" ? 2 : 1);
+  expect(area().value).toBe(engine === "claude" ? "" : "/compact 保留接口约定");
+  expect(onSend).not.toHaveBeenCalled();
+  await type("");
+});
+
+it("keeps notes and draft independent of the context button and refuses a mixed /compact", async () => {
+  const notes = [{ id: "note", message: "turn", start: 0, end: 4, quote: "片段", body: "批注", num: 1 }];
+  const onNotes = vi.fn();
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "compact-notes" }), features: ["compact"], notes, onNotes, onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("草稿内容");
+  await act(async () => container.querySelector<HTMLButtonElement>("[aria-label=上下文用量]")!.click());
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-ctx-compact")!.click());
+  expect(onCompact).toHaveBeenCalledWith();
+  expect(area().value).toBe("草稿内容");
+  await type("/compact");
+  await submit();
+  expect(onCompact).toHaveBeenCalledTimes(1);
+  expect(onNotes).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(area().value).toBe("/compact");
+  await type("");
+});
+
 it("clears pending annotations from the open list and keeps the message draft", async () => {
   const pending = [{ id: "note", message: "turn", start: 0, end: 4, quote: "原文片段", body: "批注", num: 1 }];
   const onNotes = vi.fn();

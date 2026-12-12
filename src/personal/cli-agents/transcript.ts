@@ -1,6 +1,6 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { isCliCommandRecord, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
+import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
@@ -401,6 +401,15 @@ export type Block =
   | { kind: "activity"; id: string; items: ActivityItem[] }
   | { kind: "notice"; id: string; level: "info" | "error"; text: string; /** a model call that failed for good */ failure?: boolean };
 
+/** The native boundary and summary may straddle two projected turns. Keep the first
+ * block in place, but prefer a notice with the before/after token counts. */
+function mergeCompactNotice(previous: Block | undefined, next: { level: string; text: string }) {
+  if (previous?.kind !== "notice" || previous.level !== "info" || next.level !== "info" ||
+    !isCliCompactNotice(previous.text) || !isCliCompactNotice(next.text)) return false;
+  if (previous.text === CLI_COMPACT_TEXT) previous.text = next.text;
+  return true;
+}
+
 /** One block per user or assistant message, one per notice, and one block for
  * each run of adjacent tool calls and thinking. Turn markers only matter when
  * the turn was interrupted. */
@@ -426,9 +435,7 @@ export function groupItems(items: readonly CliItem[]): Block[] {
       }
       case "notice": {
         if (!item.text) break;
-        const previous = blocks.at(-1);
-        if (item.level === "info" && item.text === "上下文已压缩" && previous?.kind === "notice" &&
-            previous.level === item.level && previous.text === item.text) break;
+        if (mergeCompactNotice(blocks.at(-1), item)) break;
         const reason = item.level === "error" ? modelFailureReason(item.text) : null;
         blocks.push(reason
           ? { kind: "notice", id: item.id, level: "error", text: "模型调用失败：" + reason, failure: true }
@@ -493,7 +500,7 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
     }
     const blocks = groupItems(visible).filter(block => block.kind !== "activity" && !(block.kind === "assistant" && block.item.replyPhase === "commentary"));
     const first = blocks[0];
-    if (first?.kind === "notice" && first.text === "上下文已压缩" && previous?.kind === "notice" && previous.text === first.text) blocks.shift();
+    if (first?.kind === "notice" && mergeCompactNotice(previous, first)) blocks.shift();
     if (info.state === "aborted" && !blocks.some(block => block.kind === "notice" || (block.kind === "user" && isInterruptRecord(block.item.text)))) {
       blocks.push({ kind: "notice", level: "info", id: `aborted:${id}`, text: "已中断" });
     }

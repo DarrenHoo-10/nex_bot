@@ -7,9 +7,11 @@
 // dispatch ends uncertain, and never re-sends an entry whose outcome nobody
 // can confirm. Core owns the queue: the device only ever sees one send, steer
 // or interrupt at a time, through the hub.
+import { createHash } from "node:crypto";
 import {
   CLI_LIMITS,
   cliQuestionToSteer,
+  parseCliOpArgs,
   type CliDelivery,
   type CliDeliveryAction,
   type CliErrorCode,
@@ -99,6 +101,10 @@ export interface CliNoteView {
 
 const MAX_NOTES_PER_SESSION = 500;
 
+// Ordinary messages are numbered from 1. Slot 0 runs once, before pending messages, never as guidance.
+const COMPACT_SEQ = 0;
+const isCompact = (row: Row): boolean => row.seq === COMPACT_SEQ;
+
 /** An op that reached the device: the id survives a rejection, so an uncertain
  * outcome can be reconciled against the op row later. */
 class DispatchFailure extends Error {
@@ -160,6 +166,17 @@ export class CliAgentWorkbench {
          )`,
       now(),
     );
+    // The terminal may already have received the command when Core stopped.
+    for (const row of store.all("SELECT id,workbench_id FROM cli_agent_outbox WHERE seq=? AND status='claimed'", COMPACT_SEQ)) {
+      store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=?", now(), row.id);
+      this.pause(String(row.workbench_id), "uncertain");
+      this.reconcileUncertain(String(row.workbench_id));
+    }
+    this.detach.add(hub.onRequests(message => {
+      if (message.type !== "request.resolved") return;
+      const row = this.find(message.key);
+      if (row && this.compactEntry(String(row.id))?.status === "pending") this.pump(String(row.id));
+    }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
@@ -472,12 +489,14 @@ export class CliAgentWorkbench {
     this.clearStaleStoppedPause(workbenchId);
     const queueState = this.queueState(workbenchId);
     const outside = isOutsideChannel(session);
+    const afterCompact = outside ? undefined : this.compactEntry(workbenchId);
+    if (input.delivery === "steer" && afterCompact?.status === "claimed") throw new CliOpError("busy");
     const endedGuide = input.delivery === "steer" && session.state === "idle" && !input.questionId && !input.interruptWaiting && !this.pendingRequests(key).length;
     if (input.delivery === "steer") {
       if (queueState.paused && queueState.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
       if (!endedGuide) this.requireSteering(session, input, input.text);
     }
-    if (input.delivery === "send" && !outside) {
+    if (input.delivery === "send" && !outside && !afterCompact) {
       if (this.interruptingForSteer.has(key)) throw new CliOpError("busy");
       if (session.state === "stopped") throw new CliOpError("stopped");
       if (session.state === "running" || session.state === "waiting") throw new CliOpError("busy", "当前轮次还在运行");
@@ -488,7 +507,7 @@ export class CliAgentWorkbench {
       this.images?.publish(input.text, session.deviceId);
       return this.insertEntry(workbenchId, key, input, { status: "pending" });
     });
-    if (input.delivery === "queue" || endedGuide) {
+    if (input.delivery === "queue" || endedGuide || (input.delivery === "send" && afterCompact)) {
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
       return this.submitResult(this.entryRow(entryId), null);
@@ -571,6 +590,17 @@ export class CliAgentWorkbench {
       const entry = this.entryRow(entryId);
       const body = this.entryBody(entry);
       const message = typeof body.text === "string" ? body.text : "";
+      if (isCompact(entry)) {
+        const session = this.hub.session(key);
+        if (!session || !this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
+        if (op !== "send" || (message !== "/compact" && !message.startsWith("/compact "))) throw new CliOpError("invalid");
+        const instructions = message.slice("/compact".length).trim();
+        const { opId } = await this.hub.opTracked(actor, deviceId, key, "compact", {
+          ref, requestedAt: Number(entry.created_at), ...(instructions ? { instructions } : {}),
+        }, id => this.store.run("UPDATE cli_agent_outbox SET op_id=? WHERE id=?", id, entryId));
+        this.store.run("UPDATE cli_agent_outbox SET status='confirmed',op_id=?,version=version+1,updated_at=? WHERE id=?", opId, now(), entryId);
+        return null;
+      }
       if (questionId !== undefined) {
         // Claude receives the deny reason as tool feedback within the current turn.
         await this.hub.answer(actor, questionId, "deny", undefined, questionGuidance(message));
@@ -630,10 +660,11 @@ export class CliAgentWorkbench {
     return row && row.op_id !== null ? String(row.op_id) : null;
   }
 
-  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus }): string {
+  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string }): string {
     const at = now();
     const entryId = id();
-    const seq = Number(this.store.get("SELECT next_seq FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId)?.next_seq ?? 1);
+    const next = Number(this.store.get("SELECT next_seq FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId)?.next_seq ?? 1);
+    const seq = extra.compactFingerprint ? COMPACT_SEQ : next;
     this.store.transaction(() => {
       this.store.insert("cli_agent_outbox", {
         id: entryId, workbench_id: workbenchId, session_key: key, seq,
@@ -647,11 +678,11 @@ export class CliAgentWorkbench {
         `INSERT INTO cli_agent_queue_state(workbench_id,session_key,paused,pause_reason,next_seq,updated_at)
          VALUES(?,?,0,NULL,?,?)
          ON CONFLICT(workbench_id) DO UPDATE SET next_seq=excluded.next_seq,updated_at=excluded.updated_at`,
-        workbenchId, key, seq + 1, at,
+        workbenchId, key, extra.compactFingerprint ? next : next + 1, at,
       );
       this.store.insert("cli_agent_send_requests", {
         request_id: input.requestId,
-        fingerprint: fingerprintOf({ key, ...input }),
+        fingerprint: extra.compactFingerprint ?? fingerprintOf({ key, ...input }),
         outbox_id: entryId, created_at: at,
       });
     });
@@ -667,9 +698,56 @@ export class CliAgentWorkbench {
   // -------------------------------------------------------------------------
   // Queue commands
 
+  private compactEntry(workbenchId: string): Row | undefined {
+    return this.store.get(
+      "SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND seq=? AND status IN ('pending','claimed','uncertain','failed') LIMIT 1",
+      workbenchId, COMPACT_SEQ,
+    );
+  }
+
+  compact(key: string, requestId: string, instructions?: string, retry?: WorkbenchEntryInput): CliQueueView {
+    const session = this.hub.session(key);
+    if (!session) throw new CliOpError("not_found");
+    if (!session.online) throw new CliOpError("device_offline");
+    this.hub.requireFeature(session.deviceId, "compact");
+    if (!this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
+    const focus = instructions?.trim().replace(/\s+/gu, " ") || undefined;
+    if (focus && focus.length > 4096) throw new CliOpError("too_large");
+    if (!parseCliOpArgs("compact", { ref: parseCliKey(key)?.ref, instructions: focus, requestedAt: now() })) throw new CliOpError("invalid");
+    const workbenchId = String(this.ensureSession(key).id);
+    const fingerprint = createHash("sha256").update(JSON.stringify({ key, command: "compact", focus, retry })).digest("hex");
+    const previous = this.store.get("SELECT fingerprint FROM cli_agent_send_requests WHERE request_id=?", requestId);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) throw new CliOpError("conflict");
+      return this.queueForWorkbench(workbenchId);
+    }
+    const existing = this.compactEntry(workbenchId);
+    if (retry && (!existing || existing.id !== retry.entryId || existing.status !== "failed" || existing.version !== retry.expectedVersion)) {
+      throw new CliOpError("conflict");
+    }
+    if (!retry && existing) throw new CliOpError("busy");
+    this.clearStaleStoppedPause(workbenchId);
+    const text = existing ? this.entryText(existing) : focus ? `/compact ${focus}` : "/compact";
+    this.store.transaction(() => {
+      if (existing) this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=?", now(), existing.id);
+      this.insertEntry(workbenchId, key, { requestId, text, clientMessageId: id(), delivery: "queue" }, { status: "pending", compactFingerprint: fingerprint });
+    });
+    if (retry) this.clearCompactPause(workbenchId);
+    this.pushQueue(workbenchId);
+    this.pump(workbenchId);
+    return this.queueForWorkbench(workbenchId);
+  }
+
+  private clearCompactPause(workbenchId: string): void {
+    this.store.run(`UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=?
+      WHERE workbench_id=? AND pause_reason IN ('failed','uncertain')
+      AND NOT EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status IN ('uncertain','failed'))`, now(), workbenchId, workbenchId);
+  }
+
   /** Edits a pending or definitively failed entry. A paused queue still needs to be resumed. */
   editEntry(input: WorkbenchEntryInput, text: string): CliQueueEntryView {
     const row = this.entryRow(input.entryId);
+    if (isCompact(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，可编辑后重发");
     this.store.transaction(() => {
       const changes = Number(this.store.run(
@@ -687,15 +765,17 @@ export class CliAgentWorkbench {
   /** Withdraws a queued entry; terminal state, the consumer never dispatches it. */
   withdrawEntry(input: WorkbenchEntryInput): CliQueueEntryView {
     const row = this.entryRow(input.entryId);
-    if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，不能撤回");
+    if (row.status !== "pending" && row.status !== "failed" && !(isCompact(row) && row.status === "uncertain")) throw new CliOpError("conflict", "条目已投递，不能撤回");
     const changes = Number(this.store.run(
-      "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status IN ('pending','failed') AND version=?",
-      now(), input.entryId, input.expectedVersion,
+      "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status=? AND version=?",
+      now(), input.entryId, row.status, input.expectedVersion,
     ).changes);
     if (!changes) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
     this.clearStaleStoppedPause(workbenchId);
+    if (isCompact(row) && row.status !== "pending") this.clearCompactPause(workbenchId);
     this.pushQueue(workbenchId);
+    if (isCompact(row)) this.pump(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
   }
 
@@ -706,6 +786,7 @@ export class CliAgentWorkbench {
   async steerEntry(input: WorkbenchEntryInput, expectedTurnId?: string, waitingSteer: WaitingSteer = {}): Promise<CliQueueEntryView> {
     void expectedTurnId;
     const row = this.entryRow(input.entryId);
+    if (isCompact(row)) throw new CliOpError("invalid");
     if (["claimed", "sent", "confirmed"].includes(String(row.status))) return this.entryView(row);
     if (row.status !== "pending" || Number(row.version) !== input.expectedVersion) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
@@ -713,6 +794,7 @@ export class CliAgentWorkbench {
     const key = String(wb?.session_key ?? row.session_key);
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.compactEntry(workbenchId)?.status === "claimed") throw new CliOpError("busy");
     const queue = this.queueState(workbenchId);
     if (queue.paused && queue.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
     if (session.state === "idle" && !waitingSteer.questionId && !waitingSteer.interruptWaiting && !this.pendingRequests(key).length) {
@@ -868,6 +950,7 @@ export class CliAgentWorkbench {
       id: String(row.id),
       seq: Number(row.seq),
       clientMessageId: String(row.client_message_id),
+      ...(isCompact(row) ? { command: "compact" as const } : {}),
       delivery: row.delivery as CliQueueEntryView["delivery"],
       text: typeof body.text === "string" ? body.text : "",
       ...(row.status === "failed" && row.error_code === "read_only" && isCodexInputHint(body.errorMessage) ? { errorMessage: body.errorMessage } : {}),
@@ -878,6 +961,11 @@ export class CliAgentWorkbench {
     };
     if (row.revises_message_id !== null) view.revisesMessageId = String(row.revises_message_id);
     if (row.error_code !== null) view.errorCode = String(row.error_code) as CliErrorCode;
+    if (view.command === "compact" && view.status === "failed" && !view.errorMessage) {
+      if (view.errorCode === "read_only") view.errorMessage = "请检查终端和会话记录";
+      if (view.errorCode === "busy") view.errorMessage = "请等待终端空闲";
+      if (view.errorCode === "stopped" || view.errorCode === "not_in_terminal") view.errorMessage = "终端已变更，请检查会话";
+    }
     return view;
   }
 
@@ -940,6 +1028,7 @@ export class CliAgentWorkbench {
       return;
     }
     if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.interruptingForSteer.has(key)) return;
+    if (isCompact(head) && this.pendingRequests(key).length) return;
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_outbox SET status='claimed',version=version+1,updated_at=? WHERE id=? AND status='pending'",
       now(), head.id,
@@ -963,7 +1052,7 @@ export class CliAgentWorkbench {
     if (failure.code === "unknown") {
       this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=?", failure.opId, now(), head.id);
       this.pause(workbenchId, "uncertain");
-    } else if (failure.code === "device_offline" || failure.code === "busy") {
+    } else if (failure.code === "device_offline" || (failure.code === "busy" && !isCompact(head))) {
       // nothing left Core: the entry goes back to pending and waits
       this.store.run("UPDATE cli_agent_outbox SET status='pending',version=version+1,updated_at=? WHERE id=?", now(), head.id);
     } else {
@@ -1055,7 +1144,7 @@ export class CliAgentWorkbench {
       // unknown. It is not a definite failure and must not become editable.
       if (!op || (op.status !== "succeeded" && (op.status !== "failed" || !op.error_code || op.error_code === "unknown"))) continue;
       const result = event?.ok && event.opId === row.op_id && event.op === "send" ? event.result as DispatchOutcome : undefined;
-      const settled = op.status === "succeeded" ? "sent" : "failed";
+      const settled = op.status === "succeeded" ? (isCompact(row) ? "confirmed" : "sent") : "failed";
       const body = result?.nativeQueued === true ? this.entryBody(row) : null;
       const acknowledged = body && typeof body.text === "string" ? this.store.encrypt(JSON.stringify({ ...body, nativeQueued: true })) : null;
       const updated = Number(this.store.run(
@@ -1064,6 +1153,7 @@ export class CliAgentWorkbench {
       ).changes);
       if (updated) changed = true;
       if (settled === "failed") this.pause(workbenchId, "failed");
+      else if (updated && isCompact(row)) this.clearCompactPause(workbenchId);
     }
     return changed;
   }

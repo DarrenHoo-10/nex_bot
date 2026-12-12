@@ -6,3 +6,6 @@
 .skill-picker .skill-results small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .na-message-box .na-compose-pop[data-panel="skill"] { width: min(360px, calc(100% - 16px)); }
 .na-message-box .na-compose-pop[data-panel="skill"] .skill-results button { display: grid; }
+.skill-picker .skill-command { position: sticky; top: 0; z-index: 1; background: var(--na-paper); }
+.skill-picker .skill-command:enabled:hover { background: var(--na-inset); }
+.skill-picker .skill-command:disabled { opacity: .5; cursor: default; }

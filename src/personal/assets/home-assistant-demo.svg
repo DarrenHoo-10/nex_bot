@@ -1,0 +1,199 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="392" viewBox="0 0 640 392" lang="zh-CN">
+  <title>个人助理整理行程，出差群讨论会前安排</title>
+  <desc>个人助理从邮件里整理出车次和会议时间。用户在杭州出差群里发起讨论，出行助手估算车程，会议助手建议提前到场，个人助理汇总时间安排。</desc>
+  <style>
+    text{font:20px -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;fill:#17233b}
+    .bold{font-weight:650}.small{font-size:17px}.muted{fill:#50637f}.time{font:700 32px 'Segoe UI',Arial,sans-serif;fill:#163d85;letter-spacing:-1px}
+    .eyes,.bot{transform-box:fill-box;transform-origin:center}
+    .personal,.processing,.group-list,.group-draft,.picked,.summary-choice,.tap{opacity:0}
+    .group-sheet{fill:#fff;stroke:#d9e1ed;stroke-width:1.4}.name{font-size:17px;font-weight:650}.note{font-size:17px;fill:#4d6182}.mention{fill:#2055c8;font-size:17px;font-weight:550}
+    .tap{transform-origin:center;transform-box:fill-box;fill:#3770ed;fill-opacity:.16;stroke:#3770ed;stroke-width:1.6}
+    @media (prefers-reduced-motion:no-preference){
+      .beat{animation:var(--beat) 20s ease-in-out var(--delay,0s) infinite both}
+      .answer{animation:ticket 20s ease-out var(--delay,0s) infinite both}
+      .processing{animation:mail 20s ease-in-out var(--delay,0s) infinite both}
+      .train{animation:travel 20s ease-in-out infinite}.beam{animation:scan 1.4s linear infinite}
+      .bot{animation:breathe 2.6s ease-in-out infinite}.eyes{animation:blink 3.2s ease-in-out infinite}
+      .tap{animation:touch 20s ease-out var(--at) infinite both}
+    }
+    @keyframes personal{0%,39%,100%{opacity:1}41%,98%{opacity:0}}
+    @keyframes mail{0%,8%{opacity:1;transform:none}10%,97%{opacity:0;transform:translateY(-7px)}98%,100%{opacity:0;transform:translateY(8px)}}
+    @keyframes ticket{0%,10%,100%{opacity:0;transform:translateY(10px)}12.5%,80%{opacity:1;transform:none}}
+    @keyframes travel{0%,15%{transform:translateX(-97px)}30%,76%{transform:translateX(97px)}100%{transform:translateX(-97px)}}
+    @keyframes shade{0%,30%,41%,100%{opacity:0}32%,39%{opacity:1}}
+    @keyframes contacts{0%,30%,41%,100%{transform:translateX(-310px)}32%,39%{transform:none}}
+    @keyframes group{0%,39%,100%{opacity:0}41%,98%{opacity:1}}
+    @keyframes draft{0%,39%,62%,100%{opacity:0;transform:translateY(9px)}42%,60%{opacity:1;transform:none}}
+    @keyframes touch{0%{opacity:0;transform:scale(.25)}.4%{opacity:1;transform:scale(.55)}2.3%,100%{opacity:0;transform:scale(1.45)}}
+    @keyframes start-discussion{0%,45%{opacity:1}46%,100%{opacity:0}}
+    @keyframes discussing{0%,45%{opacity:0}46%,100%{opacity:1}}
+    @keyframes select{0%,47%{opacity:0}48.5%,100%{opacity:1}}
+    @keyframes appoint{0%,52%{opacity:0;transform:translateY(6px)}54%,100%{opacity:1;transform:none}}
+    @keyframes question{0%,60%{opacity:0;transform:translate(-72px,139px)}63%,100%{opacity:1;transform:none}}
+    @keyframes speaker{0%,65%{opacity:0;transform:translateY(10px)}67%,100%{opacity:1;transform:none}}
+    @keyframes recap{0%,79%{opacity:0;transform:translateY(9px)}82%,100%{opacity:1;transform:none}}
+    @keyframes breathe{0%,100%{transform:translateY(.8px) scale(.96)}50%{transform:translateY(-1.6px) scale(1.04)}}
+    @keyframes blink{0%,28%,38%,55%,94%,100%{transform:none}33%{transform:scaleY(.1)}68%{transform:translateX(18px)}82%{transform:translateX(-14px)}}
+    @keyframes scan{from{transform:translateX(-80px)}to{transform:translateX(210px)}}
+  </style>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2=".9" y2="1"><stop stop-color="#eff6ff"/><stop offset="1" stop-color="#d5e8ff"/></linearGradient>
+    <linearGradient id="blue" x2=".25" y2="1"><stop stop-color="#5285ff"/><stop offset="1" stop-color="#2456dc"/></linearGradient>
+    <linearGradient id="light"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".84"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <clipPath id="itinerary"><rect x="66" y="191" width="548" height="106" rx="17"/></clipPath>
+    <clipPath id="words"><text x="67" y="170">正在整理 3 封邮件…</text></clipPath>
+    <g id="transit">
+      <rect width="40" height="40" rx="12" fill="#ffead0"/>
+      <g transform="translate(8 8) scale(1)" stroke="#994514" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M8 3.1V7a4 4 0 0 0 8 0V3.1"></path><path d="m9 15-1-1"></path><path d="m15 15 1-1"></path><path d="M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z"></path><path d="m8 19-2 3"></path><path d="m16 19 2 3"></path></g>
+    </g>
+    <g id="meeting">
+      <rect width="40" height="40" rx="12" fill="#eae5ff"/>
+      <g transform="translate(8 8) scale(1)" stroke="#6244af" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M2 3h20"></path><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"></path><path d="m7 21 5-5 5 5"></path></g>
+    </g>
+    <g id="assistant">
+      <rect width="40" height="40" rx="12" fill="#e2ecff"/>
+      <g transform="translate(-.5 -.5) scale(.08)">
+        <path fill="url(#blue)" d="M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z"/>
+        <g fill="#fff" class="eyes"><rect x="174" y="212" width="43" height="82" rx="21.5"/><rect x="285" y="212" width="43" height="82" rx="21.5"/></g>
+      </g>
+    </g>
+    <g id="travel-group">
+      <rect width="48" height="48" rx="13" fill="#e2e9f3"/>
+      <rect x="3" y="3" width="20" height="20" rx="6" fill="#fafcff"/><text x="13" y="18" class="bold" text-anchor="middle" style="font-size:13px">我</text>
+      <use href="#transit" transform="translate(25 3) scale(.5)"/>
+      <use href="#meeting" transform="translate(3 25) scale(.5)"/>
+      <use href="#assistant" transform="translate(25 25) scale(.5)"/>
+    </g>
+  </defs>
+  <rect width="640" height="392" fill="#fff"/>
+  <g class="beat personal" style="--beat:personal">
+  <text x="26" y="44" class="bold" style="font-size:24px">个人助理</text>
+  <g transform="translate(582 20) scale(1.25)" stroke="#53627a" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></g>
+  <path d="M0 65H640" stroke="#e8ebf1"/>
+  <rect x="221" y="83" width="393" height="50" rx="19" fill="#eaf1ff"/>
+  <text x="418" y="115" text-anchor="middle">帮我从邮件里整理明天去杭州的行程。</text>
+  <g transform="translate(17 139) scale(.086)"><g class="bot">
+    <path fill="url(#blue)" d="M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z"/>
+    <g fill="#fff" class="eyes"><rect x="174" y="212" width="43" height="82" rx="21.5"/><rect x="285" y="212" width="43" height="82" rx="21.5"/></g>
+  </g></g>
+  <g class="processing">
+    <text x="67" y="170" class="muted">正在整理 3 封邮件…</text>
+    <g clip-path="url(#words)"><rect class="beam" x="65" y="140" width="80" height="39" fill="url(#light)"/></g>
+  </g>
+  <g class="processing">
+    <rect x="67" y="192" width="546" height="51" rx="12" fill="#f2f6fc"/>
+    <g transform="translate(84 205) scale(1)" stroke="#376be6" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"></path><rect x="2" y="4" width="20" height="16" rx="2"></rect></g><text x="125" y="225">上海虹桥至杭州东 · 购票成功</text><g transform="translate(570 205) scale(1)" stroke="#17965c" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></g>
+  </g>
+  <g class="processing" style="--delay:.26s">
+    <rect x="67" y="253" width="546" height="51" rx="12" fill="#f2f6fc"/>
+    <g transform="translate(84 266) scale(1)" stroke="#376be6" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"></path><rect x="2" y="4" width="20" height="16" rx="2"></rect></g><text x="125" y="286">项目沟通会 · 会议邀请</text><g transform="translate(570 266) scale(1)" stroke="#17965c" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></g>
+  </g>
+  <g class="processing" style="--delay:.52s">
+    <rect x="67" y="314" width="546" height="51" rx="12" fill="#f2f6fc"/>
+    <g transform="translate(84 327) scale(1)" stroke="#376be6" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"></path><rect x="2" y="4" width="20" height="16" rx="2"></rect></g><text x="125" y="347">杭州西湖大道店 · 入住确认</text><g transform="translate(570 327) scale(1)" stroke="#17965c" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></g>
+  </g>
+  <text class="answer" x="67" y="170">09:12 到杭州东，离开会还有 1 小时 18 分钟。</text>
+  <g class="answer" style="--delay:.16s">
+    <g clip-path="url(#itinerary)">
+      <rect x="66" y="191" width="548" height="106" fill="url(#sky)"/>
+      <path fill="#bdd9fd" opacity=".6" d="M55 283Q100 267 150 279T257 282T381 276T469 272T602 258L634 240V310H55Z"/>
+      <path fill="#a8cafa" opacity=".42" d="M45 284Q120 269 186 289T324 290T504 277T625 267V304H45Z"/>
+      <path d="M211 230H469" stroke="#719eef" stroke-dasharray="4 6" stroke-width="2"/>
+      <g fill="#386fe4"><circle cx="210" cy="230" r="4.5"/><circle cx="470" cy="230" r="4.5"/></g>
+      <g class="train"><rect x="319" y="210" width="42" height="40" rx="20" fill="#fff"/><g transform="translate(328 218) scale(1)" stroke="#2656bc" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M8 3.1V7a4 4 0 0 0 8 0V3.1"></path><path d="m9 15-1-1"></path><path d="m15 15 1-1"></path><path d="M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z"></path><path d="m8 19-2 3"></path><path d="m16 19 2 3"></path></g></g>
+      <g text-anchor="middle">
+        <text x="139" y="237" class="time">08:16</text><text x="139" y="273" class="bold">上海虹桥</text>
+        <text x="540" y="237" class="time">09:12</text><text x="540" y="273" class="bold">杭州东</text>
+        <text x="340" y="273" class="small muted">56 分钟</text>
+      </g>
+    </g>
+  </g>
+  <g class="answer" style="--delay:.32s">
+    <g transform="translate(70 311) scale(0.958333)" stroke="#386fe4" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M8 2v4"></path><path d="M16 2v4"></path><rect width="18" height="18" x="3" y="4" rx="2"></rect><path d="M3 10h18"></path><path d="M8 14h.01"></path><path d="M12 14h.01"></path><path d="M16 14h.01"></path><path d="M8 18h.01"></path><path d="M12 18h.01"></path><path d="M16 18h.01"></path></g><text class="bold" x="106" y="330">10:30</text><text x="190" y="330">项目沟通会</text><text x="315" y="330" class="muted">·　滨江会议中心</text>
+  </g>
+  <g class="answer" style="--delay:.48s">
+    <g transform="translate(70 350) scale(0.958333)" stroke="#386fe4" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M2 20v-8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8"></path><path d="M4 10V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"></path><path d="M12 4v6"></path><path d="M2 18h20"></path></g><text class="bold" x="106" y="369">15:00</text><text x="190" y="369">酒店入住</text><text x="315" y="369" class="muted">·　西湖大道店</text>
+  </g>
+  </g>
+  <g class="beat group-list" style="--beat:shade">
+    <rect width="640" height="392" fill="#182542" opacity=".32"/>
+    <g class="beat" style="--beat:contacts">
+      <rect width="296" height="392" fill="#f7f9fc"/>
+      <text x="26" y="45" class="bold" style="font-size:24px">联系人</text><g transform="translate(245 23) scale(1.08333)" stroke="#425470" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M5 12h14"></path><path d="M12 5v14"></path></g>
+      <text x="26" y="90" class="note">助手</text>
+      <use href="#assistant" x="27" y="108"/><text x="82" y="135" class="bold">个人助理</text>
+      <use href="#transit" x="27" y="161"/><text x="82" y="188">出行助手</text>
+      <use href="#meeting" x="27" y="214"/><text x="82" y="241">会议助手</text>
+      <text x="26" y="295" class="note">群组</text>
+      <rect x="14" y="308" width="268" height="66" rx="13" fill="#e2edff"/>
+      <use href="#travel-group" x="24" y="317"/><text x="84" y="348" class="bold">杭州出差群</text>
+      <circle class="tap" style="--at:7.46s" cx="193" cy="339" r="20"/>
+    </g>
+  </g>
+  <g class="beat" style="--beat:group">
+    <rect width="640" height="392" fill="#fff"/>
+    <use href="#travel-group" x="24" y="10"/>
+    <text x="86" y="32" class="bold" style="font-size:22px">杭州出差群</text>
+    <text x="86" y="55" class="note">4 位成员</text>
+    <g transform="translate(582 20) scale(1.25)" stroke="#53627a" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></g>
+    <path d="M0 69H640" stroke="#e4e9f1"/>
+    <g class="beat group-draft" style="--beat:draft">
+      <text class="note" x="26" y="104">群成员</text>
+      <rect x="25" y="118" width="188" height="50" rx="12" class="group-sheet"/>
+      <rect x="226" y="118" width="188" height="50" rx="12" class="group-sheet"/>
+      <rect x="427" y="118" width="188" height="50" rx="12" class="group-sheet"/>
+      <g class="beat picked" style="--beat:select">
+        <rect x="25" y="118" width="188" height="50" rx="12" fill="#eff5ff" stroke="#5587ef" stroke-width="1.5"/>
+        <g transform="translate(181 133) scale(0.833333)" stroke="#255ccf" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M20 6 9 17l-5-5"></path></g>
+      </g>
+      <g class="beat picked" style="--beat:select;--delay:.52s">
+        <rect x="226" y="118" width="188" height="50" rx="12" fill="#eff5ff" stroke="#5587ef" stroke-width="1.5"/>
+        <g transform="translate(382 133) scale(0.833333)" stroke="#255ccf" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M20 6 9 17l-5-5"></path></g>
+      </g>
+      <use href="#transit" transform="translate(36 127) scale(.8)"/><text x="78" y="150">出行助手</text>
+      <use href="#meeting" transform="translate(237 127) scale(.8)"/><text x="279" y="150">会议助手</text>
+      <use href="#assistant" transform="translate(438 127) scale(.8)"/><text x="480" y="150">个人助理</text>
+      <g class="beat summary-choice" style="--beat:appoint">
+        <text class="note" x="27" y="205">汇总人</text>
+        <rect class="group-sheet" x="93" y="178" width="160" height="37" rx="10"/>
+        <use href="#assistant" transform="translate(102 184) scale(.625)"/><text x="135" y="203" style="font-size:18px">个人助理</text><g transform="translate(222 188) scale(0.708333)" stroke="#5e6d82" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="m6 9 6 6 6-6"></path></g>
+      </g>
+      <rect x="25" y="227" width="590" height="85" class="group-sheet" rx="15"/>
+      <text x="42" y="255" class="beat mention picked" style="--beat:select">@出行助手</text>
+      <text x="147" y="255" class="beat mention picked" style="--beat:select;--delay:.52s">@会议助手</text>
+      <text x="42" y="291">09:12 到杭州东，10:30 在滨江开会，怎么安排？</text>
+      <g transform="translate(32 337) scale(1)" stroke="#50637f" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><circle cx="12" cy="12" r="4"></circle><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"></path></g><g transform="translate(78 337) scale(0.958333)" stroke="#50637f" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"></path></g>
+      <rect x="120" y="328" width="116" height="42" rx="11" fill="#eaf1ff"/>
+      <text class="beat bold" style="--beat:start-discussion;fill:#2055bf;font-size:18px" x="142" y="356">讨论一轮</text>
+      <text class="beat picked note" style="--beat:discussing" x="144" y="355">取消讨论</text>
+      <circle class="tap" style="--at:8.83s" cx="209" cy="351" r="16"/>
+      <g transform="translate(510 337) scale(1)" stroke="#50637f" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M12 19v3"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><rect x="9" y="2" width="6" height="13" rx="3"></rect></g>
+      <rect x="561" y="326" width="54" height="46" rx="12" fill="#285dd9"/>
+      <g transform="translate(576 337) scale(1)" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"></path><path d="m21.854 2.147-10.94 10.939"></path></g>
+      <circle class="tap" style="--at:11.74s" cx="587" cy="349" r="22"/>
+    </g>
+    <g class="beat" style="--beat:question">
+      <rect x="121" y="81" width="495" height="67" rx="15" fill="#eaf1ff"/>
+      <text x="139" y="106" class="mention">@出行助手　@会议助手</text>
+      <text x="139" y="134">09:12 到杭州东，10:30 在滨江开会，怎么安排？</text>
+    </g>
+    <g class="beat" style="--beat:speaker">
+      <rect x="24" y="158" width="403" height="65" rx="14" fill="#f5f7fa"/>
+      <use href="#transit" transform="translate(37 163) scale(.65)"/>
+      <text x="71" y="183" class="name">出行助手</text>
+      <text x="39" y="210">从杭州东站打车到会场，预计 35 分钟。</text>
+    </g>
+    <g class="beat" style="--beat:speaker;--delay:1.34s">
+      <rect x="24" y="232" width="431" height="65" rx="14" fill="#f5f7fa"/>
+      <use href="#meeting" transform="translate(37 237) scale(.65)"/>
+      <text x="71" y="257" class="name">会议助手</text>
+      <text x="39" y="284">建议提前半小时到，试好投影，过一遍材料。</text>
+    </g>
+    <g class="beat" style="--beat:recap">
+      <rect x="24" y="306" width="519" height="71" rx="14" fill="#eef5ff" stroke="#d1e2ff"/>
+      <use href="#assistant" transform="translate(37 313) scale(.65)"/>
+      <text x="71" y="333" class="name">个人助理</text><text x="154" y="333" class="mention">汇总</text>
+      <text x="39" y="362" class="bold">09:25 前上车，预计 10:00 到，留半小时准备。</text>
+    </g>
+  </g>
+</svg>

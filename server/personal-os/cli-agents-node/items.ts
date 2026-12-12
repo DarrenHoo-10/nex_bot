@@ -3,6 +3,7 @@
 // ignored, every text field is cut with truncateUtf8, and a tool result
 // completes the matching running tool item through ctx.tools.
 import {
+  CLI_COMPACT_TEXT,
   CLI_LIMITS,
   ITEM_TEXT_MAX,
   SUMMARY_MAX,
@@ -25,6 +26,9 @@ import {
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isVideoFileName, stripLocalCliMediaHints, videoExtension } from "../../../shared/cli-images.ts";
+import { formatCompactTokens } from "../../../shared/token-count.ts";
+import { claudeCompactUsage } from "./context-usage.ts";
+import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-compact.ts";
 import { unwrapInboxWords } from "./inbox.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
 import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
@@ -140,7 +144,7 @@ export function itemHasImage(item: CliItem, itemId: string, locator: string): bo
     ((item.kind === "user" && !!item.images?.includes(locator)) || item.text.includes("(" + locator + ")"));
 }
 
-export const COMPACT_TEXT = "上下文已压缩";
+export const COMPACT_TEXT = CLI_COMPACT_TEXT;
 /** Stop pressed in NexBot, as the session's record shows it. */
 export const REMOTE_STOP_TEXT = "你在 NexBot 上按了停止";
 const TOOL_INDEX_MAX = 2000;
@@ -537,7 +541,9 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     return { items: [notice(baseId, ts, "error", systemErrorText(record))] };
   }
   if (subtype === "compact_boundary") {
-    return { items: [notice(baseId, ts, "info", COMPACT_TEXT)] };
+    const { before, after } = claudeCompactUsage(record.compactMetadata);
+    const label = before && after ? `${COMPACT_TEXT} · ${formatCompactTokens(before)} → ${formatCompactTokens(after)}` : COMPACT_TEXT;
+    return { items: [notice(baseId, ts, "info", label)] };
   }
   if (subtype === "local_command") {
     const text = stripTags(asStr(record.content) ?? blocksText(record.content));
@@ -734,8 +740,10 @@ export function codexRecordToItems(record: unknown, ctx: ItemContext): MappedRec
       return model ? { items: [], row: { model } } : none;
     }
     case "compacted":
-      return { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] };
     case "event_msg":
+      if (type === "compacted" || payload.type === "context_compacted") {
+        return isCodexCompactRecord(record) ? { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] } : none;
+      }
       return codexEvent(payload, ctx, ts);
     case "response_item":
       return ctx.codexV2 ? none : codexResponseItem(payload, ctx, ts);
@@ -755,8 +763,6 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
       const turnId = nonEmpty(payload.turn_id);
       return { items: [{ kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase }] };
     }
-    case "context_compacted":
-      return { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] };
     case "item_completed":
       return ctx.codexV2 && isRec(payload.item) ? codexThreadItem(payload.item, ctx, ts) : none;
     default:
@@ -901,6 +907,7 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
       return { items: [codexTool(id, ts, name, summarizeInput(item.arguments ?? item.input ?? item.params), codexToolStatus(item), item.output === undefined ? undefined : jsonText(item.output))] };
     }
     case "contextcompaction":
+      if (!isSuccessfulCodexCompactItem(item)) return none;
       return { items: [notice(id, ts, "info", COMPACT_TEXT)] };
     case "subagentactivity": {
       const label = asStr(item.description) ?? asStr(item.name) ?? asStr(item.agent_name) ?? asStr(item.status) ?? "";

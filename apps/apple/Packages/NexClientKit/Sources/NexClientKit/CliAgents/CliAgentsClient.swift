@@ -226,6 +226,21 @@ extension CoreClient {
         return try await post(Self.cliBase + "/send", body: body, timeout: 90)
     }
 
+    public func cliCompact(key: CliSessionKey, requestId: UUID, instructions: String, retry: CliQueuedEntry?) async throws -> CliSessionQueue {
+        struct Body: Encodable {
+            let key: CliSessionKey
+            let requestId: String
+            let instructions: String?
+            let retryEntryId: String?
+            let expectedVersion: Int?
+        }
+        struct Response: Decodable, Sendable { let queue: CliSessionQueue }
+        let body = Body(key: key, requestId: requestId.uuidString, instructions: retry == nil && !instructions.isEmpty ? instructions : nil,
+                        retryEntryId: retry?.id, expectedVersion: retry?.version)
+        let result: Response = try await post(Self.cliBase + "/compact", body: body)
+        return result.queue
+    }
+
     public func cliEditQueued(_ entry: CliQueuedEntry, text: String) async throws {
         struct Body: Encodable { let entryId: String; let expectedVersion: Int; let text: String }
         try await post(Self.cliBase + "/queue/edit", body: Body(entryId: entry.id, expectedVersion: entry.version, text: text))
@@ -256,9 +271,9 @@ extension CoreClient {
     }
 
     /// Idempotent workbench send using stable `clientMessageId` and `requestId` so retries never duplicate delivery.
-    @discardableResult public func cliSendIdempotent(key: CliSessionKey, text: String, clientMessageId: String, requestId: String) async throws -> CliSendResult {
+    @discardableResult public func cliSendIdempotent(key: CliSessionKey, text: String, clientMessageId: String, requestId: String, queued: Bool = false) async throws -> CliSendResult {
         guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长", status: 400, code: "too_large") }
-        let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: clientMessageId, requestId: requestId)
+        let body = CliSendBody(key: key, text: text, delivery: queued ? "queue" : "send", clientMessageId: clientMessageId, requestId: requestId)
         return try await post(Self.cliBase + "/send", body: body, timeout: 90)
     }
 

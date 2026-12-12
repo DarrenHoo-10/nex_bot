@@ -736,6 +736,7 @@ private struct AgentSideChatsPane: View {
                     model: model,
                     side: side,
                     draft: draftBinding,
+                    error: $error,
                     sending: sendingKey == side.key,
                     onSend: { Task { await sendSide(side) } }
                 )
@@ -802,6 +803,15 @@ private struct AgentSideChatsPane: View {
         let raw = drafts[targetKey] ?? ""
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, sendingKey == nil else { return }
+        sendingKey = targetKey; error = ""
+        defer { sendingKey = nil }
+        if let instructions = CliCompact.instructions(in: text) {
+            do {
+                try await model.compact(side, instructions: instructions)
+                if drafts[targetKey] == raw { drafts[targetKey] = "" }
+            } catch { self.error = CliErrorText.text(for: error, fallback: "没能压缩上下文") }
+            return
+        }
         let ids: (text: String, clientMessageId: String, requestId: String)
         if let existing = pendingSendIds[targetKey], existing.text == text {
             ids = existing
@@ -809,11 +819,9 @@ private struct AgentSideChatsPane: View {
             ids = (text, UUID().uuidString, UUID().uuidString)
             pendingSendIds[targetKey] = ids
         }
-        sendingKey = targetKey; error = ""
-        defer { sendingKey = nil }
         do {
             let result = try await model.sendIdempotent(targetKey, text: text, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
-            if result.dispatched {
+            if result.dispatched || result.enqueued {
                 pendingSendIds[targetKey] = nil
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
             } else {
@@ -834,13 +842,18 @@ private struct AgentSideChatBody: View {
     let model: CliAgentsModel
     let side: CliSession
     @Binding var draft: String
+    @Binding var error: String
     let sending: Bool
     let onSend: () -> Void
 
     var body: some View {
+        let issue = CliCompact.instructions(in: draft).flatMap { model.compactBlocker(side, instructions: $0) }
+        let canSend = !sending && issue == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let transcript = model.transcript(side.key)
         let turns = CliTranscript.conversation(transcript.items, active: side.state == .running || side.state == .waiting)
-        let items = turns.flatMap(\.items).filter { $0.kind == .user || $0.kind == .assistant }
+        let items = turns.flatMap(\.items).filter {
+            $0.kind == .user || $0.kind == .assistant || ($0.kind == .notice && CliCompact.isNotice($0.text))
+        }
         let pages = Dictionary(uniqueKeysWithValues: turns.compactMap { turn -> (String, [String])? in
             guard transcript.loaded, let reply = turn.items.last(where: { $0.kind == .assistant }) else { return nil }
             return (reply.id, AgentFileTools.pages(for: turn))
@@ -854,7 +867,9 @@ private struct AgentSideChatBody: View {
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
                     } else {
                         ForEach(items) { item in
-                            if item.kind == .user {
+                            if item.kind == .notice {
+                                Text(item.text).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity)
+                            } else if item.kind == .user {
                                 HStack {
                                     Spacer(minLength: 28)
                                     Text(item.text)
@@ -904,6 +919,10 @@ private struct AgentSideChatBody: View {
             }
 
             Divider().overlay(Theme.nexAgentBorder)
+            if let entry = model.queues[side.key]?.compactEntry {
+                AgentCompactStatus(model: model, session: side, entry: entry, error: $error).disabled(sending)
+            }
+            if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
             HStack(spacing: 6) {
                 TextField("在侧聊中提问…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -912,14 +931,14 @@ private struct AgentSideChatBody: View {
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.nexAgentBorder))
-                    .onSubmit { if !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { onSend() } }
+                    .onSubmit { if canSend { onSend() } }
                 Button(action: onSend) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 22))
-                        .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending ? Theme.offline : Theme.nexAgentSolid)
+                        .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
                 }
                 .buttonStyle(.plain)
-                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSend)
             }
             .padding(10)
             .background(Theme.nexAgentSurface)

@@ -20,6 +20,7 @@ import {
   CLI_OUTDATED_TEXT,
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
+  canCompactSession,
   CORE_ITEM_CACHE,
   CONVERSATION_TURNS,
   DETAIL_PAGE_SIZE,
@@ -286,6 +287,7 @@ export class CliAgentHub {
   private readonly heldTodoCalls = new Map<string, Array<{ message: TodoCallMessage; timer: NodeJS.Timeout }>>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
+  private readonly compactingKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
     fingerprint: string;
     promise?: Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }>;
@@ -1398,7 +1400,7 @@ export class CliAgentHub {
   /** Whether a mutating operation is in flight for the session; the queue
    * consumer waits for it instead of racing a dispatch the user just made. */
   busy(key: string): boolean {
-    return this.busyKeys.has(key);
+    return this.busyKeys.has(key) || this.compactingKeys.has(key);
   }
 
   /** The workbench pushes one session's queue to its watchers and to listeners. */
@@ -1492,7 +1494,7 @@ export class CliAgentHub {
         }
       } else {
         const code = message.error?.code ?? "unknown";
-        const uncertain = code === "unknown" && (pending.op === "send" || pending.op === "steer");
+        const uncertain = code === "unknown" && (pending.op === "send" || pending.op === "steer" || pending.op === "compact");
         this.markOp(pending.opId, uncertain ? "unknown" : "failed", code);
         pending.reject(new CliOpError(code, message.error?.message));
       }
@@ -1504,7 +1506,7 @@ export class CliAgentHub {
     const op = String(row.op) as CliOp;
     if (message.ok) {
       const parsed = parseCliOpResult(op, message.result ?? {}) ?? undefined;
-      if (!parsed && (op === "start" || op === "continue" || op === "send" || op === "steer")) {
+      if (!parsed && (op === "start" || op === "continue" || op === "send" || op === "steer" || op === "compact")) {
         this.markOp(message.opId, "unknown", "invalid_result");
         return;
       }
@@ -1522,7 +1524,7 @@ export class CliAgentHub {
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, ...(parsed ? { result: parsed } : {}), sessionKey });
     } else {
       const code = message.error?.code ?? "unknown";
-      if (code === "unknown" && (op === "send" || op === "steer")) return;
+      if (code === "unknown" && (op === "send" || op === "steer" || op === "compact")) return;
       this.markOp(message.opId, "failed", code);
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: false, errorCode: code });
     }
@@ -1538,7 +1540,9 @@ export class CliAgentHub {
 
   private release(pending: Pending) {
     this.pending.delete(pending.opId);
-    if (pending.sessionKey && CLI_OP_MUTATING.has(pending.op)) this.busyKeys.delete(pending.sessionKey);
+    if (pending.sessionKey && CLI_OP_MUTATING.has(pending.op)) {
+      (pending.op === "compact" ? this.compactingKeys : this.busyKeys).delete(pending.sessionKey);
+    }
   }
 
   private settleUnknown(pending: Pending, code: CliErrorCode, message?: string) {
@@ -1562,8 +1566,8 @@ export class CliAgentHub {
   /** Like `op`, but the operation id comes back with the answer, so a caller
    * that records dispatches (the outbox) can reconcile an uncertain outcome
    * against the op row. */
-  async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<{ opId: string; result: CliOpResult[K] }> {
-    const begun = this.beginOp(actor, deviceId, sessionKey, op, args);
+  async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<{ opId: string; result: CliOpResult[K] }> {
+    const begun = this.beginOp(actor, deviceId, sessionKey, op, args, onOpId);
     try {
       return { opId: begun.opId, result: await begun.promise };
     } catch (error) {
@@ -1584,12 +1588,16 @@ export class CliAgentHub {
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;
     if (!parsed) return { opId: "", promise: Promise.reject(new CliOpError("invalid")) };
-    if (mutating && sessionKey && this.busyKeys.has(sessionKey)) return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+    // Compaction can take minutes. Stop must still reach the terminal while we await its receipt.
+    if (mutating && sessionKey && (this.busyKeys.has(sessionKey) || (op !== "interrupt" && this.compactingKeys.has(sessionKey)))) {
+      return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+    }
     const opId = id();
     const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
-      const recorded = op === "send" || op === "steer"
+      const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
+        : op === "send" || op === "steer"
         ? { ref: (parsed as CliOpArgs["send"]).ref, length: (parsed as CliOpArgs["send"]).text.length }
         : op === "answer"
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
@@ -1608,7 +1616,7 @@ export class CliAgentHub {
       };
       pending.timer.unref?.();
       this.pending.set(opId, pending);
-      if (mutating && sessionKey) this.busyKeys.add(sessionKey);
+      if (mutating && sessionKey) (op === "compact" ? this.compactingKeys : this.busyKeys).add(sessionKey);
       try {
         this.link.sendCli(deviceId, { type: "cli.op", opId, op, args: parsed, deadlineMs: timeout } as CoreCliMessage);
       } catch {
@@ -1749,6 +1757,10 @@ export class CliAgentHub {
   requireFeature(deviceId: string, feature: CliFeature): void {
     const caps = this.caps.get(deviceId);
     if (caps && !hasCliFeature(caps, feature)) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+  }
+
+  canCompact(session: CliSessionView): boolean {
+    return canCompactSession(session, this.caps.get(session.deviceId)?.features);
   }
 
   hasFeature(deviceId: string, feature: CliFeature): boolean {

@@ -14,6 +14,7 @@ const fixture = vi.hoisted(() => ({
   fetchItems: vi.fn(),
   fetchTurnDetails: vi.fn(),
   fetchQueue: vi.fn(),
+  compactSession: vi.fn(),
   fetchGit: vi.fn(),
   fetchSummarySettings: vi.fn(),
   fetchSessionSummary: vi.fn(),
@@ -124,7 +125,7 @@ beforeEach(() => {
   fixture.fetchStatsOverview.mockResolvedValue({ configured: false, period: "today", calendar: [], devices: [], availableAgents: [], availableModels: [] });
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
-  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchTurnDetails.mockReset().mockResolvedValue({ items: [], more: false });
@@ -593,6 +594,58 @@ describe("session pane", () => {
     await click(ring);
     expect(container.querySelector(".na-context-detail strong")?.textContent).toBe("78%");
     expect(container.querySelector(".na-context-detail small")?.textContent).toBe("已用 776K / 1M tokens");
+  });
+
+  it("keeps native compaction out of chat and queues normal messages even when the session still says idle", async () => {
+    const row = session({ nativeId: "compact", context: { used: 111000, window: 100000 } });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const entry = queueEntry({ id: "compact", command: "compact", text: "/compact" });
+    const snapshot = (entries: CliQueueEntry[]) => snapshotQueue({ sessionKey: row.key, entries });
+    fixture.compactSession.mockResolvedValue(snapshot([entry]));
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(draft, "接着做");
+    await click(button("上下文用量"));
+    expect(container.querySelector(".na-ctx-top strong")?.textContent).toBe("111%");
+    expect(container.querySelector<HTMLElement>(".na-ctx-bar span")?.style.width).toBe("100%");
+    await click(button("压缩"));
+    expect(fixture.compactSession).toHaveBeenCalledTimes(1);
+    expect(draft.value).toBe("接着做");
+    expect(text()).toContain("本轮结束后压缩");
+    expect(button("撤销")).not.toBeNull();
+    expect(queueRows()).toHaveLength(0);
+    await click(button("上下文用量"));
+    expect(button("压缩")?.disabled).toBe(true);
+    await click(button("上下文用量"));
+    const claimed = { ...entry, status: "claimed" as const, version: 2 };
+    await act(async () => { socket.open(); socket.push({ type: "queue", queue: snapshot([claimed]) }); });
+    expect(text()).toContain("正在压缩上下文…");
+    fixture.sendMessage.mockResolvedValue({ queued: true, messageId: "q1" });
+    fixture.fetchQueue.mockResolvedValue(snapshot([claimed, queueEntry({ text: draft.value, seq: 2 })]));
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "接着做", expect.objectContaining({ delivery: "queue" }));
+    expect(queueRows()).toHaveLength(1);
+    expect(button("引导")).toBeNull();
+    await act(async () => socket.push({ type: "queue", queue: snapshot([]) }));
+    expect(text()).not.toContain("正在压缩上下文…");
+    expect(transcript().textContent).not.toContain("/compact");
+  });
+
+  it("retries a failed compact by version and dismisses an uncertain result without resending it", async () => {
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const failed = queueEntry({ id: "compact", command: "compact", text: "/compact focus", status: "failed", version: 3 });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [failed], paused: true, pauseReason: "failed" }));
+    fixture.compactSession.mockResolvedValue(snapshotQueue({ entries: [{ ...failed, status: "uncertain", version: 4 }] }));
+    await mount({ devices: [computer], sessions: [session()] }, session().key);
+    expect(button("继续队列")).toBeNull();
+    await click(button("重试", container.querySelector(".na-compact-status")!));
+    expect(fixture.compactSession).toHaveBeenCalledWith(session().key, { retryEntryId: failed.id, expectedVersion: 3 });
+    expect(text()).toContain("压缩结果待确认");
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [] }));
+    await click(button("关闭", container.querySelector(".na-compact-status")!));
+    expect(fixture.withdrawQueued).toHaveBeenCalledWith(failed.id, 4);
+    expect(container.querySelector(".na-compact-status")).toBeNull();
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
   });
 
   it("says there is no usage yet before the session has answered", async () => {

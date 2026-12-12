@@ -808,6 +808,7 @@ public struct CliSendResult: Decodable, Sendable {
     /// An idle Claude session on the computer did not take the message in: Claude holds it for approval there.
     public let held: Bool?
     public var dispatched: Bool { status == nil || status == "sent" || status == "confirmed" }
+    public var enqueued: Bool { status == "pending" || status == "claimed" }
     /// What the composer says after a send that Claude is holding.
     public static let heldNote = "Claude 尚未收下，可能需在电脑上批准"
 }
@@ -818,6 +819,8 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public let version: Int
     public let text: String
     public let status: String
+    public var command: String? = nil
+    public var isCompact: Bool { command == "compact" }
     public var createdAt: Int? = nil
     public var seq: Int? = nil
     public var clientMessageId: String? = nil
@@ -841,6 +844,9 @@ public struct CliSessionQueue: Decodable, Equatable, Sendable {
     public let entries: [CliQueuedEntry]
     public let paused: Bool
     public let pauseReason: String?
+    public var compactEntry: CliQueuedEntry? {
+        entries.first { $0.isCompact && ["pending", "claimed", "failed", "uncertain"].contains($0.status) }
+    }
 }
 
 // MARK: WebSocket messages

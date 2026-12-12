@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   CLI_LIMITS, CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, SUMMARY_MAX,
-  isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, truncateUtf8,
+  isCliCommandRecord, isCliCompactNotice, isInterruptRecord, normalizeCliTaskItem, truncateUtf8,
   type CliItem, type CliTurnInfo,
 } from "../../shared/cli-agents.ts";
 import { fileName, parseFileRef } from "../../shared/cli-files.ts";
@@ -65,7 +65,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   const revision = createHash("sha256");
   for (const item of raw) {
     if (item.kind === "turn" || (item.kind === "user" && isInterruptRecord(item.text))) continue;
-    if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && item.level === "error") {
+    if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && (item.level === "error" || isCliCompactNotice(item.text))) {
       items.push({ ...item, turnId });
       continue;
     }

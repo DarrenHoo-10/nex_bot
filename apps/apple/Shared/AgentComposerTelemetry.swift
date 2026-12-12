@@ -337,6 +337,9 @@ struct AgentTelemetryControl: View {
     let modelName: String?
     let telemetry: AgentComposerTelemetrySnapshot?
     let onPulse: () -> Void
+    var contextTitle = "上下文窗口"
+    var onCompact: (() -> Void)? = nil
+    var compactDisabled = false
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var open = false
@@ -387,7 +390,8 @@ struct AgentTelemetryControl: View {
             .accessibilityLabel(CliContext.summary(usage))
         }
         .popover(isPresented: $open, arrowEdge: .top) {
-            AgentTelemetryPopover(usage: usage, modelName: modelName, telemetry: telemetry)
+            AgentTelemetryPopover(usage: usage, modelName: modelName, telemetry: telemetry,
+                                  contextTitle: contextTitle, onCompact: onCompact, compactDisabled: compactDisabled)
                 #if os(iOS)
                 .presentationCompactAdaptation(.popover)
                 #endif
@@ -418,6 +422,10 @@ struct AgentTelemetryPopover: View {
     let usage: CliContextUsage?
     let modelName: String?
     let telemetry: AgentComposerTelemetrySnapshot?
+    var contextTitle = "上下文窗口"
+    var onCompact: (() -> Void)? = nil
+    var compactDisabled = false
+    @Environment(\.dismiss) private var dismiss
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var selectedProviderId = ""
@@ -590,7 +598,7 @@ struct AgentTelemetryPopover: View {
     private var detailsColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("上下文窗口")
+                Text(contextTitle)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
@@ -601,26 +609,43 @@ struct AgentTelemetryPopover: View {
                 }
             }
 
-            if let usage {
-                if let share {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Theme.nexAgentInset)
-                            Capsule().fill(barGradient).frame(width: max(4, geo.size.width * share))
-                        }
+            if let share {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Theme.nexAgentInset)
+                        Capsule().fill(barGradient).frame(width: max(4, geo.size.width * min(1, share)))
                     }
-                    .frame(height: 6)
-                    Text("已用 \(CliContext.tokens(usage.used)) / \(CliContext.tokens(usage.window ?? 0)) tokens")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentMuted)
-                } else {
-                    Text("已用 \(CliContext.tokens(usage.used)) tokens")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentMuted)
                 }
-            } else {
-                Text("暂无记录").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                .frame(height: 6)
             }
+            HStack(spacing: 6) {
+                if let usage {
+                    let limit = share == nil ? "" : " / \(CliContext.tokens(usage.window ?? 0))"
+                    Text("已用 \(CliContext.tokens(usage.used))\(limit) tokens")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .minimumScaleFactor(0.85)
+                } else {
+                    Text("暂无记录").font(.caption)
+                }
+                if let onCompact {
+                    Spacer(minLength: 0)
+                    Button { dismiss(); onCompact() } label: {
+                        Text("压缩")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 24)
+                            .background(Color(hex: 0x221E29), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            #if os(iOS)
+                            .frame(height: 44)
+                            #endif
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("压缩上下文")
+                    .disabled(compactDisabled)
+                }
+            }
+            .foregroundStyle(Theme.nexAgentMuted)
 
             if hasMetricRows {
                 Divider().overlay(Theme.nexAgentBorder)

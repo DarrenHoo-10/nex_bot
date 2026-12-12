@@ -338,6 +338,23 @@ public enum CliSessions {
     }
 }
 
+public enum CliCompact {
+    public static let command = "/compact"
+
+    /// nil means ordinary text. A bare command has an empty focus, not a chat payload.
+    public static func instructions(in text: String) -> String? {
+        let input = text.drop(while: \.isWhitespace)
+        guard input.first == "/", input.prefix(command.count).lowercased() == command else { return nil }
+        let rest = input.dropFirst(command.count)
+        guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
+        return rest.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    public static func isNotice(_ text: String) -> Bool {
+        text == "上下文已压缩" || text.hasPrefix("上下文已压缩 · ")
+    }
+}
+
 // MARK: Transcript
 
 public enum CliBlock: Sendable, Hashable, Identifiable {
@@ -360,7 +377,7 @@ public enum CliBlock: Sendable, Hashable, Identifiable {
 public struct CliConversationTurn: Identifiable, Sendable {
     public let id: String
     public let info: CliTurnInfo
-    public let items: [CliItem]
+    public fileprivate(set) var items: [CliItem]
     public let localDetails: [CliItem]?
 
     public var conclusion: CliItem? {
@@ -471,17 +488,35 @@ public enum CliTranscript {
     public static func conversation(_ items: [CliItem], active: Bool) -> [CliConversationTurn] {
         var turns: [CliConversationTurn] = []
         var pending: [CliItem] = []
+        // Native boundary and completion records can describe the same compaction.
+        // Coalesce before SwiftUI groups each visible item into its own block.
+        func appendVisible(_ item: CliItem, to visible: inout [CliItem]) {
+            if item.kind == .notice, item.level == .info, CliCompact.isNotice(item.text) {
+                func merge(into rows: inout [CliItem]) -> Bool {
+                    guard let last = rows.last, last.kind == .notice, last.level == .info,
+                          CliCompact.isNotice(last.text) else { return false }
+                    if item.text.count > last.text.count { rows[rows.count - 1].text = item.text }
+                    return true
+                }
+                if merge(into: &visible) { return }
+                if visible.isEmpty, let previous = turns.lastIndex(where: { !$0.items.isEmpty }),
+                   merge(into: &turns[previous].items) { return }
+            }
+            visible.append(item)
+        }
         func flush(live: Bool = false) {
             guard let first = pending.first else { return }
             defer { pending.removeAll(keepingCapacity: true) }
             if let id = first.turnId, let info = pending.first(where: { $0.turnInfo != nil })?.turnInfo {
-                var visible = pending.filter { item in
+                var visible: [CliItem] = []
+                for item in pending {
                     switch item.kind {
-                    case .assistant: item.replyPhase != "commentary"
-                    case .user: true
-                    case .notice: !item.text.isEmpty && item.taskEnd == nil
-                    case .turn, .tool, .thinking: false
+                    case .assistant: if item.replyPhase == "commentary" { continue }
+                    case .user: if isCommandRecord(item.text) { continue }
+                    case .notice: if item.text.isEmpty || item.taskEnd != nil { continue }
+                    case .turn, .tool, .thinking: continue
                     }
+                    appendVisible(item, to: &visible)
                 }
                 if info.state == .failed && !visible.contains(where: { $0.kind == .notice && $0.level == .error }) {
                     visible.append(CliItem(id: "failed:" + id, ts: info.endedAt ?? first.ts, kind: .notice, text: "执行失败", level: .error, turnId: id))
@@ -510,7 +545,7 @@ public enum CliTranscript {
                     continue
                 case .notice:
                     guard !item.text.isEmpty, item.taskEnd == nil else { continue }
-                    if item.level == .info { details.append(item); continue }
+                    if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
                         guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
@@ -522,7 +557,7 @@ public enum CliTranscript {
                     }
                 }
                 item.turnId = id
-                visible.append(item)
+                appendVisible(item, to: &visible)
             }
             if interrupted, let last = pending.last {
                 visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
@@ -907,8 +942,11 @@ public enum CliTranscript {
                 else { blocks.append(.activity(id: item.id, items: [item])) }
             case .notice:
                 guard !item.text.isEmpty else { continue }
-                if item.level == .info, item.text == "上下文已压缩",
-                   case .notice(_, .info, let lastText)? = blocks.last, lastText == item.text { continue }
+                if item.level == .info, CliCompact.isNotice(item.text),
+                   case .notice(let id, .info, let lastText)? = blocks.last, CliCompact.isNotice(lastText) {
+                    if item.text.count > lastText.count { blocks[blocks.count - 1] = .notice(id: id, level: .info, text: item.text) }
+                    continue
+                }
                 if item.level == .error, let reason = modelFailureReason(item.text) { blocks.append(.notice(id: item.id, level: .error, text: "模型调用失败：" + reason)) }
                 else { blocks.append(.notice(id: item.id, level: item.level, text: item.text)) }
             case .turn: if item.phase == .aborted { blocks.append(.notice(id: item.id, level: .info, text: "已中断")) }
@@ -1253,7 +1291,8 @@ public enum CliTranscript {
     }
 
     public static func isCommandRecord(_ text: String) -> Bool {
-        text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
+        CliCompact.instructions(in: text) != nil ||
+            text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
     }
 
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.
