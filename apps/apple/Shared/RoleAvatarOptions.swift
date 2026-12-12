@@ -9,13 +9,13 @@ import PhotosUI
 /// Selects a draft only. Cancelling the picker or the containing create sheet writes nothing.
 struct NewAgentAvatarField: View {
     @Binding var appearance: AgentAppearance?
-    @State private var choice = AgentAppearance.graphic("secretary-01")
+    @State private var choice = AgentAppearance.plush(.blue)
     @State private var picking = false
     @State private var uploading = false
 
     var body: some View {
         Button {
-            choice = appearance ?? .graphic("secretary-01")
+            choice = appearance ?? .plush(.blue)
             picking = true
         } label: {
             HStack {
@@ -44,10 +44,9 @@ struct NewAgentAvatarField: View {
     }
 }
 
-/// One additive catalog on both Apple clients. Descriptions are for VoiceOver only.
+/// The same six avatars and custom image picker on both Apple clients.
 struct RoleAvatarOptions: View {
     @Binding var choice: AgentAppearance
-    var columns = 4
     var onUploadingChange: ((Bool) -> Void)? = nil
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @State private var uploadedCustomID: String?
@@ -58,8 +57,6 @@ struct RoleAvatarOptions: View {
     @State private var pickingPhotos = false
     @State private var photoItem: PhotosPickerItem?
     #endif
-    private var shape: String { if case .companion(let s, _) = choice { s } else { "soft" } }
-    private var color: String { if case .companion(_, let c) = choice { c } else { "teal" } }
     private var shownCustomID: String? {
         if case .custom(let id) = choice { return id }
         return uploadedCustomID
@@ -67,51 +64,19 @@ struct RoleAvatarOptions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            if workspace != nil {
-                customAvatarSection
-                Divider().overlay(Theme.border)
-            }
-            Text("角色").font(.subheadline.weight(.semibold))
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-                ForEach(QAvatarCatalog.ids, id: \.self) { id in
-                    VStack(spacing: 4) {
-                        option(.q(id), label: "选择\(QAvatarCatalog.names[id] ?? id)", size: 88)
-                        Text(QAvatarCatalog.names[id] ?? id).font(.caption)
-                    }
+                ForEach(PlushAvatar.allCases, id: \.self) { avatar in
+                    option(.plush(avatar), label: avatar.name, size: 72)
+                        .accessibilityIdentifier("plush-\(avatar.rawValue)")
                 }
             }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columns), spacing: 10) {
-                ForEach(AvatarCatalog.graphics) { item in
-                    option(.graphic(item.id), label: item.description, size: 54)
-                        .accessibilityIdentifier("graphic-\(item.id)")
-                }
+            if workspace != nil {
+                Divider().overlay(Theme.border)
+                customAvatarSection
             }
-            Divider().overlay(Theme.border)
-            HStack(spacing: 8) {
-                ForEach(AvatarCatalog.shapes) { item in
-                    option(.companion(shape: item.id, color: color), label: "轮廓 \(item.name)", size: 36)
-                }
-            }
-            HStack(spacing: 12) {
-                ForEach(AvatarCatalog.colors) { item in
-                    Button { choice = .companion(shape: shape, color: item.id) } label: {
-                        Circle().fill(Color(hex: item.hex)).frame(width: 26, height: 26)
-                            .overlay {
-                                if case .companion(_, let c) = choice, c == item.id {
-                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                                }
-                            }
-                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("颜色 \(item.name)")
-                }
-            }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 6) {
-                ForEach(0..<20, id: \.self) { index in
-                    let s = AvatarCatalog.shapes[index / 5], c = AvatarCatalog.colors[index % 5]
-                    option(.companion(shape: s.id, color: c.id), label: AvatarCatalog.companionName(shape: s.id, color: c.id), size: 32)
-                }
-            }
+        }
+        .onChange(of: choice, initial: true) { _, newChoice in
+            if case .custom(let id) = newChoice { uploadedCustomID = id }
         }
         .onDisappear { onUploadingChange?(false) }
         #if os(iOS)
@@ -276,13 +241,78 @@ struct RoleAvatarOptions: View {
     private func option(_ value: AgentAppearance, label: String, size: CGFloat) -> some View {
         let selected = choice == value
         return Button { choice = value } label: {
-            AgentAvatar(appearance: value, size: size)
-                .frame(maxWidth: .infinity).frame(height: size + 16)
-                .background(selected ? Theme.brandSoft : Theme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(selected ? Theme.identityAccent : Theme.border, lineWidth: selected ? 2 : 1))
-                .contentShape(Rectangle())
+            VStack(spacing: 6) {
+                AgentAvatar(appearance: value, size: size)
+                if case .plush = value {
+                    Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 10)
+            .background(selected ? Theme.brandSoft : value.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? Theme.identityAccent : .clear, lineWidth: 2))
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 16))
+                        .foregroundStyle(.white, Theme.identityAccent).padding(6)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct RoleAvatarPreview: View {
+    let choice: AgentAppearance
+    let name: String
+    @Binding var state: CompanionState
+    let animated: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var replay = 0
+    @State private var jumping = false
+
+    var body: some View {
+        VStack(spacing: 10) {
+            switch choice {
+            case .plush(let avatar):
+                Button { jumping = true; replay += 1 } label: {
+                    PlushAvatarBody(avatar: avatar, state: jumping ? .done : state, size: 184, animated: animated, onKey: true)
+                        .id(replay).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(reduceMotion || !animated)
+                .accessibilityLabel("让\(avatar.name)跳一下")
+                .task(id: replay) {
+                    guard jumping else { return }
+                    do { try await Task.sleep(for: .milliseconds(920)); jumping = false }
+                    catch { /* A new interaction took over. */ }
+                }
+            case .custom:
+                AgentAvatar(appearance: choice, state: state, size: 104)
+            }
+            Text(name).font(.headline).lineLimit(1)
+            Text(state.label).font(.caption).foregroundStyle(Theme.muted)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
+                ForEach(CompanionState.allCases, id: \.self) { item in
+                    Button {
+                        jumping = false
+                        state = item
+                        replay += 1
+                    } label: {
+                        Text(item.previewLabel).font(.caption).lineLimit(1).minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity).frame(height: 34)
+                            .foregroundStyle(state == item ? Theme.identityAccent : Theme.foreground)
+                            .background(state == item ? Theme.card : .clear, in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("预览状态 \(item.previewLabel)")
+                    .accessibilityAddTraits(state == item ? .isSelected : [])
+                }
+            }
+        }
+        .onChange(of: choice) { _, _ in jumping = false; replay += 1 }
+        .padding(12).frame(maxWidth: .infinity)
+        .background { WorkspaceSurface(kind: .sidebar) }
+        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 }

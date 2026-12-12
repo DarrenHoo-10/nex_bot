@@ -66,8 +66,8 @@ struct InspectorView: View {
         VStack(spacing: 4) {
             Button { AgentUI.shared.pickAvatar(botID) } label: {
                 Group {
-                    if let bot, workspace.appearance(bot).isQ {
-                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 210, animated: preferences.motionEnabled)
+                    if let bot, case .plush = workspace.appearance(bot) {
+                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
                     } else {
                         HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
                             if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }

@@ -36,8 +36,6 @@ targets:
       - path: ../../public/companions
         type: folder
         buildPhase: resources
-      - path: ../../src/personal/avatars/character-sprites.json
-        buildPhase: resources
       - path: ../../build/nexbot-icon.icns
         buildPhase: resources
     dependencies:
@@ -88,8 +86,6 @@ targets:
         buildPhase: resources
       - path: ../../public/companions
         type: folder
-        buildPhase: resources
-      - path: ../../src/personal/avatars/character-sprites.json
         buildPhase: resources
     dependencies:
       - package: NexClientKit

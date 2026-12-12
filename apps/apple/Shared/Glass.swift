@@ -102,15 +102,15 @@ struct RoundGlassButton: View {
 // MARK: - Identity colour
 
 extension AgentAppearance {
-    /// The Agent's identity colour: its companion colour, else the NexBot bright blue.
     var accentHex: UInt32 {
-        guard case .companion(_, let color) = self else { return Theme.defaultAccent }
-        switch color {
-        case "ink": return 0x414853
-        case "blue": return 0x426DAC
-        case "clay": return 0xB26351
-        case "plum": return 0x7C608F
-        default: return Theme.defaultAccent
+        guard case .plush(let avatar) = self else { return Theme.defaultAccent }
+        switch avatar {
+        case .blue: return Theme.defaultAccent
+        case .green: return 0x12825F
+        case .apricot: return 0xAF5A0B
+        case .iris: return 0x7846C0
+        case .petal: return 0xBF405D
+        case .slate: return 0x465C7F
         }
     }
     var accent: Color { Color(hex: accentHex) }

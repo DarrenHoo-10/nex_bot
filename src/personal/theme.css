@@ -23,7 +23,7 @@
 @import "./components/model-menu.css" layer(legacy);
 @import "./components/html-preview.css" layer(legacy);
 @import "./components/chat-file-reader.css" layer(components);
-@import "./components/q-avatar.css" layer(legacy);
+@import "./components/plush-avatar.css" layer(legacy);
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
 @import "./components/secret-cards.css" layer(legacy);
@@ -1023,10 +1023,7 @@
     letter-spacing: -0.02em;
     line-height: 1.35;
   }
-  .rk-workspace .custom-avatar-option[aria-pressed="true"],
-  .rk-workspace .graphic-avatar-option[aria-pressed="true"],
-  .rk-workspace .identity-shapes button[aria-pressed="true"],
-  .rk-workspace .identity-presets button[aria-pressed="true"] {
+  .rk-workspace .custom-avatar-option[aria-pressed="true"] {
     border-color: var(--brand);
     background: var(--brand-soft);
   }
@@ -2178,9 +2175,6 @@
     overscroll-behavior: contain;
     padding: 16px 22px;
   }
-  .create-bot-picker .graphic-picker-grid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
   .create-bot-picker-actions {
     flex: none;
     margin-top: 0;
@@ -2450,9 +2444,6 @@
     }
     .create-bot-picker .identity-options {
       padding: 14px 18px;
-    }
-    .create-bot-picker .graphic-picker-grid {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
     }
     .create-bot-picker-actions {
       padding: 12px 20px max(12px, env(safe-area-inset-bottom));

@@ -54,7 +54,7 @@ export function CreateBotDialog({ onClose, onCreated }: { onClose(): void; onCre
           type="button"
           ref={avatarButton}
           className="create-bot-avatar"
-          onClick={() => setChoice(appearance ?? { kind: "graphic", id: "secretary-01" })}
+          onClick={() => setChoice(appearance ?? { kind: "plush", id: "blue" })}
           disabled={saving}
         >
           <span className={`create-bot-avatar-preview${appearance ? " has-avatar" : ""}`} aria-hidden="true">

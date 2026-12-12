@@ -4,7 +4,7 @@ import XCTest
 nonisolated(unsafe) private let fullState: [String: Any] = [
     "sync": syncJSON(),
     "bots": [
-        ["id": "b1", "name": "工作助手", "instructions": "整理信息", "version": 3, "read_seq": 2, "appearance_json": "{\"kind\":\"portrait\",\"id\":\"fox\"}", "appearance_version": 4,
+        ["id": "b1", "name": "工作助手", "instructions": "整理信息", "version": 3, "read_seq": 2, "appearance_json": "{\"kind\":\"plush\",\"id\":\"green\"}", "appearance_version": 4,
          "policy_version": 5, "policy_json": "{\"tools\":[\"memory.search\",\"device.exec\"]}", "expertise_json": "[\"写作\",\"检索\"]", "unread_count": 1],
         ["id": "b2", "name": "研究伙伴", "version": 1, "policy_version": 1, "policy_json": "{\"tools\":[]}", "expertise_json": "[]"],
     ],
@@ -125,7 +125,7 @@ final class ActionsTests: XCTestCase {
         let b = s.bots[0]
         XCTAssertEqual([b.version, b.policyVersion, b.appearanceVersion], [3, 5, 4])
         XCTAssertEqual(b.policyTools, ["memory.search", "device.exec"]); XCTAssertEqual(b.expertise, ["写作", "检索"])
-        XCTAssertEqual(b.appearanceJSON, "{\"kind\":\"portrait\",\"id\":\"fox\"}"); XCTAssertEqual(s.bots[1].policyTools, [])
+        XCTAssertEqual(b.appearanceJSON, "{\"kind\":\"plush\",\"id\":\"green\"}"); XCTAssertEqual(s.bots[1].policyTools, [])
         XCTAssertEqual(s.routines.map(\.label), ["每天 09:00 · Asia/Shanghai", "每 30 分钟", "一次性任务"])
         XCTAssertEqual(s.routines[0].version, 7); XCTAssertTrue(s.routines[0].enabled); XCTAssertFalse(s.routines[1].enabled); XCTAssertNil(s.routines[1].nextDueAt)
         XCTAssertEqual(s.occurrences[0].statusText, "已完成"); XCTAssertEqual(s.occurrences(botID: "b1").count, 1)
@@ -180,8 +180,6 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(ToolLabels.label(for: "skill.create"), "创建自定义技能")
         XCTAssertEqual(ToolLabels.phrase(for: "skill.delete"), "正在删除自定义技能")
         XCTAssertEqual(PolicyCatalog.label(for: "device.exec"), "执行设备终端命令")
-        XCTAssertEqual(AvatarCatalog.portraits.count, 20); XCTAssertEqual(Set(AvatarCatalog.portraits.map(\.id)), Set(AgentCatalogIDs.portraits))
-        XCTAssertEqual(AvatarCatalog.companionName(shape: "bean", color: "clay"), "陶红豆荚")
         XCTAssertEqual(MemoryLabels.sourceClass("peer_reported"), "同伴转述"); XCTAssertEqual(MemoryLabels.sourceClass("other"), "other")
     }
 
@@ -205,19 +203,19 @@ final class ActionsTests: XCTestCase {
         let id = try await store.createAgent(name: "新", instructions: "说明")
         XCTAssertEqual(id, "new1"); XCTAssertEqual(core.recorded("/api/bots")[0].json["name"] as? String, "新"); XCTAssertEqual(core.recorded("/api/bots")[0].method, "POST")
         XCTAssertNil(core.recorded("/api/bots")[0].json["appearance"])
-        try await store.createAgent(name: "头像", appearance: .q("white-dragon"))
-        XCTAssertEqual(core.recorded("/api/bots")[1].json["appearance"] as? [String: String], ["kind": "q", "id": "white-dragon"])
+        try await store.createAgent(name: "头像", appearance: .plush(.iris))
+        XCTAssertEqual(core.recorded("/api/bots")[1].json["appearance"] as? [String: String], ["kind": "plush", "id": "iris"])
         try await store.updateIdentity(botID: "b1", name: "改名", instructions: "新说明")
         var j = core.recorded("/api/bots/update")[0].json
         XCTAssertEqual(j["id"] as? String, "b1"); XCTAssertEqual(j["version"] as? Int, 3); XCTAssertEqual(j["name"] as? String, "改名"); XCTAssertNil(j["expertise"])
         try await store.updateIdentity(botID: "b1", name: "n", instructions: "", expertise: ["a"])
         j = core.recorded("/api/bots/update")[1].json; XCTAssertEqual(j["expertise"] as? [String], ["a"])
-        try await store.updateAppearance(botID: "b1", .companion(shape: "bean", color: "clay"))
+        try await store.updateAppearance(botID: "b1", .plush(.petal))
         j = core.recorded("/api/bots/appearance")[0].json
-        XCTAssertEqual(j["version"] as? Int, 4); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "companion", "shape": "bean", "color": "clay"])
-        try await store.updateAppearance(botID: "b2", .portrait("fox"))
+        XCTAssertEqual(j["version"] as? Int, 4); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "plush", "id": "petal"])
+        try await store.updateAppearance(botID: "b2", .plush(.blue))
         j = core.recorded("/api/bots/appearance")[1].json
-        XCTAssertEqual(j["version"] as? Int, 0); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "portrait", "id": "fox"])
+        XCTAssertEqual(j["version"] as? Int, 0); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "plush", "id": "blue"])
         try await store.updateAppearance(botID: "b2", .custom("avatar_12345678"))
         j = core.recorded("/api/bots/appearance")[2].json
         XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "custom", "id": "avatar_12345678"])
@@ -586,8 +584,4 @@ final class ActionsTests: XCTestCase {
         let g = again.groups(of: bots); XCTAssertEqual(g.pinned.map(\.id), ["b1"]); XCTAssertEqual(g.rest.map(\.id), ["b2"])
         XCTAssertEqual(again.groups(of: bots, query: "研究").rest.map(\.id), ["b2"]); XCTAssertTrue(again.groups(of: bots, query: "研究").pinned.isEmpty)
     }
-}
-
-private enum AgentCatalogIDs {
-    static let portraits = ["fox", "owl", "cat", "bear", "rabbit", "dog", "panda", "koala", "tiger", "deer", "penguin", "seal", "otter", "octopus", "frog", "robot", "astronaut", "star", "cloud", "sprout"]
 }

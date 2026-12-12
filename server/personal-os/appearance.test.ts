@@ -3,10 +3,54 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
+import { CoreStore } from "./store.ts";
 import { createPersonalApp } from "./index.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 import { startFakeIdentity } from "./testing/fake-identity.ts";
-import { CUSTOM_AVATAR_MAX_BYTES, graphicAvatarIds, qAvatarIds, type Appearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_MAX_BYTES, parseAppearance, plushIds, type Appearance } from "../../shared/personal-appearance.ts";
+
+it("migrates built-ins once without touching existing plush selections, custom metadata or uploaded bytes", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "nex-plush-upgrade-"));
+  const key = randomBytes(32);
+  const open = () => new CoreStore(root, key, "synthetic-bootstrap");
+  let store = open();
+  try {
+    const first = store.createBot("Default");
+    const existing = store.createBot("Plush", undefined, { kind: "plush", id: "petal" });
+    const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+    const upload = store.saveCustomAvatar({ data: bytes.toString("base64") });
+    const custom = store.createBot("Custom", undefined, { kind: "custom", id: upload.id });
+    const look = (id: string) => store.get("SELECT * FROM bot_appearance WHERE bot_id=?", id);
+    const originalCustom = look(custom), originalPlush = look(existing);
+    const legacy = [
+      [{ kind: "portrait", id: "rabbit" }, "petal"],
+      [{ kind: "companion", shape: "soft", color: "ink" }, "slate"],
+      [{ kind: "graphic", id: "secretary-01" }, "blue"],
+      [{ kind: "q", id: "purple-cat" }, "iris"],
+    ] as const;
+    const migrated = legacy.map(([old, id]) => {
+      const bot = store.createBot(old.kind);
+      store.insert("bot_appearance", { bot_id: bot, appearance_json: JSON.stringify(old), version: 7 });
+      expect(() => parseAppearance(old)).toThrow();
+      return { bot, id };
+    });
+    store.run("DELETE FROM schema_migrations WHERE version=92");
+    for (let restart = 0; restart < 2; restart++) {
+      store.close();
+      store = open();
+      expect(look(first)).toMatchObject({ appearance_json: JSON.stringify({ kind: "plush", id: "blue" }), version: 1 });
+      for (const { bot, id } of migrated) {
+        expect(look(bot)).toMatchObject({ appearance_json: JSON.stringify({ kind: "plush", id }), version: 8 });
+      }
+      expect(look(custom)).toEqual(originalCustom);
+      expect(look(existing)).toEqual(originalPlush);
+      expect(store.customAvatar(upload.id)?.bytes).toEqual(bytes);
+    }
+  } finally {
+    if (store.db.isOpen) store.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
 
 it("syncs appearance across sessions, rejects stale/invalid/foreign changes and persists through restart", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-appearance-fixture-"));
@@ -36,7 +80,7 @@ it("syncs appearance across sessions, rejects stale/invalid/foreign changes and 
     const secondSession = await login("owner@example.test"), other = await login("other@example.test");
     const before = (await request("state", owner.token)).body.bots[0];
     expect(before).toMatchObject({ appearance_json: null, appearance_version: 0 });
-    const appearance: Appearance = { kind: "companion", shape: "bud", color: "plum" };
+    const appearance: Appearance = { kind: "plush", id: "iris" };
     const update = { id: bot, version: 0, appearance };
     expect((await request("bots/appearance", "", update)).status).toBe(401);
     expect((await request("bots/appearance", owner.token, update, "https://foreign.example.test")).status).toBe(403);
@@ -46,50 +90,42 @@ it("syncs appearance across sessions, rejects stale/invalid/foreign changes and 
     const synced = (await request("state", secondSession)).body.bots[0];
     expect(JSON.parse(synced.appearance_json!)).toEqual(appearance);
     expect(synced.appearance_version).toBe(1);
-    expect((await request("bots/appearance", secondSession, { ...update, appearance: { kind: "portrait", id: "fox" } })).status).toBe(400);
+    expect((await request("bots/appearance", secondSession, { ...update, appearance: { kind: "plush", id: "apricot" } })).status).toBe(400);
     expect((await request("state", other)).body.bots).toEqual([]);
     await app.close(); app = undefined;
     app = await createWorkspaceService(options);
     expect((await request("state", secondSession)).body.bots[0]).toMatchObject(synced);
-    expect((await request("bots/appearance", secondSession, { ...update, version: 1, appearance: { kind: "portrait", id: "fox" } })).status).toBe(200);
-    expect(JSON.parse((await request("state", owner.token)).body.bots[0].appearance_json!)).toEqual({ kind: "portrait", id: "fox" });
-    const classic = (await request("state", owner.token)).body.bots.find((item) => item.id === bot)!;
+    expect((await request("bots/appearance", secondSession, { ...update, version: 1, appearance: { kind: "plush", id: "apricot" } })).status).toBe(200);
+    expect(JSON.parse((await request("state", owner.token)).body.bots[0].appearance_json!)).toEqual({ kind: "plush", id: "apricot" });
+    const savedFirst = (await request("state", owner.token)).body.bots.find((item) => item.id === bot)!;
     const invalid = await request("bots", owner.token, { name: "Invalid creation fixture", appearance: { kind: "q", id: "missing" } });
     expect(invalid.status).toBe(400);
     expect((await request("state", secondSession)).body.bots.map((item) => item.id)).toEqual([bot]);
-    const initialLook: Appearance = { kind: "q", id: "white-dragon" };
-    const added = await request("bots", owner.token, { name: "Graphic appearance fixture", instructions: "Synthetic avatar check", appearance: initialLook });
+    const initialLook: Appearance = { kind: "plush", id: "green" };
+    const added = await request("bots", owner.token, { name: "Plush appearance fixture", instructions: "Synthetic avatar check", appearance: initialLook });
     expect(added.status).toBe(200);
-    const graphicBot = added.body.id;
-    const created = (await request("state", secondSession)).body.bots.find((item) => item.id === graphicBot)!;
+    const secondBot = added.body.id;
+    const created = (await request("state", secondSession)).body.bots.find((item) => item.id === secondBot)!;
     expect(JSON.parse(created.appearance_json!)).toEqual(initialLook);
     expect(created.appearance_version).toBe(1);
-    let graphicVersion = created.appearance_version;
-    expect((await request("bots/appearance", owner.token, { id: graphicBot, version: graphicVersion, appearance: { kind: "graphic", id: "https://foreign.example.test/avatar.svg" } })).status).toBe(400);
-    for (const id of graphicAvatarIds) {
-      expect((await request("bots/appearance", owner.token, { id: graphicBot, version: graphicVersion, appearance: { kind: "graphic", id } })).status).toBe(200);
-      graphicVersion++;
-      const saved = (await request("state", secondSession)).body.bots.find((item) => item.id === graphicBot)!;
-      expect(JSON.parse(saved.appearance_json!)).toEqual({ kind: "graphic", id });
-      expect(saved.appearance_version).toBe(graphicVersion);
+    let version = created.appearance_version;
+    expect((await request("bots/appearance", owner.token, { id: secondBot, version, appearance: { kind: "plush", id: "https://foreign.example.test/avatar.svg" } })).status).toBe(400);
+    for (const id of plushIds) {
+      expect((await request("bots/appearance", owner.token, { id: secondBot, version, appearance: { kind: "plush", id } })).status).toBe(200);
+      version++;
+      const saved = (await request("state", secondSession)).body.bots.find((item) => item.id === secondBot)!;
+      expect(JSON.parse(saved.appearance_json!)).toEqual({ kind: "plush", id });
+      expect(saved.appearance_version).toBe(version);
     }
-    expect((await request("bots/appearance", owner.token, {id:graphicBot,version:graphicVersion,appearance:{kind:'q',id:'https://foreign.example.test/image.png'}})).status).toBe(400);
-    for(const id of qAvatarIds) {
-      expect((await request('bots/appearance',owner.token,{id:graphicBot,version:graphicVersion,appearance:{kind:'q',id}})).status).toBe(200);
-      graphicVersion++;
-      const saved=(await request('state',secondSession)).body.bots.find(item=>item.id===graphicBot)!;
-      expect(JSON.parse(saved.appearance_json!)).toEqual({kind:'q',id});
-      expect(saved.appearance_version).toBe(graphicVersion);
-    }
-    const graphic = (await request("state", secondSession)).body.bots.find((item) => item.id === graphicBot)!;
-    expect((await request("bots/appearance", secondSession, { id: graphicBot, version: 0, appearance: { kind: "graphic", id: "female-03" } })).status).toBe(400);
+    const savedSecond = (await request("state", secondSession)).body.bots.find((item) => item.id === secondBot)!;
+    expect((await request("bots/appearance", secondSession, { id: secondBot, version: 0, appearance: { kind: "plush", id: "petal" } })).status).toBe(400);
     await app.close(); app = undefined;
     app = await createWorkspaceService(options);
     const afterRestart = (await request("state", secondSession)).body.bots;
-    expect(afterRestart.find((item) => item.id === graphicBot)).toMatchObject(graphic);
-    expect(afterRestart.find((item) => item.id === bot)).toMatchObject(classic);
-    expect((await request("bots/appearance", secondSession, { id: graphicBot, version: graphicVersion, appearance })).status).toBe(200);
-    expect(JSON.parse((await request("state", owner.token)).body.bots.find((item) => item.id === graphicBot)!.appearance_json!)).toEqual(appearance);
+    expect(afterRestart.find((item) => item.id === secondBot)).toMatchObject(savedSecond);
+    expect(afterRestart.find((item) => item.id === bot)).toMatchObject(savedFirst);
+    expect((await request("bots/appearance", secondSession, { id: secondBot, version, appearance })).status).toBe(200);
+    expect(JSON.parse((await request("state", owner.token)).body.bots.find((item) => item.id === secondBot)!.appearance_json!)).toEqual(appearance);
   } finally {
     await app?.close(); await legacy?.close(); await provider.close();
     if (path.dirname(root).toLowerCase() === os.tmpdir().toLowerCase() && path.basename(root).startsWith("nex-appearance-fixture-")) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -182,7 +218,7 @@ it("uploads, isolates, persists and cleans up custom assistant avatars up to 10 
     expect(Buffer.from(await afterRestart.arrayBuffer())).toEqual(pngBytes);
 
     // Switching away deletes the now-unreferenced custom avatar.
-    expect((await request("bots/appearance", owner.token, { id: bot, version: 1, appearance: { kind: "graphic", id: "secretary-01" } })).status).toBe(200);
+    expect((await request("bots/appearance", owner.token, { id: bot, version: 1, appearance: { kind: "plush", id: "blue" } })).status).toBe(200);
     expect((await fetch(`${app.origin}/api/bots/avatars/${avatarId}`, { headers: { Authorization: `Bearer ${secondSession}` } })).status).toBe(404);
   } finally {
     await app?.close(); await legacy?.close(); await provider.close();

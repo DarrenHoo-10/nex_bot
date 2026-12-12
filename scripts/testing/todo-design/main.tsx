@@ -16,7 +16,7 @@ import { shiftDate, weekDays, monthDays, inPeriod, matchesStatus, periodTitle } 
 type Status = 'todo' | 'running' | 'review' | 'done';
 type Item = { id: string; title: string; owner: string; date: string; priority: string; status: Status; description: string; steps: { text: string; done: boolean }[]; log: string[]; result?: string };
 const key = 'nexbot.todo-design.v2';
-const agents = [{ id: 'assistant', name: '个人助手', avatar: 'secretary-01', subtitle: '整理日常，推进工作' }, { id: 'research', name: '研究伙伴', avatar: 'secretary-02', subtitle: '寻找依据，整理资料' }, { id: 'writer', name: '写作搭档', avatar: 'secretary-03', subtitle: '梳理想法，写好文字' }];
+const agents = [{ id: 'assistant', name: '个人助手', avatar: 'blue' as const, subtitle: '整理日常，推进工作' }, { id: 'research', name: '研究伙伴', avatar: 'green' as const, subtitle: '寻找依据，整理资料' }, { id: 'writer', name: '写作搭档', avatar: 'iris' as const, subtitle: '梳理想法，写好文字' }];
 const dateOf = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const seeds = (): Item[] => [
  { id: 'weekly', title: '整理本周项目进展', owner: 'assistant', date: dateOf(), priority: '高', status: 'review', description: '汇总本周完成的工作、还需要推进的事项，整理成一份简洁的周报。', steps: [{ text: '汇总本周已完成的工作', done: true }, { text: '整理问题与下周计划', done: true }, { text: '生成周报初稿', done: true }], log: ['个人助手已整理周报，等待你确认', '已完成 3 个步骤', '你将这件事交给了个人助手'], result: '本周项目进展\n\n已完成\n• 确定统一待办的主要使用流程\n• 整理现有工作区的界面规范\n• 完成第一版可交互原型\n\n下周计划\n• 确认任务分配与验收方式\n• 细化手机端的详情浏览体验\n• 在设计确认后接入任务服务' },
@@ -30,7 +30,7 @@ const seeds = (): Item[] => [
 const labels: Record<Status, string> = { todo: '未开始', running: '进行中', review: '待验收', done: '已完成' };
 function read(): Item[] { try { const a = JSON.parse(localStorage.getItem(key) || 'null'); if (Array.isArray(a) && a.length < 300 && a.every(x => typeof x.id === 'string' && typeof x.title === 'string' && ['me', ...agents.map(a => a.id)].includes(x.owner) && Object.keys(labels).includes(x.status) && Array.isArray(x.steps) && Array.isArray(x.log))) return a; } catch {} return seeds(); }
 const ownerName = (id: string) => agents.find(a => a.id === id)?.name || '我';
-function Avatar({ owner, size = 30 }: { owner: string; size?: number }) { const agent = agents.find(a => a.id === owner); return agent ? <AgentAvatar size={size} appearance={{ kind: 'graphic', id: agent.avatar as 'secretary-01' }}/> : <span className="todo-self" style={{ width: size, height: size }}><UserRound size={Math.max(13, size * .48)}/></span>; }
+function Avatar({ owner, size = 30 }: { owner: string; size?: number }) { const agent = agents.find(a => a.id === owner); return agent ? <AgentAvatar size={size} appearance={{ kind: 'plush', id: agent.avatar }}/> : <span className="todo-self" style={{ width: size, height: size }}><UserRound size={Math.max(13, size * .48)}/></span>; }
 const ownerOptions=[{value:'me',label:'我',icon:<Avatar owner="me" size={28}/>,hint:'自己完成'},...agents.map(a=>({value:a.id,label:a.name,icon:<Avatar owner={a.id} size={28}/>,hint:a.subtitle}))];
 const priorityOptions=['高','普通','低'].map(value=>({value,label:value,icon:<span className={`priority-dot priority-${value==='高'?'high':value==='低'?'low':'normal'}`}/>}));
 function StatusIcon({ status, size = 15 }: { status: Status; size?: number }) { return status === 'running' ? <Loader2 size={size}/> : status === 'review' ? <CircleCheck size={size}/> : status === 'done' ? <CheckCheck size={size}/> : <Circle size={size}/>; }

@@ -8,7 +8,7 @@ import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
-import { appearanceSchema } from "./appearance-schema.ts";
+import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
 import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
@@ -864,6 +864,10 @@ CREATE TABLE personal_connector_deliveries (
         ALTER TABLE cli_agent_translation_verdicts ADD COLUMN selected_parts TEXT NOT NULL DEFAULT '[]';`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 91, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=92")) this.transaction(() => {
+      migratePlushAvatars(this);
+      this.insert("schema_migrations", { version: 92, checksum: hash("plush-avatars-v1"), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

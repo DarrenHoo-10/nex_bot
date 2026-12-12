@@ -37,8 +37,8 @@ async function fixture(profileAssets = false) {
   if (profileAssets) {
     mkdirSync(path.join(root, "feishu-avatars"));
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
-    writeFileSync(path.join(root, "feishu-avatars", "graphic-secretary-01.png"), png);
-    writeFileSync(path.join(root, "feishu-avatars", "portrait-fox.png"), png);
+    writeFileSync(path.join(root, "feishu-avatars", "plush-blue.png"), png);
+    writeFileSync(path.join(root, "feishu-avatars", "plush-apricot.png"), png);
   }
   const app = await startReachable(() => createPersonalApp({ dir: root, key, token, identity: false, memoryRuntime: false, ...(profileAssets ? { uiDir: root, publicOrigin: "https://nexbot.example.test" } : {}), feishu: { registerApp: fake.registerApp, transport: fake.createTransport, fetchImpl: proxyFetch } }));
   cleanup.push(() => app.close());
@@ -103,7 +103,7 @@ describe("feishu connector in disposable Core", () => {
     expect(missing.status).toBe(400);
     await f.connectFake();
     expect(f.fake.registrationRequests[0]).toMatchObject({
-      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/graphic-secretary-01.png" },
+      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/plush-blue.png" },
       addons: { scopes: { tenant: expect.arrayContaining(["application:application:patch"]) } },
     });
     const [app] = (await f.state()).apps;
@@ -112,7 +112,7 @@ describe("feishu connector in disposable Core", () => {
     expect((await f.state()).apps).toHaveLength(1);
 
     expect((await f.api("bots/update", { id: f.bot.id, version: f.bot.version, name: "开发助手" })).status).toBe(200);
-    expect((await f.api("bots/appearance", { id: f.bot.id, version: 0, appearance: { kind: "portrait", id: "fox" } })).status).toBe(200);
+    expect((await f.api("bots/appearance", { id: f.bot.id, version: 0, appearance: { kind: "plush", id: "apricot" } })).status).toBe(200);
     const profilePath = "/open-apis/application/v7/applications/cli_fake/base";
     await until(() => f.app.store.get("SELECT profile_status FROM personal_feishu_apps")?.profile_status === "publication");
     expect(f.fake.apiCalls.filter(call => call.path === profilePath).at(-1)).toMatchObject({

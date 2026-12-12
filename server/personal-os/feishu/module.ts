@@ -534,7 +534,7 @@ export class FeishuModule {
         customAvatar: custom ? { bytes: new Uint8Array(custom.bytes), mime: custom.mime } : undefined,
       };
     }
-    const key = appearance.kind === "companion" ? `companion-${appearance.shape}-${appearance.color}` : `${appearance.kind}-${appearance.id}`;
+    const key = `plush-${appearance.id}`;
     const assetPath = `/feishu-avatars/${key}.png`;
     const assets = this.options.profileAssets;
     const file = assets && path.join(assets.uiDir, assetPath);
