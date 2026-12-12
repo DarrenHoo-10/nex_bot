@@ -114,7 +114,9 @@
   --na-soft: rgba(99, 102, 241, 0.12);
   --na-chart-tps: #8b5cf6;
   --na-chart-cache: #0ea5e9;
-  --na-warn: #f59e0b;
+  --na-quota-live: #1284ed;
+  --na-quota-history: #7382ea;
+  --na-warn: #da6900;
   --na-danger: #f43f5e;
   flex: 1;
   min-height: 0;
@@ -132,6 +134,10 @@
   --na-soft: rgba(129, 140, 248, 0.16);
   --na-chart-tps: #a78bfa;
   --na-chart-cache: #38bdf8;
+  --na-quota-live: #53b6ff;
+  --na-quota-history: #a6b0ff;
+  --na-warn: #fbbf24;
+  --na-danger: #fb7185;
 }
 .na-stats.is-embedded {
   overflow: visible;
@@ -1421,25 +1427,32 @@
   gap: 8px;
   font-size: 12px;
 }
+.na-quota-window-head > span { overflow-wrap: anywhere; }
 .na-quota-window-head strong {
   font-family: var(--font-mono, "JetBrains Mono", Consolas, monospace);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .na-quota-track {
+  --quota-fill: var(--na-quota-live);
   height: 7px;
   border-radius: 999px;
-  background: var(--na-paper);
+  background: color-mix(in srgb, var(--quota-fill) 12%, var(--na-paper));
   overflow: hidden;
 }
+.na-quota-window[data-pace="tight"] .na-quota-track { --quota-fill: var(--na-warn); }
+.na-quota-window[data-pace="exhaust"] .na-quota-track { --quota-fill: var(--na-danger); }
+.na-quota-window[data-pace="idle"] .na-quota-track { --quota-fill: var(--na-quota-history); }
 .na-quota-track > span {
   display: block;
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #6366f1, #0ea5e9);
+  border-radius: inherit;
+  background: var(--quota-fill);
 }
-.na-quota-window[data-pace="tight"] .na-quota-track > span { background: var(--na-warn, #fbbf24); }
-.na-quota-window[data-pace="exhaust"] .na-quota-track > span { background: var(--na-danger, #fb7185); }
-.na-quota-window[data-pace="idle"] .na-quota-track > span { background: var(--na-muted); }
+@media (forced-colors: active) {
+  .na-quota-track { forced-color-adjust: none; background: Canvas; outline: 1px solid CanvasText; }
+  .na-quota-track > span { background: Highlight; }
+}
 .na-quota-sample,
 .na-quota-meta {
   display: flex;

@@ -1076,21 +1076,26 @@ function QuotaAccountCard({ account }: { account: CliStatsQuotaAccount }) {
         </div>
       )}
       {agent.windows.map((win) => {
-        const pct = Math.max(0, Math.min(100, win.usedPercent));
-        const tone = !fresh ? "idle" : pct === 100 ? "exhaust" : pct >= 80 ? "tight" : "ok";
+        const used = Math.max(0, Math.min(100, win.usedPercent));
+        const remaining = Math.round((100 - used) * 100) / 100;
+        const remainingText = `剩余 ${remaining.toLocaleString()}%`;
+        const provider = showProvider && win.provider && win.provider !== "Google" ? ` · ${win.provider}` : "";
+        const label = quotaWindowLabel(win.label, win.windowMinutes) + provider;
+        const tone = !fresh ? "idle" : used === 100 ? "exhaust" : used >= 80 ? "tight" : "ok";
         const resetText = formatQuotaTime(win.resetsAt);
         return (
           <div key={`${win.provider ?? ""}:${win.label}:${win.windowMinutes}`} className="na-quota-window" data-pace={tone}>
-            <div className="na-quota-window-head">
-              <span>{quotaWindowLabel(win.label, win.windowMinutes)}{showProvider && win.provider && win.provider !== "Google" ? ` · ${win.provider}` : ""}</span>
-              <strong>已用 {pct.toLocaleString(undefined, { maximumFractionDigits: 2 })}%</strong>
+            <div className="na-quota-window-head" aria-hidden="true">
+              <span>{label}</span>
+              <strong>{remainingText}</strong>
             </div>
-            <div className="na-quota-track">
-              <span style={{ width: `${pct}%` }} />
+            <div className="na-quota-track" role="meter" aria-label={label} aria-valuetext={remainingText}
+              aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining} title={`${label} · ${remainingText}`}>
+              <span style={{ width: `${remaining}%` }} />
             </div>
             <div className="na-quota-meta">
               <span>
-                {fresh && (pct === 100 ? "已用尽" : win.cyclePace && CYCLE_PACE_LABELS[win.cyclePace])}
+                {fresh && (used === 100 ? "已用尽" : win.cyclePace && CYCLE_PACE_LABELS[win.cyclePace])}
               </span>
               <span>
                 {resetText && `${resetText} 重置`}

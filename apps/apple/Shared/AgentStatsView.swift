@@ -1487,9 +1487,15 @@ struct AgentStatsView: View {
     }
 
     private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool, fresh: Bool) -> some View {
-        let pct = max(0, min(100, window.usedPercent))
+        let used = max(0, min(100, window.usedPercent))
+        let remaining = ((100 - used) * 100).rounded() / 100
+        let remainingText = "剩余 \(remaining.formatted(.number.precision(.fractionLength(0...2))))%"
         let provider = showProvider ? window.provider.flatMap { $0 == "Google" || $0.isEmpty ? nil : " · " + $0 } ?? "" : ""
-        let color = !fresh ? p.muted : pct == 100 ? p.danger : pct >= 80 ? p.warn : statsAccent
+        let label = quotaWindowLabel(window.label, minutes: window.windowMinutes) + provider
+        let color = if !fresh { Theme.dynamic(light: 0x7382EA, dark: 0xA6B0FF) }
+            else if used == 100 { Theme.dynamic(light: 0xF43F5E, dark: 0xFB7185) }
+            else if used >= 80 { Theme.dynamic(light: 0xDA6900, dark: 0xFBBF24) }
+            else { Theme.dynamic(light: 0x1284ED, dark: 0x53B6FF) }
         let paceText: String? = switch window.cyclePace {
         case "ahead": "用量快于时间进度"
         case "behind": "用量慢于时间进度"
@@ -1498,24 +1504,27 @@ struct AgentStatsView: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(quotaWindowLabel(window.label, minutes: window.windowMinutes) + provider)
+                Text(label)
                     .font(.system(size: 12))
                     .foregroundStyle(p.ink)
                 Spacer()
-                Text("已用 \(pct.formatted(.number.precision(.fractionLength(0...2))))%")
+                Text(remainingText)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(p.ink)
+                    .fixedSize()
             }
+            .accessibilityElement(children: .combine)
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(p.surface)
-                    Capsule().fill(color).frame(width: (pct / 100.0) * proxy.size.width)
+                    Capsule().fill(color.opacity(0.12)).background(p.surface, in: Capsule())
+                    Capsule().fill(color).frame(width: (remaining / 100.0) * proxy.size.width)
                 }
             }
-            .frame(height: 6)
+            .frame(height: 7)
+            .help("\(label) · \(remainingText)")
             HStack {
-                if fresh, pct == 100 { Text("已用尽") }
+                if fresh, used == 100 { Text("已用尽") }
                 else if fresh, let paceText { Text(paceText) }
                 Spacer()
                 if let reset = formatQuotaTime(window.resetsAt) { Text("\(reset) 重置") }
