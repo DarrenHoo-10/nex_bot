@@ -1,13 +1,10 @@
 import {
-  ArrowRight, ArrowUpRight, CalendarClock, Download, Files, FolderSearch, GitBranch,
+  ArrowDownToLine, ArrowRight, ArrowUpRight, CalendarClock, Files, FolderSearch, GitBranch,
   Globe, Laptop, ListChecks, Network, Smartphone, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import duo from "./assets/home-duo.webp";
-import duoSmall from "./assets/home-duo-small.webp";
-import commandKey from "./assets/home-command.webp";
-import promptKey from "./assets/home-prompt.webp";
+import { HomeCompanions } from "./components/HomeCompanions";
 import bot from "./assets/home-bot.webp";
 import agent from "./assets/home-agent.webp";
 import todos from "./assets/home-todos.png";
@@ -80,16 +77,6 @@ const steps = [
 
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
 
-function HeroArt() {
-  return <div className="home-art" aria-hidden="true">
-    <img className="home-command" src={commandKey} width={326} height={296} alt=""/>
-    <img className="home-duo" src={duo} srcSet={`${duoSmall} 800w, ${duo} 1520w`}
-      sizes="(max-width: 767px) 80vw, (max-width: 1440px) 48vw, 720px"
-      width={1520} height={1484} fetchPriority="high" alt=""/>
-    <img className="home-prompt" src={promptKey} width={410} height={378} alt=""/>
-  </div>;
-}
-
 function ProductFeatures() {
   const [mode, setMode] = useState(modes[0]);
   return <section id="features" className="home-showcase" data-mode={mode.name} aria-label="功能">
@@ -154,7 +141,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
         <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><strong>NexBot</strong></a>
         <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a><a href="#start">上手</a></nav>
         <div className="home-nav-actions">
-          {signedIn ? <a className="home-button" {...webLink}>进入工作台<ArrowUpRight size={16}/></a> : <>
+          {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
             <a {...webLink}>登录</a>
             <a className="home-button" href={registerUrl} {...external(registerUrl)}>注册</a>
           </>}
@@ -165,13 +152,13 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
       <section className="home-hero">
         <div className="home-width home-poster">
           <div className="home-copy">
-            <h1>电脑留下，<span>AI 跟你走。</span></h1>
+            <h1 lang="en">Vibe Coding <span>Any Where</span></h1>
             <div className="home-cta">
-              <a className="home-button" href="#platforms"><Download size={19}/>下载客户端</a>
+              <a className="home-button" href="#platforms"><ArrowDownToLine size="1.25em" strokeWidth={2.4} aria-hidden="true"/>下载客户端</a>
               <a className="home-link" {...webLink}>{signedIn ? "进入工作台" : "登录网页版"}</a>
             </div>
           </div>
-          <HeroArt/>
+          <HomeCompanions/>
         </div>
       </section>
       <ProductFeatures/>
