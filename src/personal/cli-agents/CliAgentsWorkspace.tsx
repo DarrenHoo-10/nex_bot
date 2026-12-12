@@ -272,6 +272,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: reload }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);
   const windowsChrome = desktop?.platform === "win32";
+  const openFloat = windowsChrome && !review ? desktop?.openFloat : undefined;
   const [collapsedTabId, setCollapsedTabId] = useState<string>();
   const collapsedTab = !sideChats.selected && collapsedTabId
     ? sideChats.tabs.find(tab => tab.id === collapsedTabId) : undefined;
@@ -534,6 +535,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
+                  onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
+                    ? () => { void openFloat(paneSession.key).catch(() => setActionError("无法打开悬浮窗，请重新登录后再试")); } : undefined}
                   onBack={() => setMobileView("list")}
                   back={paneBack}
                   requests={requests.store.get(launching?.target ?? paneSession.key)}

@@ -211,7 +211,7 @@ export async function fetchTurnDetails(key: CliSessionKey, turnId: string, epoch
   return { items, more: data.more === true };
 }
 
-export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
+export async function fetchItems(key: CliSessionKey, before?: string, signal?: AbortSignal): Promise<{
   items: CliItem[];
   view?: "conversation";
   more: boolean;
@@ -220,7 +220,7 @@ export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
   const query = `?key=${encodeURIComponent(key)}&view=conversation${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<Record<string, unknown>>(`/items${query}`);
+  const data = await call<Record<string, unknown>>(`/items${query}`, undefined, "GET", signal);
   const items = data.view === "conversation" ? parseConversationItems(data.items) : parseCliItems(data.items);
   const epoch = typeof data.epoch === "number" && Number.isSafeInteger(data.epoch) && data.epoch >= 1 ? data.epoch : undefined;
   if (!items || data.view === "detail" || (data.view === "conversation" && !epoch)) throw new CliApiError("记录格式不对");

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { AudioLines, Mic } from "lucide-react";
+import { ArrowUp, AudioLines, Mic, X } from "lucide-react";
 import { DICTATION_MAX_MS } from "../../../shared/dictation";
 import { DictationRecording } from "./recording";
 import { DictationAudioCache } from "./audio-context";
@@ -16,6 +16,8 @@ interface Props {
   canSend?: boolean;
   /** Enable press-to-talk on the empty unfocused textarea on touch devices. */
   holdField?: boolean;
+  /** Windows popup uses tap-to-dictate and hold-to-insert, with explicit send. */
+  floating?: boolean;
 }
 
 type Input = number | "keyboard" | "accessible";
@@ -77,7 +79,7 @@ function haptic(ms = 12) {
   try { navigator.vibrate?.(ms); } catch { /* Optional tactile cue. */ }
 }
 
-export function DictationButton({ field, change, error, disabled, activeChange, send, canSend = true, holdField = true }: Props) {
+export function DictationButton({ field, change, error, disabled, activeChange, send, canSend = true, holdField = true, floating = false }: Props) {
   const hold = useRef<Session | null>(null);
   const fieldHold = useRef<PendingFieldHold | null>(null);
   const suppressFieldClick = useRef(false);
@@ -458,6 +460,13 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       }
       const session = hold.current;
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.released) return;
+      if (floating) {
+        if (performance.now() - session.startedAt < 300) {
+          releasePointer(session);
+          session.input = "accessible";
+        } else release(false, false);
+        return;
+      }
       if (session.fromField) event.preventDefault();
       const finalZone = resolveZone(session, event.clientX, event.clientY);
       session.zone = finalZone;
@@ -484,6 +493,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       }
       const session = hold.current;
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.released) return;
+      if (floating) { cancel(); return; }
       if (session.zone === "cancel" || document.hidden || session.recording.awaitingPermission) {
         cancel();
         return;
@@ -522,7 +532,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       }
       audioCache.clear();
     };
-  }, [audioCache, disabled, field]);
+  }, [audioCache, disabled, field, floating]);
 
   useLayoutEffect(() => { if (disabled) cancel(); }, [disabled]);
 
@@ -690,6 +700,27 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       })}
     </span>
   );
+
+  if (floating) return <span className="dictation-control" data-listening={active || undefined}>
+    <button type="button" className="dictation-key" aria-label={active ? "结束听写" : "语音输入"}
+      aria-pressed={active} title="点击听写，或按住说话后松开填入" disabled={disabled || finishing}
+      onPointerDown={pointerDown} onContextMenu={event => event.preventDefault()}
+      onClick={event => {
+        if (event.detail !== 0) return;
+        if (hold.current) release(false, false);
+        else begin("accessible");
+      }}><Mic size={17}/>语音</button>
+    {active && <span className="float-recording" role="group" aria-label="语音输入">
+      <span className="float-voice-status"><Mic size={15}/>{finishing ? "识别中…" : "听写中"}
+        <time>{String(Math.floor(elapsed / 60)).padStart(2, "0")}:{String(elapsed % 60).padStart(2, "0")}</time>{waveBars}</span>
+      <span className="float-voice-text" ref={previewRef} role="status">{preview || bubbleStatus}</span>
+      <span className="float-voice-actions">
+        <button type="button" onClick={cancel} aria-label="取消听写" title="取消听写"><X size={16}/></button>
+        <button type="button" disabled={finishing} onClick={() => release(false, false)}>填入草稿</button>
+        <button type="button" className="primary" aria-label="发送听写" disabled={finishing || !directSendSupported} onClick={() => release(false, true)}><ArrowUp size={18}/></button>
+      </span>
+    </span>}
+  </span>;
 
   const overlay = active ? (
     <div

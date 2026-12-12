@@ -1,7 +1,7 @@
 // One permission or question request of a session rendered as a Floating Glass Island.
 // Pending islands are handled strictly one at a time, and multi-question forms step through
 // one question at a time (auto-advancing on single-choice picks, with "上一题" to go back).
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
 import type { CliAnswerDecision } from "../../../shared/cli-agents";
@@ -26,7 +26,12 @@ export interface RequestCardProps {
   onAnswer(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** Total pending requests currently queued in this session (shows `待审 1 / N` when > 1). */
   queueCount?: number;
+  keepDraft?: boolean;
 }
+
+// A floating conversation unmounts on collapse or switch. Key drafts by the
+// live request, so a resolved or replaced card cannot transfer answers to a new one.
+const drafts = new WeakMap<RequestRecord, { selection: Selection; other: OtherAnswers; index: number }>();
 
 const OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -44,7 +49,7 @@ function toolVerb(tool: string): string {
   return "请求操作";
 }
 
-export function RequestCard({ record, now, onAnswer, queueCount = 1 }: RequestCardProps) {
+export function RequestCard({ record, now, onAnswer, queueCount = 1, keepDraft }: RequestCardProps) {
   const { view } = record;
   const state = cardState(record, now);
   if ((view.kind === "secret-fill" || view.kind === "secret-reveal") && view.secret) {
@@ -56,9 +61,13 @@ export function RequestCard({ record, now, onAnswer, queueCount = 1 }: RequestCa
   }
   const pending = state === "pending";
   const question = view.kind === "question";
-  const [selection, setSelection] = useState<Selection>({});
-  const [other, setOther] = useState<OtherAnswers>({});
-  const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: 0 });
+  const saved = keepDraft && pending && question ? drafts.get(record) : undefined;
+  const [selection, setSelection] = useState<Selection>(saved?.selection ?? {});
+  const [other, setOther] = useState<OtherAnswers>(saved?.other ?? {});
+  const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: saved?.index ?? 0 });
+  useEffect(() => {
+    if (keepDraft && pending && question) drafts.set(record, { selection, other, index: stepState.index });
+  }, [record, keepDraft, pending, question, selection, other, stepState.index]);
   const [busy, setBusy] = useState<CliAnswerDecision | "always" | null>(null);
   const [error, setError] = useState("");
   const canAlways = !question && view.always === true;
