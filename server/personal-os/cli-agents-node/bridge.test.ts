@@ -101,7 +101,7 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
       return XID(9);
     },
     homedir: path.join(root, "home"),
-    env: {},
+    env: { CODEX_HOME: codexHome },
     rowWaitMs: 500,
     settleMs: 1000,
     readerPollMs: 40,
@@ -678,7 +678,7 @@ describe("Codex session mapping", () => {
       "/fake/bin/codex", "resume", XID(9), "-m", "gpt-6.2", "-c", "model_reasoning_effort=high", "-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request", "-c", "check_for_update_on_startup=false", "--no-daemon",
     ]);
     expect(hc.terminals.get(result.terminal)).toMatchObject({
-      labels: { "nexbot.native": XID(9) },
+      labels: { "nexbot.native": XID(9), "nexbot.codex-home": codexHome },
     });
     expect(t.sessions()).toContainEqual(expect.objectContaining({ nativeId: XID(9), terminal: result.terminal }));
     const terminal = hc.terminals.get(result.terminal)!;
@@ -834,6 +834,20 @@ describe("Codex session mapping", () => {
       appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { type: "UserMessage", content: [{ type: "text", text: "same text" }] } } }) + "\n");
       expect(await receipt!.confirmed("same text", Date.now() + 1000)).toBe(true);
     } finally { await receipt?.close(); }
+  });
+
+  it("rejects an empty Codex terminal bound to a different home than its rollout", async () => {
+    const t = setup({ codexInputReadyMs: 500 });
+    await t.start();
+    const launch = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal: address } = launch.result as { ref: `codex:${string}`; terminal: string };
+    const terminal = hc.terminals.get(address)!;
+    terminal.status = { state: "idle", app: "codex" };
+    terminal.screen = "› Ask Codex to do anything\n  GPT-6.2-Astra · worktree\n  ? for shortcuts";
+    terminal.labels["nexbot.codex-home"] = path.join(root, "another-home");
+    expect(await t.call("send", { ref, text: "hello" })).toMatchObject({ ok: false, error: { code: "stopped" } });
+    expect(terminal.sent).toHaveLength(0);
+    expect(terminal.pressed).toHaveLength(0);
   });
 
   it("does not type through a startup menu or submit a pre-existing draft", async () => {
