@@ -3,7 +3,7 @@
 .na-stage .app.rk-workspace.cli-app{
  --na-accent:#176643;--na-soft:#cde8d8;--na-ink:#20362b;--na-nav:#e6f2e9;--na-canvas:#f2f8f2;--na-line:#d2e1d6;--na-paper:#fff;--na-muted:#52685a;--na-inset:#eff6ef;--na-hover:#daeadd;--na-control:#e5eee7;
  --foreground:var(--na-ink);--muted-foreground:var(--na-muted);--input:var(--na-line);--card:var(--na-paper);--secondary:var(--na-soft);--primary:var(--na-accent);
- --gap:0px;--lw:var(--na-width,272px);--rw:0px;--glass:var(--na-paper);--glass-edge:var(--na-line);
+ --gap:0px;--rw:0px;--glass:var(--na-paper);--glass-edge:var(--na-line);
  background:var(--na-nav);color:var(--na-ink);border:0;border-radius:0;box-shadow:none;padding:0;gap:0;transition:none;grid-template-columns:var(--lw) minmax(0,1fr);
  font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
@@ -12,15 +12,9 @@
 .na-stage .app.rk-workspace.cli-app::before,.na-stage .app.rk-workspace.cli-app::after{display:none}
 .na-stage .cli-app .glass{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--na-paper);box-shadow:none;border-radius:0}
 .na-stage .cli-app .contact-sidebar{position:relative;background:var(--na-nav);border:0;padding:0 12px 10px;grid-column:1}
-.na-stage .cli-app .workspace-brand{height:59px;min-height:59px;margin:0;padding:0 4px;border:0;color:var(--na-ink)}
-.na-stage .cli-app .mode-switcher-button{gap:6px}
-.na-stage .cli-app .mode-switcher-button strong{font-weight:700;letter-spacing:-.65px;font-size:19px}
 .na-stage .cli-app .cli-main{grid-column:2;background:var(--na-paper);margin:8px 8px 8px 0;border:1px solid var(--na-line);border-radius:15px;overflow:hidden;box-shadow:0 1px 3px #111a1410}
 .na-stage .cli-app .cli-main>header{color:var(--na-ink);background:var(--na-paper);display:flex;min-height:43px;height:43px;gap:8px;padding:0 18px;border:0}
 .na-stage .cli-app .na-workspace-status{justify-content:flex-start}
-.na-stage .cli-app .na-directory-brand{display:inline-flex;align-items:center;gap:7px;padding:4px;border:0;border-radius:8px;background:transparent;color:var(--na-ink);margin-inline-end:auto;min-height:36px}
-.na-stage .cli-app .na-directory-brand strong{font-size:18px;font-weight:700;letter-spacing:-.5px}
-.na-stage .cli-app .na-directory-brand:hover{background:var(--na-hover)}
 .na-fixture-label{color:var(--na-muted);font-size:11px}
 .na-stage .cli-app .cli-body{padding:0;gap:0;position:relative;min-width:0}
 .na-stage .cli-app .cli-content{border:0;border-radius:0;background:var(--na-canvas)}

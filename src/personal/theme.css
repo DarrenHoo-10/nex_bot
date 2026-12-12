@@ -302,6 +302,60 @@
     font-weight: 550;
   }
 
+  /* Both workspaces enter through the same directory. Keep the brand, primary
+     action, navigation row and section label on the same tracks. */
+  .rk-workspace {
+    --workspace-title-height: 60px;
+    --workspace-title-inset: 20px;
+    --directory-action-height: 36px;
+    --directory-nav-height: 38px;
+    --directory-label-height: 36px;
+    --directory-row-gap: 6px;
+  }
+  @media (min-width: 721px) {
+    .app.rk-workspace:is([data-page="agent"], [data-page="cli"])[data-left="open"] { --lw: min(var(--workspace-rail, 252px), 47vw); }
+    .app.rk-workspace:is([data-page="agent"], [data-page="cli"])[data-left="closed"] { --lw: 74px; }
+  }
+  .rk-workspace:is([data-page="agent"], [data-page="cli"]) .contact-sidebar { padding: 0 12px 10px; }
+  .rk-workspace:is([data-page="agent"], [data-page="cli"]) .contact-sidebar .workspace-brand,
+  .na-stage .cli-app .cli-main > header.na-workspace-status {
+    height: var(--workspace-title-height);
+    min-height: var(--workspace-title-height);
+    margin: 0;
+    padding: 0 4px;
+    border: 0;
+  }
+  .rk-workspace .workspace-brand .mode-switcher-button { gap: 7px; }
+  .rk-workspace .workspace-brand .mode-switcher-button strong { font: 680 15.5px/1.25 var(--font-sans); letter-spacing: -.02em; }
+  .rk-workspace[data-page="agent"][data-left="open"] .sidebar-search { height: var(--directory-action-height); margin: 0 0 var(--directory-row-gap); flex-shrink: 0; }
+  .rk-workspace[data-page="agent"][data-left="open"] .todo-entry { height: var(--directory-nav-height); margin: 0; flex-shrink: 0; }
+  .rk-workspace[data-page="agent"] .contact-list-label { min-height: var(--directory-label-height); align-items: center; margin-top: var(--directory-row-gap); padding: 0 10px; }
+  .na-stage .cli-app .agent-session-groups { padding-top: 0; }
+  .na-stage .cli-app .cli-list { gap: var(--directory-row-gap); padding-inline: 0; }
+  .na-stage .cli-app .na-connection-status { position: absolute; z-index: 4; top: var(--workspace-title-height); inset-inline-end: 10px; padding: 2px 8px; border-radius: 6px; background: var(--na-paper); pointer-events: none; }
+
+  .rk-workspace[data-page="agent"] > main > header {
+    height: var(--workspace-title-height);
+    min-height: var(--workspace-title-height);
+    padding-inline-start: calc(var(--workspace-title-inset) - var(--gap));
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 0;
+  }
+  .rk-workspace[data-page="agent"] > main > header .who {
+    justify-self: start;
+    max-width: 100%;
+    margin-inline-start: -7px;
+    padding-inline: 6px;
+  }
+  @media (max-width: 720px) {
+    .rk-workspace { --workspace-title-height: 56px; --workspace-title-inset: 12px; --directory-action-height: 44px; --directory-nav-height: 44px; }
+    .rk-workspace[data-page="agent"] > main > header { column-gap: 10px; }
+    .na-stage .cli-app .cli-back { width: 34px; height: 34px; }
+    .na-stage .cli-app .cli-main > header.na-workspace-status { padding-inline: 16px; }
+    .na-stage .cli-app[data-mobile] .cli-main { margin: 0; border: 0; border-radius: 0; }
+    .na-stage .cli-app .cli-side { padding: 0 12px 10px; }
+  }
+
   /* ---------- 3. Sidebar & Navigation Polish ---------- */
   .rk-workspace .contact-sidebar {
     background: var(--glass);
@@ -2930,25 +2984,15 @@
   .na-stage .cli-app .contact-sidebar {
     background: var(--na-nav);
     border-right: 0;
-    padding: 0 12px 12px;
-  }
-  .na-stage .cli-app .workspace-brand {
-    height: 58px;
-    min-height: 58px;
-    padding: 0 4px;
-  }
-  .na-stage .cli-app .mode-switcher-button strong {
-    font-size: 17px;
-    font-weight: 700;
-    letter-spacing: -0.03em;
   }
   .na-stage .cli-app .account-avatar {
     background: linear-gradient(145deg, var(--na-bubble-a) 0%, var(--na-bubble-b) 100%);
     box-shadow: 0 2px 8px color-mix(in srgb, var(--na-accent) 28%, transparent);
   }
   .na-stage .cli-app .cli-main {
-    margin: 8px 8px 8px 0;
+    margin: 0 8px 8px 0;
     border: 1px solid var(--na-line);
+    border-top: 0;
     border-radius: 16px;
     background: var(--na-canvas);
     box-shadow: var(--na-shadow-card);
@@ -2960,10 +3004,7 @@
     background: transparent;
     border-bottom: 1px solid var(--na-line);
   }
-  /* the phone directory's NexAgent brand runs straight into its 新建会话 button */
-  .na-stage .cli-app .cli-main > header.na-workspace-status {
-    border-bottom: 0;
-  }
+
   .na-directory-footer {
     flex: none;
     padding: 4px max(12px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
@@ -2975,8 +3016,10 @@
 
   /* NexAgent Sidebar & Session List */
   .na-stage .cli-app .na-new-session {
-    min-height: 38px;
-    margin: 2px 0 8px;
+    justify-content: flex-start;
+    gap: 8px;
+    min-height: var(--directory-action-height);
+    margin: 0;
     padding: 0 12px;
     border: 1px solid var(--na-line-strong);
     border-radius: 11px;
@@ -3007,8 +3050,9 @@
     box-shadow: 0 0 0 3px var(--na-soft);
   }
   .na-stage .cli-app .na-nav-tools {
-    padding: 4px 6px;
-    font-size: 11.5px;
+    min-height: var(--directory-label-height);
+    padding: 0 10px;
+    font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.02em;
     color: var(--na-muted);
@@ -3605,8 +3649,8 @@
   /* NexAgent Session Pane Header */
   .na-stage .cli-app .cli-pane-head {
     background: transparent;
-    padding: 12px 20px 12px 24px;
-    min-height: 58px;
+    padding: 8px 20px 8px var(--workspace-title-inset);
+    min-height: var(--workspace-title-height);
     border-bottom: 1px solid var(--na-line);
     gap: 10px;
   }

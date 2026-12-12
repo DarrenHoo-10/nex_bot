@@ -120,13 +120,13 @@ struct ConversationView: View {
 
     /// The floating capsule switches conversations. The inspector has its own toggle on the right.
     private var header: some View {
-        ZStack {
+        HStack(spacing: 8) {
             Button { switchingAssistant.toggle() } label: {
                 HStack(spacing: 7) {
-                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
                     Text(bot?.name ?? "NexBot").font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
                 }
-                .padding(.leading, 5).padding(.trailing, 10).padding(.vertical, 4)
+                .padding(.leading, 10).padding(.trailing, 5).padding(.vertical, 4)
                 .glass(Capsule())
                 .contentShape(Capsule())
             }
@@ -155,7 +155,7 @@ struct ConversationView: View {
                 }
             }
         }
-        .padding(.horizontal, 2).frame(height: 64)
+        .workspaceHeaderRow(leading: 8) // The capsule adds the remaining 10pt before the title.
     }
 
     private var noModelBanner: some View {

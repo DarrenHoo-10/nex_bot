@@ -63,8 +63,8 @@ body:not(:has(.workspace-stage)) .login-screen { padding-top: 80px; }
 .rk-workspace.cli-app .cli-pane-head {
   -webkit-app-region: drag;
   user-select: none;
-  height: 59px !important;
-  min-height: 59px !important;
+  height: var(--workspace-title-height, 59px) !important;
+  min-height: var(--workspace-title-height, 59px) !important;
   background: var(--na-nav) !important;
   padding-right: calc(var(--window-caption-width) + 4px) !important;
 }

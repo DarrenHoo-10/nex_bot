@@ -70,10 +70,8 @@ struct AgentSessionsView: View {
     var body: some View {
         let _ = nexAgentSkinRaw
         layout
+            #if os(iOS)
             .task { model.start() }
-            #if os(macOS)
-            // Leaving the section ends the live link unless notifications keep it open.
-            .onDisappear { if !model.notificationsOn { model.stop() } }
             #endif
             .onChange(of: scenePhase) { _, phase in sceneChanged(phase) }
     }
@@ -134,7 +132,6 @@ struct AgentSessionsView: View {
     #if os(macOS)
     private var layout: some View {
         VStack(spacing: 0) {
-            banner
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target) { _ in composing = nil }.id(target.id)
@@ -173,14 +170,15 @@ struct AgentSessionsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            banner
         }
         .background(Theme.nexAgentCanvas)
     }
     #else
     private var layout: some View {
         VStack(spacing: 0) {
-            banner
             list { key in model.select(key); pushed = key }
+            banner
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .navigationDestination(isPresented: $timelineOpen) {
@@ -191,6 +189,7 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .navigationTitle("时间线")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $pushed) { key in
@@ -640,7 +639,18 @@ struct AgentSessionList: View {
 
         ScrollView {
             let _ = nexAgentSkinRaw
-            LazyVStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
+                if !archivedMode {
+                    Button(action: onCreate) {
+                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: WorkspaceDirectory.actionHeight)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
+                    .disabled(model.devices.isEmpty)
+                }
                 if let onTimeline {
                     let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
                     Button(action: onTimeline) {
@@ -654,21 +664,11 @@ struct AgentSessionList: View {
                                     .accessibilityLabel("\(waiting) 个等你处理")
                             }
                         }
-                        .padding(.horizontal, 8).frame(height: 34)
+                        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
                         .background(timelineSelected ? Theme.nexAgentAccent.opacity(0.15) : Color.clear,in:RoundedRectangle(cornerRadius:8))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                }
-                if !archivedMode {
-                    Button(action: onCreate) {
-                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
-                            .frame(maxWidth: .infinity).frame(height: 36)
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
-                    .disabled(model.devices.isEmpty)
                 }
 
                 // Toolbar: title + skin picker + timeline toggle + notification bell + search toggle
@@ -732,7 +732,8 @@ struct AgentSessionList: View {
                         else { searchOpen = true; searchFocused = true }
                     }
                 }
-                .padding(.horizontal, 4)
+                .padding(.leading, WorkspaceDirectory.labelInset)
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
 
                 if searchOpen {
                     HStack(spacing: 6) {
@@ -804,7 +805,10 @@ struct AgentSessionList: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(10)
+            #if os(iOS)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            #endif
+            .padding(.bottom, 10)
         }
         .scrollIndicators(.never)
         .onChange(of: projectSignature, initial: true) { _, _ in

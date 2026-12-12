@@ -402,7 +402,7 @@ struct AgentNewSessionPage: View {
                 Text("新建会话").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                 Spacer()
             }
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .workspaceHeaderRow()
             .background(Theme.nexAgentCanvas)
             Divider().overlay(Theme.nexAgentBorder)
 

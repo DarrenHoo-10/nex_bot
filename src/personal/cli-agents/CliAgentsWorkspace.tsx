@@ -9,7 +9,7 @@ import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } 
 import type { CliAnswerDecision, CliDeviceView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
-import { BrandMark } from "../components/BrandMark";
+import { ModeSwitcher } from "../components/ModeSwitcher";
 import { CliApiError, answerRequest, cliErrorText, fetchSnapshot, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
@@ -90,6 +90,7 @@ function useCliList(stream: CliStream, onRequests: (views: readonly CliRequestVi
   useEffect(() => {
     void reload();
     const release = stream.subscribeList();
+    setStatus(stream.status); // start() may have emitted connecting before this effect subscribed.
     const off = stream.on((event) => {
       if (event.type === "status") {
         setStatus(event.status);
@@ -137,6 +138,8 @@ export interface CliAgentsWorkspaceProps {
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
+  railWidth?: number;
+  onResizeRail?(width: number): void;
   /** the NexAgent brand above the phone list: straight back to NexBot */
   onSwitchMode(): void;
   onModelSettings?(): void;
@@ -151,9 +154,8 @@ export interface CliAgentsWorkspaceProps {
 export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, railWidth = 252, onResizeRail, onSwitchMode, onModelSettings, bots, onOpenTopic, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
-  const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
   const handleSkinChange = useCallback((next: NexAgentSkinId) => {
     setSkin(next);
@@ -320,10 +322,6 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     const target=selected || sessions.find(s=>s.key===review.initial);
     if(target){didSelect.current=true;select(target.key)}
   },[review,loaded,selected,sessions,select]);
-  function resize(value:number){
-    const width=Math.round(Math.max(220,Math.min(value,Math.min(520,innerWidth*.47))));
-    setRailWidth(width);try{localStorage.setItem("nexagent.railWidth",String(width))}catch{}
-  }
 
   const pending = useMemo(() => pendingCounts(requests.store, requests.now), [requests.store, requests.now]);
 
@@ -412,8 +410,6 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
 
   const list = (
     <>
-      {!loaded ? <div className="cli-empty" role="status">正在读取…</div> : null}
-      {loaded && !groups.length ? <div className="cli-empty">还没有电脑接入</div> : null}
       <SessionList
         back={listBack}
         groups={groups}
@@ -456,6 +452,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
         companionsEnabled={companionsEnabled}
         onCompanionsChange={handleCompanionsChange}
       />
+      {!loaded ? <div className="cli-empty" role="status">正在读取…</div> : !groups.length ? <div className="cli-empty">还没有电脑接入</div> : null}
     </>
   );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
@@ -465,14 +462,15 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const showDirectoryHeader = !sidebarList && mobileView === "list";
   return (
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
-      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page="cli" data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
+      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page="cli" data-mobile={mobileView} style={{"--workspace-rail":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
         {sidebarNode}
-        {!collapsed&&slotted?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(e.clientX)}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();resize(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
+        {!collapsed&&slotted&&onResizeRail?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))onResizeRail(e.clientX)}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();onResizeRail(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
         <main className="cli-main">
-          {(showDirectoryHeader || linkText) && <header className="na-workspace-status">
-            {showDirectoryHeader && <button type="button" className="na-directory-brand" aria-label="切换到 NexBot" title="切换到 NexBot" onClick={onSwitchMode}><BrandMark agent size={23}/><strong>NexAgent</strong></button>}
+          {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
+            <ModeSwitcher mode="agent" waiting={0} onMode={onSwitchMode}/>
             {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
           </header>}
+          {!showDirectoryHeader && linkText && <span className="cli-link-state na-connection-status" role="status">{linkText}</span>}
           {error ? (
             <div role="alert" className="cli-banner">
               {error}

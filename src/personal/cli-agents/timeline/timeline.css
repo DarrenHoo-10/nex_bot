@@ -1,7 +1,7 @@
 /* NexAgent 时间线: every session on one time line. Colours come from the NexAgent skin, so skins and dark mode follow. */
 /* The entry in the session list: a navigation row under 新建会话. */
-.na-stage .cli-app .na-timeline-entry { display: flex; align-items: center; justify-content: flex-start; gap: 9px; box-sizing: border-box; width: 100%; min-height: 34px; margin: 0 0 6px; padding: 0 10px 0 12px; border: 0; border-radius: 10px; background: transparent; font-size: 13px; font-weight: 500; color: var(--na-ink); }
-.na-stage .cli-app .na-timeline-entry svg { flex: none; color: var(--na-muted); }
+.na-stage .cli-app .na-timeline-entry { display: flex; align-items: center; justify-content: flex-start; gap: 12px; box-sizing: border-box; width: 100%; min-height: var(--directory-nav-height); margin: 0; padding: 0 11px; border: 0; border-radius: 10px; background: transparent; font-size: 13px; font-weight: 500; color: var(--na-ink); }
+.na-stage .cli-app .na-timeline-entry svg { width: 19px; flex: none; color: var(--na-muted); }
 .na-stage .cli-app .na-timeline-entry:hover { background: var(--na-hover); }
 .na-stage .cli-app .na-timeline-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
 .na-stage .cli-app .na-timeline-entry[aria-pressed="true"] svg { color: var(--na-accent); }
@@ -36,7 +36,7 @@
 .session-timeline :where(button, [role="button"], .tl-scroll):focus-visible { outline: 2px solid color-mix(in srgb, var(--tl-accent) 55%, transparent); outline-offset: 1px; }
 
 /* Header */
-.tl-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-height: 60px; padding: 10px 16px 10px 22px; border-bottom: 1px solid var(--tl-hair); }
+.tl-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-height: var(--workspace-title-height); padding: 8px 16px 8px var(--workspace-title-inset); border-bottom: 1px solid var(--tl-hair); }
 .tl-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin-right: auto; }
 .tl-title h2 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.02em; line-height: 1.3; color: var(--tl-ink); white-space: nowrap; }
 .tl-title small { font-size: 12px; color: var(--tl-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -198,8 +198,8 @@
 .tl-tip.is-below { transform: translate(-50%, 8px); }
 
 @media (max-width: 720px) {
-  .tl-back { display: inline-grid; }
-  .tl-head { padding: 8px 12px 8px 18px; }
+  .tl-back { display: inline-grid; width: 34px; height: 34px; margin-left: 0; }
+  .tl-head { padding: 8px var(--workspace-title-inset); }
   .tl-summary-pill { justify-content: center; width: 30px; padding: 0; }
   .tl-summary-pill span, .tl-summary-pill em { display: none; }
 }

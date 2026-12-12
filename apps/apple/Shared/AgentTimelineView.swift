@@ -70,7 +70,12 @@ struct AgentTimelineView: View {
                 #endif
                 rangeMenu
                 expandAll
-            }.padding(10)
+            }
+            #if os(macOS)
+            .workspaceHeaderRow()
+            #else
+            .padding(10)
+            #endif
             if let snapshot, snapshot.supportsSummaries {
                 Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
                     .font(.caption).padding(.horizontal,10).padding(.bottom,6)

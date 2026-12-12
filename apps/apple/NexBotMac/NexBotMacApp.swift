@@ -38,16 +38,16 @@ final class UIState {
     var agentTimeline = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
-    /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
-    static let agentRailWidthKey = "nexagent.railWidth"
-    var agentRailWidth: CGFloat = {
-        let saved = UserDefaults.standard.double(forKey: UIState.agentRailWidthKey)
-        return saved >= 220 && saved <= 520 ? CGFloat(saved) : 272
+    /// Both modes share a sidebar width; keep the existing preference when upgrading.
+    static let railWidthKey = "nexagent.railWidth"
+    var railWidth: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: UIState.railWidthKey)
+        return saved >= 220 && saved <= 520 ? CGFloat(saved) : 252
     }() {
         didSet {
-            let clamped = min(520, max(220, agentRailWidth))
-            if clamped != agentRailWidth { agentRailWidth = clamped; return }
-            UserDefaults.standard.set(Double(clamped), forKey: UIState.agentRailWidthKey)
+            let clamped = min(520, max(220, railWidth))
+            if clamped != railWidth { railWidth = clamped; return }
+            UserDefaults.standard.set(Double(clamped), forKey: UIState.railWidthKey)
         }
     }
     /// The open composer popover (＋ menu, permission or model); DEBUG commands set it for screenshots.

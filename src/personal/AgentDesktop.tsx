@@ -6,7 +6,7 @@ import { AssistantActionDialog } from "./components/AssistantActions";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicSource, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, shouldResumeBottomFollow, useBottomFollowResize } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -209,6 +209,11 @@ const latestCursor = (at = Date.now()): HistoryCursor => ({ before: Number.MAX_S
 const afterMessage = (last: RecordRow | undefined): HistoryCursor => ({ after: Number(last?.seq ?? 0), at: Number(last?.created_at ?? 0) });
 
 export function AgentDesktop() {
+  // Keep the current directory visible while the first switch loads the terminal UI.
+  return <Suspense fallback={null}><DesktopWorkspace/></Suspense>;
+}
+
+function DesktopWorkspace() {
   const { status: accountStatus, logout } = useAccount();
   const [state, setState] = useState<State>();
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
@@ -276,6 +281,18 @@ export function AgentDesktop() {
   const [pinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("nexbot.pinnedAgents") || "[]") as string[]; } catch { return []; } });
   const [dark, setDark] = useState(() => localStorage.getItem("nexbot.dark") === "1");
   const [sidebarOpen, setSidebarOpen] = useState(desktop?.platform === "android" && window.innerWidth <= 720);
+  const [railWidth, setRailWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem("nexagent.railWidth"));
+      if (Number.isFinite(saved) && saved >= 220) return Math.min(520, saved);
+    } catch { /* Storage can be unavailable in a webview. */ }
+    return 252;
+  });
+  const resizeRail = (value: number) => {
+    const width = Math.round(Math.max(220, Math.min(value, 520, innerWidth * .47)));
+    setRailWidth(width);
+    try { localStorage.setItem("nexagent.railWidth", String(width)); } catch { /* session-only */ }
+  };
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
@@ -1471,8 +1488,11 @@ export function AgentDesktop() {
       if (!wide) setDetail(false);
       return;
     }
-    if (target === "todo") setTodoTarget(undefined);
-    if (target === "todo" || (target === "cli" && agentSection)) { setPage(target); setSidebarOpen(false); }
+    if (target === "cli" && agentSection) {
+      startTransition(() => { setPage("cli"); setSidebarOpen(false); });
+      return;
+    }
+    if (target === "todo") { setTodoTarget(undefined); setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
@@ -1487,12 +1507,12 @@ export function AgentDesktop() {
     select(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  if (page === "cli" && agentSection) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  if (page === "cli" && agentSection) return <CliAgentsWorkspace railWidth={railWidth} onResizeRail={resizeRail} key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
 
   if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
   if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
 
-  return <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
+  return <div className="workspace-stage" style={{ "--workspace-rail": `${railWidth}px` } as CSSProperties} data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
     {sidebarNode}
 
@@ -1505,8 +1525,8 @@ export function AgentDesktop() {
           : <button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button>}</div>
         {page === "agent" && bot
           ? <AssistantSwitcher key={botId} assistants={state.bots} activeId={botId} onSelect={select}>
-              <Avatar bot={bot} allBots={state.bots} size={30}/>
               <strong>{bot.name}</strong>
+              <Avatar bot={bot} allBots={state.bots} size={30}/>
             </AssistantSwitcher>
           : <div className="contact-heading who"><strong>{page === "settings" ? (!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置") : "你的 Agent"}</strong></div>}
         <div className="header-actions">

@@ -8,6 +8,7 @@ struct ContactsView: View {
     @Bindable var nav: Navigation
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var showCreate = false
     @State private var groupTarget: NativeGroupTarget?
@@ -88,6 +89,9 @@ struct ContactsView: View {
                 }
                 AgentDirectoryAccountButton(workspace: workspace)
             } else {
+                searchField
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                    .disabled(workspace.state == nil)
                 Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                     HStack {
                         Label("待办", systemImage: "checklist")
@@ -98,8 +102,9 @@ struct ContactsView: View {
                         Image(systemName: "chevron.right").font(.caption)
                     }
                         .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
-                }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
+                        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
+                        .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
+                }.buttonStyle(.plain).padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap).disabled(workspace.state == nil)
                 content
             }
         }
@@ -137,10 +142,6 @@ struct ContactsView: View {
     private var list: some View {
         let groups = groups
         return List {
-            searchField.listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            if workspace.pendingApprovalCount > 0 {
-                approvalBanner.listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            }
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -148,9 +149,11 @@ struct ContactsView: View {
                     Spacer()
                     Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
                 }
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
+                if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
                 NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
+            .listRowInsets(EdgeInsets(top: 0, leading: WorkspaceDirectory.inset + WorkspaceDirectory.labelInset, bottom: 4, trailing: 22)).plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
@@ -243,7 +246,8 @@ struct ContactsView: View {
                     .accessibilityLabel("账号菜单")
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .padding(.horizontal, 16).padding(.vertical, 6)
     }
 
     private var agentWaitingCount: Int {
@@ -257,7 +261,9 @@ struct ContactsView: View {
         let nextLabel = isAgent ? "NexBot" : "NexAgent"
         return Button {
             nav.path = []
-            nav.agentMode.toggle()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                nav.agentMode.toggle()
+            }
         } label: {
             HStack(spacing: 8) {
                 BrandMark(size: 28, agent: isAgent)
@@ -295,7 +301,7 @@ struct ContactsView: View {
             }
         }
         .font(.subheadline)
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 

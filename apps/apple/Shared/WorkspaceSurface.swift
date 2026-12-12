@@ -1,5 +1,32 @@
 import SwiftUI
 
+/// Matching tracks in the NexBot and NexAgent directories, with touch-sized rows on iOS.
+enum WorkspaceDirectory {
+    #if os(macOS)
+    static let inset: CGFloat = 10
+    static let actionHeight: CGFloat = 36
+    static let navigationHeight: CGFloat = 40
+    #else
+    static let inset: CGFloat = 16
+    static let actionHeight: CGFloat = 44
+    static let navigationHeight: CGFloat = 44
+    #endif
+    static let gap: CGFloat = 6
+    static let labelHeight: CGFloat = 32
+    static let labelInset: CGFloat = 10
+}
+
+#if os(macOS)
+extension View {
+    /// The main window extends under the title bar. Keep the rail and workspace controls on one row below it.
+    func workspaceHeaderRow(leading: CGFloat = 18, trailing: CGFloat = 18) -> some View {
+        frame(minHeight: 40)
+            .padding(.leading, leading).padding(.trailing, trailing)
+            .padding(.top, 44).padding(.bottom, 8)
+    }
+}
+#endif
+
 /// The cool-sapphire sky behind NexBot (`stage`), opaque Emerald-Teal Studio (`nexAgent`),
 /// and the flat surfaces of sheets and settings.
 struct WorkspaceSurface: View {

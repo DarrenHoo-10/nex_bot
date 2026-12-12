@@ -672,12 +672,12 @@ struct AgentSessionDetail: View {
 
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
-                AgentEngineIcon(engine: session.engine, tone: tone, size: 20)
                 Text(model.displayTitle(for: session))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                     .help(metaText)
+                AgentEngineIcon(engine: session.engine, tone: tone, size: 20)
                 if let branch = session.gitBranch, !branch.isEmpty {
                     Text(branch)
                         .font(.system(size: 11, weight: .medium))
@@ -782,7 +782,7 @@ struct AgentSessionDetail: View {
                 .help(sidePaneOpen && sidePaneMode == .inspector ? "收起工作区面板" : "展开 Git 工作区 / 笔记 / 侧聊")
                 .accessibilityLabel("Git 工作区")
             }
-            .padding(.horizontal, 18).padding(.vertical, 10)
+            .workspaceHeaderRow()
             .background(Theme.nexAgentCanvas)
             Divider().overlay(Theme.nexAgentBorder)
         }

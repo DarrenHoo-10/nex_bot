@@ -155,6 +155,18 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
 });
 
 describe("session list", () => {
+  it("keeps the connection notice outside the desktop title row", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    const main = container.querySelector(".cli-main")!;
+    expect(main.querySelector(":scope > header")).toBeNull();
+    expect(main.querySelector(".na-connection-status")?.textContent).toBe("正在连接");
+    const heading = main.querySelector(".cli-pane-head");
+    expect(heading).not.toBeNull();
+    await act(async () => socket.open());
+    expect(main.querySelector(".na-connection-status")).toBeNull();
+    expect(main.querySelector(".cli-pane-head")).toBe(heading);
+  });
+
   it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
     const onSwitchMode = vi.fn();
     await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });

@@ -49,7 +49,9 @@ struct ContactsList: View {
                         Text("\(workspace.bots.count)")
                     }
                     .font(.system(size: 11)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 6)
+                    .padding(.horizontal, WorkspaceDirectory.labelInset)
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
+                    .padding(.top, WorkspaceDirectory.gap)
                 }
 
                 if workspace.state == nil {
@@ -88,7 +90,7 @@ struct ContactsList: View {
             Spacer(minLength: 0)
             accountCard
         }
-        .padding(.horizontal, collapsed ? 11 : 10).padding(.bottom, 10)
+        .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
@@ -118,8 +120,7 @@ struct ContactsList: View {
                 .accessibilityIdentifier("rail-toggle")
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-        .padding(.leading, collapsed ? 0 : 4).padding(.top, 44).padding(.bottom, 8)
-        .frame(height: 92)
+        .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
     /// Single-brand one-click mode switcher aligned with Windows/Web (`ModeSwitcher.tsx`).
@@ -207,11 +208,11 @@ struct ContactsList: View {
                     .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 12).frame(height: 36)
+            .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
             .background(searchFocused ? Theme.card : Theme.wash, in: shape)
             .overlay(shape.strokeBorder(searchFocused ? Theme.brand : .clear, lineWidth: 1))
             .overlay(shape.stroke(searchFocused ? Theme.brandSoft : .clear, lineWidth: 3))
-            .padding(.horizontal, 2).padding(.bottom, 6)
+            .padding(.bottom, WorkspaceDirectory.gap)
         }
     }
 
@@ -322,7 +323,7 @@ private struct TodosRailButton: View {
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-            .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(height: 40)
+            .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {
                     if scheme == .dark {

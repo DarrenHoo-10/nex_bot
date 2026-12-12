@@ -9,6 +9,7 @@ struct MainView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppearanceOverride.key) private var appearance = "system"
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.prism.rawValue
     @State private var agents: CliAgentsModel
@@ -26,14 +27,21 @@ struct MainView: View {
         !ui.todosVisible && !ui.agentsVisible && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
+    private var railWidthLimit: CGFloat {
+        guard windowWidth > 0 else { return 520 }
+        // Reserve the same space in both modes so returning to the bot inspector doesn't move the rail.
+        return max(220, min(520, windowWidth - 340 - (ui.inspectorVisible ? 296 : 0)))
+    }
+
     var body: some View {
         let _ = nexAgentSkinRaw
+        let expandedWidth = min(ui.railWidth, railWidthLimit)
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && !ui.agentsVisible && !ui.todosVisible && workspace.state != nil
         HStack(spacing: 0) {
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
-                    .frame(width: ui.railOpen ? (ui.agentsVisible ? ui.agentRailWidth : 252) : 74)
+                    .frame(width: ui.railOpen ? expandedWidth : 74)
                     .background {
                         if ui.agentsVisible {
                             Theme.nexAgentNav
@@ -49,7 +57,7 @@ struct MainView: View {
                             .fill(ui.agentsVisible ? Theme.nexAgentBorder : Theme.border)
                             .frame(width: 1)
                     }
-                if ui.railOpen && ui.agentsVisible {
+                if ui.railOpen {
                     Color.clear
                         .frame(width: 8)
                         .contentShape(Rectangle())
@@ -71,9 +79,9 @@ struct MainView: View {
                         .gesture(
                             DragGesture(minimumDistance: 2)
                                 .onChanged { value in
-                                    let base = dragStartRailWidth ?? ui.agentRailWidth
+                                    let base = dragStartRailWidth ?? expandedWidth
                                     if dragStartRailWidth == nil { dragStartRailWidth = base }
-                                    ui.agentRailWidth = min(520, max(220, base + value.translation.width))
+                                    ui.railWidth = min(railWidthLimit, max(220, base + value.translation.width))
                                 }
                                 .onEnded { _ in
                                     dragStartRailWidth = nil
@@ -83,9 +91,7 @@ struct MainView: View {
                 }
             }
             VStack(spacing: 0) {
-                UpdateBanner()
-                NoticeBanner(workspace: workspace)
-                Group {
+                ZStack {
                     if ui.todosVisible {
                         TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.todosVisible = false; workspace.select(id) }
                     } else if ui.agentsVisible {
@@ -98,6 +104,8 @@ struct MainView: View {
                         else { EmptyChat(noAgents: false) }
                     }
                 }
+                UpdateBanner()
+                NoticeBanner(workspace: workspace)
             }
             .frame(minWidth: reading ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
             .background {
@@ -128,8 +136,9 @@ struct MainView: View {
             }
         }
         .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: ui.agentsVisible)
+        .animation(reduceMotion ? nil : .timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
+        .animation(reduceMotion ? nil : .timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
         .ignoresSafeArea(.container, edges: .top)
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
             selectedTodo = id
@@ -178,7 +187,11 @@ struct MainView: View {
             AppUpdater.shared.start { workspace.client }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+        .onChange(of: ui.agentsVisible, initial: true) { _, visible in
+            if visible { agents.start() } else if !agents.notificationsOn { agents.stop() }
+        }
         .onDisappear {
+            if !agents.notificationsOn { agents.stop() }
             AgentUI.shared.reader = nil
             AppUpdater.shared.stop()
         }
