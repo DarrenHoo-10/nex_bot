@@ -20,7 +20,7 @@ import { RequestCard } from "./RequestCard";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
-import { hasNewAgentItem, settlePending, type GuideMessage, type PendingSend } from "./transcript";
+import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
@@ -242,6 +242,10 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     });
   }, [queue, optimisticQueue.length]);
   const [guides, setGuides] = useState<GuideMessage[]>([]);
+  const receiveItems = useCallback((next: CliItem[]) => {
+    setItems(next);
+    setGuides(current => trackGuideStream(current, next));
+  }, []);
   const [queueError, setQueueError] = useState("");
   async function changeCompact(action: "request" | "retry" | "withdraw", instructions?: string) {
     if (compactLock.current || (action !== "withdraw" && !canCompact)) return false;
@@ -272,9 +276,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     setQueueError("");
     const entry = queue?.entries.find(row => row.id === id);
     if (!entry) return;
-    const tail = items.filter(item => item.kind === "assistant").at(-1);
-    const guide = { id, text: entry.text, at: Date.now(), after: items.at(-1)?.id, known: new Set(items.map(item => item.id)),
-      ...(tail?.kind === "assistant" ? { tail } : {}) };
+    const at = Date.now();
+    const guide = { id, text: entry.text, at, after: items.at(-1)?.id, known: new Set(items.map(item => item.id)),
+      tail: guideTail(items, id, at, guides) };
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
       const result = await steerQueued(id, version, waitingSteer);
@@ -640,7 +644,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
             </div>}
             {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact || compactClaimed ? undefined : edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact || compactClaimed ? undefined : edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}

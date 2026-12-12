@@ -366,6 +366,16 @@ describe("ReplyText Chinese reading", () => {
         expect(container.querySelectorAll(".na-ann-badge")).toHaveLength(1);
         expect(pin().style.left).toBe(`${text.indexOf("Widget") + 30}px`);
       }
+      const input = () => document.querySelector<HTMLInputElement>(".na-note-input");
+      await act(async () => pin().click());
+      await act(async () => input()!.click());
+      expect(input()?.value).toBe(note.body);
+      await act(async () => container.click());
+      expect(input()).toBeNull();
+      await act(async () => pin().click());
+      expect(input()?.value).toBe(note.body);
+      await act(async () => pin().click());
+      expect(input()).toBeNull();
     } finally { bounds.mockRestore(); }
   });
 

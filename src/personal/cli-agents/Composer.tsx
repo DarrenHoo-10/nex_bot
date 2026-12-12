@@ -486,8 +486,8 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
             onClick={() => { change(text, false); draftRef.current?.focus(); }}>压缩上下文 ×</button>}
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
           {notes.length > 0 ? (
-            <span className="na-notes-chip" data-panel-trigger="notes" data-open={panel === "notes" ? "1" : undefined}>
-              <button type="button" className="na-notes-chip-toggle" aria-expanded={panel === "notes"}
+            <span className="na-notes-chip" data-open={panel === "notes" ? "1" : undefined}>
+              <button type="button" className="na-notes-chip-toggle" data-panel-trigger="notes" aria-expanded={panel === "notes"}
                 title={notes.map((n, index) => `${index + 1}. ${n.quote} — ${n.body}`).join("\n")}
                 onClick={() => { setEditingNote(null); setPanel(panel === "notes" ? null : "notes"); }}>
                 <MessageSquareText size={14} aria-hidden="true"/><span>{notes.length} 条注释</span>

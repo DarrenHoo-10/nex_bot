@@ -1458,10 +1458,40 @@ private struct AgentGuide {
     let known: Set<String>
     let after: String?
     let tail: CliItem?
+    var continued: CliItem?
     var deliveryStatus = "claimed"
 
-    static func timeline(_ items: [CliItem], _ guides: [Self]) -> [CliItem] {
+    static func preview(_ turn: CliConversationTurn?, _ guides: [Self]) -> String? {
+        guard let turn, let text = turn.preview else { return nil }
+        for guide in guides {
+            if let tail = guide.continued ?? guide.tail, tail.turnId == turn.id,
+               tail.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(text) { return nil }
+        }
+        return text
+    }
+
+    static func capture(_ turn: CliConversationTurn?, id: String, at: Int, guides: [Self]) -> CliItem? {
+        guard let turn, turn.showsProgress else { return nil }
+        if let reply = turn.items.last(where: { $0.kind == .assistant && $0.replyPhase != "artifact" }) {
+            return reply.replyPhase == nil ? reply : nil
+        }
+        guard turn.localDetails == nil, let text = preview(turn, guides) else { return nil }
+        return CliItem(id: "guide-preview:" + id, ts: at, kind: .assistant, text: text, turnId: turn.id)
+    }
+
+    static func timeline(_ items: [CliItem], _ guides: [Self], turns: [CliConversationTurn]) -> [CliItem] {
         guard let first = guides.first else { return items }
+        // A later operation can move the provisional reply into execution details.
+        // Restore the longest captured prefix once, then split it at each guide below.
+        var sources = items
+        for guide in guides.reversed() {
+            guard var tail = guide.continued ?? guide.tail, !sources.contains(where: { $0.id == tail.id }),
+                  let turn = turns.first(where: { $0.id == tail.turnId }) else { continue }
+            if turn.items.contains(where: { $0.kind == .assistant && $0.replyPhase != "artifact" && $0.text == tail.text }) { continue }
+            let index = sources.lastIndex { guide.known.contains($0.id) } ?? -1
+            tail.turnInfo = nil
+            sources.insert(tail, at: index + 1)
+        }
         var echoes = Set<String>()
         var rows: [(item: CliItem, rank: Int)] = []
         for (index, guide) in guides.enumerated() {
@@ -1474,8 +1504,8 @@ private struct AgentGuide {
             row.queued = false
             rows.append((row, 2 * index + 1))
         }
-        for item in items where !echoes.contains(item.id) {
-            var rank = 2 * (guides.firstIndex { $0.known.contains(item.id) } ?? guides.count)
+        for item in sources where !echoes.contains(item.id) {
+            var rank = 2 * (guides.firstIndex { $0.known.contains(item.id) || $0.tail?.id == item.id } ?? guides.count)
             guard item.kind == .assistant else { rows.append((item, rank)); continue }
             var part = item
             var offset = item.text.startIndex
@@ -1602,7 +1632,7 @@ private struct AgentTranscript: View {
             let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
             timeline.insert(synthetic, at: entry.insertIndex(in: timeline) ?? timeline.count)
         }
-        timeline = AgentGuide.timeline(timeline, guides).filter { !hiddenIds.contains($0.id) }
+        timeline = AgentGuide.timeline(timeline, guides, turns: turns).filter { !hiddenIds.contains($0.id) }
         let lastUserId = t.loaded ? timeline.last(where: { $0.kind == .user && !$0.queued })?.id : nil
         var rows: [DisplayRow] = []
         var seenAssistant = false
@@ -1780,7 +1810,7 @@ private struct AgentTranscript: View {
                                 ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 if let working {
                                     AgentWorkingRow(engine: engine, label: working, byline: awaiting || !display.seenAssistant,
-                                                    preview: live?.preview, openDetails: liveTarget.map { target in
+                                                    preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
                                                         { openExecution(target) }
                                                     })
                                 }
@@ -1815,6 +1845,7 @@ private struct AgentTranscript: View {
                         .onChange(of: pending.last?.id) { _, id in
                             if id != nil && editing == nil { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
                         }
+                        .onChange(of: t.items.last) { _, item in trackGuideStream(item) }
                         .onChange(of: t.items.last?.text.count) { _, _ in if following && editing == nil { proxy.scrollTo("bottom", anchor: .bottom) } }
                         #if os(macOS)
                         .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
@@ -1934,19 +1965,28 @@ private struct AgentTranscript: View {
     }
     private var steerLabel: String { steerQuestionId != nil ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导本轮" }
 
+    private func trackGuideStream(_ item: CliItem?) {
+        guard let item, item.kind == .assistant, item.replyPhase == nil,
+              let index = sessionGuides.lastIndex(where: { $0.key == key }),
+              let last = sessionGuides[index].continued ?? sessionGuides[index].tail,
+              item.id == last.id, item.text != last.text, item.text.hasPrefix(last.text) else { return }
+        sessionGuides[index].continued = item
+    }
+
     private func steerQueuedEntry(_ entry: CliQueuedEntry) {
         guard canSteer, !entry.isCompact else { return }
         let items = model.transcript(session.key).items
-        let guide = AgentGuide(key: session.key, entry: entry,
-                               at: Int(Date().timeIntervalSince1970 * 1000), known: Set(items.map(\.id)),
-                               after: items.last?.id, tail: items.last { $0.kind == .assistant })
+        let at = Int(Date().timeIntervalSince1970 * 1000)
+        let turn = CliTranscript.conversation(items, active: active).last
+        let guide = AgentGuide(key: session.key, entry: entry, at: at, known: Set(items.map(\.id)),
+                               after: items.last?.id, tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
         let questionId = steerQuestionId
         let interrupt = interruptWaiting
         sessionGuides.append(guide)
         queueAction {
             do {
                 let sent = try await model.steerQueued(entry, questionId: questionId, interruptWaiting: interrupt)
-                if sent.status == "pending" { sessionGuides.removeAll { $0.id == entry.id } }
+                if sent.status == "pending" || sent.status == "failed" { sessionGuides.removeAll { $0.id == entry.id } }
                 else if let at = sessionGuides.firstIndex(where: { $0.id == entry.id }) { sessionGuides[at].deliveryStatus = sent.status }
             } catch {
                 let failure = CoreError.wrap(error)
@@ -2174,7 +2214,7 @@ private struct AgentTranscript: View {
             let ageMs = model.now - item.ts
             return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 20_000)
         }()
-        let canTranslate = translate && !guides.contains(where: { $0.tail?.id == block.id })
+        let canTranslate = translate && !block.id.hasPrefix("after-guide:") && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
         return AgentBlockView(
             block: block,

@@ -24,7 +24,7 @@ import { isLaunchKey } from "./launch-key";
 import { localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
@@ -474,15 +474,20 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event) => {
-      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      const wrap = wrapRef.current;
+      if (wrap?.querySelector(".na-sent-notes-pill")?.contains(target) || wrap?.querySelector(".na-sent-notes-popover")?.contains(target)) return;
+      setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
     document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("click", outside, true);
     document.addEventListener("keydown", escape);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("click", outside, true);
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
@@ -1181,8 +1186,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
   function renderBlock(block: Block, turn: ConversationTurn, showByline: boolean) {
-    const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
-    const sameSource = preview === null && block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+    const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") ||
+      block.id.startsWith("guide-preview:") || block.id.startsWith("pending:");
+    const sameSource = !localOnly && block.kind === "assistant" && !isGuideSnapshot(block.item) &&
+      (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
     const complete = sameSource && (block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
     const settled = sameSource && (translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
 
@@ -1286,7 +1293,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {queueNotice}
           {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
-            preview={liveTurn?.info.provisionalId ? undefined : liveTurn?.info.preview}
+            preview={guidePreview(liveTurn, guides)}
             onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
             byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}

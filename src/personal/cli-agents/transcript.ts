@@ -348,10 +348,57 @@ export interface GuideMessage {
   known: ReadonlySet<string>;
   after?: string;
   tail?: Extract<CliItem, {kind: "assistant"}>;
+  /** Latest visible extension of the same stream. The split point stays at tail. */
+  continued?: Extract<CliItem, {kind: "assistant"}>;
+}
+
+export function trackGuideStream(guides: GuideMessage[], items: readonly CliItem[]): GuideMessage[] {
+  const guide = guides.at(-1);
+  if (!guide?.tail) return guides;
+  const last = guide.continued ?? guide.tail;
+  const reply = items.at(-1);
+  if (reply?.kind !== "assistant" || reply.replyPhase || reply.id !== last.id ||
+    reply.text.length <= last.text.length || !reply.text.startsWith(last.text)) return guides;
+  return [...guides.slice(0, -1), { ...guide, continued: reply }];
+}
+
+/** Capture only what the conversation showed, never an older answer or a raw log entry. */
+export function guideTail(items: readonly CliItem[], guideId: string, at: number, guides: readonly GuideMessage[]): GuideMessage["tail"] {
+  const turn = conversationTurns(items, true).at(-1);
+  if (!turn || turn.info.state !== "running") return;
+  const reply = turn.blocks.filter(block => block.kind === "assistant" && block.item.replyPhase !== "artifact").at(-1);
+  if (reply?.kind === "assistant" && !reply.item.replyPhase) return reply.item;
+  const text = guidePreview(turn, guides);
+  if (turn.legacyDetails || reply || !text) return;
+  return { kind: "assistant", id: "guide-preview:" + guideId, turnId: turn.id, ts: at, text };
+}
+
+export function guidePreview(turn?: ConversationTurn, guides?: readonly GuideMessage[]) {
+  if (!turn || turn.info.provisionalId) return;
+  const text = turn.info.preview?.trim();
+  if (!text || guides?.some(g => g.tail?.turnId === turn.id && (g.continued ?? g.tail).text.trim().startsWith(text))) return;
+  return text;
+}
+
+export function isGuideSnapshot(item: CliItem) {
+  return "guideSnapshot" in item && item.guideSnapshot === true;
 }
 
 export function guideTimeline(items: readonly CliItem[], guides: readonly GuideMessage[]): CliItem[] {
   if (!guides.length) return [...items];
+  // A later operation can move the entire provisional reply into execution details.
+  // Feed the last captured prefix through the same splitter as a still-growing reply.
+  const sources = [...items];
+  for (const guide of [...guides].reverse()) {
+    const tail = guide.continued ?? guide.tail;
+    if (!tail || sources.some(item => item.id === tail.id)) continue;
+    if (tail.turnId && !items.some(item => item.turnId === tail.turnId)) continue;
+    if (tail.turnId && items.some(item => item.turnId === tail.turnId && item.kind === "assistant" &&
+      item.replyPhase !== "artifact" && item.text.trim() === tail.text.trim())) continue;
+    let index = sources.length;
+    while (index > 0 && !guide.known.has(sources[index - 1].id)) index--;
+    sources.splice(index, 0, { ...tail, turnInfo: undefined });
+  }
   const echoes = new Set<string>();
   const rows: Array<{item: CliItem; rank: number}> = [];
   guides.forEach((guide, i) => {
@@ -361,9 +408,9 @@ export function guideTimeline(items: readonly CliItem[], guides: readonly GuideM
     if (echo) echoes.add(echo.id);
     rows.push({ item: { ...echo, kind: "user", id: echo?.id ?? "guide:" + guide.id, ts: guide.at, text: guide.text, queued: false }, rank: 2*i+1 });
   });
-  for (const item of items) {
+  for (const item of sources) {
     if (echoes.has(item.id)) continue;
-    const seen = guides.findIndex(guide => guide.known.has(item.id));
+    const seen = guides.findIndex(guide => guide.known.has(item.id) || guide.tail?.id === item.id);
     let rank = 2 * (seen < 0 ? guides.length : seen);
     if (item.kind !== "assistant") { rows.push({ item, rank }); continue; }
     let offset = 0;
@@ -373,7 +420,9 @@ export function guideTimeline(items: readonly CliItem[], guides: readonly GuideM
       const tail = guide.tail;
       if (tail?.id !== item.id || tail.text.length < offset || !item.text.startsWith(tail.text)) continue;
       if (tail.text.length > offset) {
-        rows.push({ item: { ...item, id, ts: Math.min(guide.at, Math.max(startAt, tail.ts)), text: item.text.slice(offset, tail.text.length) }, rank });
+        const part = { ...item, id, ts: Math.min(guide.at, Math.max(startAt, tail.ts)), text: item.text.slice(offset, tail.text.length),
+          guideSnapshot: item.replyPhase !== "final" || tail.text.length < item.text.length };
+        rows.push({ item: part, rank });
       }
       offset = tail.text.length;
       id = "after-guide:" + guide.id;
@@ -381,7 +430,11 @@ export function guideTimeline(items: readonly CliItem[], guides: readonly GuideM
       ts = Math.max(item.ts, guide.at);
       rank = 2*i+2;
     }
-    if (offset < item.text.length) rows.push({ item: { ...item, id, ts, text: item.text.slice(offset) }, rank });
+    if (!offset) rows.push({ item, rank });
+    else if (offset < item.text.length) {
+      const part = { ...item, id, ts, text: item.text.slice(offset), guideSnapshot: !item.replyPhase };
+      rows.push({ item: part, rank });
+    }
   }
   // Keep the history that was already on screen in CLI record order. Only
   // the timeline from the first guide onward needs timestamp ordering.
@@ -490,7 +543,7 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
       for (const [index, item] of rows.entries()) {
         const next = rows[index + 1];
         const beforeLocalMessage = live && next?.kind === "user" && (next.id.startsWith("outbox:") || next.id.startsWith("guide:"));
-        if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.replyPhase !== "artifact" && item.replyPhase !== "final" &&
+        if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && !isGuideSnapshot(item) && item.replyPhase !== "artifact" && item.replyPhase !== "final" &&
           (explicit || (item !== tail && !beforeLocalMessage) || item.replyPhase === "commentary" || state === "aborted" || state === "failed"))) {
           legacyDetails.push(item);
           if (item.kind === "assistant" && item.text.trim()) preview = item.text;
@@ -508,7 +561,7 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
       blocks.push({ kind: "notice", level: "error", id: `failed:${id}`, text: "执行失败" });
     }
     previous = blocks.at(-1) ?? previous;
-    const replies = blocks.filter(block => block.kind === "assistant");
+    const replies = blocks.filter(block => block.kind === "assistant").filter(block => !isGuideSnapshot(block.item));
     const conclusion = replies.filter(block => block.item.replyPhase !== "artifact").at(-1) ?? replies.at(-1);
     turns.push({ id, info, blocks, conclusion: conclusion?.id, legacyDetails });
   }

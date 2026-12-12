@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CliItem } from "../../../shared/cli-agents";
 import { formatWorkDuration } from "../components/MoreContent";
 import { assistantItem, toolItem, userItem } from "./fixtures";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, hasNewAgentItem, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, shouldLoadEarlierTurns, toolSummary, userTurns } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTail, guideTimeline, trackGuideStream, hasNewAgentItem, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, shouldLoadEarlierTurns, toolSummary, userTurns } from "./transcript";
 
 const ids = (items: readonly CliItem[]) => items.map((item) => item.id);
 const thinking = (id: string, ts: number): CliItem => ({ kind: "thinking", id, ts, text: "想一想" });
@@ -112,6 +112,55 @@ describe("pending send placement and settling", () => {
 });
 
 describe("guideTimeline", () => {
+  it("keeps the full provisional text through an echo, a tool preview and the final answer", () => {
+    const turnId = "t";
+    const info = { state: "running" as const, startedAt: 1, hasDetails: false, revision: "1", provisionalId: "a" };
+    const user = { ...userItem("u", 1), turnId, turnInfo: info };
+    const text = "正在查。\n第一行\n第二行\n第三行\n最后一行";
+    const reply = { ...assistantItem("a", 2, text), turnId };
+    const guide = { id: "1", text: "查日志", at: 10, known: new Set(["u", "a"]), after: "a", tail: guideTail([user, reply], "1", 10, []) };
+    const echo = { ...userItem("echo", 11, guide.text), turnId };
+    const working = { ...user, turnInfo: { ...info, hasDetails: true, provisionalId: undefined, preview: text.slice(0, 6) } };
+    const live = conversationTurns(guideTimeline([working, echo], [guide]), true)[0];
+    expect(live.blocks.map(block => block.id)).toEqual(["u", "a", "echo"]);
+    expect(live.blocks[1]).toMatchObject({ item: { text } });
+    expect(live.conclusion).toBeUndefined();
+    expect(guidePreview(live, [guide])).toBeUndefined();
+    const growing = trackGuideStream([guide], [user, { kind: "assistant", id: "a", turnId, ts: 12, text: text + "继续查。" }]);
+    const continued = conversationTurns(guideTimeline([working, echo], growing), true)[0];
+    expect(continued.blocks.map(b => b.id)).toEqual(["u", "a", "echo", "after-guide:1"]);
+    expect(continued.blocks[3]).toMatchObject({ item: { text: "继续查。" } });
+    expect(continued.conclusion).toBeUndefined();
+    const ended = { ...user, turnInfo: { ...info, state: "ended" as const, provisionalId: undefined, hasDetails: true } };
+    const final = { kind: "assistant" as const, id: "final", ts: 30, text: "查完了", turnId, replyPhase: "final" as const };
+    const done = conversationTurns(guideTimeline([ended, echo, final], [guide]), false)[0];
+    expect(done.blocks.map(block => block.id)).toEqual(["u", "a", "echo", "final"]);
+    expect(done.conclusion).toBe("final");
+    expect(ids(guideTimeline([ended, echo, { ...final, text }], [guide]))).toEqual(["u", "echo", "final"]);
+  });
+
+  it("splits a removed reply at successive guides without repeating its prefix", () => {
+    const tail = { kind: "assistant" as const, id: "a", text: "第一段", ts: 2 };
+    const first = { id: "1", text: "先查日志", at: 10, known: new Set(["a"]), tail };
+    const second = { ...first, id: "2", text: "再看代码", at: 20, tail: { ...tail, text: "第一段第二段" } };
+    const final = { ...assistantItem("final", 30), replyPhase: "final" as const };
+    const rows = guideTimeline([toolItem("op", 25), final], [first, second]);
+    const turn = conversationTurns(rows, false)[0];
+    expect(turn.blocks.map(b => "item" in b && b.item.text)).toEqual(["第一段", first.text, "第二段", second.text, "好的"]);
+    expect(turn.legacyDetails?.map(item => item.id)).toEqual(["op"]);
+  });
+
+  it("captures a live projected preview but never a previous answer or raw commentary", () => {
+    const turnInfo = { state: "running" as const, startedAt: 3, hasDetails: true, revision: "1", preview: "正在查看文件" };
+    const items = [assistantItem("old", 1), { ...userItem("u", 3), turnId: "t", turnInfo }];
+    const tail = guideTail(items, "1", 4, []);
+    const guide = { id: "1", text: "换个文件", at: 4, known: new Set(ids(items)), tail };
+    expect(ids(guideTimeline(items, [guide]))).toEqual(["old", "u", "guide-preview:1", "guide:1"]);
+    expect(guideTail(items, "2", 5, [guide])).toBeUndefined();
+    const commentary: CliItem = { kind: "assistant", id: "a", ts: 4, text: "过程", replyPhase: "commentary" };
+    expect(guideTail([userItem("u", 3), commentary], "1", 5, [])).toBeUndefined();
+  });
+
   it("keeps the text already shown above the click and subsequent streamed text below it", () => {
     const tail = { kind: "assistant" as const, id: "a", text: "正在查。", ts: 10 };
     const guide = { id: "1", text: "先查日志", at: 20, known: new Set(["a"]), tail };

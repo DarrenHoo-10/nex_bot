@@ -177,10 +177,10 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   const editor = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!edit) return;
-    const outside = (event: PointerEvent) => {
+    const outside = (event: Event) => {
       const target = event.target as Node | null;
       if (editor.current?.contains(target)) return;
-      if (target instanceof Element && target.closest(".na-ann-badge")) return;
+      if (rootRef.current?.querySelector('.na-ann-badge[data-active="1"]')?.contains(target)) return;
       setEdit(null);
     };
     const escape = (event: KeyboardEvent) => {
@@ -196,14 +196,17 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       if (!content.current?.contains(range.startContainer) || !content.current.contains(range.endContainer)) setEdit(null);
     };
     document.addEventListener("keydown", escape);
-    document.addEventListener("pointerdown", outside);
-    if (!edit.writing) {
+    document.addEventListener("pointerdown", outside, true);
+    // The selection menu opens on mouseup, just before the same gesture's click.
+    if (edit.writing) document.addEventListener("click", outside, true);
+    else {
       document.addEventListener("selectionchange", selectionChanged);
       selectionChanged();
     }
     return () => {
       document.removeEventListener("keydown", escape);
-      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("click", outside, true);
       document.removeEventListener("selectionchange", selectionChanged);
     };
   }, [edit]);

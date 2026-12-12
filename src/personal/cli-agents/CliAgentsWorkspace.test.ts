@@ -1181,6 +1181,30 @@ describe("session pane", () => {
     expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("发现一处问题");
   });
 
+  it("keeps the guided stream in place when Core replaces it with a short preview", async () => {
+    const row = session({ state: "running" });
+    const key = row.key, turnId = "t";
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: false, revision: "r1", provisionalId: "a" };
+    const user = { ...userItem("u", 1), turnId, turnInfo: info };
+    const reply = { ...assistantItem("a", 2, "第一行\n第二行\n第三行\n第四行"), turnId };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [user, reply] });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue());
+    fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const node = transcript().querySelector("[data-testid=cli-assistant]");
+    await click(button("引导", queueRows()[0]));
+    await act(async () => socket.push({ type: "items", key, ...page, removeIds: ["a"], items: [
+      { ...user, turnInfo: { ...info, revision: "r2", provisionalId: undefined, hasDetails: true, preview: "第一行" } },
+      { ...userItem("echo", Date.now(), "稍后"), turnId },
+    ] }));
+    expect(transcript().querySelector("[data-testid=cli-assistant]")).toBe(node);
+    expect(node?.textContent).toContain("第四行");
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
+    expect(transcript().textContent?.split("稍后")).toHaveLength(2);
+  });
+
   it("coalesces detail refreshes only while the turn is open and aborts a stale read on mobile back", async () => {
     const row = session({ state: "running" });
     const key = row.key;
@@ -1367,6 +1391,25 @@ describe("session pane", () => {
     expect(messages()).toEqual(expected);
     await act(async () => socket.push({ type: "items", key, items: [guide] }));
     expect(messages()).toEqual(expected);
+  });
+
+  it("closes sent annotations on blank space but keeps the detail and trigger interactive", async () => {
+    fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1, "请检查\n\n引用「原文片段」\n注释：查看版本")], more: false });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const pill = transcript().querySelector(".na-sent-notes-pill");
+    const detail = () => transcript().querySelector(".na-sent-notes-popover");
+    await click(pill);
+    await click(detail()!.querySelector(".na-note-quote"));
+    expect(detail()?.textContent).toContain("查看版本");
+    await click(transcript().querySelector(".na-sent-annotations"));
+    expect(detail()).toBeNull();
+    await click(pill);
+    expect(detail()?.textContent).toContain("原文片段");
+    await act(async () => { transcript().dispatchEvent(new Event("pointerdown", { bubbles: true })); });
+    expect(detail()).toBeNull();
+    await click(pill);
+    await click(pill);
+    expect(detail()).toBeNull();
   });
 
   it("renders the transcript the Core returned", async () => {

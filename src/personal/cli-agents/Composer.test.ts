@@ -144,7 +144,12 @@ it("clears pending annotations from the open list and keeps the message draft", 
   })));
   await type("保留这条草稿");
   await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
+  await act(async () => container.querySelector<HTMLElement>(".na-note-quote")!.click());
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).not.toBeNull();
+  await act(async () => container.querySelector<HTMLElement>(".na-notes-chip")!.click());
+  expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
+  expect(onNotes).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
   await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label=清除待发送注释]")!.click());
   expect(onNotes).toHaveBeenCalledWith([]);
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
