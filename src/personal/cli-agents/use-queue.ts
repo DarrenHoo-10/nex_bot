@@ -7,7 +7,7 @@ import { fetchQueue, type CliQueue, type CliQueueEntry } from "./api";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 
-export const isVisibleQueueEntry = (entry: CliQueueEntry) => entry.status === "pending" || entry.status === "uncertain" || entry.status === "failed";
+export const isVisibleQueueEntry = (entry: CliQueueEntry) => entry.status === "pending" || (entry.status === "claimed" && entry.delivery !== "send") || entry.status === "uncertain" || entry.status === "failed";
 
 export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey, subscribe = true) {
   const [queue, setQueue] = useState<CliQueue | null>(null);
@@ -38,5 +38,5 @@ export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey, subscr
     };
   }, [stream, sessionKey, subscribe]);
   const refreshQueue = useCallback(() => refresh.current(), []);
-  return { queue, refreshQueue };
+  return { queue: queue?.sessionKey === sessionKey ? queue : null, refreshQueue };
 }

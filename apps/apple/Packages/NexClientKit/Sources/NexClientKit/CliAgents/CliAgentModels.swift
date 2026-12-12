@@ -737,6 +737,7 @@ public struct CliLaunchEcho: Sendable {
 
 struct CliKeyResult: Decodable, Sendable { let key: String }
 public struct CliSendResult: Decodable, Sendable {
+    public let messageId: String?
     let turn: Int?
     let started: Bool?
     let status: String?
@@ -755,8 +756,22 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public let version: Int
     public let text: String
     public let status: String
+    public var createdAt: Int? = nil
+    public var seq: Int? = nil
+    public var clientMessageId: String? = nil
+    public var delivery: String? = nil
     public var revisesMessageId: String? = nil
     public var errorCode: String? = nil
+
+    /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
+    public static func echoText(_ text: String) -> String {
+        var body = CliTranscript.unwrapPastedContent(text)
+        if body.contains("?ticket=") {
+            body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
+                                             with: "$1", options: .regularExpression)
+        }
+        return body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
 }
 public struct CliSessionQueue: Decodable, Equatable, Sendable {
     public let sessionKey: String

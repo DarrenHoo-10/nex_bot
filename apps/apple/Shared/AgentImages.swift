@@ -87,9 +87,7 @@ struct AgentComposerAdd: View {
                 .pickerStyle(.menu)
             }
         } label: {
-            Image(systemName: "plus").font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Theme.nexAgentMuted).frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+            ComposerAddIcon().foregroundStyle(Theme.nexAgentMuted)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)

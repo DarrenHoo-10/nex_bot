@@ -199,9 +199,9 @@ extension CoreClient {
         return r.key
     }
 
-    public func cliEnqueue(key: CliSessionKey, text: String) async throws {
-        struct Body: Encodable { let key: String; let text: String; let delivery = "queue"; let requestId = UUID(); let clientMessageId = UUID() }
-        try await post(Self.cliBase + "/send", body: Body(key: key, text: text), timeout: 90)
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: UUID = UUID()) async throws -> CliSendResult {
+        let body = CliSendBody(key: key, text: text, delivery: "queue", clientMessageId: clientMessageId.uuidString, requestId: UUID().uuidString)
+        return try await post(Self.cliBase + "/send", body: body, timeout: 90)
     }
 
     public func cliEditQueued(_ entry: CliQueuedEntry, text: String) async throws {

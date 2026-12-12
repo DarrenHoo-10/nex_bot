@@ -2,7 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CliApiError } from "./api";
+import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
 import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
@@ -76,7 +76,15 @@ const typeText = (box: HTMLTextAreaElement, value: string) => act(async () => {
 });
 const text = () => container.textContent ?? "";
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
-const button = (label: string) => [...container.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
+const button = (label: string, scope: ParentNode = container) => [...scope.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
+const transcript = () => container.querySelector<HTMLElement>("[data-testid=cli-transcript]")!;
+const queueRows = () => [...transcript().querySelectorAll<HTMLElement>(".na-queue-message")];
+const queueEntry = (over: Partial<CliQueueEntry> = {}): CliQueueEntry => ({
+  id: "q1", seq: 1, text: "稍后", status: "pending", version: 1, createdAt: 1, updatedAt: 1, ...over,
+});
+const snapshotQueue = (over: Partial<CliQueue> = {}): CliQueue => ({
+  workbenchId: "wb", sessionKey: session().key, paused: false, entries: [queueEntry()], ...over,
+});
 /** Opens the model menu and picks the row whose name is `label` ("默认" for the CLI's default). */
 async function pickModel(label: string, scope: ParentNode = container) {
   const trigger = scope.querySelector<HTMLButtonElement>('button[aria-label="模型设置"]')!;
@@ -637,11 +645,66 @@ describe("session pane", () => {
     expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "还在吗", expect.objectContaining({ delivery: "queue" }));
   });
 
-  it("shows the paused-queue note only while something waits", async () => {
-    fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "dev1:claude:s1", paused: true, pauseReason: "stopped", entries: [] });
-    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
-    await flush();
+  it.each([
+    ["running", false, false], ["running", true, true], ["idle", true, false],
+  ] as const)("gates inbox steering in the transcript: state %s, inboxSteer %s", async (state, capable, canSteer) => {
+    const row = session({ state, liveIn: "desktop", terminal: undefined, sendVia: "inbox" });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: capable ? ["inboxSteer"] : [] } });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue());
+    fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    expect(queueRows()).toHaveLength(1);
+    expect(button("编辑排队消息", queueRows()[0])).not.toBeNull();
+    const steer = button("引导", queueRows()[0]);
+    expect(!!steer).toBe(canSteer);
+    if (canSteer) {
+      await click(steer);
+      expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
+    }
+  });
+
+  it("edits and withdraws the failed transcript entry by id/version without changing the composer draft", async () => {
+    const original = queueEntry({ id: "failed", status: "failed", version: 4 });
+    const claimed = queueEntry({ id: "claimed", text: "投递另一条", status: "claimed", seq: 2 });
+    let snapshot = snapshotQueue({ entries: [original, claimed] });
+    fixture.fetchQueue.mockImplementation(async () => snapshot);
+    await mount({ devices: [device()], sessions: [session()] }, snapshot.sessionKey);
+    const composerDraft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(composerDraft, "下一条草稿");
+    expect(queueRows()).toHaveLength(2);
+    expect(queueRows().find(row => row.textContent?.includes(claimed.text))?.textContent).toContain("投递中");
+    await click(button("编辑排队消息", transcript()));
+    const editor = transcript().querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
+    expect(editor.value).toBe(original.text);
+    await typeText(editor, "重新发送的内容");
+    const updated = { ...original, text: "重新发送的内容", version: 5 };
+    snapshot = { ...snapshot, entries: [updated, claimed] };
+    await click(button("保存修改", transcript()));
+    expect(fixture.editQueued).toHaveBeenCalledWith(original.id, 4, updated.text);
+    await click(button("编辑排队消息", transcript()));
+    snapshot = { ...snapshot, entries: [claimed] };
+    await click(button("撤销排队", transcript()));
+    expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, 5);
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain(claimed.text);
+    expect(composerDraft.value).toBe("下一条草稿");
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    await typeText(composerDraft, "");
+  });
+
+  it("offers resume in the transcript only while a paused queue has outstanding messages", async () => {
+    const stoppedQueue = snapshotQueue({ paused: true, pauseReason: "stopped" });
+    fixture.fetchQueue.mockResolvedValue(stoppedQueue);
+    await mount({ devices: [device()], sessions: [session()] }, stoppedQueue.sessionKey);
+    await act(async () => socket.open());
+    expect(transcript().textContent).toContain("队列已暂停");
+    expect(transcript().textContent).toContain("已停止");
+    expect(button("继续队列", container.querySelector("[data-testid=cli-composer]")!)).toBeNull();
+    await click(button("继续队列", transcript()));
+    expect(fixture.resumeQueue).toHaveBeenCalledWith(stoppedQueue.sessionKey);
+    await act(async () => socket.push({ type: "queue", queue: { ...stoppedQueue, entries: [] } }));
     expect(text()).not.toContain("队列已暂停");
+    expect(button("继续队列")).toBeNull();
   });
 
   it("shows a sent message at once and empties the box before Core answers", async () => {
@@ -839,29 +902,67 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-composer-note]")?.textContent).toBe("已发送，未确认");
   });
 
-  it("keeps a queued message visible across the send receipt and exposes its queue actions", async () => {
-    let resolveQueue!: (queue: unknown) => void;
-    fixture.fetchQueue.mockResolvedValueOnce({ workbenchId: "wb", sessionKey: "dev1:claude:s1", paused: false, entries: [] });
+  it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one transcript bubble (%s)", async (order) => {
+    const row = session({ state: "running" });
+    const snapshot = snapshotQueue();
+    let acknowledge!: () => void;
+    let resolveQueue!: (queue: CliQueue) => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve) => {
+      acknowledge = () => resolve({ messageId: "q1", queued: true, status: "pending" });
+    }));
+    fixture.fetchQueue.mockResolvedValueOnce({ ...snapshot, entries: [] });
     fixture.fetchQueue.mockImplementationOnce(() => new Promise((resolve) => { resolveQueue = resolve; }));
-    fixture.sendMessage.mockResolvedValue({ messageId: "q1", queued: true, status: "pending" });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
-    const box = container.querySelector("textarea") as HTMLTextAreaElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "稍后");
-      box.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-    await flush();
-    expect(container.querySelector("[data-testid=cli-user-echo]")?.textContent).toContain("稍后");
-    await act(async () => { resolveQueue({ workbenchId: "wb", sessionKey: "dev1:claude:s1", paused: false,
-      entries: [{ id: "q1", seq: 1, text: "稍后", status: "pending", version: 1, createdAt: 1, updatedAt: 1 }] }); });
-    expect(container.querySelector("[data-testid=cli-user-echo]")).toBeNull();
-    expect(container.querySelector(".na-queued-text")?.textContent).toBe("稍后");
-    expect(button("编辑排队消息 1")).not.toBeNull();
-    expect(button("引导")).not.toBeNull();
-    await click(button("引导"));
-    // a running turn with no open question: the steer carries no question to cancel
+    fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+    await typeText(composer.querySelector("textarea")!, "稍后");
+    await click(button("发送", composer));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "稍后", expect.objectContaining({ delivery: "queue" }));
+    const expectSingleBubble = () => {
+      expect(queueRows()).toHaveLength(1);
+      expect(transcript().textContent?.split("稍后").length).toBe(2);
+      expect(composer.querySelector(".na-queue-message")).toBeNull();
+      return queueRows()[0];
+    };
+    expect(expectSingleBubble().querySelector("button")).toBeNull();
+    if (order === "stream first") {
+      const clientMessageId = fixture.sendMessage.mock.calls[0][2].clientMessageId;
+      expect(clientMessageId).toEqual(expect.any(String));
+      snapshot.entries[0] = queueEntry({ clientMessageId });
+      await act(async () => { socket.open(); socket.push({ type: "queue", queue: snapshot }); });
+      expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+    }
+    await act(async () => acknowledge());
+    if (order === "receipt first") expect(expectSingleBubble().querySelector("button")).toBeNull();
+    else expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+    await act(async () => resolveQueue(snapshot));
+    const bubble = expectSingleBubble();
+    expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
+    expect(button("编辑排队消息", bubble)).not.toBeNull();
+    await click(button("引导", bubble));
     expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
+  });
+
+  it("keeps a delivered queue bubble between replies until the corresponding user record takes its place", async () => {
+    const first = assistantItem("a1", 1, "开始处理");
+    const last = assistantItem("a2", 4, "处理完成");
+    const entry = queueEntry({ createdAt: 2, updatedAt: 2 });
+    const snapshot = snapshotQueue({ entries: [entry] });
+    fixture.fetchItems.mockResolvedValue({ items: [first], more: false });
+    fixture.fetchQueue.mockResolvedValue(snapshot);
+    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, snapshot.sessionKey);
+    await act(async () => { socket.open(); socket.push({ type: "items", key: snapshot.sessionKey, items: [last] }); });
+    const orderedText = () => transcript().textContent ?? "";
+    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, status: "confirmed", version: 2 }] } }));
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [] } }));
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain(entry.text);
+    expect(queueRows()[0].querySelector("button")).toBeNull();
+    await act(async () => socket.push({ type: "items", key: snapshot.sessionKey, items: [first, userItem("u1", 3, entry.text), last], reset: true }));
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().querySelectorAll("[data-testid=cli-user]")).toHaveLength(1);
+    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
   });
 
   it("renders a guide before acknowledgement and keeps one bubble through echo and split reset", async () => {
@@ -876,15 +977,16 @@ describe("session pane", () => {
     fixture.steerQueued.mockReturnValue(new Promise(resolve => { acknowledge = resolve; }));
     await mount({ devices: [device()], sessions: [session({ state: "running" })] }, key);
     await act(async () => socket.open());
-    await click(button("引导"));
+    expect(queueRows()).toHaveLength(1);
+    await click(button("引导", queueRows()[0]));
     expect(fixture.steerQueued).toHaveBeenCalledWith("entry", 2, { questionId: undefined });
-    expect(container.querySelector(".na-queued-text")).toBeNull();
+    expect(queueRows()).toHaveLength(0);
     expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe(guide.text);
     await act(async () => acknowledge({ entry: { ...entry, status: "sent" } }));
     await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [{ ...entry, status: "sent" }] } }));
     expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe(guide.text);
     await act(async () => socket.push({ type: "items", key, items: [guide] }));
-    expect(container.querySelector(".na-queued-text")).toBeNull();
+    expect(queueRows()).toHaveLength(0);
     const messages = () => [...container.querySelectorAll(".cli-transcript .cli-msg:not(.na-working)")].map(node => node.getAttribute("data-testid"));
     const expected = ["cli-assistant", "cli-user"];
     expect(messages()).toEqual(expected);

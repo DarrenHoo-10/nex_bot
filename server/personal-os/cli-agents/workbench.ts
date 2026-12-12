@@ -846,6 +846,8 @@ export class CliAgentWorkbench {
     const view: CliQueueEntryView = {
       id: String(row.id),
       seq: Number(row.seq),
+      clientMessageId: String(row.client_message_id),
+      delivery: row.delivery as CliQueueEntryView["delivery"],
       text: this.entryText(row),
       status: String(row.status) as CliQueueStatus,
       version: Number(row.version),
@@ -921,6 +923,7 @@ export class CliAgentWorkbench {
       now(), head.id,
     ).changes);
     if (!claimed) return;
+    this.pushQueue(workbenchId);
     const outcome: DispatchOutcome = {};
     const before = this.hub.lastTurn(key);
     const failure = await this.dispatch("workbench", key, session.deviceId, "send", String(head.id), outcome);

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>消息排队</title>
+<meta name="claude:search" content="会话中的排队消息原型。发送后消息立即进入聊天记录，可用气泡下方的箭头引导本轮，或用铅笔原地修改。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Outgoing messages live in the transcript above a separate composer. */
+:root {color-scheme:light;--ground:#f5f6f4;--paper:#fff;--inset:#f1f4f1;--ink:#242b26;--muted:#647069;--line:#dce2dd;--accent:#226044;--warning:#875522;--body:system-ui,'Microsoft YaHei',sans-serif;--title:'Segoe UI',system-ui,sans-serif}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--ground:#171b18;--paper:#202622;--inset:#2b332e;--ink:#e3ebe5;--muted:#afbbb2;--line:#404b44;--accent:#91d6af;--warning:#edb579}}
+:root[data-theme="dark"]{color-scheme:dark;--ground:#171b18;--paper:#202622;--inset:#2b332e;--ink:#e3ebe5;--muted:#afbbb2;--line:#404b44;--accent:#91d6af;--warning:#edb579}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--ground);color:var(--ink);font:15px/1.5 var(--body);padding-block:clamp(16px,4vw,44px);padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}main{max-width:718px;margin:auto}header,.controls,.tools,.composer footer{display:flex;align-items:center}header{justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:14px}h1{font:600 20px var(--title);margin:0}.controls{gap:4px;flex-wrap:wrap}button,textarea,select{color:inherit;font:inherit}button,select{-webkit-tap-highlight-color:transparent}button{background:transparent;border:0;cursor:pointer}button:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}button:disabled{opacity:.5;cursor:default}.controls>*{padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--paper);font-size:13px}
+.chat{display:grid;grid-template-rows:minmax(0,1fr) auto;gap:16px;height:min(650px,77svh);min-height:260px;padding:clamp(12px,3vw,24px);border:1px solid var(--line);border-radius:18px;background:var(--paper)}.history{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding-inline:2px}.message,.outgoing{display:grid;justify-items:end;margin-bottom:12px}.bubble{max-width:88%;background:var(--inset);border-radius:15px;padding:9px 14px;overflow-wrap:anywhere;white-space:pre-wrap}.reply{margin:0 0 20px}.reply small,.tools,.pause{color:var(--muted);font-size:12px}.reply small{display:block;margin-bottom:3px}.tools{justify-content:flex-end;min-width:0}.tools output{margin-inline-end:4px}.icon{width:28px;height:30px;display:grid;place-items:center;color:var(--muted);padding:0;border-radius:7px}.icon:hover,.plain:hover{background:var(--inset)}svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.edit{width:fit-content;min-width:7rem;max-width:88%}
+.edit-surface{position:relative;display:block;overflow:hidden;background:var(--inset);border-radius:15px;caret-color:var(--accent)}
+.edit-surface::after,.edit-surface textarea{display:block;margin:0;padding:9px 14px;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
+.edit-surface::after{content:attr(data-text) '\200B';visibility:hidden;max-height:7.5rem}
+.edit-surface textarea{position:absolute;inset:0;width:100%;height:100%;border:0;border-radius:inherit;outline:none;resize:none;appearance:none;scrollbar-width:thin}
+.edit .save{color:var(--accent)}
+@media(max-width:600px){.chat:has(.edit){grid-template-rows:minmax(0,1fr);gap:0;height:min(650px,74dvh);min-height:0}.chat:has(.edit) .composer{display:none}}
+.plain{border-radius:7px;padding:5px 8px;font-size:13px}.save,.resume{color:var(--accent);font-weight:600}.withdraw{margin-inline-end:auto}.pause{display:flex;align-items:center;justify-content:flex-end;gap:6px;margin:0 0 8px;color:var(--warning)}.warn{color:var(--warning)}textarea{display:block;width:100%;padding:8px;border:0;background:transparent;resize:vertical;line-height:1.5}.composer{border:1px solid var(--line);border-radius:18px;padding:4px 8px 8px}.composer textarea{resize:none}.composer footer{justify-content:flex-end}.send{border-radius:50%;width:34px;height:34px;display:grid;place-items:center;background:var(--ink);color:var(--paper)}.sprites{display:none}.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}@media(pointer:coarse){.icon{width:30px;height:40px}}
+</style></head><body><main>
+<header><h1>消息排队预览</h1><div class="controls"><select id="scene" aria-label="模拟会话状态"><option value="running">模拟 · 回复中</option><option value="stopped">模拟 · 已停止</option><option value="offline">模拟 · 电脑离线</option><option value="failed">模拟 · 发送失败</option><option value="uncertain">模拟 · 结果待确认</option><option value="claimed">模拟 · 投递中</option><option value="empty">模拟 · 空队列</option></select><button type="button" id="advance">模拟投递下一条</button></div></header>
+<svg class="sprites" aria-hidden="true"><defs><symbol id="guide" viewBox="0 0 24 24"><path d="M4 19v-6a4 4 0 0 1 4-4h12m-5-5 5 5-5 5"/></symbol><symbol id="pencil" viewBox="0 0 24 24"><path d="m4 16-1 5 5-1L20 8l-4-4zM14 6l4 4"/></symbol><symbol id="send-icon" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol></defs></svg>
+<section class="chat" aria-label="示例会话"><div class="history" id="history" tabindex="0" aria-label="聊天记录"><div class="message"><div class="bubble">先看一下周三的设计评审。</div></div><p class="reply"><small>Agent</small><span id="answer">周三下午留了一个小时。我正在整理议程。</span></p><div id="stream"></div><div class="pause" id="pause" hidden><span id="reason"></span><button class="plain resume" type="button" id="resume">继续队列</button></div></div>
+<form class="composer" id="compose"><textarea id="draft" rows="2" aria-label="新消息" placeholder="发消息…"></textarea><footer><button class="send" id="send" aria-label="发送" title="发送" disabled><svg aria-hidden="true"><use href="#send-icon"/></svg></button></footer></form></section><p class="sr" id="live" role="status"></p>
+<template id="message-template"><article class="outgoing"><div class="bubble"></div><div class="tools"><output></output><button type="button" class="icon" data-action="guide" aria-label="引导本轮" title="引导本轮"><svg aria-hidden="true"><use href="#guide"/></svg></button><button type="button" class="icon" data-action="edit" aria-label="编辑排队消息" title="编辑排队消息"><svg aria-hidden="true"><use href="#pencil"/></svg></button></div></article></template>
+<template id="editor-template">
+  <form class="edit">
+    <div class="edit-surface"><textarea rows="1" aria-label="编辑排队消息"></textarea></div>
+    <div class="tools">
+      <button type="button" class="icon withdraw" aria-label="撤销排队" title="撤销排队"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 7h14m-10 0V4h6v3M7 7l1 13h8l1-13"/></svg></button>
+      <button type="button" class="icon cancel" aria-label="取消修改" title="取消修改"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      <button class="icon save" aria-label="保存修改" title="保存修改"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></button>
+    </div>
+  </form>
+</template>
+</main><script>
+const get = id => document.getElementById(id);
+const samples = ['把待确认的问题单独列出来。','最后留十分钟做决定。'];
+const labels = {pending:'排队中',guided:'已引导本轮',delivered:'',claimed:'投递中',failed:'发送失败',uncertain:'待确认'};
+const reasons = {offline:'电脑离线，队列已暂停',stopped:'会话已停止，队列已暂停',failed:'投递失败，队列已暂停',uncertain:'投递结果待确认，队列已暂停'};
+const messages = [];
+let paused = '', running = true, serial = 0;
+function updateControls() {
+  const waiting = messages.some(item => ['pending','claimed','failed','uncertain'].includes(item.status));
+  get('pause').hidden = !paused || !waiting;
+  get('reason').textContent = reasons[paused] || '';
+  get('resume').disabled = paused === 'offline';
+  get('advance').disabled = !!paused || !messages.some(item => ['pending','claimed'].includes(item.status));
+}
+function refresh(item) {
+  const {row,status} = item;
+  row.querySelector('.bubble').textContent = item.text;
+  const label = row.querySelector('output');
+  label.textContent = labels[status];
+  label.classList.toggle('warn',['failed','uncertain'].includes(status));
+  row.querySelector('.tools').hidden = status === 'delivered';
+  row.querySelector('[data-action="edit"]').hidden = !['pending','failed'].includes(status);
+  row.querySelector('[data-action="guide"]').hidden = status !== 'pending' || !!paused || !running;
+}
+function openEditor(item) {
+  const row = item.row;
+  const form = get('editor-template').content.firstElementChild.cloneNode(true);
+  const field = form.querySelector('textarea'); field.id = `draft-${item.id}`; field.value = item.text;
+  const bubble = row.querySelector('.bubble'), tools = row.querySelector('.tools');
+  const surface = form.querySelector('.edit-surface');
+  surface.dataset.text = field.value;
+  bubble.hidden = tools.hidden = true;
+  row.append(form);
+  field.focus();
+  field.setSelectionRange(field.value.length,field.value.length);
+  form.scrollIntoView({block:'nearest'});
+  function close() {
+    form.remove(); bubble.hidden = false; refresh(item);
+    const editButton = row.querySelector('[data-action="edit"]');
+    (editButton.hidden ? get('draft') : editButton).focus();
+  }
+  field.oninput = () => {
+    surface.dataset.text = field.value;
+    form.querySelector('.save').disabled = !field.value.trim();
+  };
+  form.querySelector('.cancel').onclick = close;
+  form.onkeydown = event => { if (event.key === 'Escape') close(); };
+  form.querySelector('.withdraw').onclick = () => {
+    if (!['pending','failed'].includes(item.status)) return close();
+    messages.splice(messages.indexOf(item),1); row.remove(); updateControls(); get('draft').focus();
+  };
+  form.onsubmit = event => {
+    event.preventDefault(); if (!field.value.trim()) return;
+    if (['pending','failed'].includes(item.status)) item.text = field.value.trim();
+    close();
+  };
+}
+function appendMessage(text,status='pending') {
+  const row = get('message-template').content.firstElementChild.cloneNode(true);
+  const item = {id:++serial,text,status,row}; messages.push(item);
+  row.querySelector('[data-action="edit"]').onclick = () => openEditor(item);
+  row.querySelector('[data-action="guide"]').onclick = () => {
+    item.status = 'guided'; refresh(item); updateControls();
+    get('live').textContent = '已将这条消息用于引导当前回复'; get('draft').focus();
+  };
+  refresh(item); get('stream').append(row); updateControls();
+}
+function reset(scene) {
+  messages.length = 0; get('stream').replaceChildren(); paused = reasons[scene] ? scene : '';
+  running = scene !== 'stopped';
+  get('answer').textContent = running ? '周三下午留了一个小时。我正在整理议程。' : '本轮已停止。';
+  if (scene !== 'empty') samples.forEach((text,index) => appendMessage(text,index === 0 && ['failed','uncertain','claimed'].includes(scene) ? scene : 'pending'));
+  get('draft').value = ''; get('send').disabled = true; updateControls();
+}
+get('resume').onclick = () => {
+  paused = ''; messages.filter(item => !item.row.querySelector('.edit')).forEach(refresh); updateControls();
+};
+get('advance').onclick = () => {
+  const next = messages.find(item => ['claimed','pending'].includes(item.status));
+  if (!next || paused) return;
+  next.status = 'delivered'; running = true;
+  const editor = next.row.querySelector('.edit');
+  if (editor) {
+    editor.querySelector('textarea').readOnly = true;
+    editor.querySelector('.save').disabled = true; editor.querySelector('.withdraw').hidden = true;
+    const closeButton = editor.querySelector('.cancel');
+    closeButton.title = '关闭'; closeButton.setAttribute('aria-label','关闭');
+    const note = document.createElement('small'); note.textContent = '已投递，草稿仍可复制'; editor.prepend(note);
+  } else refresh(next);
+  const reply = document.createElement('p'); reply.className = 'reply';
+  reply.innerHTML = '<small>Agent</small>正在回复…'; get('stream').append(reply);
+  messages.filter(item => !item.row.querySelector('.edit')).forEach(refresh); updateControls();
+};
+get('scene').onchange = event => reset(event.target.value);
+get('draft').oninput = () => { get('send').disabled = !get('draft').value.trim(); };
+get('compose').onsubmit = event => {
+  event.preventDefault(); const draft = get('draft'); if (!draft.value.trim()) return;
+  appendMessage(draft.value.trim()); draft.value = ''; get('send').disabled = true;
+  draft.focus(); get('history').scrollTop = get('history').scrollHeight;
+  get('live').textContent = '消息已加入聊天记录，排队中';
+};
+reset('running');
+</script></body></html>

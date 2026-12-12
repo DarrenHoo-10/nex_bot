@@ -24,6 +24,19 @@ private struct MessageComposerSurface: ViewModifier {
     }
 }
 
+struct ComposerAddIcon: View {
+    var body: some View {
+        Image(systemName: "plus")
+            .font(.system(size: 15, weight: .medium))
+            #if os(iOS)
+            .frame(width: 44, height: 44)
+            #else
+            .frame(width: 28, height: 28)
+            #endif
+            .contentShape(Rectangle())
+    }
+}
+
 struct ComposerContextIndicator: View {
     let fraction: Double?
     let tint: Color

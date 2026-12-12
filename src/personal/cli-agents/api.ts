@@ -490,6 +490,8 @@ export interface CliWorkbenchSession {
 
 export interface CliQueueEntry {
   id: string;
+  clientMessageId?: string;
+  delivery?: "send" | "queue" | "steer";
   seq: number;
   text: string;
   status: "pending" | "claimed" | "sent" | "confirmed" | "failed" | "withdrawn" | "uncertain";
@@ -556,6 +558,8 @@ function parseQueue(value: unknown): CliQueue | null {
       .map((entry) => ({
         id: String(entry.id),
         seq: Number(entry.seq) || 0,
+        clientMessageId: typeof entry.clientMessageId === "string" ? entry.clientMessageId : undefined,
+        delivery: entry.delivery === "queue" || entry.delivery === "send" || entry.delivery === "steer" ? entry.delivery : undefined,
         text: typeof entry.text === "string" ? entry.text : "",
         status: typeof entry.status === "string" ? entry.status as CliQueueEntry["status"] : "pending",
         version: Number(entry.version) || 0,

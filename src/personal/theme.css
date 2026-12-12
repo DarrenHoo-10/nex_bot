@@ -837,11 +837,22 @@
     box-shadow: none;
   }
 
-  .rk-workspace .composer-add {
-    width: 32px;
-    height: 32px;
-    flex-basis: 32px;
+  .rk-workspace .composer-add,
+  .na-stage .cli-app .na-message-box .cli-composer-actions .na-add-trigger {
+    --composer-add-size: 32px;
+    display: grid;
+    place-items: center;
+    width: var(--composer-add-size);
+    height: var(--composer-add-size);
+    flex: 0 0 var(--composer-add-size);
+    padding: 0;
     border-radius: 9px;
+  }
+  @media (pointer: coarse) {
+    .rk-workspace .composer-add,
+    .na-stage .cli-app .na-message-box .cli-composer-actions .na-add-trigger {
+      --composer-add-size: 36px;
+    }
   }
   .rk-workspace .composer-popover {
     border-radius: var(--radius-lg);

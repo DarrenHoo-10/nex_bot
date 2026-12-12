@@ -209,25 +209,11 @@
 .na-compose-pop{position:absolute;left:8px;bottom:calc(100% + 4px);z-index:15;min-width:180px;max-width:90%;max-height:240px;overflow:auto}
 .na-compose-pop label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:4px}
 .na-skill-chip,.na-pin{font-size:11px!important;background:var(--na-soft);color:var(--na-ink);border:1px solid var(--na-line);border-radius:5px;padding:3px 6px}
-/* a queued message: a small card at the top of the box, its actions together on the right */
 .na-takeover-bar{box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:34px;margin:0 0 6px;padding:4px 6px 4px 10px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-inset);color:var(--na-muted);font-size:12.5px}
 .na-takeover-bar>svg{flex:none;color:var(--na-accent)}
 .na-takeover-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--na-ink)}
 .na-stage .cli-app .na-takeover-bar .na-takeover-action{display:inline-flex;flex:none;align-items:center;height:26px;min-height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--na-accent);color:#fff;font-size:12px;font-weight:500;white-space:nowrap;cursor:pointer}
 .na-stage .cli-app .na-takeover-bar .na-takeover-action:disabled{opacity:.55;cursor:default}
-.na-queued{box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:34px;margin:0 0 6px;padding:4px 4px 4px 10px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-inset);color:var(--na-ink);font-size:12.5px}
-.na-queued + .na-queued{margin-top:-2px}
-.na-queued-label{display:inline-flex;flex:none;align-items:center;gap:5px;color:var(--na-muted);font-size:11.5px;font-weight:600}
-.na-queued-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.na-queued-state{flex:none;color:var(--na-muted);font-size:11px}.na-queued-state[data-tone="error"]{color:#b4232a}
-.na-queued-actions{display:inline-flex;flex:none;align-items:center;gap:2px;margin-left:auto}
-.na-stage .cli-app .na-queued .na-queued-actions button{display:inline-flex;align-items:center;gap:4px;height:26px;min-height:26px;padding:0 8px;border:0;border-radius:7px;background:transparent;color:var(--na-muted);font-size:12px;cursor:pointer}
-.na-stage .cli-app .na-queued .na-queued-actions button.is-icon{width:26px;padding:0;justify-content:center}
-.na-stage .cli-app .na-queued .na-queued-actions button:hover{background:var(--na-paper);color:var(--na-ink)}
-.na-stage .cli-app .na-queued .na-queued-actions button.is-primary{background:var(--na-accent);color:#fff}
-.na-queued-edit{align-items:flex-start;padding:6px 6px 6px 10px}
-.na-queued-edit .na-queued-label{padding-top:5px}
-.na-stage .cli-app .na-queued-edit textarea{flex:1;min-width:0;min-height:44px;padding:4px 8px;border:1px solid var(--na-line);border-radius:7px;background:var(--na-paper);font-size:12.5px}
 .na-archive-toggle{display:flex;align-items:center;gap:8px;justify-self:start;color:var(--na-muted);font-size:12px;margin:15px 6px 0}
 .na-stage .cli-app .cli-body[data-side="open"]{grid-template-columns:minmax(0,1fr) minmax(285px,30%)}
 .na-side{border-left:1px solid var(--na-line);background:var(--na-inset);display:flex;min-height:0;min-width:0;flex-direction:column}
@@ -440,12 +426,6 @@
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-stage .cli-app button.na-section-head{padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em;line-height:1.4}
 .na-stage .cli-app button.na-section-head svg{flex:none}
-/* the queued card's icon buttons say what they do on hover or keyboard focus, at once; a touch
-   screen keeps :hover after a tap, so there the label shows only for keyboard focus */
-.na-stage .cli-app .na-queued .na-queued-actions button[data-tip]{position:relative}
-@media (hover:hover){.na-stage .cli-app .na-queued .na-queued-actions button[data-tip]:hover::after{content:attr(data-tip);position:absolute;right:0;bottom:calc(100% + 7px);z-index:5;padding:5px 9px;border-radius:7px;background:#20362b;color:#fff;font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap;box-shadow:0 4px 14px #17271b33;pointer-events:none}}
-.na-stage .cli-app .na-queued .na-queued-actions button[data-tip]:focus-visible::after{content:attr(data-tip);position:absolute;right:0;bottom:calc(100% + 7px);z-index:5;padding:5px 9px;border-radius:7px;background:#20362b;color:#fff;font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap;box-shadow:0 4px 14px #17271b33;pointer-events:none}
-
 /* context ring: how much of the window the last request used */
 .na-stage .cli-app .na-context .na-context-track{stroke:var(--na-line)}
 .na-stage .cli-app .na-context .na-context-fill{stroke:var(--na-accent);transition:stroke-dasharray 300ms ease}

@@ -38,6 +38,13 @@ public final class CliAgentsModel {
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], more: Bool?, epoch: Int?, removeIds: [String]?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
+    /// A claim can complete between two SwiftUI renders. Keep its original position and the native
+    /// user records already present before dispatch until the session subscription closes.
+    public struct QueueAnchor: Sendable {
+        public var entry: CliQueuedEntry
+        public let priorEchoIDs: Set<String>
+    }
+    public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:]
     public private(set) var telemetries: [CliSessionKey: CliSessionTelemetry] = [:]
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
@@ -238,6 +245,8 @@ public final class CliAgentsModel {
         self.stream = nil
         closedTranscripts.removeAll()
         transcripts.removeAll()
+        queues.removeAll()
+        queueAnchors.removeAll()
         Task { await stream?.stop() }
         link = .idle
     }
@@ -353,6 +362,8 @@ public final class CliAgentsModel {
         cachedTails.removeAll()
         openGeneration.removeAll()
         transcripts.removeAll()
+        queues.removeAll()
+        queueAnchors.removeAll()
         for key in subscribed.keys {
             Task {
                 await stream?.updateSessionKnown(key, known: [])
@@ -404,6 +415,7 @@ public final class CliAgentsModel {
                 }
             } else { transcripts[key] = nil }
             queues[key] = nil
+            queueAnchors[key] = nil
             fragments[key] = nil
             if let stream { Task { await stream.unsubscribeSession(key) } }
         } else { subscribed[key] = count - 1 }
@@ -518,6 +530,35 @@ public final class CliAgentsModel {
         try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
     }
 
+    private func receiveQueue(_ queue: CliSessionQueue) {
+        let key = queue.sessionKey
+        let previous = queues[key]?.entries ?? []
+        let waiting = Set(previous.filter { $0.status == "pending" || $0.status == "claimed" }.map(\.id))
+        var anchors = queueAnchors[key] ?? [:]
+        for entry in queue.entries {
+            switch entry.status {
+            case "claimed", "sent", "confirmed", "uncertain":
+                guard entry.delivery != "send", entry.delivery != "steer" else { continue }
+                if var anchor = anchors[entry.id] {
+                    anchor.entry = entry
+                    anchors[entry.id] = anchor
+                } else if waiting.contains(entry.id) || entry.status == "claimed" || entry.status == "uncertain" {
+                    // A new claim follows the pending snapshot before the harness accepts the text.
+                    let text = CliQueuedEntry.echoText(entry.text)
+                    let prior = entry.status == "claimed" && waiting.contains(entry.id) ? transcript(key).items.filter {
+                        $0.kind == .user && CliQueuedEntry.echoText($0.text) == text
+                    }.map(\.id) : []
+                    anchors[entry.id] = QueueAnchor(entry: entry, priorEchoIDs: Set(prior))
+                }
+            default:
+                // A rejected steer can return the entry to pending. A subsequent withdrawal is final.
+                anchors[entry.id] = nil
+            }
+        }
+        queueAnchors[key] = anchors
+        queues[key] = queue
+    }
+
     public func editQueued(_ entry: CliQueuedEntry, text: String) async throws {
         try await clientProvider().cliEditQueued(entry, text: text)
     }
@@ -534,8 +575,8 @@ public final class CliAgentsModel {
         try await clientProvider().cliResumeQueue(key: key)
     }
 
-    public func enqueue(_ key: CliSessionKey, text: String) async throws {
-        try await clientProvider().cliEnqueue(key: key, text: text)
+    @discardableResult public func enqueue(_ key: CliSessionKey, text: String, clientMessageId: UUID = UUID()) async throws -> CliSendResult {
+        try await clientProvider().cliEnqueue(key: key, text: text, clientMessageId: clientMessageId)
     }
 
     public func imageMessage(_ key: CliSessionKey, text: String, images: [CliImageUpload]) async throws -> String {
@@ -1170,7 +1211,7 @@ public final class CliAgentsModel {
     private func apply(_ message: CliServerMessage) {
         switch message {
         case .queue(let queue):
-            if subscribed[queue.sessionKey] != nil, queues[queue.sessionKey] != queue { queues[queue.sessionKey] = queue }
+            if subscribed[queue.sessionKey] != nil, queues[queue.sessionKey] != queue { receiveQueue(queue) }
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
             if telemetries[key] != telemetry { telemetries[key] = telemetry }

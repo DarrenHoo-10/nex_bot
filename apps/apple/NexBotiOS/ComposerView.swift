@@ -116,9 +116,8 @@ struct ComposerView: View {
                             )
                         HStack(spacing: 8) {
                             Button { toggle(.add) } label: {
-                                Image(systemName: "plus").font(.system(size: 15, weight: .medium))
+                                ComposerAddIcon()
                                     .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                                    .frame(width: 36, height: 36)
                                     .background(menu == .add ? Theme.wash : .clear, in: Circle())
                             }
                             .buttonStyle(.plain)

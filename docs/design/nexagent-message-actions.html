@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>消息回退与重新生成</title>
+<meta name="claude:search" content="消息回退的交互原型。回复结束前点选用户气泡，可选择回退箭头，保留原文或修改后从这一轮重新生成回复。">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* A compact transcript with prototype controls outside the conversation. */
+:root { --ground:#f4f5f3; --paper:#fff; --ink:#232925; --muted:#5d6962; --wash:#eef2ef; --line:#d5ddd7; --accent:#216847; --body:system-ui,'Microsoft YaHei',sans-serif; --title:'Segoe UI',system-ui,sans-serif; }
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--ground:#171b18;--paper:#202622;--ink:#e1e9e3;--muted:#adbbb0;--wash:#2e3731;--line:#465249;--accent:#85d5ab}}
+:root[data-theme="dark"]{color-scheme:dark;--ground:#171b18;--paper:#202622;--ink:#e1e9e3;--muted:#adbbb0;--wash:#2e3731;--line:#465249;--accent:#85d5ab}
+*{box-sizing:border-box} [hidden]{display:none!important} body{margin:0;background:var(--ground);color:var(--ink);font:15px/1.6 var(--body);padding-block:clamp(24px,6vw,64px);padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}main{max-width:680px;margin:auto}header,footer,.edit-controls,.actions{display:flex;align-items:center;gap:6px}header{justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}h1{margin:0;font:600 20px var(--title)}button,select,textarea{font:inherit;color:inherit}button{background:transparent;border:0;cursor:pointer}button:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:5px 6px;font-size:13px}section{background:var(--paper);border:1px solid var(--line);border-radius:18px;padding:clamp(16px,4vw,32px);display:grid;gap:22px}.turn{display:grid;justify-items:end;min-width:0}.bubble{max-width:88%;text-align:start;border-radius:16px;background:var(--wash);padding:9px 14px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.bubble,.icon{-webkit-tap-highlight-color:transparent}
+.bubble:focus:not(:focus-visible){outline:none}
+.actions{justify-content:end;gap:0;margin-top:2px}
+.icon{width:28px;height:36px;padding:0;display:grid;place-items:center;border-radius:8px;color:var(--muted)}
+.icon:hover,.text:hover{background:var(--wash)}svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}p{margin:0}.reply{justify-self:start}.reply small,footer,.notice{color:var(--muted);font-size:13px}.reply small{display:block;margin-bottom:3px}form{width:min(100%,420px);padding:12px;border:1px solid var(--accent);border-radius:14px}textarea{display:block;resize:vertical;width:100%;min-height:72px;border:none;background:transparent;line-height:1.6}.edit-controls{justify-content:flex-end;margin-top:8px}.text,.submit{border-radius:8px;padding:4px 12px}.submit{background:var(--ink);color:var(--paper)}button:disabled{opacity:.45;cursor:default}footer{margin-top:12px}.notice:empty{display:none}.notice{margin-top:8px}.sprites{display:none}@media(pointer:coarse){.icon{width:30px;height:44px}}
+</style></head>
+<body><main>
+<header><h1>消息操作预览</h1><select id="phase" aria-label="模拟当前回复状态"><option value="active">模拟 · 回复中</option><option value="done">模拟 · 回复已完成</option></select></header>
+<svg class="sprites" aria-hidden="true"><defs><symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol><symbol id="rewind" viewBox="0 0 24 24"><path d="M3 4v6h6"/><path d="M3.75 9.5a8.5 8.5 0 1 1-.08 5.5"/></symbol></defs></svg>
+<section aria-label="示例会话">
+<div class="turn"><button class="bubble" aria-expanded="false">先看一下本周的安排。</button></div>
+<p class="reply"><small>Agent</small>周三下午有一次设计评审。</p>
+<div class="turn" id="current"><button class="bubble" aria-expanded="false">帮我整理评审前要准备的材料。</button>
+<form id="editor" hidden><textarea id="draft" aria-label="编辑消息"></textarea><div class="notice" id="expired" hidden>回复已完成，仍可复制草稿。</div><div class="edit-controls"><button type="button" class="text" id="copy-draft" hidden>复制草稿</button><button type="button" class="text" id="cancel">取消</button><button type="submit" class="submit" id="resend">重新生成</button></div></form></div>
+<p class="reply"><small>Agent</small><span id="answer">正在整理材料…</span></p>
+</section><footer>点选消息查看操作。右上角可切换回复状态。</footer><p id="notice" class="notice" role="status"></p>
+<template id="tools"><div class="actions"><button class="icon" type="button" data-action="copy" title="复制" aria-label="复制"><svg aria-hidden="true"><use href="#copy"/></svg></button><button class="icon" type="button" data-action="edit" title="回退到这条消息" aria-label="回退到这条消息"><svg aria-hidden="true"><use href="#rewind"/></svg></button></div></template>
+</main><script>
+const get = id => document.getElementById(id);
+const current = get('current').querySelector('.bubble');
+const editor = get('editor');
+const draft = get('draft');
+let selected = null;
+const active = () => get('phase').value === 'active';
+function closeTools() {
+  document.querySelector('.actions')?.remove();
+  selected?.setAttribute('aria-expanded', 'false');
+  selected = null;
+}
+async function copyText(text, element) {
+  try {
+    await navigator.clipboard.writeText(text);
+    get('notice').textContent = '已复制';
+  } catch {
+    if (element === draft) draft.select();
+    else {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    get('notice').textContent = '已选中文字，可手动复制。';
+  }
+}
+function update() {
+  const edit = document.querySelector('[data-action="edit"]');
+  if (edit) edit.hidden = selected !== current || !active() || !editor.hidden;
+  get('expired').hidden = get('copy-draft').hidden = active();
+  get('resend').disabled = !active() || !draft.value.trim();
+}
+function selectBubble(bubble) {
+  const toggleOff = selected === bubble;
+  closeTools();
+  get('notice').textContent = '';
+  if (toggleOff) return;
+  selected = bubble;
+  selected.setAttribute('aria-expanded', 'true');
+  const tools = get('tools').content.firstElementChild.cloneNode(true);
+  bubble.after(tools);
+  tools.querySelector('[data-action="copy"]').onclick = () => copyText(bubble.textContent, bubble);
+  tools.querySelector('[data-action="edit"]').onclick = () => {
+    closeTools();
+    current.hidden = true;
+    editor.hidden = false;
+    draft.value = current.textContent;
+    update();
+    draft.focus();
+  };
+  update();
+}
+for (const bubble of document.querySelectorAll('.bubble')) bubble.onclick = () => selectBubble(bubble);
+document.addEventListener('click', event => { if (!event.target.closest('.bubble,.actions,#phase')) closeTools(); });
+function endEdit() {
+  editor.hidden = true;
+  current.hidden = false;
+  current.focus();
+}
+get('phase').onchange = () => {
+  get('answer').textContent = active() ? '正在整理材料…' : '评审前请准备议程、设计稿和待确认的问题。';
+  update();
+};
+get('cancel').onclick = endEdit;
+get('copy-draft').onclick = () => copyText(draft.value, draft);
+draft.oninput = update;
+editor.onsubmit = event => {
+  event.preventDefault();
+  if (!active() || !draft.value.trim()) return;
+  current.textContent = draft.value;
+  get('answer').textContent = '正在重新生成回复…';
+  endEdit();
+};
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  if (selected) { selected.focus(); closeTools(); }
+  else if (!editor.hidden) endEdit();
+});
+</script></body></html>

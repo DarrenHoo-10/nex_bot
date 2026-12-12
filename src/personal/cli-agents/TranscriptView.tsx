@@ -28,6 +28,8 @@ import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
+import { useQueueTranscript } from "./queue-transcript";
 import { PageCards } from "./PageCard";
 
 type StoredTail = { marks: string[]; items: CliItem[]; epoch?: number; translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
@@ -850,7 +852,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -1212,6 +1214,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return { itemsWithPending: merged, tailPending: tail };
   }, [items, settledPending]);
   const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
+  const guidedIds = useMemo(() => new Set(guides?.map(guide => guide.id)), [guides]);
+  const outbox = useQueueTranscript(sessionKey, queueEntries, timeline, guidedIds);
   const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
   useEffect(() => {
@@ -1219,7 +1223,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const id = requestAnimationFrame(syncActiveTurn);
     return () => cancelAnimationFrame(id);
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
-  const rows = useMemo(() => transcriptRows(timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [timeline, active, hidden]);
+  const rows = useMemo(() => transcriptRows(outbox.timeline, active).flatMap(row => row.kind === "progress" ? [{ ...row, blocks: withoutHidden(row.blocks, hidden) }] : withoutHidden([row], hidden) as import("./transcript").TranscriptRow[]), [outbox.timeline, active, hidden]);
   const { heads } = useMemo(() => replyHeads(rows.filter(row => row.kind !== "progress")), [rows]);
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
@@ -1416,7 +1420,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const hasCore = sameSource && translationEnabled === true && !localOnly;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-    const guideStatus = status === "failed" ? "发送失败" : status === "uncertain" || guide?.uncertain ? "待确认" : undefined;
+    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" || guide.uncertain ? "待确认"
+      : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
     const conclusion = !folded && complete && tails.has(block.id);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
@@ -1466,6 +1471,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       renderedRows.push(showByline
         ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
         : disclosure);
+      continue;
+    }
+    const queued = outbox.bubbles.get(row.id);
+    if (queued) {
+      renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
+        onEditingChange={open => outbox.setEditor(queued.id, open)} />);
       continue;
     }
     if (row.kind === "user") {
@@ -1518,10 +1529,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {renderedRows}
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
+          {queueNotice}
           {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
           {working ? <WorkingRow engine={engine} label={working.label} command={workingCommand} byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-          {!loading && !error && !items.length && !echo && !settledPending.length ? <div className="cli-empty">暂无记录</div> : null}
+          {!loading && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>

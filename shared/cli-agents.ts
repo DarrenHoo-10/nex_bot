@@ -1287,6 +1287,8 @@ export const CLI_QUEUE_STATUSES: readonly CliQueueStatus[] = [
 
 export interface CliQueueEntryView {
   id: string;
+  clientMessageId?: string;
+  delivery?: CliDeliveryAction;
   seq: number;
   text: string;
   status: CliQueueStatus;
@@ -1783,6 +1785,8 @@ function queueEntry(value: unknown): CliQueueEntryView {
     id: str(o.id, 128, 1),
     seq: int(o.seq, 0, COUNTER_MAX),
     text: str(o.text, MAX_SEND_TEXT),
+    clientMessageId: optStr(o, "clientMessageId", 128, 1),
+    delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY_ACTIONS) : undefined,
     status: oneOf(o.status, CLI_QUEUE_STATUSES),
     version: int(o.version, 0, COUNTER_MAX),
     createdAt: int(o.createdAt, 0, COUNTER_MAX),

@@ -1,10 +1,10 @@
 import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ListOrdered, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, CornerUpRight, Pencil, ImagePlus, Film, Play, Trash2, Undo2, Shield, ChevronRight, GitBranch } from "lucide-react";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
 import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
-import { cliErrorText, fetchSkills, uploadAttachment, type CliQueueEntry, type SendResult } from "./api";
+import { cliErrorText, fetchSkills, uploadAttachment, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
 import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
@@ -14,8 +14,6 @@ import { useAnchoredPopover } from "../components/anchored-popover";
 import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
-import type { CliQueue } from "./api";
-import { isVisibleQueueEntry } from "./use-queue";
 import { ImageLightbox } from "../components/ImageLightbox";
 import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
@@ -88,18 +86,11 @@ export interface ComposerProps {
   onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
-  /** the session's live outbox; queued entries show, edit, withdraw and steer here */
-  queue?: CliQueue | null;
-  guided?: ReadonlySet<string>;
   /** an edit-and-resend the transcript asked for; null closes it */
   revision?: { messageId: string; text: string } | null;
   onCancelRevision?(): void;
-  onQueueWithdraw?(entryId: string, version: number): Promise<void>;
-  onQueueEdit?(entryId: string, version: number, text: string): Promise<void>;
   steerQuestionId?: string;
   interruptWaiting?: boolean;
-  onQueueSteer?(entryId: string, version: number): Promise<void>;
-  onQueueResume?(): Promise<void>;
   /** an open session's permission modes (its CLI's own), chosen from the + menu; `pending` until the CLI took the choice */
   permissions?: { modes: readonly CliPermissionMode[]; value?: CliPermissionMode; pending?: string; onChange(mode: CliPermissionMode): void };
   /** live & historical quota / TPS / TTFT / cache metrics for the composer bar and popover */
@@ -112,9 +103,8 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, queue=null, guided, revision=null, onCancelRevision, onQueueWithdraw, onQueueEdit, steerQuestionId, interruptWaiting, onQueueSteer, permissions, onQueueResume, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, onSend, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
-  const showsQueue = mode.kind === "send" || (mode.kind === "stopped" && !mode.hint);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
@@ -136,7 +126,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
     return fetchSkills(session.deviceId, session.engine, session.cwd, skillKey, signal);
   }, [previewSkills, canListSkills, session.deviceId, session.engine, session.cwd, skillKey]);
   const [skill,setSkill]=useState("");
-  const [editingQueue,setEditingQueue]=useState<{id:string;version:number;text:string}|null>(null);
   const [editingNote,setEditingNote]=useState<{id:string;body:string}|null>(null);
   const editingNoteRef=useRef(editingNote);
   editingNoteRef.current=editingNote;
@@ -145,7 +134,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const [sentAt,setSentAt]=useState(0);
   const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
-  const realQueue = !draft && showsQueue ? (queue?.entries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guided?.has(entry.id)) : [];
   const [dictating, setDictating] = useState(false);
   const draftRef=useRef<HTMLTextAreaElement>(null);
   const formRef=useRef<HTMLFormElement>(null);
@@ -208,14 +196,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const [note, setNote] = useState("");
   const imeEndedAt = useRef(0);
   const mounted = useRef(true);
-  // a steer that could not join the turn leaves its note until the message has gone out from the queue
-  const steered = useRef<string | null>(null);
-  useEffect(() => {
-    const id = steered.current;
-    if (!id || queue?.entries.some((entry) => entry.id === id && entry.status === "pending")) return;
-    steered.current = null;
-    setError("");
-  }, [queue]);
   // outside the review fixture: the CLI's own models and effort levels
   const choice:LaunchChoice=draft?{model:draft.model,effort:draft.effort}:launch??{model:"",effort:""};
   const launchOptions=!!features?.includes("launchOptions");
@@ -323,12 +303,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
   const queuesWhileBusy = mode.kind === "send" && !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting");
-  const canSteer = session.online && queue?.pauseReason !== "stopped" && (
-    (managedTerminal && (steerQuestionId || interruptWaiting)) || (running && (managedTerminal || (managedProtocol && session.state === "running") || (claudeInbox && features?.includes("inboxSteer"))))
-  );
-  const steerLabel = steerQuestionId ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导";
-  // the paused note matters only while something waits in the queue
-  const pausedNote = !review && queue?.paused && realQueue.length > 0;
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
@@ -461,10 +435,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       })}</div>}
       {extra.goal!==null && <div className="na-goal-field"><Target size={15}/><label>目标<input autoFocus ref={goalField} aria-label="会话目标" placeholder="想持续完成什么？" value={extra.goal} disabled={busy} onChange={e=>changeExtra({...extra,goal:e.target.value})}/></label><button type="button" disabled={busy} aria-label="退出目标模式" onClick={()=>changeExtra({...extra,goal:null})}><X size={13}/></button></div>}
       {draft?.quote && <details className="na-selected-fragment"><summary><MessageSquareText size={14}/>1 个已选文本片段</summary><blockquote>{draft.quote}</blockquote></details>}
-      {review&&details?.queue?.map((entry,i)=><div className="na-queued" key={entry.id}>
-        <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span><span className="na-queued-text" title={entry.text}>{entry.text}</span>
-        <span className="na-queued-actions"><button type="button" className="is-icon" aria-label="撤销" data-tip="撤销" onClick={()=>void run(()=>review.run("unqueue",session.key,{id:entry.id}))}><Undo2 size={14}/></button></span>
-      </div>)}
       {canTakeover && mode.kind === "blocked" ? (
         <div className="na-takeover-bar" role="status">
           <GitBranch size={13} aria-hidden="true" />
@@ -474,29 +444,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
           </button>
         </div>
       ) : null}
-      {pausedNote && queue ? <div className="na-queued-paused" role="status">队列已暂停{queue.pauseReason === "stopped" ? "（已停止）" : queue.pauseReason === "uncertain" ? "（结果待确认）" : queue.pauseReason === "failed" ? "（有失败条目）" : queue.pauseReason === "device_offline" ? "（电脑离线）" : ""}{onQueueResume ? <button type="button" onClick={()=>void run(onQueueResume)}>继续队列</button> : null}</div> : null}
-      {!review&&realQueue.map((entry: CliQueueEntry, i) => editingQueue?.id === entry.id ? (
-        <div className="na-queued na-queued-edit" key={entry.id}>
-          <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span>
-          <textarea aria-label="编辑排队消息" autoFocus value={editingQueue.text} rows={2} onChange={(e)=>setEditingQueue({...editingQueue, text:e.target.value})}/>
-          <span className="na-queued-actions">
-            <button type="button" onClick={()=>setEditingQueue(null)}>取消</button>
-            <button type="button" className="is-primary" onClick={()=>void run(async()=>{await onQueueEdit?.(entry.id, entry.version, editingQueue.text);setEditingQueue(null)})}>保存</button>
-          </span>
-        </div>
-      ) : (
-        <div className="na-queued" key={entry.id} data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
-          <span className="na-queued-label"><ListOrdered size={13}/>排队 {i+1}</span>
-          <span className="na-queued-text" title={entry.text}>{entry.text}</span>
-          {entry.status==="uncertain" ? <small className="na-queued-state" role="status">待确认</small> : null}
-          {entry.status==="failed" ? <small className="na-queued-state" data-tone="error" role="alert">{session.engine === "codex" && entry.errorCode === "read_only" ? "消息未发送，请检查 Codex 终端" : "发送失败"}</small> : null}
-          {entry.version > 0 && (entry.status==="pending" || entry.status==="failed") ? <span className="na-queued-actions">
-            {entry.status==="pending" && onQueueSteer && canSteer ? <button type="button" onClick={()=>{steered.current=entry.id;void run(()=>onQueueSteer(entry.id, entry.version)).then(done=>{if(done)steered.current=null})}}><CornerUpRight size={14} aria-hidden="true"/>{steerLabel}</button> : null}
-            {onQueueEdit ? <button type="button" className="is-icon" aria-label={"编辑排队消息 "+(i+1)} data-tip="编辑" onClick={()=>setEditingQueue({id:entry.id,version:entry.version,text:entry.text})}><Pencil size={13}/></button> : null}
-            {onQueueWithdraw ? <button type="button" className="is-icon" aria-label="撤销" data-tip="撤销" onClick={()=>void run(()=>onQueueWithdraw(entry.id, entry.version))}><Undo2 size={14}/></button> : null}
-          </span> : null}
-        </div>
-      ))}
       {(skill || notes.length > 0) && (
         <div className="na-composer-chips">
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}

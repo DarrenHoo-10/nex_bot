@@ -135,7 +135,8 @@ describe("queue delivery", () => {
     const key = await sessionOn(f, device, "q1", "running");
     const updates: CliQueueView[] = [];
     cleanups.push(f.app.cliHub.onQueue((message) => { if (message.type === "queue" && message.queue.sessionKey === key) updates.push(message.queue); }));
-    const b = await f.call("cli-agents/send", { key, text: "B", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const clientMessageId = ids.client();
+    const b = await f.call("cli-agents/send", { key, text: "B", delivery: "queue", clientMessageId, requestId: ids.request() });
     expect(b.status).toBe(200);
     expect(b.data).toMatchObject({ queued: true, status: "pending" });
     const c = await f.call("cli-agents/send", { key, text: "C", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
@@ -152,6 +153,9 @@ describe("queue delivery", () => {
     await until(() => device.ops("send").length >= 1, "first dispatch");
     expect(device.ops("send")[0].args.text).toBe("B");
     expect(device.ops("send")[0].args.ref).toBe("claude:q1");
+    expect(updates.flatMap(queue => queue.entries)).toContainEqual(expect.objectContaining({
+      id: b.data.messageId, clientMessageId, delivery: "queue", status: "claimed",
+    }));
 
     // B started turn 2: the device reports running, so C keeps waiting
     device.sessions([runningWire("q1")]);

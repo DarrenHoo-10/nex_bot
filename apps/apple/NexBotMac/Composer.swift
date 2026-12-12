@@ -143,8 +143,9 @@ struct Composer: View {
     /// ＋ opens 添加 / 指令.
     private var plusButton: some View {
         Button { toggle(.add) } label: {
-            Image(systemName: "plus").font(.system(size: 15, weight: .regular)).foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                .frame(width: 34, height: 34).background(menu == .add ? Theme.wash : .clear, in: Circle()).contentShape(Circle())
+            ComposerAddIcon()
+                .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
+                .background(menu == .add ? Theme.wash : .clear, in: Circle())
         }
         .buttonStyle(.plain).disabled(controlsDisabled)
         .help("添加文件或指令").accessibilityLabel("添加文件或指令")

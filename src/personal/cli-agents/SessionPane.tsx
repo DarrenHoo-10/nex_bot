@@ -7,7 +7,7 @@ import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "l
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
-import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
+import { CliApiError, cliErrorText, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
@@ -79,6 +79,9 @@ export interface SessionPaneProps {
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
+const queuePauseReasons: Record<string, string> = {
+  stopped: "（已停止）", uncertain: "（结果待确认）", failed: "（有失败条目）", device_offline: "（电脑离线）",
+};
 export { settlePending, type PendingSend };
 
 export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
@@ -188,15 +191,25 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     if (replacementKey.current === session.key) replacementKey.current = null;
   }, [session.key]);
   const { queue, refreshQueue } = useCliQueue(stream, session.key, false);
-  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number }>>([]);
+  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
     if (!optimisticQueue.length) return queue;
     const realEntries = queue?.entries ?? [];
-    const realIds = new Set(realEntries.map((entry) => entry.id));
+    const realIds = new Set(realEntries.flatMap(entry => [entry.id, entry.clientMessageId]));
+    // Older Core snapshots have only the outbox ID, which arrives separately in the HTTP receipt.
+    const legacy = realEntries.filter(entry => !entry.clientMessageId && !optimisticQueue.some(local => local.messageId === entry.id));
     const pendingExtras: CliQueueEntry[] = optimisticQueue
-      .filter((entry) => !entry.messageId || !realIds.has(entry.messageId))
+      .filter(local => {
+        if (realIds.has(local.tempId) || (local.messageId && realIds.has(local.messageId))) return false;
+        const index = !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
+        if (index < 0) return true;
+        legacy.splice(index, 1);
+        return false;
+      })
       .map((entry, idx) => ({
         id: entry.messageId ?? entry.tempId,
+        clientMessageId: entry.tempId,
+        delivery: "queue",
         seq: (realEntries.at(-1)?.seq ?? 0) + idx + 1,
         text: entry.text,
         status: "pending",
@@ -211,14 +224,16 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }, [queue, optimisticQueue, session.key]);
   useEffect(() => {
     if (!optimisticQueue.length || !queue?.entries.length) return;
-    const realIds = new Set(queue.entries.map((entry) => entry.id));
+    const realIds = new Set(queue.entries.flatMap(entry => [entry.id, entry.clientMessageId]));
     setOptimisticQueue((current) => {
-      const next = current.filter((entry) => !entry.messageId || !realIds.has(entry.messageId));
+      const next = current.filter(entry => !realIds.has(entry.tempId) && !(entry.messageId && realIds.has(entry.messageId)));
       return next.length === current.length ? current : next;
     });
   }, [queue, optimisticQueue.length]);
   const [guides, setGuides] = useState<GuideMessage[]>([]);
-  async function guideEntry(id: string) {
+  const [queueError, setQueueError] = useState("");
+  async function guideEntry(id: string, version: number) {
+    setQueueError("");
     const entry = queue?.entries.find(row => row.id === id);
     if (!entry) return;
     const tail = items.filter(item => item.kind === "assistant").at(-1);
@@ -226,15 +241,20 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       ...(tail?.kind === "assistant" ? { tail } : {}) };
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
-      const result = await steerQueued(id, entry.version, waitingSteer);
+      const result = await steerQueued(id, version, waitingSteer);
       // not taken into the turn (the session was waiting on the user): it stays the next message in the queue, which
       // sends it as soon as the session takes input, so this is no error
-      if (result.entry.status === "pending" && (waitingSteer.questionId || waitingSteer.interruptWaiting)) { setGuides(list => list.filter(row => row.id !== id)); return; }
-      if (result.entry.status === "uncertain") setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: true } : row));
+      if (result.entry.status === "pending" || result.entry.status === "failed") {
+        setGuides(list => list.filter(row => row.id !== id));
+        await refreshQueue();
+        return;
+      }
+      setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: result.entry.status === "uncertain",
+        accepted: result.entry.status === "sent" || result.entry.status === "confirmed" } : row));
     } catch (error) {
       const uncertain = error instanceof CliApiError && (!error.status || error.code === "unknown" || error.status >= 500);
       setGuides(previous => uncertain ? previous.map(row => row.id === id ? { ...row, uncertain: true } : row) : previous.filter(row => row.id !== id));
-      throw error;
+      setQueueError(cliErrorText(error));
     }
   }
   const [revision, setRevision] = useState<{ messageId: string; text: string } | null>(null);
@@ -317,14 +337,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   // Messages sent from this page show at once, before the session's records hold them.
   const [echoes, setEchoes] = useState<PendingSend[]>([]);
   useEffect(() => { setEchoes((list) => settlePending(list, items)); }, [items]);
-  const queuedIds = useMemo(() => new Set(queue?.entries.filter(isVisibleQueueEntry).map((entry) => entry.id)), [queue]);
-  const visibleEchoes = useMemo(
-    () => echoes.filter((entry) => !entry.queueId || !queuedIds.has(entry.queueId)),
-    [echoes, queuedIds],
-  );
+  const queuedIds = useMemo(() => new Set(queue?.entries.filter(isVisibleQueueEntry).flatMap(entry => [entry.id, entry.clientMessageId])), [queue]);
+  const belongsToOutbox = useCallback((entry: PendingSend) => queuedIds.has(entry.queueId ?? entry.id), [queuedIds]);
+  const visibleEchoes = useMemo(() => echoes.filter(entry => !belongsToOutbox(entry)), [echoes, belongsToOutbox]);
   useEffect(() => {
-    if (visibleEchoes.length < echoes.length) setEchoes((list) => list.filter((entry) => !entry.queueId || !queuedIds.has(entry.queueId)));
-  }, [queuedIds, visibleEchoes.length, echoes.length]);
+    if (visibleEchoes.length < echoes.length) setEchoes(list => list.filter(entry => !belongsToOutbox(entry)));
+  }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
   const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
   const deliveryLabel = uploadPreview ? "正在上传附件" : "";
   const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
@@ -365,9 +383,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     const known = new Set(items.map((item) => item.id));
     const echoId = crypto.randomUUID();
     if (delivery === "queue") {
-      // Queued sends go straight into the composer's queue strip instead of flashing in the transcript.
-      const tempId = "optimistic:" + echoId;
-      setOptimisticQueue((list) => [...list, { tempId, text, createdAt: Date.now() }]);
+      // The stream and HTTP receipt may arrive in either order.
+      const tempId = echoId;
+      setScrollPinNonce(n => n + 1);
+      const previousIds = new Set(queue?.entries.map(entry => entry.id));
+      setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
       try { return await deliver(text, known, delivery, echoId, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
@@ -424,12 +444,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       // keeps the link to the original, and the delivery follows the selector
       result=await sendMessage(key, text, direct ? undefined : {
         delivery: delivery ?? "send",
-        clientMessageId: crypto.randomUUID(),
+        clientMessageId: echoId,
         requestId: crypto.randomUUID(),
         ...(delivery === "steer" ? waitingSteer : {}),
         ...(revision ? { revisesMessageId: revision.messageId } : {}),
       });
-      // a queued entry is not delivered yet: the queue strip shows it instead
+      // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
       if (outcome.queued) {
         const messageId = (result as { messageId?: string }).messageId;
@@ -443,7 +463,10 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         if (!optimisticQueueId) setAwaiting(null);
       }
       else {
-        if (optimisticQueueId) setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
+        if (optimisticQueueId) {
+          setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
+          setEchoes(list => settlePending([...list, { id: echoId, text, at: Date.now(), known }], items));
+        }
         setAwaiting({ known, resuming: false });
       }
     }
@@ -454,7 +477,20 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 
   /** Stopping pauses this session's queue in Core before the interrupt leaves. */
   const stop = () => stopSession(session.key, crypto.randomUUID());
-  const resume = () => resumeQueue(session.key);
+  const managedTerminal = shown.liveIn === "nexbot" && !!shown.terminal;
+  const canSteer = shown.online && !effectiveQueue?.paused && (
+    (managedTerminal && (steerQuestionId || interruptWaiting)) ||
+    (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
+  );
+  const steerLabel = !canSteer ? undefined : steerQuestionId ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导";
+  const fixtureEntries = useMemo(() => details?.queue?.map((row, index): CliQueueEntry => ({
+    ...row, seq: index + 1, status: "pending", version: 1, createdAt: 0, updatedAt: 0,
+  })), [details?.queue]);
+  async function resume() {
+    setQueueError("");
+    try { await resumeQueue(session.key); await refreshQueue(); }
+    catch (cause) { setQueueError(cliErrorText(cause)); }
+  }
   const activeTeamRun = teamRuns?.find((run) => isRunLive(run.status));
   const visibleActiveWorkers = activeTeamRun ? visibleTeamWorkers(activeTeamRun.workers) : [];
   const hasVisibleHistoryRuns = Boolean(teamRuns?.some((run) => run.id !== activeTeamRun?.id && visibleTeamWorkers(run.workers).length > 0));
@@ -541,7 +577,18 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={effectiveQueue?.entries} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={review ? fixtureEntries : effectiveQueue?.entries}
+          queueActions={{ steerLabel, onSteer: review ? undefined : guideEntry,
+            onEdit: review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } },
+            onWithdraw: review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } },
+          }}
+          queueNotice={<>
+            {!review && effectiveQueue?.paused && effectiveQueue.entries.some(isVisibleQueueEntry) && <div className="na-queued-paused" role="status">
+              队列已暂停{queuePauseReasons[effectiveQueue.pauseReason ?? ""]}
+              <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
+            </div>}
+            {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
+          </>} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -604,14 +651,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         onSend={send} onUploadPreview={setUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
-        queue={effectiveQueue}
         revision={revision}
         onCancelRevision={cancelEdit}
-        onQueueWithdraw={async (entryId, version) => { await withdrawQueued(entryId, version); }}
-        onQueueEdit={async (entryId, version, text) => { await editQueued(entryId, version, text); }}
         steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
-        onQueueSteer={guideEntry} guided={guidedSet}
-        onQueueResume={async () => { await resume(); }}
         telemetry={telemetry}
         companionsEnabled={companionsEnabled}
         autoFocus={autoFocusComposer}

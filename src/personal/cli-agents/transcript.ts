@@ -293,6 +293,7 @@ export interface GuideMessage {
   text: string;
   at: number;
   uncertain?: boolean;
+  accepted?: boolean;
   known: ReadonlySet<string>;
   after?: string;
   tail?: Extract<CliItem, {kind: "assistant"}>;
@@ -500,7 +501,7 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 /** A message sent from this page that the session's records do not hold yet. */
 export interface PendingSend { id: string; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
-const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
+export const plainPendingText = (text: string) => privateCliImageLinks(unwrapPastedContent(text)).replace(/\s+/g, " ").trim();
 
 /** Index of the last item in `items` already present in `known`, or -1. */
 export function lastKnownIndex(items: readonly CliItem[], known: ReadonlySet<string>): number {
