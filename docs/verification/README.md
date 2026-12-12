@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [今日用量统计、异步缓存与知识库 · 0.9.90 四端发布（2026-12-13）](stats-cache-0990-release-20261213.md)
 - [官网左上角 NexBot 矢量字样 · Core / Web 部署（2026-12-13）](homepage-wordmark-20261213.md)
 - [官网标语改为 Vibe Coding Anywhere · Core / Web 部署（2026-12-13）](homepage-tagline-anywhere-20261213.md)
 - [官网 NexBot 磨砂深蓝底与产品切换防跳动 · Core / Web 部署（2026-12-13）](homepage-blue-matte-20261213.md)
