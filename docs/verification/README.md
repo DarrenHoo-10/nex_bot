@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [官网群组讨论与多 Agent 协作演示 · Core / Web 部署（2026-12-12）](homepage-showcase-20261212.md)
 - [官网双助手动效 · Core / Web 部署（2026-12-12）](homepage-hero-motion-20261212.md)
 - [官网 3D 首页与登录弹窗 · Core / Web 部署（2026-12-12）](homepage-3d-20261212.md)
 - [NexBot 与 NexAgent 官网首页 · Core / Web 部署（2026-12-12）](homepage-dual-web-20261212.md)
