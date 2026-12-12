@@ -1,14 +1,12 @@
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpRight, CalendarClock, Files, FolderSearch, GitBranch,
-  Globe, Laptop, ListChecks, Network, Smartphone, X,
+  ArrowDownToLine, ArrowUpRight, FolderOpen, FolderSearch, Globe,
+  Laptop, MessagesSquare, Network, PanelsTopLeft, Smartphone, UsersRound, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import { HomeCompanions } from "./components/HomeCompanions";
-import bot from "./assets/home-bot.webp";
-import agent from "./assets/home-agent.webp";
-import todos from "./assets/home-todos.png";
-import session from "./assets/home-session.png";
+import { HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
+import assistantDemo from "./assets/home-assistant-demo.svg";
+import agentDemo from "./assets/home-agent-demo.svg";
 
 const repo = "https://github.com/DarrenHoo-10/nex_bot";
 export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
@@ -29,21 +27,21 @@ function useClientDownloads() {
 
 const modes = [
   {
-    name: "NexBot", portrait: bot, title: "日常交给个人助手。",
-    image: todos, alt: "NexBot 日视图中正在进行的待办：整理本周工作计划",
+    name: "NexBot", title: "你的 AI 个人助理。",
+    image: assistantDemo, alt: "行程示例：个人助理整理杭州行程。在出差群里点名出行助手和会议助手讨论，由个人助理汇总出发时间和会前安排。",
     features: [
-      { icon: ListChecks, title: "从对话安排待办", text: "把会议纪要整理成待办，交给助手跟进，完成后由你验收。" },
-      { icon: Files, title: "处理电脑上的文件", text: "让助手读文档、运行命令，也能接入 Gmail 和 MCP 工具。" },
-      { icon: CalendarClock, title: "让例行工作按时开始", text: "比如每周五整理一份周报。助手在后台执行，结果发回对话。" },
+      { icon: MessagesSquare, title: "一句话理清行程", text: "连接 Gmail，把车票、会议邀请和酒店确认信整理成一份行程。" },
+      { icon: UsersRound, title: "把助手拉进同一个群", text: "在群里 @ 助手，或发起「讨论一轮」，指定一位助手汇总建议。" },
+      { icon: FolderOpen, title: "出门也能找文件", text: "用手机让助理在电脑上找到最新版方案，提炼出会前要点。" },
     ],
   },
   {
-    name: "NexAgent", portrait: agent, title: "在手机上继续编程。",
-    image: session, alt: "NexAgent 中的 Claude Code 会话：检查会话目录和消息发送",
+    name: "NexAgent", title: "在手机上继续编程。",
+    image: agentDemo, alt: "协作示例：在订单中心新建会话，请 Claude Code 组织协作。Codex 汇总订单，Antigravity 核对退款，主会话收到汇报后交付销售周报。",
     features: [
-      { icon: FolderSearch, title: "找回电脑上的会话", text: "按项目查找 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。" },
-      { icon: GitBranch, title: "在独立分支上改代码", text: "新会话可单独创建 Git 工作树，也能从网页打开远程终端。" },
-      { icon: Network, title: "让多个 Agent 分工", text: "在主会话里看进度，随时用手机回答提问、处理审批。" },
+      { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
+      { icon: Network, title: "让多个 Agent 协作", text: "在对话里提出协作，让一个 Agent 汇总订单，另一个同时核对退款。" },
+      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "打开协作面板看各自的进度，完成后直接预览销售周报。" },
     ],
   },
 ];
@@ -69,12 +67,6 @@ function releaseNote(published?: string) {
   return `${date ? `最新预览版发布于 ${date}。` : "安装包发布在 GitHub。"}Windows 包尚无发布者签名，Android 包为测试签名。`;
 }
 
-const steps = [
-  { title: "注册账号", text: "使用邀请码注册 NexorAI 账号，邀请码由服务运营方提供。" },
-  { title: "连接模型", text: "在「设置 → 模型」填写服务地址和 API Key，获取模型列表。" },
-  { title: "创建助手", text: "点击左上角「＋」，给助手起名字、写好职责，然后交给它第一件事。" },
-];
-
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
 
 function ProductFeatures() {
@@ -97,8 +89,8 @@ function ProductFeatures() {
         </ul>
       </div>
       <figure className="home-scene" key={mode.name}>
-        <img className="home-portrait" src={mode.portrait} alt="" width={560} height={448} loading="lazy"/>
-        <img className="home-screen" src={mode.image} alt={mode.alt} width={608} height={340} loading="lazy"/>
+        <ShowcasePortrait agent={mode.name === "NexAgent"}/>
+        <img className="home-screen" src={mode.image} alt={mode.alt} width={640} height={392} loading="lazy"/>
       </figure>
     </div>
   </section>;
@@ -139,7 +131,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     <header className="home-nav">
       <div className="home-width home-bar">
         <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><strong>NexBot</strong></a>
-        <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a><a href="#start">上手</a></nav>
+        <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a></nav>
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
             <a {...webLink}>登录</a>
@@ -179,19 +171,6 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
           {downloads.ios?.appStoreUrl && downloads.ios?.testFlightUrl && <a href={downloads.ios.testFlightUrl} {...external(downloads.ios.testFlightUrl)}>iPhone 中国大陆区 TestFlight 下载</a>}
           <a href={publishedClient?.tag ? `${links.releases}/tag/${encodeURIComponent(publishedClient.tag)}` : links.releases} {...external(repo)}>{publishedClient?.version ? `${publishedClient.version} 预览版发布说明` : "客户端发布说明"}</a>
           <a href={links.releases} {...external(links.releases)}>查看全部版本与校验文件</a>
-        </div>
-      </section>
-      <section id="start" className="home-start">
-        <div className="home-width home-guide">
-          <h2>创建第一个助手</h2>
-          <ol className="home-steps">
-            {steps.map(({ title, text }, index) =>
-              <li key={title}>
-                <span aria-hidden="true">{index + 1}</span>
-                <div><h3>{title}</h3><p>{text}</p></div>
-              </li>)}
-          </ol>
-          <a className="home-button" {...webLink}>{signedIn ? "进入工作台" : "登录网页版"}<ArrowRight size={18}/></a>
         </div>
       </section>
     </main>
