@@ -122,7 +122,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   const [forking,setForking]=useState<PendingFork|null>(null);
   const forkPending=useRef(false);
   const saving=useRef(false);
-  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
   const menuRef=useRef<HTMLDivElement>(null);
   const trigger=useRef<HTMLElement|null>(null);
   function dismissDialog(){setDialog(null);trigger.current?.focus()}
@@ -130,10 +130,10 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   useEffect(()=>{if(projectMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[projectMenu]);
   useEffect(()=>{
     const outside=(e:PointerEvent)=>{if(!menuRef.current?.contains(e.target as Node) && !trigger.current?.contains(e.target as Node)){setMenu(null);setProjectMenu(null)}};
-    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape" && !busy && (menu||projectMenu||dialog)){setMenu(null);setProjectMenu(null);dismissDialog()}};
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape" && (menu||projectMenu||dialog)){setMenu(null);setProjectMenu(null);dismissDialog()}};
     document.addEventListener("pointerdown",outside);document.addEventListener("keydown",escape);
     return ()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",escape)};
-  },[menu,projectMenu,dialog,busy]);
+  },[menu,projectMenu,dialog]);
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
@@ -246,15 +246,14 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
     } catch(cause){setError(userErrorText(cause))}
     finally{saving.current=false}
   }
-  async function submit(){
-    if(!dialog||busy||(!review && !wbActions))return;
-    const {row,action}=dialog;setBusy(true);setError("");
-    try {
-      if(review)await review.run(action,row.key);
-      else if(action==="archive")await wbActions!.archive(row,ownRow(row.key),true);
-      else if(action==="delete")await wbActions!.remove(row,ownRow(row.key));
-      dismissDialog();
-    } catch(e){setError(userErrorText(e))}finally{setBusy(false)}
+  function submit(){
+    if(!dialog || dialog.action==="id" || (!review && !wbActions))return;
+    const {row,action}=dialog;
+    setError("");
+    dismissDialog();
+    const operation = review ? review.run(action,row.key)
+      : action==="archive" ? wbActions!.archive(row,ownRow(row.key),true) : wbActions!.remove(row,ownRow(row.key));
+    void operation.catch(cause=>setError(userErrorText(cause)));
   }
   /** A row's tree parent: the workbench parent, else collaboration lead, else fork source (`forkOf`). */
   const parentOf=(s:CliSessionView)=>meta(s.key)?.parent||workerBinding(s.key)?.run.leadKey||forkParentKey(s);
@@ -626,7 +625,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
       {dialog.action==="id"?<code>{dialog.row.nativeId}</code>:null}
       {dialog.action==="delete"||dialog.action==="archive"?<small>{review?"本次操作作用于隔离评审会话。子会话单独保留。":dialog.action==="archive"?(teams?.workerKeysByLead.get(dialog.row.key)?.length?"归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。":"归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。"):"将永久删除电脑上的原生会话记录，无法恢复；子会话移到上一级。"}</small>:null}
       {error?<p role="alert">{error}</p>:null}
-      <footer><button type="button" autoFocus disabled={busy} onClick={dismissDialog}>关闭</button>{dialog.action==="id"?<button type="button" onClick={()=>void copyText(dialog.row.nativeId).then(result=>result==="copied"?dismissDialog():setError("请选中 ID 复制"))}>复制 ID</button>:<button className={dialog.action==="delete"?"na-confirm-delete":"primary"} disabled={busy}>{busy?"处理中…":actions[dialog.action]}</button>}</footer>
+      <footer><button type="button" autoFocus onClick={dismissDialog}>关闭</button>{dialog.action==="id"?<button type="button" onClick={()=>void copyText(dialog.row.nativeId).then(result=>result==="copied"?dismissDialog():setError("请选中 ID 复制"))}>复制 ID</button>:<button className={dialog.action==="delete"?"na-confirm-delete":"primary"}>{actions[dialog.action]}</button>}</footer>
     </form></div>,document.body)}
     {!dialog&&error?<small role="alert">{error}</small>:null}
   </nav>;

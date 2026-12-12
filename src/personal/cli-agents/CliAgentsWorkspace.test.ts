@@ -362,6 +362,52 @@ describe("session list", () => {
     expect(text()).not.toContain("修复登录");
   });
 
+  it("dismisses deletion immediately, ignores stale list pushes and keeps a newly selected session", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const first = session({ title: "待删除", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "保留会话", lastActivityAt: Date.now() });
+    let complete!: () => void;
+    fixture.deleteWorkbenchSession.mockImplementation(() => new Promise(resolve => { complete = () => resolve({}); }));
+    await mount({ devices: [capable], sessions: [first, other] }, first.key);
+    await act(async () => { socket.open(); });
+    await click(button("待删除的操作"));
+    await click(button("删除会话", document));
+    await click(button("删除会话", document.querySelector(".na-dialog")!));
+    expect(document.querySelector(".na-dialog")).toBeNull();
+    expect(button("待删除的操作")).toBeNull();
+    await act(async () => { socket.push({ type: "list.delta", upserts: [first], removes: [] }); });
+    expect(button("待删除的操作")).toBeNull();
+    const next = () => container.querySelector('.cli-row-main[title="保留会话"]');
+    await click(next());
+    fixture.fetchSnapshot.mockResolvedValue({ devices: [capable], sessions: [other], teams: [] });
+    await act(async () => { complete(); });
+    expect(next()?.getAttribute("aria-current")).toBe("true");
+    expect(fixture.deleteWorkbenchSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a rejected archive without closing another confirmation", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const first = session({ title: "待归档", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "另一条", lastActivityAt: Date.now() });
+    let fail!: () => void;
+    fixture.archiveWorkbenchSession.mockImplementation(() => new Promise((_, reject) => {
+      fail = () => reject(new CliApiError("offline", "device_offline", 502));
+    }));
+    await mount({ devices: [capable], sessions: [first, other] });
+    await click(button("待归档的操作"));
+    await click(button("归档会话", document));
+    await click(button("归档会话", document.querySelector(".na-dialog")!));
+    expect(document.querySelector(".na-dialog")).toBeNull();
+    expect(button("待归档的操作")).toBeNull();
+    await click(button("另一条的操作"));
+    await click(button("删除会话", document));
+    await act(async () => { fail(); });
+    expect(button("待归档的操作")).not.toBeNull();
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("电脑离线");
+    expect(document.querySelector(".na-dialog")?.textContent).toContain("另一条");
+    expect(fixture.deleteWorkbenchSession).not.toHaveBeenCalled();
+  });
+
   it("archives a session that has no workbench row yet, by its key", async () => {
     fixture.archiveWorkbenchSession.mockResolvedValue({});
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
