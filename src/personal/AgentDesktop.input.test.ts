@@ -1057,6 +1057,14 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
 
+    const directoryReads = () => fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents").length;
+    expect(directoryReads()).toBe(1);
+    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    expect(container.querySelector('[data-page="cli"]')).toBeNull();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
+    expect(directoryReads()).toBe(1);
+
     // Open Settings from NexAgent's account menu: left sidebar must remain NexAgent's session list.
     await openSettingsFromMenu();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();

@@ -57,6 +57,7 @@ struct ConnectedView: View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
             .onAppear(perform: configureLifecycle)
+            .onDisappear { if model.workspace !== workspace { agents.stop() } }
     }
 
     private var sceneBoundContacts: some View {
@@ -87,7 +88,8 @@ struct ConnectedView: View {
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
-        if old != nil, new != nil, old != new {
+        if new == nil { agents.stop(); return }
+        if old != nil, old != new {
             syncAgentStream(reconnect: true, forceReplace: true)
         }
     }
@@ -107,6 +109,7 @@ struct ConnectedView: View {
     private func handleCacheScopeChange(_ old: String?, _ new: String?) {
         if old != nil || new != nil {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
+            if new != nil { syncAgentStream() }
         }
     }
 
@@ -154,15 +157,14 @@ struct ConnectedView: View {
         }
     }
 
-    /// Centralizes NexAgent WebSocket lifecycle on the persistent root view so switching back to NexBot
-    /// stops the socket when notifications are disabled, while brief `.inactive` transitions keep it alive.
+    /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
         let inAgentUI = nav.agentMode || nav.path.contains(.agentSessions)
-        let shouldRun = workspace.connection == .connected && (agents.notificationsOn || (inAgentUI && scenePhase != .background))
-        if shouldRun {
-            if reconnect { agents.reconnect(force: forceReplace) } else { agents.start() }
-        } else if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
-            agents.stop()
+        if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
+            agents.suspend(background: scenePhase == .background)
+        } else if workspace.contentCacheScope != nil {
+            agents.start()
+            if reconnect { agents.reconnect(force: forceReplace) }
         }
     }
 }

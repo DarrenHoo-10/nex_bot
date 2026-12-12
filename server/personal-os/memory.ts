@@ -58,7 +58,7 @@ export class MemoryModule {
     if (kind === 'episode') return !!sourceRow(this.store, 'episode', botId, ident);
     return !!sourceRow(this.store, 'memory', botId, ident) || !!sourceRow(this.store, 'document', botId, ident);
   }
-  write(botId: string, data: Record<string, unknown>, callId?: string) {
+  write(botId: string, data: Record<string, unknown>, callId?: string, generatedBy?: "nexagent-decisions") {
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status!='deleted'",botId)) throw new Error("助手不存在");
     const scope = data.scope === "workspace" ? "workspace" : "bot";
     const documentId = typeof data.documentId === "string" ? text(data.documentId, 100) : id();
@@ -74,8 +74,9 @@ export class MemoryModule {
       if (old && old.status !== "active") throw new Error("记忆已删除");
       if (Number(old?.version ?? 0) !== expectedVersion) throw new Error("记忆已被更新，请重新读取后提交");
       const contentHash = hash(content), storageKey = `memory/${documentId}`;
-      if (!old) this.store.insert("memory_documents", { id: documentId, ...this.store.scope(), scope, bot_id: scope === "bot" ? botId : null, title, storage_key: storageKey, content_hash: contentHash, source_json: JSON.stringify({ actor: callId ? "agent" : "owner", callId: callId ?? null }), status: "active", created_at: now(), updated_at: now() });
-      else this.store.run("UPDATE memory_documents SET title=?,content_hash=?,source_json=?,updated_at=?,version=version+1 WHERE id=? AND version=?", title, contentHash, JSON.stringify({ actor: callId ? "agent" : "owner", callId: callId ?? null }), now(), documentId, expectedVersion);
+      const source = JSON.stringify({ actor: callId ? "agent" : "owner", callId: callId ?? null, generatedBy });
+      if (!old) this.store.insert("memory_documents", { id: documentId, ...this.store.scope(), scope, bot_id: scope === "bot" ? botId : null, title, storage_key: storageKey, content_hash: contentHash, source_json: source, status: "active", created_at: now(), updated_at: now() });
+      else this.store.run("UPDATE memory_documents SET title=?,content_hash=?,source_json=?,updated_at=?,version=version+1 WHERE id=? AND version=?", title, contentHash, source, now(), documentId, expectedVersion);
       this.store.run("INSERT INTO memory_content VALUES(?,?) ON CONFLICT(document_id) DO UPDATE SET content=excluded.content", documentId, content);
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       this.store.run("INSERT INTO memory_search(document_id,title,content) VALUES(?,?,?)", documentId, title, content);

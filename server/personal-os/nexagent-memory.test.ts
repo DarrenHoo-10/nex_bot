@@ -80,12 +80,33 @@ describe('NexAgent decisions', () => {
     expect(calls(chat)).toBe(1);
     // A new turn adds its line to the same document; the same decision again adds nothing.
     session(app, 's4', 'D:/ProgrammingProjects/nex_bot', '发版', ['以后发版前先在备份副本上预演迁移', '以后 README 和主页一起更新'], 0, Date.now() + 5000);
+    const generation = () => Number(app.store.get('SELECT privacy_epoch FROM sync_state WHERE id=1')!.privacy_epoch);
+    const cursor = () => Number(app.store.get('SELECT max(seq) AS seq FROM sync_events')!.seq);
+    const before = generation(), position = cursor();
     expect(await nexagent.process(undefined, start + 3 * NEXAGENT_INTERVAL_MS)).toBe(1);
+    expect(generation()).toBe(before);
+    expect(cursor()).toBeGreaterThan(position);
     const updated = String(documentOf(app, 'nex_bot')!.content);
     expect(updated.match(/预演迁移/g)).toHaveLength(1);
     expect(updated).toContain('以后 README 和主页一起更新（发版）');
     // Every assistant's search finds it in a private chat.
     const found = await app.runtime.memory.retrieval.retrieve(bot, '发版前预演迁移');
     expect(found.candidates.map((item) => item.ref)).toContain(`memory:${nexagentDocument('nex_bot')}`);
+    const documentId = nexagentDocument('nex_bot');
+    app.store.run("UPDATE memory_content SET content='已清理' WHERE document_id=?", documentId);
+    expect(generation()).toBe(before + 1);
+    app.runtime.memory.write(bot, { documentId, title: '手动改写', content: '手动内容', expectedVersion: 2, generatedBy: 'nexagent-decisions' });
+    expect(generation()).toBe(before + 2);
+    app.runtime.memory.remove(documentId, 3);
+    expect(generation()).toBeGreaterThan(before + 2);
   }, 60000);
+
+  it('does not announce an idle memory poll as a workspace change', async () => {
+    const { app } = await fixture();
+    const memory = app.runtime.memory.personal;
+    const revision = () => app.stateBody({ id: app.store.session }, 'workspace', app.origin).sync.revision;
+    const before = revision();
+    await memory.flush();
+    expect(revision()).toBe(before);
+  });
 });

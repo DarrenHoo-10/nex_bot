@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FRAME_PAYLOAD_MAX, WS_PING_MS, WS_PONG_TIMEOUT_MS } from "../../../shared/cli-agents";
 import { decodeTermFrame, encodeTermFrame, TERM_INPUT, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
 import { CLOSE_UNAUTHORIZED, CliStream, createDefaultSocket, reconnectDelay, RECONNECT_MAX_MS, RECONNECT_MIN_MS, WS_PROBE_TIMEOUT_MS, type SocketLike, type StreamEvent } from "./stream";
+import { session } from "./fixtures";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -88,6 +89,24 @@ describe("connection", () => {
     expect(sockets).toHaveLength(2);
     last().open();
     expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1", sync: 2 }]);
+  });
+
+  it("publishes a split list only after its last frame, and discards interrupted batches", () => {
+    stream.start();
+    stream.subscribeList();
+    last().open();
+    const first = { type: "list", devices: [], sessions: [session()], continues: true };
+    last().receive(JSON.stringify(first));
+    last().drop();
+    vi.advanceTimersByTime(1000);
+    last().open();
+    last().receive(JSON.stringify({ ...first, sessions: [session({ nativeId: "a" })] }));
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "b" })], removes: [], continues: true }));
+    expect(events.filter(event => event.type === "message")).toHaveLength(0);
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "c" })], removes: [] }));
+    const messages = events.filter(event => event.type === "message");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.message).toMatchObject({ type: "list", sessions: [{ nativeId: "a" }, { nativeId: "b" }, { nativeId: "c" }] });
   });
 
   it("backs off further while nothing gets through and starts over after a message", () => {

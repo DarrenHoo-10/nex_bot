@@ -91,7 +91,7 @@ export class NexAgentMemory {
         const fresh = lines.filter((one) => !kept.some((line) => line.includes(one.statement))).map((one) => one.line);
         if (!fresh.length) continue;
         const content = [`用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 ${project}）。`, ...[...kept, ...fresh].slice(-NEXAGENT_DOC_LINES)].join('\n');
-        this.memory.write(String(bot), { documentId, title: `NexAgent 决定 · ${project}`, content, scope: 'workspace', expectedVersion: Number(old?.version ?? 0) });
+        this.memory.write(String(bot), { documentId, title: `NexAgent 决定 · ${project}`, content, scope: 'workspace', expectedVersion: Number(old?.version ?? 0) }, undefined, NEXAGENT_PURPOSE);
         count += fresh.length;
       }
       this.save({ covered_until: Number(last.ended_at), covered_turn: String(last.turn_id), failures: 0, next_at: 0 });

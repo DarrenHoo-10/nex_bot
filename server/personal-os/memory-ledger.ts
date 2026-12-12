@@ -92,7 +92,11 @@ export class MemoryLedger {
   flush(): Promise<void> {
     if (this.pending) return this.pending;
     if (this.closing || !this.client) return Promise.resolve();
-    this.pending = this.pump().catch((error: unknown) => { this.lastError = error instanceof HindsightError ? error.code : "memory_delivery_failed"; }).finally(() => { this.pending = undefined; if (!this.closing) this.changed(); });
+    const before = this.store.totalChanges, previousError = this.lastError;
+    this.pending = this.pump().catch((error: unknown) => { this.lastError = error instanceof HindsightError ? error.code : "memory_delivery_failed"; }).finally(() => {
+      this.pending = undefined;
+      if (!this.closing && (this.store.totalChanges !== before || this.lastError !== previousError)) this.changed();
+    });
     return this.pending;
   }
   async pump() {
@@ -138,7 +142,7 @@ export class MemoryLedger {
         });
         else if (["failed", "cancelled"].includes(state)) this.store.run("UPDATE memory_transfers SET status='failed',error_code=? WHERE id=?", `engine_operation_${state}`, transfer.id);
       }
-      if (!this.store.get("SELECT id FROM memory_transfers WHERE bank_id=? AND status IN ('queued','running','unknown','failed')", bank.id) && !this.store.get("SELECT provider_bank_id FROM memory_bank_retirements WHERE bank_id=? AND status!='succeeded'", bank.id)) this.store.run("UPDATE memory_bank_bindings SET state='ready' WHERE id=? AND provider_bank_id=?", bank.id, bank.provider_bank_id);
+      if (!this.store.get("SELECT id FROM memory_transfers WHERE bank_id=? AND status IN ('queued','running','unknown','failed')", bank.id) && !this.store.get("SELECT provider_bank_id FROM memory_bank_retirements WHERE bank_id=? AND status!='succeeded'", bank.id)) this.store.run("UPDATE memory_bank_bindings SET state='ready' WHERE id=? AND provider_bank_id=? AND state!='ready'", bank.id, bank.provider_bank_id);
     }
     this.lastError = null;
     for (const rule of this.store.all("SELECT * FROM memory_forget_rules WHERE status='cleaning'")) {

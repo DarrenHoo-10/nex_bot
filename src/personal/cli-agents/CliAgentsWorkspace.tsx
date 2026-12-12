@@ -1,16 +1,16 @@
 // "Agent 会话": the coding-agent sessions of the user's computers, with a live
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
-import { CliApiError, answerRequest, cliErrorText, fetchSnapshot, hideSession, hideSessions } from "./api";
+import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -18,11 +18,9 @@ import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launche
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
-import { useWorkbenchTree } from "./use-workbench";
-import { useCliTeams } from "./use-teams";
+import { useWorkbench } from "./use-workbench";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
-import { useCliRequests } from "./use-requests";
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
@@ -33,7 +31,7 @@ import { SessionPane } from "./SessionPane";
 import { FileTab } from "./FileTab";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
-import { CLOSE_UNAUTHORIZED, CliStream, type StreamStatus } from "./stream";
+import { CliStream } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
@@ -59,70 +57,6 @@ function writeSelected(key: Selection): void {
 /** The assistant the user last talked to, to start the pick from. */
 function readLastBot(): string | undefined {
   try { return localStorage.getItem("nexbot.selectedAgent") || undefined; } catch { return undefined; }
-}
-
-/** The list over HTTP once, then kept current by the stream. */
-function useCliList(stream: CliStream, onRequests: (views: readonly CliRequestView[]) => void) {
-  const [devices, setDevices] = useState<CliDeviceView[]>([]);
-  const [sessions, setSessions] = useState<CliSessionView[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState<StreamStatus>(stream.status);
-  const generation = useRef(0);
-
-  const reload = useCallback(async () => {
-    const mine = ++generation.current;
-    setError("");
-    try {
-      const snapshot = await fetchSnapshot();
-      if (generation.current !== mine) return;
-      setDevices(snapshot.devices);
-      setSessions(snapshot.sessions);
-      onRequests(snapshot.requests ?? []);
-      setLoaded(true);
-    } catch (cause) {
-      if (generation.current !== mine) return;
-      setError(cliErrorText(cause, "读取失败"));
-      setLoaded(true);
-    }
-  }, [onRequests]);
-
-  useEffect(() => {
-    void reload();
-    const release = stream.subscribeList();
-    const off = stream.on((event) => {
-      if (event.type === "status") {
-        setStatus(event.status);
-        if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) window.dispatchEvent(new Event("nex-session-expired"));
-        return;
-      }
-      if (event.type !== "message") return;
-      const message = event.message;
-      if (message.type === "list") {
-        // a push is newer than any HTTP answer still in flight
-        generation.current++;
-        setDevices(message.devices);
-        setSessions(message.sessions);
-        setLoaded(true);
-        setError("");
-      } else if (message.type === "list.delta") {
-        const removed = new Set<string>(message.removes);
-        setSessions((current) => {
-          const next = new Map(current.filter((session) => !removed.has(session.key)).map((session) => [session.key, session]));
-          for (const session of message.upserts) next.set(session.key, session);
-          return [...next.values()];
-        });
-        if (message.devices) setDevices(message.devices);
-      }
-    });
-    return () => {
-      generation.current++;
-      off();
-      release();
-    };
-  }, [stream, reload]);
-
-  return { devices, sessions, setSessions, loaded, error, setError, status, reload };
 }
 
 /** What the NexAgent sidebar shows in place of the contacts. */
@@ -152,14 +86,15 @@ export interface CliAgentsWorkspaceProps {
   settingsView?: ReactNode;
   /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
   onExitSettings?(): void;
-  /** tests pass their own stream */
+  /** Keep directory state without mounting a second interactive workspace. */
+  active?: boolean;
   stream?: CliStream;
 }
 
-export function CliAgentsWorkspace(props:CliAgentsWorkspaceProps) {
+export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}
-function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
+function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
@@ -172,29 +107,10 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     setCompanionsEnabled(next);
     writeCompanionsEnabled(next);
   }, []);
-  const workspaceTelemetry = useWorkspaceTelemetry(!review);
+  const workspaceTelemetry = useWorkspaceTelemetry(active && !review);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  useEffect(() => {
-    stream.start();
-    const wake = () => stream.checkAlive();
-    const visible = () => { if (document.visibilityState === "visible") stream.checkAlive(); };
-    window.addEventListener("online", wake);
-    window.addEventListener("focus", wake);
-    document.addEventListener("visibilitychange", visible);
-    return () => {
-      window.removeEventListener("online", wake);
-      window.removeEventListener("focus", wake);
-      document.removeEventListener("visibilitychange", visible);
-      stream.stop();
-    };
-  }, [stream]);
-
-  const requests = useCliRequests(stream);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload } = useCliList(stream, requests.merge);
-  const [reloadToken, setReloadToken] = useState(0);
-  const tree = useWorkbenchTree(stream, loaded, reloadToken);
-  const teams = useCliTeams(stream, loaded, reloadToken);
+  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams } = useWorkbench(stream, active);
   /** What SessionList reads: display title, tree parent and the mutation handles. */
   const listMeta = useMemo(() => {
     const byId = new Map(tree.map((row) => [row.id, row]));
@@ -232,10 +148,9 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
         // a row that never got its session would sit in Core unseen: settle it,
         // and let the list show why (an old executor or a harness without fork)
         await deleteWorkbenchSession({ id: created.id, expectedVersion: created.version }).catch(() => undefined);
-        setReloadToken(token => token + 1);
+        void reload();
         throw new Error(cliErrorText(cause, "分支会话启动失败"));
       }
-      setReloadToken(token => token + 1);
       void reload();
       return { key: started.key };
     }
@@ -247,7 +162,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     else if (action === "archive") await archiveWorkbenchSession(ref, true);
     else if (action === "restore") await archiveWorkbenchSession(ref, false);
     else if (action === "delete") await deleteWorkbenchSession(ref);
-    setReloadToken(token => token + 1);
+    void reload();
     return {};
   }, [reload]);
   const [selection, setSelectedKey] = useState<Selection>(() => {
@@ -262,7 +177,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   requestsRef.current = requests;
   const launcher = useLaunches(
     sessions,
-    () => { setReloadToken(token => token + 1); void reload(); },
+    reload,
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
@@ -339,7 +254,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
-  const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: () => { setReloadToken(token => token + 1); void reload(); } }, [review, listMeta, reload]);
+  const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: reload }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
@@ -395,7 +310,11 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
   const previousRequests = useRef<Set<string> | null>(null);
   useEffect(() => {
-    if (!loaded) return;
+    if (!active || !loaded) {
+      previous.current = null;
+      previousRequests.current = null;
+      return;
+    }
     const open = pendingViews(requests.store, requests.now);
     const told = new Set<string>();
     for (const request of newRequests(previousRequests.current, open)) {
@@ -404,7 +323,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     for (const session of newlyWaiting(previous.current, sessions)) if (!told.has(session.key)) notifyWaiting(session, select);
     previous.current = sessionStates(sessions);
     previousRequests.current = new Set(open.map((request) => request.id));
-  }, [loaded, sessions, requests.store, requests.now, select]);
+  }, [active, loaded, sessions, requests.store, requests.now, select]);
 
   const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
     await answerRequest(id, decision, answers, always);
@@ -460,7 +379,7 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
   const listBack = useRef<(() => boolean) | null>(null) as BackStep, paneBack = useRef<(() => boolean) | null>(null) as BackStep;
   const showingSettings = Boolean(settingsView);
   useEffect(() => {
-    if (desktop?.platform !== "android") return;
+    if (!active || desktop?.platform !== "android") return;
     // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
     // while Settings is open on top of NexAgent, AgentDesktop owns back navigation through Settings.
     const back = () => {
@@ -475,7 +394,9 @@ function Workspace({ sidebar, sidebarList = true, directoryFooter, overlay, dark
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [showingSettings, forking, sideChats, sidebarList, mobileView]);
+  }, [active, showingSettings, forking, sideChats, sidebarList, mobileView]);
+
+  if (!active) return null;
 
   const list = (
     <>
