@@ -208,9 +208,11 @@ export class CliAgentStream {
     connection.offTeam = this.hub.onTeam((message) => this.send(connection, message));
     const { devices, sessions } = this.hub.list();
     const [first = [], ...rest] = groups(sessions);
-    this.send(connection, { type: "list", devices, sessions: first });
-    // The rest of a very long list follows as upserts: the browser merges them the same way.
-    for (const more of rest) this.send(connection, { type: "list.delta", upserts: more, removes: [] });
+    this.send(connection, { type: "list", devices, sessions: first, ...(rest.length ? { continues: true } : {}) });
+    // Older clients still see ordinary upserts; newer ones swap in the complete list atomically.
+    rest.forEach((upserts, index) => this.send(connection, {
+      type: "list.delta", upserts, removes: [], ...(index < rest.length - 1 ? { continues: true } : {}),
+    }));
     this.send(connection, { type: "summary", ...this.hub.summary() });
     if (this.hub.workbench?.list) {
       this.send(connection, { type: "workbench", sessions: this.hub.workbench.list() });

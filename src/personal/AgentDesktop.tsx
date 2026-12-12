@@ -555,8 +555,13 @@ export function AgentDesktop() {
   const historyLoading = transcriptState.key === draftKey ? transcriptState.loading : !switchCached;
   const messages = useMemo(() => topicMode && !conversation && !focusedMessage ? topicTimeline(rawMessages,topics) : rawMessages, [topicMode, conversation, focusedMessage, rawMessages, topics]);
   const summary = state?.todoSummary;
-  const todoScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
-  const dailyKey = JSON.stringify([todoScope, summary?.date]);
+  const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
+  const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
+  const [visitedCliScope, setVisitedCliScope] = useState<string>();
+  useEffect(() => {
+    if (showingAgentWorkspace) setVisitedCliScope(workspaceScope);
+  }, [showingAgentWorkspace, workspaceScope]);
+  const dailyKey = JSON.stringify([workspaceScope, summary?.date]);
   const [daily, setDaily] = useState({ key: "", open: false });
   const dailyOpen = daily.key === dailyKey && daily.open;
   useEffect(() => {
@@ -566,15 +571,15 @@ export function AgentDesktop() {
   const needsTodos = !!state && (page === "todo" || (!!summary && (dailyOpen || summary.dailyPanel ||
     (page === "agent" && ((detail && tab === "profile" && !!bot) || (chatVisible && hasCards))))));
   const todoRevision = todoListRevision(state);
-  const todoCache = useTodoCache(todoScope, needsTodos, todoRevision);
+  const todoCache = useTodoCache(workspaceScope, needsTodos, todoRevision);
   const [todoTarget, setTodoTarget] = useState<{ scope: string; id?: string; date?: string; sequence: number }>();
   const todoBackRef = useRef<(() => boolean) | undefined>(undefined);
   const openTodo = useCallback((item?: TodoItem) => {
     setDaily(current => ({ ...current, open: false }));
-    setTodoTarget(current => ({ scope: todoScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
+    setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
     setPage("todo");
     setSidebarOpen(false);
-  }, [todoScope]);
+  }, [workspaceScope]);
   const supportsTodos = !!summary;
   const todoNavigation = useMemo(() => supportsTodos ? { cache: todoCache, openTodo } : undefined, [supportsTodos, todoCache, openTodo]);
 
@@ -960,7 +965,7 @@ export function AgentDesktop() {
     scheduleMidnight();
     // Publishing a new Core date cancels pending retries and starts the next day's schedule.
     return () => { scope.abort(); clearTimeout(timer); };
-  }, [todoScope, coreDate]);
+  }, [workspaceScope, coreDate]);
   useEffect(() => {
     const query = new URLSearchParams({ incremental: "1" });
     if (publishedSync.current?.cursor) query.set("after", String(publishedSync.current.cursor));
@@ -1762,7 +1767,6 @@ export function AgentDesktop() {
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const accountFooter = <WorkspaceAccount userName={userDisplayName} connected={connected} dark={dark} settingsSelected={page === "settings"}
     onSettings={() => navigate("settings")} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>;
-  const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={showingAgentWorkspace && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -1791,12 +1795,12 @@ export function AgentDesktop() {
     <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
-  if (showingAgentWorkspace) return <Suspense fallback={null}><CliAgentsWorkspace key={`${state.sync.coreId}:${state.sync.bootId}:${state.sync.privacyEpoch}`} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <Suspense fallback={null}><CliAgentsWorkspace key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
-  if (page === "groups") return <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>;
-  if (page === "todo") return <TodoWorkspace key={JSON.stringify([todoScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === todoScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>;
-
-  return <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
+  const main = showingAgentWorkspace ? null
+    : page === "groups" ? <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
+    : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
+    : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
     {sidebarNode}
 
@@ -2037,6 +2041,7 @@ export function AgentDesktop() {
     {draftPreview ? <ImageLightbox kind={draftPreview.kind} src={draftPreview.src} alt={draftPreview.label} deleteLabel={draftPreview.kind === "video" ? "移除视频" : "移除图片"} onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
     </div>
   </div>;
+  return <>{cliWorkspace}{main}</>;
 }
 
 function A2AMarker({ direction, peer, bots, timestamp, select }: { direction: string; peer?: RecordRow; bots: RecordRow[]; timestamp: RecordRow[string]; select: (id: string) => void }) {

@@ -497,17 +497,19 @@ final class CliAgentsModelTests: XCTestCase {
         let model: CliAgentsModel, core: StubCore, socket: FakeSocket, notes: Notes
     }
 
-    func rig(snapshot: @escaping @Sendable (RecordedRequest) -> StubResponse = { _ in .json(["devices": [], "sessions": [], "requests": []]) }) async -> Rig {
+    func rig(scope: String? = nil, snapshot: @escaping @Sendable (RecordedRequest) -> StubResponse = { _ in .json(["devices": [], "sessions": [], "requests": []]) }) async -> Rig {
         let core = StubCore()
         core.handle { r in r.path == "/api/cli-agents" ? snapshot(r) : .json(["items": [], "more": false, "requests": []]) }
         let socket = FakeSocket()
         let supply = SocketSupply([socket])
         let defaults = UserDefaults(suiteName: "cli-test-\(UUID().uuidString)")!
         let client = core.client()
+        let provider: (@MainActor () -> String?)?
+        if let scope { provider = { scope } } else { provider = nil }
         let model = CliAgentsModel(client: { client }, defaults: defaults, streamFactory: { _ in
             CliAgentStream(requestProvider: { URLRequest(url: URL(string: "wss://core.test/x")!) }, makeSocket: { supply.next($0) },
                            sleep: { try await SleepGate().sleep($0) }, random: { 0 })
-        })
+        }, cacheScope: provider)
         let notes = Notes()
         model.notifier = notes
         model.start()
@@ -531,6 +533,97 @@ final class CliAgentsModelTests: XCTestCase {
         await eventually { r.model.sessions.map(\.key) == ["d1:claude:s3"] }
         XCTAssertEqual(r.model.groups.first?.folders.first?.sessions.first?.state, .running)
         r.model.stop()
+    }
+
+    func testQuickReturnReusesStreamAndMemoryDoesNotSuppressFallback() async {
+        let r = await rig { _ in .json(["sessions": [cliSessionJSON()], "teams": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.loaded }
+        let key = "d1:claude:s1", stream = r.model.stream
+        r.core.handle { _ in .json(["items": [["id": "a", "ts": 1, "kind": "assistant", "text": "before"]], "more": false]) }
+        r.model.openSession(key)
+        await eventually { r.model.transcript(key).loaded }
+        r.model.closeSession(key)
+        r.model.suspend()
+        r.model.start()
+        XCTAssertTrue(r.model.stream === stream)
+        XCTAssertEqual(r.core.recorded("/api/cli-agents").count, 1)
+        XCTAssertTrue(r.core.recorded("/api/cli-agents/teams").isEmpty)
+        r.core.handle { _ in .json(["items": [["id": "a", "ts": 1, "kind": "assistant", "text": "after"]], "more": false]) }
+        r.model.openSession(key)
+        XCTAssertEqual(r.model.transcript(key).items.first?.text, "before")
+        await eventually { r.model.transcript(key).items.first?.text == "after" }
+        r.model.suspend(background: true)
+        XCTAssertNil(r.model.stream)
+        XCTAssertEqual(r.model.transcript(key).items.first?.text, "after")
+        XCTAssertEqual(r.model.sessions.map(\.key), [key])
+        r.model.invalidateCachedTranscripts(waitForScope: true)
+        XCTAssertTrue(r.model.sessions.isEmpty)
+        XCTAssertTrue(r.model.transcript(key).items.isEmpty)
+    }
+
+    func testAuthorizedDiskPreviewIsReplacedByTheFirstRealPage() async {
+        struct Tail: Codable, Sendable { let marks: [String]; let items: [CliItem] }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cli-preview-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let scope = LocalContentCache.digest(UUID().uuidString), cache = LocalContentCache(root: folder)
+        let key = "d1:claude:s1", slot = "cli-tail:d1:claude:s1"
+        await cache.authorize(scope)
+        await cache.enqueue(Tail(marks: [], items: [CliItem(id: "old", ts: 1, kind: .user, text: "cached", seq: 99)]), scope: scope, key: slot)
+        await eventually { await cache.load(Tail.self, scope: scope, key: slot) != nil }
+        let r = await rig(scope: scope)
+        defer { r.model.stop() }
+        r.model.contentCache = cache
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        XCTAssertEqual(r.model.transcript(key).items.first?.text, "cached")
+        XCTAssertFalse(r.model.transcript(key).loaded)
+        let mark = String(repeating: "0", count: 64) + ":new"
+        r.socket.push(["type": "items", "key": key, "reset": true, "snapshot": [mark], "items": [
+            ["id": "new", "ts": 2, "seq": 1, "kind": "tool", "name": "read", "input": "sample", "status": "ok"]
+        ]])
+        await eventually { r.model.transcript(key).loaded }
+        XCTAssertEqual(r.model.transcript(key).items.map(\.id), ["new"])
+        XCTAssertTrue(r.core.recorded("/api/cli-agents/items").isEmpty)
+        r.socket.push(["type": "list.delta", "upserts": [], "removes": [key]])
+        await eventually { r.model.transcript(key).items.isEmpty }
+        await eventually { await cache.load(Tail.self, scope: scope, key: slot) == nil }
+    }
+
+    func testPrivacyInvalidationDiscardsInFlightListAndTranscript() async {
+        let r = await rig { _ in .json(["sessions": [cliSessionJSON()], "teams": []], delay: 0.2) }
+        defer { r.model.stop() }
+        await eventually { r.core.recorded("/api/cli-agents").count == 1 }
+        r.core.handle { _ in .json(["items": [["id": "late", "ts": 1, "kind": "assistant", "text": "stale"]], "more": false], delay: 0.2) }
+        r.model.openSession("d1:claude:s1")
+        await eventually { !r.core.recorded("/api/cli-agents/items").isEmpty }
+        r.model.invalidateCachedTranscripts(waitForScope: true)
+        try? await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(r.model.loaded)
+        XCTAssertTrue(r.model.sessions.isEmpty)
+        XCTAssertTrue(r.model.transcripts.isEmpty)
+        XCTAssertNil(r.model.stream)
+    }
+
+    func testSplitListPublishesOnlyAfterTheLastFragmentAndDropsInterruptedBatches() async throws {
+        let r = await rig { _ in .json(["sessions": [cliSessionJSON("selected")], "teams": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.loaded }
+        r.model.select("selected")
+        func deliver(_ frame: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: frame)
+            r.model.handle(.message(try XCTUnwrap(CliServerMessage.parse(data))))
+        }
+        var first = listMessage([cliSessionJSON("first")]); first["continues"] = true
+        try deliver(first)
+        try deliver(["type": "list.delta", "upserts": [cliSessionJSON("second")], "removes": [], "continues": true])
+        XCTAssertEqual(r.model.sessions.map(\.key), ["selected"])
+        try deliver(["type": "list.delta", "upserts": [cliSessionJSON("selected")], "removes": []])
+        XCTAssertEqual(r.model.sessions.map(\.key), ["first", "second", "selected"])
+        try deliver(first)
+        r.model.handle(.status(.reconnecting))
+        try deliver(["type": "list.delta", "upserts": [], "removes": ["first"]])
+        XCTAssertEqual(r.model.sessions.map(\.key), ["second", "selected"])
     }
 
     func testLateSnapshotLosesToPushedList() async {

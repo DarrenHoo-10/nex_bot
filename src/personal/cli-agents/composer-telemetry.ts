@@ -252,8 +252,10 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
   const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
   const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
   const [tick, setTick] = useState(0);
+  const refreshedAt = useRef(0);
 
   const refresh = useCallback(() => {
+    refreshedAt.current = 0;
     setTick((n) => n + 1);
   }, []);
 
@@ -270,6 +272,7 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
           fetchStatsQuotas(undefined, controller.signal).catch(() => null),
         ]);
         if (!alive) return;
+        if (todayOv || quotaRes) refreshedAt.current = Date.now();
         if (quotaRes) setQuotas(quotaRes);
 
         const hasTodayData = Boolean(
@@ -292,12 +295,18 @@ export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState
       }
     };
 
-    void load();
-    const timer = setInterval(() => { void load(); }, 60_000);
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await load();
+      if (alive) timer = setTimeout(poll, 60_000);
+    };
+    const remaining = refreshedAt.current + 60_000 - Date.now();
+    if (refreshedAt.current && remaining > 0) timer = setTimeout(poll, remaining);
+    else void poll();
     return () => {
       alive = false;
       controller.abort();
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [enabled, tick]);
 

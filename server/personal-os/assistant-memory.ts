@@ -237,11 +237,16 @@ export class AssistantMemory {
   }
   start() { if (!this.timer) this.timer = setInterval(() => { void this.flush(); }, 5000); }
   flush() {
-    // Memory health (memory-health.ts) is checked from the pump; it is a notice to the owner, never a failure of the pump.
+    if (this.closing) return this.pending ?? Promise.resolve();
+    const before = this.store.totalChanges;
+    // A newly raised health alert can create a todo even when the memory pump has no work.
     try { this.health?.check(); } catch { /* checked again on a later tick */ }
     void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
-    this.pending = this.pump().catch(() => {}).finally(() => { this.pending = undefined; if (!this.closing) this.changed(); });
+    this.pending = this.pump().catch(() => {}).finally(() => {
+      this.pending = undefined;
+      if (!this.closing && this.store.totalChanges !== before) this.changed();
+    });
     return this.pending;
   }
   async pump() {

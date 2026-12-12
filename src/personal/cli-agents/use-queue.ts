@@ -30,8 +30,12 @@ export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey, subscr
       setQueue(event.message.queue);
     });
     const release = subscribe ? stream.subscribeSession(sessionKey) : undefined;
-    void refresh.current();
+    const fallback = stream.isOpen ? setTimeout(() => {
+      if (!revision) void refresh.current();
+    }, 1200) : undefined;
+    if (!stream.isOpen) void refresh.current();
     return () => {
+      clearTimeout(fallback);
       live = false;
       off();
       release?.();

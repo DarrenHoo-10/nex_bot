@@ -1357,8 +1357,8 @@ export type ClientMessage =
   | { type: "ping" };
 
 export type ServerMessage =
-  | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[] }
-  | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[] }
+  | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[]; continues?: boolean }
+  | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[]; continues?: boolean }
   | { type: "items"; key: CliSessionKey; items: CliItem[]; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
@@ -2597,14 +2597,16 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
     const o = rec(value);
     switch (o.type) {
       case "list":
-        return {
-          type: "list",
+        return pick({
+          type: "list" as const,
           devices: arr(o.devices, CLI_LIMITS.devices).map(deviceView),
           sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(sessionView),
-        };
+          continues: optBool(o, "continues"),
+        });
       case "list.delta":
         return pick({
           type: "list.delta" as const,
+          continues: optBool(o, "continues"),
           summarySettingsChanged: optBool(o, "summarySettingsChanged"),
           upserts: arr(o.upserts, CLI_LIMITS.listSessions).map(sessionView),
           removes: arr(o.removes, CLI_LIMITS.listSessions).map(key),

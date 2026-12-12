@@ -179,6 +179,7 @@ struct MainView: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
         .onDisappear {
+            if model.workspace !== workspace { agents.stop() }
             AgentUI.shared.reader = nil
             AppUpdater.shared.stop()
         }
@@ -206,7 +207,8 @@ struct MainView: View {
             }
         }
         .onChange(of: model.credential?.token) { old, new in
-            if old != nil, new != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
+            if new == nil { agents.stop(); return }
+            if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }
         }

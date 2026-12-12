@@ -20,7 +20,8 @@ import { useReview, type Note } from "./WorkbenchReview";
 import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
-import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
+import { localCacheScope } from "../local-content-cache";
+import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, type GuideMessage, activityStats, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, toolSummary, userTurns, type ActivityItem, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard } from "./team";
@@ -32,31 +33,20 @@ import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { PageCards } from "./PageCard";
 
-type StoredTail = { marks: string[]; items: CliItem[]; epoch?: number; translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
-
-function saveTail(scope: string | undefined, key: string, tail: StoredTail) {
-  const items: CliItem[] = [], marks: string[] = [];
-  tail.items.forEach((item, index) => {
-    if (item.kind === "tool" || item.kind === "thinking") return;
-    items.push(item);
-    marks.push(tail.marks[index]);
-  });
-  queueLocalCache(scope, key, { ...tail, items, marks });
-}
-
 type MessageEcho = { text: string; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
 const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
 const NO_HIDDEN: ReadonlySet<string> = new Set();
 const NO_NOTES: Note[] = [];
-type CachedTranscript = { items: CliItem[]; more: boolean; epoch: number; translationEnabled: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; refreshedAt: number };
-// The stream belongs to one mounted, authenticated workspace generation.
-const transcriptCache = new WeakMap<CliStream, Map<CliSessionKey, CachedTranscript>>();
-const localTranscripts = (stream: CliStream) => {
-  let cache = transcriptCache.get(stream);
-  if (!cache) { cache = new Map(); transcriptCache.set(stream, cache); }
-  return cache;
-};
+const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
+
+function readingPosition(scroller: HTMLElement): ReadingPosition | undefined {
+  const top = scroller.getBoundingClientRect().top;
+  for (const row of scroller.querySelectorAll<HTMLElement>("[data-find-id]")) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > top && row.dataset.findId) return { id: row.dataset.findId, offset: rect.top - top };
+  }
+}
 
 /** Leaves out messages being edited or already resent, and the "interrupted" line their resend caused. */
 export function withoutHidden(blocks: readonly Block[], hidden: ReadonlySet<string>): Block[] {
@@ -861,8 +851,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const known = /[\\/]/.test(ref.path) || ref.path.startsWith("~") ? undefined : touchedFiles.current.get(ref.path.toLowerCase());
     openFileIn(sessionKey, known ? { ...ref, path: known } : ref, external);
   } : undefined, [openFileIn, sessionKey]);
-  const [transcript, setTranscript] = useState<TranscriptSyncState>({ epoch: 0, items: [], more: false });
-  const { items, more } = transcript;
+  const memory = useMemo(() => cachedTranscript(stream, sessionKey), [stream, sessionKey]);
+  const [transcript, setTranscript] = useState<TranscriptSyncState>(() => memory ?? EMPTY_TRANSCRIPT);
+  // Disk pages omit tool calls and thinking. Never use that sparse preview as a pagination cursor
+  // or merge it with a live page: the first authoritative response replaces it, even if empty.
+  const [preview, setPreview] = useState<CliItem[] | null>(null);
+  const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
+  const more = transcript.more;
   useEffect(() => {
     const byName = new Map<string, string>();
     for (const item of items) {
@@ -874,9 +869,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
     touchedFiles.current = byName;
   }, [items]);
-  const [translationEnabled, setTranslationEnabled] = useState<boolean | null>();
-  const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>({});
-  useEffect(() => { onItems?.(items); }, [items, onItems]);
+  const [translationEnabled, setTranslationEnabled] = useState(memory?.translationEnabled);
+  const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
+  useEffect(() => { onItems?.(transcript.items); }, [transcript.items, onItems]);
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
@@ -885,10 +880,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const listRef = useRef<HTMLDivElement>(null);
   const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
-  const latestTranscript = useRef({ sessionKey, items, more, epoch: transcript.epoch, translationEnabled, translationVerdicts });
-  latestTranscript.current = { sessionKey, items, more, epoch: transcript.epoch, translationEnabled, translationVerdicts };
+  const itemsRef = useRef(transcript.items);
+  itemsRef.current = transcript.items;
+  const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
+  latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
+  const position = useRef<ReadingPosition | undefined>(undefined);
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    const anchor = memory?.position;
+    if (scroller && anchor) {
+      const row = [...scroller.querySelectorAll<HTMLElement>("[data-find-id]")].find(el => el.dataset.findId === anchor.id);
+      if (row) {
+        scroll.reset(false);
+        scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
+      }
+    }
+    return () => {
+      position.current = scroller && !scroll.followingRef.current ? readingPosition(scroller) : undefined;
+    };
+  }, [sessionKey, memory, scroll.followingRef, scroll.reset]);
   const fetchedAt = useRef(0);
   const streamResets = useRef(0);
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
@@ -900,14 +910,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const resetAtStart = streamResets.current;
     const pushed: TranscriptDelta[] = [];
     refreshDeltas.current = pushed;
-    const scope = localCacheScope();
     setLoading(true);
     setError("");
     try {
       const page = await fetchItems(sessionKey);
       if (generation.current !== mine) return;
-      // pushes that arrived while the page was loading stay
+      // Pushes that arrived while the page was loading stay.
       if (streamResets.current === resetAtStart) {
+        setPreview(null);
         setTranscript((current) => {
           let next = applyTranscriptSnapshot(current, { items: page.items, more: page.more, epoch: page.epoch });
           for (const delta of pushed) next = applyTranscriptDelta(next, delta);
@@ -919,17 +929,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         setTranslationVerdicts(prev => ({ ...prev, ...page.translationVerdicts }));
       }
       fetchedAt.current = Date.now();
-      if (localTail.current) {
-        localTail.current = {
-          ...localTail.current,
-          ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
-          translationEnabled: page.translationEnabled ?? null,
-          ...(page.translationVerdicts ? { translationVerdicts: { ...localTail.current.translationVerdicts, ...page.translationVerdicts } } : {}),
-        };
-        saveTail(scope, `cli-tail:${sessionKey}`, localTail.current);
-      }
     } catch (cause) {
-      if (generation.current === mine) setError(cliErrorText(cause, "记录读取失败"));
+      if (generation.current === mine && streamResets.current === resetAtStart) setError(cliErrorText(cause, "记录读取失败"));
     } finally {
       if (generation.current === mine) { refreshDeltas.current = null; setLoading(false); }
     }
@@ -939,11 +940,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const prevKey = prevSessionKeyRef.current;
     prevSessionKeyRef.current = sessionKey;
     const promotedFromLaunch = prevKey !== null && isLaunchKey(prevKey) && !isLaunchKey(sessionKey);
-    const cache = localTranscripts(stream);
-    const memory = cache.get(sessionKey);
     fetchedAt.current = memory?.refreshedAt ?? 0;
+    setPreview(null);
     if (!promotedFromLaunch || memory?.items.length) {
-      setTranscript({ epoch: memory?.epoch ?? 0, items: memory?.items ?? [], more: memory?.more ?? false });
+      setTranscript(memory ?? EMPTY_TRANSCRIPT);
     } else {
       setTranscript((current) => (current.more ? { ...current, more: false } : current));
     }
@@ -951,60 +951,64 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setOlderError("");
     setError("");
-    if (!promotedFromLaunch) scroll.reset(true);
-    const scope = localCacheScope(), key = `cli-tail:${sessionKey}`;
+    if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
+    const scope = localCacheScope();
     localTail.current = undefined;
-    let stopped = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
     const settingsController = new AbortController();
-    const syncTranslationEnabled = () => {
-      void fetchTranslationEnabled(settingsController.signal).then((enabled) => {
-        if (stopped || settingsController.signal.aborted) return;
-        setTranslationEnabled(enabled);
-        if (localTail.current) {
-          localTail.current = { ...localTail.current, translationEnabled: enabled };
-          saveTail(scope, key, localTail.current);
-        }
-      }, () => { /* keep cached or page-loaded value on transient failure */ });
-    };
     const onSettingsChanged = (event: Event) => {
       const enabled = (event as CustomEvent<boolean | null>).detail;
       if (enabled !== true && enabled !== false && enabled !== null) return;
+      settingsController.abort();
       setTranslationEnabled(enabled);
-      if (localTail.current) {
-        localTail.current = { ...localTail.current, translationEnabled: enabled };
-        saveTail(scope, key, localTail.current);
-      }
-      const existing = cache.get(sessionKey);
-      if (existing) cache.set(sessionKey, { ...existing, translationEnabled: enabled });
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
-      if (stopped || release) return;
+      if (stopped || removed || release || scope !== localCacheScope()) return;
       if (isLaunchKey(sessionKey)) { setLoading(false); return; }
-      clearTimeout(fallback);
       localTail.current = cached;
-      release = stream.subscribeSession(sessionKey, scope ? cached?.marks ?? [] : undefined);
-      if (!cached && (!memory || Date.now() - fetchedAt.current >= 30_000)) void loadFirst();
-      else if (!cached) {
-        setLoading(false);
-        syncTranslationEnabled();
-      } else {
+      if (cached && !memory) {
+        setPreview(cached.items);
         setTranslationEnabled(cached.translationEnabled ?? null);
-        if (cached.translationVerdicts) setTranslationVerdicts(prev => ({ ...cached.translationVerdicts, ...prev }));
-        syncTranslationEnabled();
-        fallback = setTimeout(() => void loadFirst(), 1200);
+        setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
+      release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
+      if (!cached) {
+        void loadFirst();
+        return;
+      }
+      if (!memory || memory.translationEnabled === undefined || Date.now() - memory.refreshedAt >= 30_000) {
+        void fetchTranslationEnabled(settingsController.signal).then(enabled => {
+          if (!stopped && !settingsController.signal.aborted) setTranslationEnabled(enabled);
+        }, () => { /* A transient failure keeps the cached preference. */ });
+      }
+      fallback = setTimeout(() => void loadFirst(), 1200);
     };
-    if (scope) void readLocalCache<StoredTail>(scope, key).then(open);
-    else open();
+    if (memory || !scope) open(memory);
+    else void readTail(scope, sessionKey).then(open);
     let batch: { items: CliItem[]; more?: boolean; epoch?: number } | undefined;
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number) => {
+      clearTimeout(fallback);
+      streamResets.current++;
+      fetchedAt.current = Date.now();
+      setPreview(null);
+      setError("");
+      setLoading(false);
+      setTranscript(current => applyTranscriptSnapshot(current, { items, more, epoch }));
+    };
     const off = stream.on((event) => {
       if (event.type === "status") batch = undefined;
-      if (event.type !== "message" || event.message.type !== "items" || event.message.key !== sessionKey) return;
+      if (event.type !== "message") return;
       const message = event.message;
+      if ((message.type === "list.delta" && message.removes.includes(sessionKey)) ||
+          (message.type === "list" && !message.sessions.some(row => row.key === sessionKey))) {
+        removed = true;
+        clearTimeout(fallback);
+        return;
+      }
+      if (removed || message.type !== "items" || message.key !== sessionKey) return;
       if (message.snapshot) {
         batch = undefined;
-        streamResets.current++;
         clearTimeout(fallback);
         const previous = localTail.current;
         const byMark = new Map(previous?.marks.map((mark, index) => [mark, previous.items[index]]));
@@ -1025,13 +1029,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        saveTail(scope, key, tail);
-        setLoading(false);
-        setTranscript((current) => applyTranscriptSnapshot(current, { items: rebuilt, more: message.more === true, epoch: message.epoch }));
+        acceptPage(rebuilt, message.more === true, message.epoch);
         return;
       }
       if (message.reset) {
-        clearTimeout(fallback);
         batch = { items: [], more: message.more, epoch: message.epoch };
       }
       if (!batch) {
@@ -1049,17 +1050,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (message.continues) return;
       const page = batch;
       batch = undefined;
-      streamResets.current++;
-      // the newest page again (a reconnect, a rewritten file, a changed App chat): reconcile by (epoch, seq)
-      setTranscript((current) => applyTranscriptSnapshot(current, { items: page.items, more: page.more === true, epoch: page.epoch ?? message.epoch }));
+      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch);
     });
     return () => {
       const last = latestTranscript.current;
-      if (last.sessionKey === sessionKey && last.translationEnabled !== undefined && fetchedAt.current) {
-        cache.delete(sessionKey);
-        cache.set(sessionKey, { items: last.items.slice(-200), more: last.more || last.items.length > 200,
-          epoch: last.epoch, translationEnabled: last.translationEnabled, translationVerdicts: last.translationVerdicts, refreshedAt: fetchedAt.current });
-        if (cache.size > 8) cache.delete(cache.keys().next().value!);
+      if (!removed && last.sessionKey === sessionKey && fetchedAt.current && scope === localCacheScope()) {
+        rememberTranscript(stream, sessionKey, last, localTail.current, fetchedAt.current, position.current);
+        persistTranscript(scope, sessionKey, last, localTail.current);
       }
       generation.current++;
       stopped = true;
@@ -1069,10 +1066,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       off();
       release?.();
     };
-  }, [stream, sessionKey, loadFirst, scroll.reset]);
+  }, [stream, sessionKey, memory, loadFirst, scroll.reset]);
 
-  const settledPending = useMemo(() => settlePending(pending, items), [pending, items]);
-  const echoShown = !!echo && !items.some((item) => item.kind === "user");
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!scope || loading || !fetchedAt.current) return;
+    const timer = setTimeout(() => {
+      const last = latestTranscript.current;
+      if (last.sessionKey === sessionKey) persistTranscript(scope, sessionKey, last, localTail.current);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts]);
+
+  const settledPending = useMemo(() => settlePending(pending, transcript.items), [pending, transcript.items]);
+  const echoShown = !!echo && !transcript.items.some((item) => item.kind === "user");
   useEffect(() => {
     if (echo && !echoShown && !isLaunchKey(sessionKey)) {
       onEchoSettled?.(sessionKey);
@@ -1412,8 +1419,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
   function renderBlock(block: Block, folded: boolean, showByline: boolean, progress?: ReactNode) {
-    const localOnly = block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
-    const sameSource = block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+    const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
+    const sameSource = preview === null && block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
     const complete = sameSource && completed.has(block.id);
     const settled = sameSource && translatable.has(block.id);
 
@@ -1426,7 +1433,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const conclusion = !folded && complete && tails.has(block.id);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
     const isFindActive = findOpen && activeFindMatch?.id === block.id;
-    const pagePaths = !folded ? turnPages.get(block.id) : undefined;
+    const pagePaths = !folded && preview === null ? turnPages.get(block.id) : undefined;
     return (
       <BlockView
         key={block.id}

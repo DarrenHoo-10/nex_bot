@@ -838,12 +838,28 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliItemsSeqSchema);
       this.insert("schema_migrations", { version: 88, checksum: hash(cliItemsSeqSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=89")) this.transaction(() => {
+      // Only the generator's in-progress version may skip invalidation. Once the version row
+      // exists, even an in-place redaction of that same document must revoke cached content.
+      const schema = `DROP TRIGGER IF EXISTS privacy_memory_content_update;
+        CREATE TRIGGER privacy_memory_content_update AFTER UPDATE ON memory_content
+        WHEN OLD.content IS NOT NEW.content AND NOT EXISTS (
+          SELECT 1 FROM memory_documents d WHERE d.id=NEW.document_id AND d.id GLOB 'nexagent-*'
+            AND d.scope='workspace' AND d.status='active'
+            AND json_extract(d.source_json,'$.generatedBy')='nexagent-decisions'
+            AND NOT EXISTS (SELECT 1 FROM memory_document_versions v WHERE v.document_id=d.id AND v.version=d.version)
+            AND (SELECT active FROM memory_privacy_maintenance WHERE id=1)=0
+        ) BEGIN UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 89, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
   all(sql: string, ...args: SQLInputValue[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
   run(sql: string, ...args: SQLInputValue[]) { return this.db.prepare(sql).run(...args); }
+  get totalChanges() { return Number(this.get('SELECT total_changes() AS n')!.n); }
   insert(table: string, data: Record<string, SQLInputValue>) {
     const fields = Object.keys(data);
     this.run(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(() => "?").join(",")})`, ...Object.values(data));

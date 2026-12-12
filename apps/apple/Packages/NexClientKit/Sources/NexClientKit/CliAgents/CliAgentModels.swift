@@ -511,10 +511,13 @@ public struct CliSnapshot: Sendable, Decodable {
     public var requests: [CliRequest]
     public var workbench: [CliWorkbenchSession]
     public var deletedKeys: [CliSessionKey]
-    public init(devices: [CliDevice] = [], sessions: [CliSession] = [], requests: [CliRequest] = [], workbench: [CliWorkbenchSession] = [], deletedKeys: [CliSessionKey] = []) {
+    /// Older Cores may serve teams only on the separate endpoint.
+    public var teams: [CliTeamRunView]?
+    public init(devices: [CliDevice] = [], sessions: [CliSession] = [], requests: [CliRequest] = [], workbench: [CliWorkbenchSession] = [], deletedKeys: [CliSessionKey] = [], teams: [CliTeamRunView]? = nil) {
         self.devices = devices; self.sessions = sessions; self.requests = requests; self.workbench = workbench; self.deletedKeys = deletedKeys
+        self.teams = teams
     }
-    enum CodingKeys: String, CodingKey { case devices, sessions, requests, workbench, deletedKeys }
+    enum CodingKeys: String, CodingKey { case devices, sessions, requests, workbench, deletedKeys, teams }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         devices = (try? c.decodeIfPresent(LossyList<CliDevice>.self, forKey: .devices))?.values ?? []
@@ -522,6 +525,7 @@ public struct CliSnapshot: Sendable, Decodable {
         requests = (try? c.decodeIfPresent(LossyList<CliRequest>.self, forKey: .requests))?.values ?? []
         workbench = (try? c.decodeIfPresent(LossyList<CliWorkbenchSession>.self, forKey: .workbench))?.values ?? []
         deletedKeys = (try? c.decodeIfPresent(LossyList<String>.self, forKey: .deletedKeys))?.values ?? []
+        teams = (try? c.decodeIfPresent(LossyList<CliTeamRunView>.self, forKey: .teams))?.values
     }
 }
 
@@ -787,6 +791,7 @@ public enum CliServerMessage: Sendable {
     case workbench([CliWorkbenchSession])
     case team(runs: [CliTeamRunView]?, run: CliTeamRunView?)
     case list(devices: [CliDevice], sessions: [CliSession])
+    case listFragment(devices: [CliDevice]?, sessions: [CliSession])
     case listDelta(upserts: [CliSession], removes: [CliSessionKey], devices: [CliDevice]?, summarySettingsChanged: Bool)
     case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?)
     case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?)
@@ -802,8 +807,8 @@ public enum CliServerMessage: Sendable {
     case pong
 
     private struct Envelope: Decodable { let type: String }
-    private struct ListBody: Decodable { let devices: LossyList<CliDevice>; let sessions: LossyList<CliSession> }
-    private struct DeltaBody: Decodable { let summarySettingsChanged: Bool?; let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>? }
+    private struct ListBody: Decodable { let devices: LossyList<CliDevice>; let sessions: LossyList<CliSession>; let continues: Bool? }
+    private struct DeltaBody: Decodable { let summarySettingsChanged: Bool?; let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>?; let continues: Bool? }
     private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let epoch: Int?; let removeIds: [String]?; let reset: Bool?; let more: Bool?; let continues: Bool?; let snapshot: [String]? }
     private struct OpenedBody: Decodable { let req: String; let sid: UInt32; let cols: Int; let rows: Int; let observe: Bool }
     private struct SizeBody: Decodable { let sid: UInt32; let cols: Int; let rows: Int }
@@ -830,8 +835,12 @@ public enum CliServerMessage: Sendable {
         case "cli.team":
             guard let b = body(TeamBody.self), b.runs != nil || b.run != nil else { return nil }
             return .team(runs: b.runs?.values, run: b.run)
-        case "list": return body(ListBody.self).map { .list(devices: $0.devices.values, sessions: $0.sessions.values) }
+        case "list": return body(ListBody.self).map {
+            if $0.continues == true { return .listFragment(devices: $0.devices.values, sessions: $0.sessions.values) }
+            return .list(devices: $0.devices.values, sessions: $0.sessions.values)
+        }
         case "list.delta": return body(DeltaBody.self).map { delta in
+            if delta.continues == true { return .listFragment(devices: nil, sessions: delta.upserts.values) }
             let legacySignal = delta.upserts.values.isEmpty && delta.removes.isEmpty && delta.devices == nil
             return .listDelta(upserts:delta.upserts.values, removes:delta.removes, devices:delta.devices?.values,
                               summarySettingsChanged:delta.summarySettingsChanged ?? legacySignal)

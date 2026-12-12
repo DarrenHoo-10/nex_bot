@@ -122,6 +122,18 @@ export function queueLocalCache(scope: string | undefined, key: string, value: u
   schedule();
 }
 
+export function removeLocalCache(scope: string | undefined, key: string) {
+  if (!scope || scope !== active) return;
+  const fullKey = JSON.stringify([scope, key]);
+  queue = queue.filter(entry => entry.key !== fullKey);
+  void database().then(db => {
+    if (!db) return;
+    const tx = db.transaction(["records", "sizes"], "readwrite");
+    tx.objectStore("records").delete(fullKey);
+    tx.objectStore("sizes").delete(fullKey);
+  }).catch(() => {});
+}
+
 export async function readLocalCache<T>(scope: string | undefined, key: string, includePending = false): Promise<T | undefined> {
   if (!scope || scope !== active) return;
   if (includePending) {

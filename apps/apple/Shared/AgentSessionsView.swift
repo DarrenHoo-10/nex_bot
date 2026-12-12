@@ -73,20 +73,13 @@ struct AgentSessionsView: View {
     var body: some View {
         let _ = nexAgentSkinRaw
         layout
-            .task { model.start() }
             #if os(macOS)
-            // Leaving the section ends the live link unless notifications keep it open.
-            .onDisappear { if !model.notificationsOn { model.stop() } }
+            .task { model.start() }
+            .onDisappear { model.suspend() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { model.reconnect() }
+            }
             #endif
-            .onChange(of: scenePhase) { _, phase in sceneChanged(phase) }
-    }
-
-    private func sceneChanged(_ phase: ScenePhase) {
-        if phase == .active { model.reconnect(); return }
-        // Pushing a session also hides this view on the iPhone, so the link closes when the app leaves the screen instead.
-        #if os(iOS)
-        if phase == .background, !model.notificationsOn { model.stop() }
-        #endif
     }
 
     private var linkText: String {

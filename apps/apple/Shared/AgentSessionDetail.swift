@@ -287,7 +287,7 @@ struct AgentSessionDetail: View {
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
-    private var session: CliSession? { model.sessions.first { $0.key == key } ?? launch.map(CliLaunches.row) }
+    private var session: CliSession? { model.sessions.first { $0.key == key && !model.isDeleted($0) } ?? launch.map(CliLaunches.row) }
 
     private static func launchStatus(_ launch: CliLaunch) -> String? {
         switch launch.phase {
@@ -333,7 +333,10 @@ struct AgentSessionDetail: View {
                 Task { await refreshTelemetry() }
             }
         }
-        .onChange(of: key) { _, _ in
+        .onChange(of: key) { previous, next in
+            // Launch promotion retains this view's identity and does not fire onAppear again.
+            model.closeSession(previous)
+            model.openSession(next)
             pending = []
             editingQueue = nil
             revision = nil
@@ -1586,11 +1589,11 @@ private struct AgentTranscript: View {
         let rows = CliTranscript.rows(timeline, active: active)
         let timelineTurns = AgentTimelineBuilder.turns(from: blocks)
         let completed = CliTranscript.completedReplies(baseItems, active: active)
-        let translatable = CliTranscript.translatableReplies(baseItems, running: running)
+        let translatable = t.loaded ? CliTranscript.translatableReplies(baseItems, running: running) : Set<String>()
         let tails = CliTranscript.replyTails(blocks)
-        let conclusions = tails.intersection(completed)
+        let conclusions = t.loaded ? tails.intersection(completed) : Set<String>()
         let turnPages = AgentFileTools.pagesByReply(blocks, tails: tails)
-        let lastUserId = timeline.last(where: { $0.kind == .user && !$0.queued })?.id
+        let lastUserId = t.loaded ? timeline.last(where: { $0.kind == .user && !$0.queued })?.id : nil
         let displayState = displayRows(from: rows)
         let displayList = rowsWithQueue(displayState.rows, entries: queue?.entries ?? [])
         let hasAssistantInCurrentTurn = displayState.seenAssistant

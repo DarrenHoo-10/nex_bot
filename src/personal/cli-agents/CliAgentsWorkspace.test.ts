@@ -3,12 +3,14 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache } from "../local-content-cache";
 import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
-  fetchSnapshotWithWorkbench: vi.fn(),
+  fetchTeams: vi.fn(async () => []),
+  fetchTranslationEnabled: vi.fn(async () => false),
   fetchItems: vi.fn(),
   fetchQueue: vi.fn(),
   fetchGit: vi.fn(),
@@ -102,8 +104,7 @@ async function pickEffort(label: string) {
 }
 
 async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Partial<Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter" | "canViewTimeline">>) {
-  fixture.fetchSnapshot.mockResolvedValue(rows);
-  fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: rows.workbench ?? [], queues: [] });
+  fixture.fetchSnapshot.mockResolvedValue({ ...rows, teams: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
   await act(async () => {
     root.render(createElement(CliAgentsWorkspace, { sidebar: createElement("div", { "data-testid": "sidebar" }), dark: false, collapsed: false, onSwitchMode: () => {}, stream, ...navigation }));
@@ -122,7 +123,7 @@ beforeEach(() => {
   fixture.fetchStatsOverview.mockResolvedValue({ configured: false, period: "today", calendar: [], devices: [], availableAgents: [], availableModels: [] });
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
-  for (const key of ["fetchSnapshot", "fetchSnapshotWithWorkbench", "fetchItems", "fetchQueue", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchQueue.mockResolvedValue({ workbenchId: "wb", sessionKey: "", paused: false, entries: [] });
@@ -164,6 +165,74 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
 });
 
 describe("session list", () => {
+  it("keeps one directory and restores stream-only messages immediately on a mode switch", async () => {
+    const row = session();
+    fixture.fetchTeams.mockClear();
+    fixture.fetchItems.mockReturnValue(new Promise(() => {}));
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "items", key: row.key, reset: true, items: [assistantItem("a", 1, "推送的正文")] });
+    });
+    const switchMode = (active: boolean) => act(async () => {
+      root.render(createElement(CliAgentsWorkspace, { sidebar: null, dark: false, collapsed: false, onSwitchMode: () => {}, active, stream }));
+    });
+    await switchMode(false);
+    expect(container.querySelector(".cli-app")).toBeNull();
+    expect(stream.isOpen).toBe(true);
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, title: "后台改名" }], removes: [] }));
+    await switchMode(true);
+    expect(text()).toContain("后台改名");
+    expect(text()).toContain("推送的正文");
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(1);
+    expect(fixture.fetchSnapshot).toHaveBeenCalledTimes(1);
+    expect(fixture.fetchTeams).not.toHaveBeenCalled();
+    expect(socket.messages().filter(m => m.type === "sub.list")).toHaveLength(1);
+    await act(async () => socket.push({ type: "items", key: row.key, reset: true, items: [assistantItem("a", 1, "最新正文")] }));
+    expect(text()).toContain("最新正文");
+    expect(text()).not.toContain("推送的正文");
+    vi.useFakeTimers();
+    try {
+      await switchMode(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(stream.status).toBe("closed");
+      await switchMode(true);
+      expect(text()).toContain("最新正文");
+      expect(fixture.fetchSnapshot).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows a scoped disk preview before the socket opens without merging it into the authoritative page", async () => {
+    const row = session();
+    authorizeLocalCache({ cursor: 1, coreId: "core", bootId: "boot", privacyEpoch: 3 }, "owner");
+    const mark = "a".repeat(64) + ":old";
+    queueLocalCache(localCacheScope(), `cli-tail:${row.key}`, { items: [userItem("old", 1, "磁盘预览")], marks: [mark] });
+    try {
+      await mount({ devices: [device()], sessions: [row] }, row.key);
+      expect(text()).toContain("磁盘预览");
+      expect(fixture.fetchItems).not.toHaveBeenCalled();
+      await act(async () => socket.open());
+      expect(socket.messages()).toContainEqual({ type: "sub.session", key: row.key, known: [mark], sync: 2 });
+      await act(async () => socket.push({ type: "items", key: row.key, reset: true, snapshot: [], items: [] }));
+      expect(text()).not.toContain("磁盘预览");
+      expect(text()).toContain("暂无记录");
+    } finally { clearLocalCache(); }
+  });
+
+  it("does not replace a live directory with a slower HTTP snapshot", async () => {
+    let finish!: (snapshot: unknown) => void;
+    fixture.fetchSnapshot.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const row = session({ title: "实时标题" });
+    await mount({ devices: [device()], sessions: [] });
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "list", devices: [device()], sessions: [row] });
+      finish({ devices: [device()], sessions: [{ ...row, title: "旧标题" }], workbench: [], requests: [], teams: [] });
+    });
+    expect(text()).toContain("实时标题");
+    expect(text()).not.toContain("旧标题");
+  });
+
   it("keeps automatic reconnects out of the conversation header", async () => {
     await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1", { sidebarList: false, onSwitchMode: () => {} });
     await act(async () => socket.open());
@@ -269,12 +338,10 @@ describe("session list", () => {
 
   it("shows the Core error text when the first read fails", async () => {
     fixture.fetchSnapshot.mockRejectedValue(new CliApiError("raw", "device_offline", 502));
-    fixture.fetchSnapshotWithWorkbench.mockRejectedValue(new CliApiError("raw", "device_offline", 502));
     await act(async () => { root.render(createElement(CliAgentsWorkspace, { sidebar: null, dark: false, collapsed: false, onSwitchMode: () => {}, stream })); });
     await flush();
     expect(container.querySelector("[role=alert]")?.textContent).toContain("电脑离线");
     fixture.fetchSnapshot.mockResolvedValue({ devices: [device()], sessions: [session()] });
-    fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ devices: [device()], sessions: [session()], requests: [], workbench: [], queues: [] });
     await click(button("重新加载"));
     await flush();
     expect(container.querySelector("[role=alert]")).toBeNull();
@@ -1877,8 +1944,7 @@ describe("side chats from Core", () => {
       row({ id: "other", sessionKey: "dev1:claude:other" }),
       row({ id: "side-b", sessionKey: "dev1:claude:side2", parentId: "other", kind: "side", title: "不属于这里" }),
     ];
-    fixture.fetchSnapshot.mockResolvedValue(rows);
-    fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench, queues: [] });
+    fixture.fetchSnapshot.mockResolvedValue({ ...rows, workbench });
     localStorage.setItem("nexbot.cliSelected", "dev1:claude:s1");
     const render = () => act(async () => { root.render(createElement(CliAgentsWorkspace, { sidebar: createElement("div"), dark: false, collapsed: false, onSwitchMode: () => {}, stream })); });
     await render();
@@ -1912,7 +1978,6 @@ describe("side chats from Core", () => {
   it("renders settingsView inside the main pane while keeping the slotted NexAgent sidebar interactive", async () => {
     const rows = { devices: [device()], sessions: [session({ title: "修复登录", lastActivityAt: Date.now() })] };
     fixture.fetchSnapshot.mockResolvedValue(rows);
-    fixture.fetchSnapshotWithWorkbench.mockResolvedValue({ ...rows, workbench: [], queues: [] });
     const onExitSettings = vi.fn();
     await act(async () => {
       root.render(createElement(CliAgentsWorkspace, {

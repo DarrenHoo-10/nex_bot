@@ -13,12 +13,14 @@ actor LocalContentCache {
 
     private let manager = FileManager()
     private let root: URL?
+    private let managesLegacyCaches: Bool
     private var active: String?
     private var pending: [PendingWrite] = []
     private var draining = false
     private var clean = false
 
     init(root: URL? = nil) {
+        managesLegacyCaches = root == nil
         self.root = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("NexBot", isDirectory: true)
             .appendingPathComponent("PrivateContent-v1", isDirectory: true)
@@ -42,6 +44,12 @@ actor LocalContentCache {
         pending.removeAll()
         clean = true
         schedule()
+    }
+
+    func remove(scope: String, key: String) {
+        guard active == scope, let url = file(scope, key) else { return }
+        pending.removeAll { $0.scope == scope && $0.key == key }
+        try? manager.removeItem(at: url)
     }
 
     func load<T: Codable & Sendable>(_ type: T.Type, scope: String, key: String) -> T? {
@@ -91,7 +99,7 @@ actor LocalContentCache {
 
     private func purgeOtherScopes() {
         // Also purge disk image preview caches whenever the active privacy scope changes or logs out.
-        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+        if managesLegacyCaches, let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let legacyImages = caches.appendingPathComponent("message-images", isDirectory: true)
             try? manager.removeItem(at: legacyImages)
             let cachedVideos = caches.appendingPathComponent("message-videos", isDirectory: true)

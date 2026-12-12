@@ -127,15 +127,21 @@ export function fileRawUrl(key: string, path: string, download = false) {
   return `/api/cli-agents/file/raw?key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`;
 }
 
-export interface CliSnapshot { devices: CliDeviceView[]; sessions: CliSessionView[]; requests: CliRequestView[] }
+export interface CliSnapshot {
+  devices: CliDeviceView[];
+  sessions: CliSessionView[];
+  requests: CliRequestView[];
+  workbench: CliWorkbenchSession[];
+  teams?: CliTeamRunView[];
+}
 
-export async function fetchSnapshot(): Promise<CliSnapshot> {
-  const data = await call<{ devices?: unknown[]; sessions?: unknown[]; requests?: unknown[] }>("");
-  // one malformed row should not blank the page
-  const devices = (data.devices ?? []).map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
-  const sessions = (data.sessions ?? []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
-  const requests = (data.requests ?? []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
-  return { devices, sessions, requests };
+export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> {
+  const data = await call<Record<string, unknown>>("", undefined, "GET", signal);
+  const devices = (Array.isArray(data.devices) ? data.devices : []).map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
+  const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
+  const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
+  return { devices, sessions, requests, workbench: parseWorkbenchRows(data.workbench),
+    ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}) };
 }
 
 function parseTranslationVerdictRecord(value: unknown): CliTranslationVerdictRecord | undefined {
@@ -571,21 +577,6 @@ function parseQueue(value: unknown): CliQueue | null {
   };
 }
 
-export async function fetchSnapshotWithWorkbench(): Promise<CliSnapshot & { workbench: CliWorkbenchSession[]; queues: CliQueue[] }> {
-  const data = await call<Record<string, unknown>>("");
-  const base = await (async () => {
-    const devices = (Array.isArray(data.devices) ? data.devices : []).map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
-    const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
-    const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
-    return { devices, sessions, requests };
-  })();
-  return {
-    ...base,
-    workbench: parseWorkbenchRows(data.workbench),
-    queues: (Array.isArray(data.queues) ? data.queues : []).map(parseQueue).filter((row): row is CliQueue => row !== null),
-  };
-}
-
 export async function fetchQueue(key: CliSessionKey): Promise<CliQueue> {
   const data = await call<Record<string, unknown>>(`/queue?key=${encodeURIComponent(key)}`, undefined, "GET");
   const queue = parseQueue(data.queue);
@@ -713,9 +704,9 @@ export async function saveSupervision(settings: Partial<SupervisionSettings>): P
 // ---------------------------------------------------------------------------
 // Multi-agent collaboration ("协作")
 
-export async function fetchTeams(lead?: CliSessionKey): Promise<CliTeamRunView[]> {
+export async function fetchTeams(lead?: CliSessionKey, signal?: AbortSignal): Promise<CliTeamRunView[]> {
   const query = lead ? `?lead=${encodeURIComponent(lead)}` : "";
-  const data = await call<{ runs?: unknown }>(`/teams${query}`, undefined, "GET");
+  const data = await call<{ runs?: unknown }>(`/teams${query}`, undefined, "GET", signal);
   return parseTeamRuns(data.runs);
 }
 
