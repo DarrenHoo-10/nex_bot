@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [官网标语改为 Vibe Coding Anywhere · Core / Web 部署（2026-12-13）](homepage-tagline-anywhere-20261213.md)
 - [官网 NexBot 磨砂深蓝底与产品切换防跳动 · Core / Web 部署（2026-12-13）](homepage-blue-matte-20261213.md)
 - [官网群组讨论与多 Agent 协作演示 · Core / Web 部署（2026-12-12）](homepage-showcase-20261212.md)
 - [官网双助手动效 · Core / Web 部署（2026-12-12）](homepage-hero-motion-20261212.md)
