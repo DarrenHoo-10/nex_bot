@@ -24,10 +24,17 @@ import type { ComposerTelemetryData } from "./composer-telemetry";
 // must never come back as an ordinary message draft.
 const drafts = new Map<string, { text: string; compact?: boolean }>();
 
+// A send can finish while the popup is collapsed or looking at a different chat.
+// Keep its outcome in this renderer until its own composer can consume it.
+type FloatFailure = { message: string; text: string; extra: ComposerExtras; skill: string };
+const floatFailures = new Map<string, FloatFailure>();
+const floatPending = new Set<string>();
+const floatListeners = new Map<string, () => void>();
+
 export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
 
 /** What was typed while a session was being started follows it to the session it became. */
-export function transferComposerDraft(from:string,to:string){
+export function transferComposerDraft(from:string,to:string, keepSettings = false){
   if(from===to)return;
   const draft=drafts.get(from);
   if(draft && !drafts.has(to))drafts.set(to,draft);
@@ -35,7 +42,7 @@ export function transferComposerDraft(from:string,to:string){
   if((extra.files.length||extra.restored.length) && !current.files.length && !current.restored.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored});
   transferGoal(from,to);
   discardComposerDraft(from);
-  saveLaunch(from,{model:"",effort:""});savePermission(from,null);
+  if (!keepSettings) { saveLaunch(from,{model:"",effort:""});savePermission(from,null); }
 }
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
@@ -84,6 +91,8 @@ export interface ComposerProps {
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
   onSend(text: string, delivery?: "send"|"queue"|"steer"): Promise<unknown>;
+  /** Present only in the Windows floating conversation. */
+  onFloatSent?(): void;
   /** Only an existing session with native compaction support supplies this action. */
   onCompact?(instructions?: string): Promise<boolean>;
   compactOutstanding?: boolean;
@@ -108,13 +117,13 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
   // the context popover names the model like the chip does: display label, not the raw catalog id
-  const liveModels = session.online && !!features?.includes("models");
+  const liveModels = !onFloatSent && session.online && !!features?.includes("models");
   const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels);
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
@@ -178,7 +187,8 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
   const key = draft?.id ?? session.key;
   const [extra,setExtra]=useState(()=>getExtras(key));
   const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
-  function changeExtra(next:ComposerExtras){saveExtras(key,next);setExtra(next);setError("")}
+  const editVersion = useRef(0);
+  function changeExtra(next:ComposerExtras){editVersion.current++;saveExtras(key,next);setExtra(next);setError("")}
   function addFiles(files:File[]){
     if(!files.length)return;
     if(files.some(file=>!file.size)){setError("空文件无法上传");return}
@@ -196,7 +206,9 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
   const revisionId = revision?.messageId ?? null;
   const [text, setText] = useState(() => revision?.text ?? drafts.get(key)?.text ?? "");
   const [compactSelected, setCompactSelected] = useState(() => !revision && !!drafts.get(key)?.compact);
-  const [sending,setSending]=useState(false);
+  const floating = !!onFloatSent;
+  const [sending,setSending]=useState(() => floating && floatPending.has(key));
+  const [failedDraft, setFailedDraft] = useState<FloatFailure>();
   const [takingOver, setTakingOver] = useState(false);
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -277,7 +289,37 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
+  function restoreDraft(failure: FloatFailure) {
+    floatFailures.delete(key);
+    setFailedDraft(undefined);
+    const current = getExtras(key);
+    const words = [failure.text, drafts.get(key)?.text].filter(Boolean).join("\n\n");
+    const restored = {
+      goal: current.goal ?? failure.extra.goal,
+      files: [...failure.extra.files, ...current.files],
+      restored: [...failure.extra.restored, ...current.restored],
+    };
+    if (words) drafts.set(key, { text: words });
+    saveExtras(key, restored);
+    setExtra(restored); setText(words); setSkill(failure.skill); setError(failure.message);
+  }
+  useEffect(() => {
+    if (!floating) return;
+    const sync = () => {
+      setSending(floatPending.has(key));
+      const failure = floatFailures.get(key);
+      if (!failure) return;
+      const current = getExtras(key);
+      if (drafts.has(key) || current.files.length || current.restored.length) setFailedDraft(failure);
+      else restoreDraft(failure);
+    };
+    floatListeners.set(key, sync);
+    sync();
+    return () => { floatListeners.delete(key); };
+  }, [key, floating]);
+
   const change = (value: string, asCompact = compactSelected) => {
+    editVersion.current++;
     setText(value);
     setCompactSelected(asCompact);
     if (value || asCompact) drafts.set(key, { text: value, compact: asCompact });
@@ -361,7 +403,11 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
   }, [autoFocus]);
 
   const submit = async () => {
-    if (dictating) return;
+    if (dictating || (floating && (floatPending.has(key) || failedDraft))) return;
+    if (floating && extra.files.filter(entry => isPickedMedia(entry.file)).length > 5) {
+      setError("最多添加 5 个图片或视频");
+      return;
+    }
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
     // Selecting a partial command is the same from the touch send button and Enter.
     if (!compactCommand && panel === "skill" && slashSearch) {
@@ -395,6 +441,7 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
     }
     // The box empties at once and the message shows in the conversation (SessionPane);
     // only a failure puts it back.
+    const version = editVersion.current;
     const kept={text,files:extra.files,restored:extra.restored,goal:extra.goal,skill,notes};
     drafts.delete(key);saveExtras(key,{files:[],restored:[],goal:extra.goal});
     setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
@@ -402,6 +449,7 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
     if (keepFocus) draftRef.current?.focus({ preventScroll: true });
     const uploads=kept.files.length>0;
     submitting.current = true;
+    if (floating) floatPending.add(key);
     setSending(true);
     if (uploads) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
     let result:unknown;
@@ -417,6 +465,12 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
       result = active&&review&&!revision ? await review.run("queue",session.key,{text:value})
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
+      if (floating) {
+        if (kept.notes.length) onNotes?.(kept.notes);
+        floatFailures.set(key, { message: cliErrorText(cause), text: kept.text, skill: kept.skill,
+          extra: { files: kept.files, restored: kept.restored, goal: kept.goal } });
+        return;
+      }
       // the message goes back in the box, unless something new was typed meanwhile
       const currentExtras = getExtras(key);
       if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length) {
@@ -429,6 +483,10 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
       return;
     } finally {
       submitting.current = false;
+      if (floating) {
+        floatPending.delete(key);
+        floatListeners.get(key)?.();
+      }
       if (mounted.current) {
         if (uploads) onUploadPreview?.(null);
         setSending(false);
@@ -436,7 +494,12 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
     }
     if (!mounted.current) return;
     if(!active)setSentAt(Date.now());
-    if (session.engine !== "codex") setNote(deliveryNote(result));
+    const delivery = deliveryNote(result);
+    if (session.engine !== "codex" || onFloatSent) setNote(delivery);
+    if (onFloatSent && !delivery && editVersion.current === version && !drafts.has(key)) {
+      const current = getExtras(key);
+      if (!current.files.length && !current.restored.length && current.goal === kept.goal) onFloatSent();
+    }
   };
 
   useLayoutEffect(() => {
@@ -503,7 +566,7 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
       <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
         placeholder={compactSelected ? (session.engine === "claude" ? "希望保留什么？（选填）" : "")
-          : starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
+          : onFloatSent ? "发消息…" : starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
         rows={1}
         value={text}
         onChange={(event) => {
@@ -661,6 +724,7 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
       <div className="cli-composer-actions">
         <>
           <button type="button" className="na-add-trigger" data-panel-trigger="add" disabled={busy || draft?.busy} aria-label="添加" title="添加" aria-expanded={panel==="add"} onClick={()=>setPanel(panel==="add"?null:"add")}><Plus size={20}/></button>
+          {!onFloatSent && <>
           {/* the model sits beside +; a phone shows only its name */}
           {review ? <button type="button" className={modelTrigger} data-panel-trigger="model" aria-label="模型设置" aria-expanded={panel==="model"} title={model} onClick={()=>setPanel(panel==="model"?null:"model")}>
             <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
@@ -677,16 +741,24 @@ export function Composer({ session, onSend, onCompact, compactOutstanding, onTak
             />
           )}
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
+          </>}
         </>
         <DictationButton key={JSON.stringify([key, revisionId])} field={draftRef} change={change} error={setError}
+          floating={!!onFloatSent} holdField={!onFloatSent}
           disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
-          canSend={(!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
+          canSend={!failedDraft && (!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
+        {onFloatSent && <span className="float-send-hint">{sending ? "发送中…" : stopOnly ? "运行中" : queuesWhileBusy ? "排队发送" : "Enter 发送"}</span>}
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
-        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!draft?.busy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
+        {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!failedDraft || !!draft?.busy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}
       </div>
+      {failedDraft && <div className="float-restore" role="alert">
+        <span>{failedDraft.message}</span>
+        <button type="button" onClick={() => restoreDraft(failedDraft)}>合并草稿</button>
+        <button type="button" onClick={() => { floatFailures.delete(key); setFailedDraft(undefined); }}>丢弃上一条</button>
+      </div>}
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
-      {mode.kind==="send" && mode.outside && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}
+      {(onFloatSent || (mode.kind==="send" && mode.outside)) && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}
     </form>
   );
 }

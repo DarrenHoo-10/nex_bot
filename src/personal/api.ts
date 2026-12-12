@@ -134,6 +134,8 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
 type Bridge = {
   platform?: "android" | "win32";
+  openFloat?(key: string): Promise<void>;
+  floating?: import("./cli-agents/float-bridge").FloatBridge;
   saveFile?(name: string, content: string): Promise<unknown>;
   saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;

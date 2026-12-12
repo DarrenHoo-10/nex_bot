@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer } = require("electron");
 if (process.platform === "win32" && process.isMainFrame) {
+  ipcRenderer.on("nex:session-expired", () => window.dispatchEvent(new Event("nex-session-expired")));
   window.addEventListener("DOMContentLoaded", () => {
     let previous;
     const syncTheme = () => {
@@ -13,6 +14,7 @@ if (process.platform === "win32" && process.isMainFrame) {
 contextBridge.exposeInMainWorld("nex", {
   mode: "client",
   platform: process.platform === "win32" ? "win32" : undefined,
+  ...(process.platform === "win32" && process.isMainFrame ? { openFloat: key => ipcRenderer.invoke("client:open-float", key) } : {}),
   saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
   deviceState: () => ipcRenderer.invoke("client:device-state"),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),

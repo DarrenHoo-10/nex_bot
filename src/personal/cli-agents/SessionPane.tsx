@@ -3,7 +3,7 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, RotateCcw, Share2, X } from "lucide-react";
+import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
@@ -51,6 +51,8 @@ export interface SessionPaneProps {
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
   compact?:boolean;
+  onOpenFloat?(): void;
+  onFloatSent?(): void;
   /** the display name Core keeps for the session (renames, "（fork）"), over the CLI's own title */
   title?:string;
   /** what the session's computer supports */
@@ -86,7 +88,7 @@ const queuePauseReasons: Record<string, string> = {
 };
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -450,7 +452,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     }
     noteTurnSend();
     // the message and the dots show before any request leaves
-    if (!compact || localId) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
+    if (!compact || onFloatSent || localId) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     try { return await deliver(text, known, delivery, echoId); }
     catch (cause) { dropPending(echoId); setAwaiting(null); throw cause; }
@@ -562,7 +564,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 
   return (
     <section className="cli-pane" aria-label={heading}>
-      <header className="cli-pane-head">
+      {!onFloatSent && <header className="cli-pane-head">
         <button type="button" className="icon-button cli-back" aria-label="返回会话列表" onClick={onBack}><ArrowLeft size={18} /></button>
         <div className="cli-pane-title">
           <strong title={heading}>{heading}</strong>
@@ -589,6 +591,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         ) : null}
         {sideCount>0 && onSideOpen && !compact ? <button type="button" className="cli-open-local na-side-count" title="侧边会话" aria-label={"侧边会话 "+sideCount} onClick={()=>void onSideOpen()}><MessageSquare size={14}/>{sideCount}</button> : null}
         {onFork ? <button type="button" className="cli-open-local na-square" title="交给助手" aria-label="交给助手" onClick={onFork}><Share2 size={15} /></button> : null}
+        {onOpenFloat && <button type="button" className="na-workspace-toggle" title="在悬浮窗中打开" aria-label="在悬浮窗中打开" onClick={onOpenFloat}><PictureInPicture2 size={17}/></button>}
         {!compact && <button type="button" ref={workspaceToggle} className="na-workspace-toggle"
           aria-label="Git 工作区" aria-controls={workspaceId} aria-expanded={workspaceOpen}
           title={workspaceOpen?"收起 Git 工作区":"展开 Git 工作区"} onClick={()=>{setTeamOpen(false);setWorkspaceOpen(open=>!open)}}>
@@ -597,7 +600,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         {onSideRestore && <button type="button" className="na-side-restore" title="展开侧边栏" aria-label="展开侧边栏" aria-expanded={false} onClick={onSideRestore}>
           <PanelRightOpen size={17}/>
         </button>}
-      </header>
+      </header>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button
@@ -687,6 +690,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
             <RequestCard
               key={record.view.id}
               record={record}
+              keepDraft={!!onFloatSent}
               now={now}
               onAnswer={onAnswer}
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
@@ -714,7 +718,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         compactOutstanding={compactOutstanding}
         features={features} launch={launch} onLaunch={chooseLaunch}
         permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
-        onSend={send} onUploadPreview={showUploadPreview}
+        onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
         revision={revision}

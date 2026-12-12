@@ -202,6 +202,49 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(sendButton().disabled).toBe(false);
   });
 
+  it("only collapses the floating composer after confirmed delivery with no newer edit", async () => {
+    let finish!: () => void;
+    const onSend = vi.fn(async (): Promise<unknown> => ({ delivery: "confirmed" }))
+      .mockResolvedValueOnce({ delivery: "unconfirmed" })
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const onFloatSent = vi.fn();
+    await act(async () => root.render(createElement(Composer, {
+      session: session({ nativeId: "float-send" }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await type("请确认");
+    await submit();
+    expect(note()).toBe(UNCONFIRMED_NOTE);
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await type("第一条");
+    await submit();
+    await type("下一条");
+    await act(async () => finish());
+    expect(area().value).toBe("下一条");
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await submit();
+    expect(onFloatSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a failed floating send in its original session even after switching", async () => {
+    let fail!: (error: Error) => void;
+    const onSend = () => new Promise<void>((_resolve, reject) => { fail = reject; });
+    const onFloatSent = vi.fn();
+    const select = async (id: string) => act(async () => root.render(createElement(Composer, {
+      key: id, session: session({ nativeId: id }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await select("float-a");
+    await type("请继续");
+    await submit();
+    await select("float-b");
+    await type("另一份草稿");
+    await act(async () => fail(new CliApiError("发送失败", "invalid", 400, "发送失败")));
+    expect(area().value).toBe("另一份草稿");
+    await select("float-a");
+    expect(area().value).toBe("请继续");
+    expect(container.querySelector("[role=alert]")?.textContent).toBe("发送失败");
+    expect(onFloatSent).not.toHaveBeenCalled();
+  });
+
   it("tells a waiting session when its answer will be read", async () => {
     await show(undefined, async () => ({ turn: 0, delivery: "unconfirmed", waiting: true }));
     await type("选 2");

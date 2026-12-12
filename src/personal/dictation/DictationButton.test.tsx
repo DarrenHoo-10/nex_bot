@@ -27,13 +27,13 @@ let nowMs = 1000;
 const changed = vi.fn(), sent = vi.fn(), error = vi.fn();
 const backdrop = () => document.body.querySelector<HTMLElement>(".dictation-backdrop");
 
-function Composer({ initial = "前文后文", canSend = true, disabled = false }: { initial?: string; canSend?: boolean; disabled?: boolean }) {
+function Composer({ initial = "前文后文", canSend = true, disabled = false, floating = false }: { initial?: string; canSend?: boolean; disabled?: boolean; floating?: boolean }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(initial);
   const [dictating, setDictating] = useState(false);
   return <form onSubmit={event => { event.preventDefault(); if (!dictating) sent(draft); }}>
     <textarea ref={field} value={draft} onChange={event => setDraft(event.currentTarget.value)}/>
-    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend} disabled={disabled}/>
+    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend} disabled={disabled} floating={floating} holdField={!floating}/>
     <button type="submit">发送</button>
   </form>;
 }
@@ -82,6 +82,34 @@ const typeEdit = (value: string) => act(async () => {
   const input = editBox();
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+it("inserts a floating hold into the draft without opening the full editor or sending", async () => {
+  await act(async () => root.render(<Composer floating/>));
+  await pointer("pointerdown", 300);
+  nowMs += 300;
+  await pointer("pointerup", 300);
+  expect(capture.stop).toHaveBeenCalledOnce();
+  expect(backdrop()).toBeNull();
+  await act(async () => capture.current!.done("你好"));
+  expect(editor.value).toBe("前文你好后文");
+  expect(sent).not.toHaveBeenCalled();
+  expect(container.querySelector(".float-recording")).toBeNull();
+});
+
+it("keeps listening after a short floating tap and sends only on explicit request", async () => {
+  await act(async () => root.render(<Composer floating/>));
+  await pointer("pointerdown", 300);
+  nowMs += 299;
+  await pointer("pointerup", 300);
+  expect(capture.stop).not.toHaveBeenCalled();
+  await act(async () => capture.current!.preview?.("你好"));
+  expect(container.querySelector(".float-voice-text")?.textContent).toBe("你好");
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="发送听写"]')!.click());
+  expect(capture.stop).toHaveBeenCalledOnce();
+  expect(sent).not.toHaveBeenCalled();
+  await act(async () => capture.current!.done("你好。"));
+  expect(sent.mock.calls).toEqual([["前文你好。后文"]]);
 });
 
 it("opens the editor on release with the live preview and updates untouched text when recognition finishes", async () => {

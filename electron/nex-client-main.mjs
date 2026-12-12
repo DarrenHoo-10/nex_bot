@@ -13,6 +13,7 @@ import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
 import { localFileTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
+import { createClientFloat } from "./nex-client-float.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
 import { fetchModelCatalog } from "../shared/model-catalog.mjs";
 
@@ -24,6 +25,13 @@ if (process.platform === "win32") app.setAppUserModelId("com.nexbot.client");
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
+let floating, floatEpoch;
+const floatOrigin = () => !quitting && saved && floatEpoch === loginEpoch ? origin : undefined;
+function resetFloat() {
+  floatEpoch = undefined;
+  floating?.close();
+  tray?.refresh();
+}
 let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
 function clearSensitiveClipboard() {
   if (sensitiveClipboardTimer) { clearTimeout(sensitiveClipboardTimer); sensitiveClipboardTimer = null; }
@@ -125,8 +133,9 @@ async function login(settings) {
   resuming = false;
   if (epoch !== loginEpoch) throw cancelled;
   await device?.start(saved);
-  tray?.refresh();
   if (epoch !== loginEpoch) throw cancelled;
+  floatEpoch = epoch;
+  tray?.refresh();
   await window.loadURL(origin + "/");
   void updater?.check(origin, { background: true });
 }
@@ -143,6 +152,7 @@ else {
   app.on("before-quit", (event) => {
     clearSensitiveClipboard();
     quitting = true;
+    resetFloat();
     tray?.destroy();
     tray = undefined;
     ensureProcessExits(installing ? 4000 : 5000);
@@ -187,12 +197,25 @@ else {
       ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
+      floating = createClientFloat({
+        owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
+        showMain: () => tray?.show() || activateExistingWindow([window]),
+        expired: () => window.webContents.send("nex:session-expired"),
+      });
+      window.once("closed", resetFloat);
+      ipcMain.handle("client:open-float", (event, key) => {
+        validate(event);
+        if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
+        floating.open(key);
+      });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");
       window.webContents.on("dom-ready", () => { void window.webContents.insertCSS(chromeCss).catch(() => {}); });
       ipcMain.on("client:chrome-theme", (event, dark) => {
         try { validate(event); } catch { return; }
-        if (typeof dark === "boolean") window.setTitleBarOverlay({ ...titleBarOverlay, symbolColor: dark ? "#dce5f1" : titleBarOverlay.symbolColor });
+        if (typeof dark !== "boolean") return;
+        window.setTitleBarOverlay({ ...titleBarOverlay, symbolColor: dark ? "#dce5f1" : titleBarOverlay.symbolColor });
+        floating.theme(dark);
       });
     }
     const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
@@ -216,6 +239,10 @@ else {
         nativeImage,
         iconPath: path.join(root, "electron", "client", "nexbot-icon.png"),
         getWindow: () => window,
+        floatMenu: () => floating && floatOrigin() ? {
+          open: floating.isOpen(),
+          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+        } : undefined,
         onQuit: quitApp,
       });
     } catch {
@@ -248,7 +275,7 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
-    const permissionAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
+    const permissionAllowed = (contents, permission, requesting, details) => !!saved && (contents === window.webContents || Boolean(floating?.owns(contents)))
       && ((trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
           && trustedMicrophoneAllowed(permission, requesting, origin, details))
         || (remoteClipboardWriteAllowed(permission, contents.getURL(), origin, details)
@@ -293,16 +320,17 @@ else {
       if (epoch !== loginEpoch) throw new Error("登录已变化");
       return target.reconcile(String(id), Number(version));
     });
-    ipcMain.handle("client:device-stop", async (event) => { validate(event); await device?.stop({ revoke: true }); });
-    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resuming = false; void device?.stop(); });
+    ipcMain.handle("client:device-stop", async (event) => { validate(event); floating?.close(); await device?.stop({ revoke: true }); });
+    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
-      validate(event, true); loginEpoch++; resuming = !!settings.resume;
+      validate(event, true); loginEpoch++; resetFloat(); resuming = !!settings.resume;
       try { await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
     });
     ipcMain.handle("client:remember-login", async (event, loginSession) => {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
       const epoch = ++loginEpoch;
+      resetFloat();
       const verified = await request(origin, "/api/session", { token: loginSession.token });
       if (epoch !== loginEpoch || !saved) throw cancelled;
       if (!verified.authenticated || verified.coreId !== saved.coreId || verified.sessionId !== loginSession.sessionId) throw new Error("登录已失效，请重新连接");
@@ -311,16 +339,17 @@ else {
       saved = { ...saved, account: undefined, token: loginSession.token, sessionId: verified.sessionId, expiresAt: verified.expiresAt };
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
       await device?.start(saved);
+      if (epoch === loginEpoch) { floatEpoch = epoch; tray?.refresh(); }
     });
     ipcMain.handle("client:forget-login", async (event) => {
       // Returning to the login screen (e.g. session expiry) stops the local executor without
       // revoking the device record on Core; explicit logout already calls client:device-stop.
-      validate(event); loginEpoch++; await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
+      validate(event); loginEpoch++; resetFloat(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
       saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
-      loginEpoch++; await device?.stop({ revoke: true });
+      loginEpoch++; resetFloat(); await device?.stop({ revoke: true });
       if (saved) await request(saved.origin, "/api/auth/logout", {}, saved.token).catch(() => {});
       saved = undefined; origin = undefined; tray?.refresh();
       if (existsSync(credentials)) unlinkSync(credentials);
@@ -342,7 +371,7 @@ else {
       return { ok: true };
     });
     ipcMain.handle("client:copy-sensitive", (event, value) => {
-      validate(event);
+      if (!floating?.accepts(event)) validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");
       clipboard.writeText(value);
       sensitiveClipboardValue = value;
@@ -351,9 +380,9 @@ else {
       sensitiveClipboardTimer.unref?.();
     });
     ipcMain.handle("client:content-protection", (event, on) => {
-      validate(event);
+      if (!floating?.accepts(event)) validate(event);
       if (typeof on !== "boolean") throw new Error("无效的保护状态");
-      window.setContentProtection(on);
+      BrowserWindow.fromWebContents(event.sender)?.setContentProtection(on);
     });
     ipcMain.handle("client:quit", (event) => { validate(event); setTimeout(() => quitApp(), 50); });
     const unsupportedUpdate = () => ({ status: "unsupported", current: app.isPackaged ? app.getVersion() : "开发版" });
