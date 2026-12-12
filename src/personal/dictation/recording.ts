@@ -44,6 +44,21 @@ function microphoneLevel(packet: ArrayBuffer) {
   return Math.min(1, Math.max(0, (20 * Math.log10(Math.max(rms, 0.0001)) + 54) / 48));
 }
 
+function startupError(error: unknown) {
+  if (error instanceof DOMException) {
+    switch (error.name) {
+      case "NotAllowedError":
+      case "SecurityError": return "麦克风访问被拒绝，请检查权限和系统麦克风开关";
+      case "NotFoundError": return "未找到可用的麦克风";
+      case "NotReadableError": return "无法启动麦克风，请检查是否被其他应用占用";
+      case "AbortError": return "录音启动已中断，请重新按住说话";
+      default: return "录音初始化失败，请重试";
+    }
+  }
+  return error instanceof Error && error.message.trim() ? error.message : "无法启动听写";
+}
+
+const audioStartupTimeout = 8_000;
 const connectTimeout = 15_000;
 const maxQueuedBytes = DICTATION_SAMPLE_RATE * 2 * (connectTimeout / 1000);
 
@@ -55,6 +70,8 @@ export class DictationRecording {
   private node?: AudioWorkletNode;
   private socket?: SocketLike;
   private timer?: ReturnType<typeof setTimeout>;
+  private audioDeadline?: ReturnType<typeof setTimeout>;
+  private receivedAudio = false;
   private retryWrite?: ReturnType<typeof setTimeout>;
   private readonly packets: Uint8Array[] = [];
   private queuedBytes = 0;
@@ -79,6 +96,10 @@ export class DictationRecording {
       // Request access in the original gesture. A late permission grant must release its tracks.
       const resume = audio.resume();
       const worklet = cached ? undefined : audio.audioWorklet.addModule(workletUrl);
+      // Permission, device acquisition and worklet startup can all stall before the first audio frame.
+      this.audioDeadline = setTimeout(() => {
+        this.finish("", this.node ? "麦克风未返回音频，请重试" : "麦克风启动超时，请重新按住说话");
+      }, audioStartupTimeout);
       this.permissionPending = true;
       const bridge = dictationBridge();
       const requestMedia = async () => {
@@ -87,6 +108,7 @@ export class DictationRecording {
           if (this.closed) return undefined;
           if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
           if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+          this.permissionPending = false;
         }
         return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
       };
@@ -110,15 +132,16 @@ export class DictationRecording {
 
       const node = new AudioWorkletNode(audio, "nexbot-dictation", { channelCount: 1, channelCountMode: "explicit", processorOptions: { targetRate: DICTATION_SAMPLE_RATE } });
       this.node = node;
-      let firstPacket = true;
       node.port.onmessage = ({ data }) => {
         if (this.closed) return;
         if (data === "flushed") {
+          if (!this.receivedAudio) return this.finish("", "麦克风未返回音频，请重试");
           this.flushed = true;
           this.releaseAudio(true);
         } else if (data instanceof ArrayBuffer && data.byteLength) {
-          if (firstPacket) {
-            firstPacket = false;
+          if (!this.receivedAudio) {
+            this.receivedAudio = true;
+            clearTimeout(this.audioDeadline);
             console.debug("[dictation] press-to-first-audio", Math.round(performance.now() - this.pressedAt), "ms");
           }
           this.events.level(microphoneLevel(data));
@@ -136,12 +159,7 @@ export class DictationRecording {
       this.events.listening?.();
       this.startRecognition();
     } catch (error) {
-      const reason = error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)
-        ? "请允许使用麦克风"
-        : error instanceof Error
-          ? error.message.trim() || error.name || "无法启动听写"
-          : "无法启动听写";
-      this.finish("", reason);
+      this.finish("", startupError(error));
     }
   }
 
@@ -206,8 +224,9 @@ export class DictationRecording {
   stop() {
     if (this.closed || this.stopRequested) return;
     this.stopRequested = true;
-    if (!this.node) { this.finish(""); return; }
-    this.node.port.postMessage("stop");
+    if (!this.node) { this.finish("", "麦克风尚未就绪，请重新按住说话"); return; }
+    try { this.node.port.postMessage("stop"); }
+    catch { this.finish("", "麦克风录音中断，请重试"); return; }
     // A stuck audio render thread or a stalled transport must also release the microphone.
     if (this.ready) this.waitForFinal();
   }
@@ -252,6 +271,7 @@ export class DictationRecording {
   private release() {
     this.closed = true;
     this.permissionPending = false;
+    clearTimeout(this.audioDeadline);
     clearTimeout(this.timer);
     clearTimeout(this.retryWrite);
     this.packets.length = 0;
