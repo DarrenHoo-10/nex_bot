@@ -245,7 +245,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
       <section className="home-hero">
         <div className="home-width home-poster">
           <div className="home-copy">
-            <h1 lang="en">Vibe Coding <span>Any Where</span></h1>
+            <h1 lang="en">Vibe Coding <span>Anywhere</span></h1>
             <div className="home-cta">
               <a className="home-button" href="#platforms"><ArrowDownToLine size="1.25em" strokeWidth={2.4} aria-hidden="true"/>下载客户端</a>
               <a className="home-link" {...webLink}>{signedIn ? "进入工作台" : "登录网页版"}</a>

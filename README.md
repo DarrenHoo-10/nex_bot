@@ -1,6 +1,6 @@
 # NexBot
 
-**Vibe Coding Any Where**
+**Vibe Coding Anywhere**
 
 用 NexBot 的个人助理整理行程、查找文件，也可以把几位助手拉进群组，发起「讨论一轮」，指定一位助手汇总建议。
 
