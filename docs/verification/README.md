@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [官网双助手动效 · Core / Web 部署（2026-12-12）](homepage-hero-motion-20261212.md)
 - [官网 3D 首页与登录弹窗 · Core / Web 部署（2026-12-12）](homepage-3d-20261212.md)
 - [NexBot 与 NexAgent 官网首页 · Core / Web 部署（2026-12-12）](homepage-dual-web-20261212.md)
 - [NexAgent 全引擎思考动效、实时命令流光、NexBot 蓝精灵与真 CLI 分支 · 0.9.89 四端发布记录（2026-12-12）](nexagent-motion-fork-0989-release-20261212.md)
