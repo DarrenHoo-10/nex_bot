@@ -207,7 +207,7 @@ describe("images", () => {
     await act(async () => { root.render(createElement(Composer, { session: row, onSend, onInterrupt: async () => ({}), features: ["attach"] })); });
     await paste(png());
     for (let i = 0; i < 20 && !container.querySelector(".na-file-thumb"); i++) await flush();
-    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^data:image\/png;base64,/);
+    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     await type("看看这个报错");
     await submit();
     expect(uploadAttachment).toHaveBeenCalledWith(row.key, expect.objectContaining({ name: "shot.png" }));
@@ -228,6 +228,18 @@ describe("images", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(area().value).toBe("下一条");
     expect(preview).toHaveBeenLastCalledWith(null);
+  });
+
+  it("removes the local bubble and restores the unsent image on upload failure", async () => {
+    uploadAttachment.mockRejectedValueOnce(new CliApiError("upload", "invalid", 400, "图片上传失败"));
+    const onSend = vi.fn(), preview = vi.fn();
+    await act(async () => { root.render(createElement(Composer, { session: session({ nativeId: "upload-failure" }), onSend, onUploadPreview: preview, onInterrupt: async () => ({}) })); });
+    await paste(png()); await type("这张图"); await submit();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(preview).toHaveBeenLastCalledWith(null);
+    expect(area().value).toBe("这张图");
+    expect(container.querySelector(".na-file-chip[data-image]")).not.toBeNull();
+    expect(container.textContent).toContain("图片上传失败");
   });
 
   it("sends an image even when the execution device cannot upload files", async () => {

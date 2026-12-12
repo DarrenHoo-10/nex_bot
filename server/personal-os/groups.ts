@@ -1,7 +1,7 @@
 import { canonical, CoreStore, hash, id, now, optionalText, text, type Row } from "./store.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { IdentityError } from "./identity-provider.ts";
-import { jevApiKey } from "./feishu/jev.ts";
+import { decisionStatus } from "./decisions.ts";
 import { judgeGroup, type GroupJudge, type RoutingSnapshot } from "./group-routing.ts";
 import {
   defaultGroupRules,
@@ -64,14 +64,14 @@ export class GroupChats {
     readonly store: CoreStore,
     private runtime: Pick<TaskRuntime, "kick" | "cancel" | "resume">,
     private changed: () => void,
-    private judge: GroupJudge = judgeGroup,
+    private judge?: GroupJudge,
     private eraseProjection?: (runtimeId: string) => void,
   ) {
     this.files = new GroupFiles(store);
   }
 
   private manualOnly() {
-    return (this.judge === judgeGroup && !jevApiKey()) || now() < this.resumeAt;
+    return this.judge ? now() < this.resumeAt : !decisionStatus(this.store, "groupRouting").available;
   }
   private defaults() {
     const row = this.store.get("SELECT rules,version FROM group_defaults WHERE id=1")!;
@@ -740,12 +740,12 @@ export class GroupChats {
     try {
       if (!this.manualOnly() && now() - Number(row.created_at) < 30000) {
         const snapshot: RoutingSnapshot = JSON.parse(String(row.snapshot));
-        const answer = await this.judge(snapshot, signal);
+        const answer = this.judge ? await this.judge(snapshot, signal) : await judgeGroup(this.store, snapshot, signal);
         route = answer.route;
         if (answer.route === "selected") target = answer.botId;
       }
     } catch {
-      if (!signal.aborted) this.resumeAt = now() + 15000;
+      if (this.judge && !signal.aborted) this.resumeAt = now() + 15000;
     }
     if (this.closed || signal.aborted) return;
     this.store.transaction(() => {

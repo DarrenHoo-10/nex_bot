@@ -32,7 +32,8 @@
   background: transparent;
 }
 .rk-workspace.rk-workspace .message-image img { object-fit: contain; }
-.rk-workspace.rk-workspace .message-image:not(.is-fitted) img { position: absolute; inset: 0; visibility: hidden; }
+.rk-workspace.rk-workspace .message-image:not(.is-fitted) img { position: absolute; inset: 0; }
+.rk-workspace.rk-workspace .message-image:not(.is-fitted):not([data-local]) img { visibility: hidden; }
 .cli-app .message-media { align-items: flex-start; gap: 6px; }
 .cli-app .cli-msg.is-user .message-media { max-width: 100%; margin-bottom: 4px; }
 .rk-workspace .message-image {

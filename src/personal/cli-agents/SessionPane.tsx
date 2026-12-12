@@ -161,7 +161,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, telemetrySession, now)),
     [compact, workspaceTelemetry, turnMetrics, telemetrySession, now],
   );
-  const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<(AttachmentPreview & { id: string }) | null>(null);
+  const uploadId = useRef<string | undefined>(undefined);
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
   const cards = shownCards(requests, now);
@@ -345,17 +346,27 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     if (visibleEchoes.length < echoes.length) setEchoes(list => list.filter(entry => !belongsToOutbox(entry)));
   }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
   const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
-  const deliveryLabel = uploadPreview ? "正在上传附件" : "";
+  const showUploadPreview = useCallback((preview: AttachmentPreview | null) => {
+    if (!preview) {
+      uploadId.current = undefined;
+      setUploadPreview(null);
+      return;
+    }
+    const id = crypto.randomUUID();
+    uploadId.current = id;
+    setUploadPreview({ id, ...preview });
+    setScrollPinNonce(n => n + 1);
+  }, []);
   const tailTurn = items.at(-1)?.turnId;
   const projectedRunning = session.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
-  const progress = startFailure || deliveryLabel ? "" : session.online && (session.state === "running" || projectedRunning) ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
+  const progress = startFailure ? "" : session.online && (session.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
   const working = useMemo(() => progressLabel ? { label: progressLabel, awaiting: awaitingActive } : undefined, [progressLabel, awaitingActive]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
       ...visibleEchoes.filter((row) => !row.queueId || !guidedSet.has(row.queueId)),
-      ...(uploadPreview ? [{ id: "upload", ...uploadPreview }] : []),
+      ...(uploadPreview ? [uploadPreview] : []),
     ],
     [visibleEchoes, guidedSet, uploadPreview],
   );
@@ -384,11 +395,13 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
     const known = new Set(items.map((item) => item.id));
-    const echoId = crypto.randomUUID();
+    const localId = uploadId.current;
+    const echoId = localId ?? crypto.randomUUID();
+    if (localId) showUploadPreview(null);
+    else setScrollPinNonce(n => n + 1);
     if (delivery === "queue") {
       // The stream and HTTP receipt may arrive in either order.
       const tempId = echoId;
-      setScrollPinNonce(n => n + 1);
       const previousIds = new Set(queue?.entries.map(entry => entry.id));
       setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
       try { return await deliver(text, known, delivery, echoId, tempId); }
@@ -399,9 +412,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     }
     noteTurnSend();
     // the message and the dots show before any request leaves
-    if (!compact) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
+    if (!compact || localId) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
-    setScrollPinNonce((n) => n + 1);
     try { return await deliver(text, known, delivery, echoId); }
     catch (cause) { dropPending(echoId); setAwaiting(null); throw cause; }
   }
@@ -594,7 +606,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
             </div>}
             {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+          </>} pending={pendingForTranscript} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -654,7 +666,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         session={shown} notes={notes} onNotes={updateNotes}
         features={features} launch={launch} onLaunch={chooseLaunch}
         permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
-        onSend={send} onUploadPreview={setUploadPreview}
+        onSend={send} onUploadPreview={showUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
         revision={revision}

@@ -1,4 +1,3 @@
-import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
@@ -6,6 +5,7 @@ import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
   CLI_ERROR_TEXT,
+  CLI_TRANSLATION_POLICY_VERSION,
   isCliEngine,
   isCliErrorCode,
   parseCliKey,
@@ -19,6 +19,8 @@ import {
   MAX_ITEMS_PER_MESSAGE,
   parseCliNamedWorktree,
   parseCliNamedWorktrees,
+  parseCliNoteContext,
+  type CliNoteContext,
   parseCliRequestView,
   parseCliSessionView,
   type CliDelivery,
@@ -40,6 +42,7 @@ import {
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
+import { localCacheScope, rememberSentPreview } from "../local-content-cache";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
   parseTeamRun,
@@ -146,13 +149,25 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> 
     ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}) };
 }
 
+function hasTranslationTag(row: Record<string, unknown>) {
+  return row.decision !== undefined || row.policyVersion !== undefined || row.sourceHash !== undefined || row.retryAt !== undefined;
+}
+
 function parseTranslationVerdictRecord(value: unknown): CliTranslationVerdictRecord | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const row = value as Record<string, unknown>;
   const verdict: CliTranslationVerdict | undefined = row.verdict === "chinese" || row.verdict === "non_chinese" ? row.verdict : undefined;
   const decidedBy: CliTranslationDecider | undefined = row.decidedBy === "jev" || row.decidedBy === "rule" ? row.decidedBy : undefined;
   if (!verdict || typeof row.offerManual !== "boolean") return undefined;
-  return { verdict, offerManual: row.offerManual, decidedBy: decidedBy ?? "rule" };
+  const { decision, policyVersion, sourceHash, confidence, retryAt } = row;
+  if (!hasTranslationTag(row)) {
+    return { verdict, offerManual: row.offerManual, decidedBy: decidedBy ?? "rule" };
+  }
+  if (!decidedBy || (decision !== "skip" && decision !== "translate") || policyVersion !== CLI_TRANSLATION_POLICY_VERSION ||
+      typeof sourceHash !== "string" || !/^[0-9a-f]{64}$/.test(sourceHash)) return undefined;
+  if (confidence !== undefined && (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1)) return undefined;
+  if (retryAt !== undefined && (decidedBy !== "rule" || typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt <= 0)) return undefined;
+  return { verdict, offerManual: row.offerManual, decidedBy, decision, policyVersion, sourceHash, confidence, retryAt };
 }
 
 function parseTranslationVerdicts(value: unknown): Record<string, CliTranslationVerdictRecord> | undefined {
@@ -225,18 +240,13 @@ export async function fetchTranslationEnabled(signal?: AbortSignal): Promise<boo
   return typeof data.version === "number" && data.version > 0 ? data.available === true : null;
 }
 
-export interface CliTranslationReplyOutcome {
+export interface CliTranslationReplyOutcome extends Partial<CliTranslationVerdictRecord> {
   translation?: string;
-  verdict?: CliTranslationVerdict;
-  offerManual?: boolean;
-  decidedBy?: CliTranslationDecider;
 }
 
-interface CachedTranslationOutcome {
-  translation?: string;
-  verdict?: CliTranslationVerdict;
-  offerManual?: boolean;
-  decidedBy?: CliTranslationDecider;
+async function translationSourceHash(source: string) {
+  const digest = await globalThis.crypto?.subtle?.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined);
+  return digest && Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export async function translateReply(
@@ -244,22 +254,18 @@ export async function translateReply(
   itemId: string,
   source: string,
   signal: AbortSignal,
-  options?: { manual?: boolean; settled?: boolean },
+  options?: { manual?: boolean; settled?: boolean; verdict?: CliTranslationVerdictRecord },
 ): Promise<CliTranslationReplyOutcome> {
-  const scope = localCacheScope();
-  const digest = scope && globalThis.crypto?.subtle ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined) : undefined;
-  const cacheKey = digest ? `cli-translation:zh:v2:${key}:${itemId}:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")}` : undefined;
-  const stored = cacheKey ? await readLocalCache<CachedTranslationOutcome>(scope, cacheKey, true) : undefined;
-  signal.throwIfAborted();
-  if (stored) {
-    if (typeof stored.translation === "string" && stored.translation && stored.translation !== source) {
-      return stored;
-    }
-    if (!options?.manual && (stored.verdict === "chinese" || stored.verdict === "non_chinese")) {
-      return stored;
-    }
+  // Only a skip tag can satisfy this request locally. Translated text belongs to
+  // Core's selected model, and a streaming edit may reuse the same item ID.
+  const tag = !options?.manual ? parseTranslationVerdictRecord(options?.verdict) : undefined;
+  let hash: string | undefined;
+  if (tag?.decision === "skip" && (tag.retryAt === undefined || tag.retryAt > Date.now())) {
+    hash = await translationSourceHash(source);
+    signal.throwIfAborted();
+    if (hash && tag.sourceHash === hash) return tag;
   }
-  const result = await call<{ translation?: unknown; verdict?: unknown; offerManual?: unknown; decidedBy?: unknown }>(
+  const result = await call<Record<string, unknown>>(
     "/translate",
     {
       key,
@@ -271,16 +277,16 @@ export async function translateReply(
     "POST",
     signal,
   );
-  const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
-  const parsedVerdict = parseTranslationVerdictRecord(result);
-  const outcome: CliTranslationReplyOutcome = {
-    ...(translation ? { translation } : {}),
-    ...parsedVerdict,
-  };
-  if (cacheKey && !signal.aborted && (translation || (!options?.manual && parsedVerdict))) {
-    queueLocalCache(scope, cacheKey, outcome);
+  const verdict = parseTranslationVerdictRecord(result);
+  if (hasTranslationTag(result)) {
+    if (!verdict?.sourceHash) return {};
+    hash ??= await translationSourceHash(source);
+    signal.throwIfAborted();
+    if (hash && hash !== verdict.sourceHash) return {};
+    if (!options?.manual && verdict.decision === "skip") return verdict;
   }
-  return outcome;
+  const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
+  return { ...verdict, ...(translation ? { translation } : {}) };
 }
 
 /** `parentId` binds the started session to a pending branch row; `forkFrom` makes it a real context fork of that session (same computer and tool).
@@ -440,9 +446,12 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
   // Core takes a name of up to 200 units; the end keeps the extension
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
   const media = image || video;
-  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, image ? await compressPickedImage(file) : file);
+  const scope = localCacheScope();
+  const payload = image ? await compressPickedImage(file) : file;
+  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, payload);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   if (media && !cliImageId(data.path)) throw new CliApiError(video ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片");
+  if (image) rememberSentPreview(scope, data.path, payload);
   return { path: data.path };
 }
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
@@ -652,6 +661,7 @@ export interface CliNote {
   start: number;
   end: number;
   quote: string;
+  context?: CliNoteContext;
   body: string;
   version: number;
 }
@@ -661,6 +671,7 @@ function parseNote(value: unknown): CliNote | null {
   if (!row || typeof row.id !== "string" || typeof row.message !== "string" || typeof row.quote !== "string" || typeof row.body !== "string") return null;
   return {
     id: row.id, message: row.message, quote: row.quote, body: row.body,
+    context: parseCliNoteContext(row.context),
     num: typeof row.num === "number" ? row.num : 1,
     start: typeof row.start === "number" ? row.start : 0,
     end: typeof row.end === "number" ? row.end : 0,
@@ -673,7 +684,7 @@ export async function fetchNotes(key: CliSessionKey): Promise<CliNote[]> {
   return (Array.isArray(data.notes) ? data.notes : []).map(parseNote).filter((note): note is CliNote => note !== null);
 }
 
-export async function createNote(key: CliSessionKey, note: { id: string; message: string; quote: string; body: string; num: number; start?: number; end?: number }): Promise<CliNote> {
+export async function createNote(key: CliSessionKey, note: Omit<CliNote, "version" | "start" | "end"> & { start?: number; end?: number }): Promise<CliNote> {
   const data = await call<{ note?: unknown }>("/notes", { key, ...note });
   const saved = parseNote(data.note);
   if (!saved) throw new CliApiError("注释保存失败");

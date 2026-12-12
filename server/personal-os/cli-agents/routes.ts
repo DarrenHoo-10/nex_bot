@@ -21,6 +21,7 @@ import {
   isCliEngine,
   isCliModel,
   parseCliKey,
+  parseCliNoteContext,
   randomWorktreeName,
   utf8ByteLength,
   type CliDeliveryAction,
@@ -392,13 +393,15 @@ export class CliAgentRoutes {
     if (typeof quote !== "string" || !quote.trim()) return cliErrorResult("invalid");
     if (typeof body !== "string" || !body.trim()) return cliErrorResult("invalid");
     if (quote.length > MAX_NOTE_QUOTE || body.length > MAX_NOTE_BODY) return cliErrorResult("too_large");
+    const context = parseCliNoteContext(data.context);
+    if (data.context !== undefined && !context) return cliErrorResult("invalid");
     const integer = (value: unknown, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
     if (num !== undefined && (!integer(num, 100_000) || num < 1)) return cliErrorResult("invalid");
     if ((start === undefined) !== (end === undefined)) return cliErrorResult("invalid");
     if (start !== undefined && (!integer(start, 10_000_000) || !integer(end, 10_000_000) || end <= start)) return cliErrorResult("invalid");
     this.store.audit("cli.note_create", "cli_session", ref, { sessionId: request.sessionId, length: body.length });
     const note = workbench.createNote(ref, {
-      ...(typeof id === "string" ? { id } : {}), message, quote, body,
+      ...(typeof id === "string" ? { id } : {}), message, quote, body, context,
       ...(typeof num === "number" ? { num } : {}),
       ...(typeof start === "number" && typeof end === "number" ? { start, end } : {}),
     });
@@ -602,7 +605,10 @@ export class CliAgentRoutes {
     const text = this.hub.translationSource(key, itemId, source, { manual: isManual, settled: isSettled });
     if (!text) return { status: 200, body: { translation: null } };
     try {
-      return { status: 200, body: await this.translation.translateDetailed(text, { sessionKey: key, itemId, manual: isManual }) };
+      return { status: 200, body: await this.translation.translateDetailed(text, {
+        sessionKey: key, itemId, manual: isManual,
+        stillCurrent: () => this.hub.cachedReply(key, itemId)?.text === text,
+      }) };
     } catch (error) {
       // the reason stays in Core's log (no text, no key): "翻译失败" alone hid a wrong address for days
       console.warn("[translation] failed:", error instanceof Error ? error.message : String(error));

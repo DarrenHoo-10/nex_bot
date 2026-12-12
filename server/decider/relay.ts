@@ -39,7 +39,8 @@ function shapeFits(seam: DeciderSeam, state: unknown, questions: Record<string, 
       JSON.stringify(state) === JSON.stringify(KEY_CHECK_STATE);
   }
   if (seam === "roomRouting") {
-    return question.type === "choice" && question.instructions === ROOM_ROUTING_INSTRUCTIONS && isRecord(state) &&
+    return question.type === "choice" && question.instructions === ROOM_ROUTING_INSTRUCTIONS &&
+      Object.values(question.options).every(option => typeof option === "string") && isRecord(state) &&
       Object.keys(state).every((key) => ROOM_STATE_KEYS.has(key)) && ROOM_STATE_REQUIRED.every((key) => key in state);
   }
   // Any other seam: the relay takes nothing from it.

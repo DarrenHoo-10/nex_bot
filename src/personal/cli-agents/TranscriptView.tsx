@@ -6,10 +6,9 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
+import { completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
-import { localImageURL } from "./composer-additions";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -18,7 +17,8 @@ import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
-import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
+import { cliErrorText, fetchItems, fetchTranslationEnabled } from "./api";
+import { useCoreReply, type CoreReply } from "./use-core-reply";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 import { localCacheScope } from "../local-content-cache";
@@ -92,118 +92,55 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
   return byReply;
 }
 
-/** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
-export const CORE_STREAM_STABLE_MS = 1500;
+export { CORE_STREAM_STABLE_MS } from "./use-core-reply";
 
-interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
-
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after, execution }: {
+export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
   source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
   execution?: ReactNode;
+  wrapContent?(body: ReactNode): ReactNode;
   /** shown under the text, above copy and branch (the turn's page cards) */
   after?: ReactNode;
 }) {
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
-  const localReply = useChineseReply(local && !core ? source : "", supplied);
-  const [remote, setRemote] = useState<{ source: string; text?: string; status: "idle" | "working" | "failed"; manualEmpty?: boolean; offerManual?: boolean }>({ source: "", status: "idle" });
-  const [manualReq, setManualReq] = useState<{ source: string; attempt: number }>({ source: "", attempt: 0 });
-  const translatedRef = useRef<{ key?: string; itemId?: string; source?: string }>({});
-  const key = core?.key, itemId = core?.id, auto = core ? core.auto !== false : false;
-  const persistedVerdict = core?.verdict;
-  const manualAttempt = manualReq.source === source ? manualReq.attempt : 0;
-  const mode: "none" | "auto" | "debounce" | "manual" = !key || !itemId || supplied
-    ? "none"
-    : manualAttempt > 0 ? "manual"
-    : auto ? "auto"
-    : core?.debounce ? "debounce" : "none";
-  useEffect(() => {
-    if (!key || !itemId || supplied || mode === "none") return;
-    const manual = mode === "manual";
-    const debounced = mode === "debounce";
-    if (!manual && persistedVerdict?.verdict === "chinese") return;
-    if (!manual && translatedRef.current.key === key && translatedRef.current.itemId === itemId && translatedRef.current.source === source) return;
-    if (!manual && !hasTranslatableEnglishCandidate(source)) return;
-    if (manual && !/[a-z]{3,}/i.test(source)) {
-      setRemote({ source, status: "idle", manualEmpty: true });
-      return;
-    }
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const run = () => {
-      if (controller.signal.aborted) return;
-      setRemote({ source, status: "working" });
-      void translateReply(
-        key,
-        itemId,
-        source,
-        controller.signal,
-        manual ? { manual: true } : debounced ? { settled: true } : undefined,
-      ).then(result => {
-        if (controller.signal.aborted) return;
-        if (result.translation) {
-          translatedRef.current = { key, itemId, source };
-          setRemote({ source, text: result.translation, status: "idle" });
-        } else {
-          if (result.verdict) translatedRef.current = { key, itemId, source };
-          setRemote({
-            source,
-            status: "idle",
-            ...(manual ? { manualEmpty: true } : {}),
-            ...(result.verdict !== undefined ? { offerManual: result.offerManual === true } : {}),
-          });
-        }
-      }, () => {
-        if (!controller.signal.aborted) setRemote({ source, status: "failed" });
-      });
-    };
-    if (debounced) timer = setTimeout(run, CORE_STREAM_STABLE_MS);
-    else run();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-      controller.abort();
-    };
-  }, [key, itemId, source, supplied, mode, manualAttempt, persistedVerdict]);
-  const remoteReply = remote.source === source ? remote.text : undefined;
-  const remoteStatus = remote.source === source ? remote.status : "idle";
-  const manualEmpty = remote.source === source && remote.manualEmpty === true;
-  const translation = localReply.translation ?? (core ? remoteReply : undefined);
-  const status = core ? remoteStatus : localReply.status;
-  const triggerManual = () => setManualReq(prev => ({ source, attempt: prev.source === source ? prev.attempt + 1 : 1 }));
-  const request = core ? triggerManual : localReply.request;
-  const resolvedOfferManual = remote.source === source && remote.offerManual !== undefined
-    ? remote.offerManual
-    : persistedVerdict !== undefined
-      ? persistedVerdict.offerManual
-      : canOfferManualCliTranslation(source);
-  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
+  const localReply = useChineseReply(local && !core ? source : "", supplied && hasTranslatableEnglishCandidate(source) ? supplied : undefined);
+  const remote = useCoreReply(source, supplied ? undefined : core);
+  const { translation, status, request } = core && !supplied ? remote : localReply;
+  const { manualEmpty, offerManual } = remote;
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
   const text = media.images.length ? media.text : shown;
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
   const openFile = useSessionFileOpener();
-  return <>
+  const body = <>
     <MessageImages images={media.images} fitImage/>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
-    {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginalSource(original ? "" : source)}>
-      <Languages size={12}/>{original ? "查看中文" : "查看原文"}
-    </button> : status !== "idle" ? <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
-      <Languages size={12}/>{status === "working" ? "正在翻译…" : status === "failed" ? "重试翻译" : "翻译成中文"}
-    </button> : offerManual ? <button type="button" className="text-button na-original" onClick={triggerManual}>
-      <Languages size={12}/>翻译成中文
-    </button> : manualEmpty ? <span className="na-original">无需翻译</span> : null}
+  </>;
+  const translationAction = translation || status !== "idle" || offerManual ? (
+    <button type="button" className="na-original" disabled={status === "working"}
+      onClick={translation ? () => setOriginalSource(original ? "" : source) : request}>
+      <Languages size={13} strokeWidth={1.75} aria-hidden="true"/>
+      {translation ? (original ? "查看中文" : "查看原文") : status === "working" ? "正在翻译…" : status === "failed" ? "重试翻译" : "翻译成中文"}
+    </button>
+  ) : manualEmpty ? <span className="na-original">无需翻译</span> : null;
+  const copyLabel = copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制";
+  return <>
+    {wrapContent ? wrapContent(body) : body}
     {after}
-    {actions && <div className="na-reply-actions">
-      <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
-        <CopyIcon size={13} strokeWidth={1.75} aria-hidden="true" />
-        <span>{copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"}</span>
-      </button>
-      {onBranch && <button type="button" aria-label="分支到新会话" title="分支到新会话" disabled={branching} onClick={onBranch}>
-        {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
-        <span>{branching ? "分支中…" : "分支"}</span>
-      </button>}
-      {execution}
+    {(actions || translationAction) && <div className="na-reply-actions">
+      {translationAction}
+      {actions && <>
+        <button type="button" aria-label="复制" title={copyLabel} onClick={copied.copy}>
+          <CopyIcon size={13} strokeWidth={1.75} aria-hidden="true" />
+          <span>{copyLabel}</span>
+        </button>
+        {onBranch && <button type="button" aria-label="分支到新会话" title="分支到新会话" disabled={branching} onClick={onBranch}>
+          {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
+          <span>{branching ? "分支中…" : "分支"}</span>
+        </button>}
+        {execution}
+      </>}
     </div>}
   </>;
 }
@@ -229,6 +166,7 @@ interface BlockViewProps {
   actions?: boolean;
   local: boolean;
   coreKey?: CliSessionKey;
+  coreGeneration?: number;
   coreAuto?: boolean;
   coreDebounce?: boolean;
   coreVerdict?: CliTranslationVerdictRecord;
@@ -257,6 +195,7 @@ const BlockView = memo(function BlockView({
   actions = true,
   local,
   coreKey,
+  coreGeneration,
   coreAuto,
   coreDebounce,
   coreVerdict,
@@ -274,8 +213,8 @@ const BlockView = memo(function BlockView({
   pagePaths,
 }: BlockViewProps) {
   const core = useMemo<CoreReply | undefined>(
-    () => (coreKey ? { key: coreKey, id: block.id, auto: coreAuto, debounce: coreDebounce, verdict: coreVerdict } : undefined),
-    [coreKey, block.id, coreAuto, coreDebounce, coreVerdict],
+    () => (coreKey ? { key: coreKey, id: block.id, generation: coreGeneration, auto: coreAuto, debounce: coreDebounce, verdict: coreVerdict } : undefined),
+    [coreKey, block.id, coreGeneration, coreAuto, coreDebounce, coreVerdict],
   );
   const handleBranch = useMemo(
     () => (onBranch ? () => onBranch(block.id) : undefined),
@@ -310,6 +249,7 @@ const BlockView = memo(function BlockView({
     case "assistant": {
       const reply = (
         <ReplyText
+          wrapContent={wrapAnnotated}
           actions={actions}
           execution={execution}
           onBranch={handleBranch}
@@ -324,7 +264,7 @@ const BlockView = memo(function BlockView({
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
-          {wrapAnnotated(reply)}
+          {reply}
         </div>
       );
     }
@@ -640,25 +580,17 @@ function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text
 
 /** A message the user sent that the session's records do not hold yet. */
 export function EchoMessage({ text, images }: MessageEcho) {
-  const [local, setLocal] = useState<{ files: readonly File[]; images: MessageImage[] }>();
-  useEffect(() => {
-    if (!images?.length) return;
-    let live = true;
-    void Promise.all(images.map(async (file, index) => ({
-      id: `local-${index}`, previewUrl: await localImageURL(file), url: "", name: "图片", alt: "图片",
-    }))).then(previews => {
-      if (live) setLocal({ files: images, images: previews.filter(item => item.previewUrl) });
-    });
-    return () => { live = false; };
-  }, [images]);
+  const local = images?.map((file, index) => ({
+    id: `local-${index}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
+  }));
   return (
     <div className="cli-msg is-user" data-testid="cli-user-echo">
-      <UserMessageContent text={text} localImages={local?.files === images ? local?.images : undefined}/>
+      <UserMessageContent text={text} localImages={local}/>
     </div>
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -688,6 +620,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     touchedFiles.current = byName;
   }, [items]);
   const [translationEnabled, setTranslationEnabled] = useState(memory?.translationEnabled);
+  const [translationGeneration, setTranslationGeneration] = useState(0);
+  const settingsRevision = useRef(0);
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
   useEffect(() => { onItems?.(transcript.items); }, [transcript.items, onItems]);
   const [loading, setLoading] = useState(true);
@@ -723,6 +657,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
 
   const loadFirst = useCallback(async () => {
     const mine = ++generation.current;
+    const settingsAtStart = settingsRevision.current;
     const resetAtStart = streamResets.current;
     const pushed: TranscriptDelta[] = [];
     refreshDeltas.current = pushed;
@@ -740,7 +675,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           return next;
         });
       }
-      setTranslationEnabled(page.translationEnabled ?? null);
+      if (settingsAtStart === settingsRevision.current) setTranslationEnabled(page.translationEnabled ?? null);
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...prev, ...page.translationVerdicts }));
       }
@@ -776,6 +711,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (enabled !== true && enabled !== false && enabled !== null) return;
       settingsController.abort();
       setTranslationEnabled(enabled);
+      setTranslationGeneration(++settingsRevision.current);
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
@@ -784,7 +720,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       localTail.current = cached;
       if (cached && !memory) {
         setPreview(cached.items);
-        setTranslationEnabled(cached.translationEnabled ?? null);
+        if (!settingsController.signal.aborted) setTranslationEnabled(cached.translationEnabled ?? null);
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
@@ -907,7 +843,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // place after older items were put in front
   useLayoutEffect(() => {
     scroll.applyLayout();
-  }, [items, !!working, settledPending.length, guides?.length, echoShown, deliveryLabel, scroll.applyLayout]);
+  }, [items, !!working, settledPending.length, guides?.length, echoShown, scroll.applyLayout]);
 
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
@@ -1098,7 +1034,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
     if (!hasDetails) return duration ? <span className="na-duration">{duration}</span> : null;
     return <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
-      {duration ?? "执行详情"}<ChevronRight size={12} aria-hidden="true"/>
+      {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
     </button>;
   }
 
@@ -1252,6 +1188,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         translations={translations}
         guideStatus={guideStatus}
         coreKey={hasCore ? sessionKey : undefined}
+        coreGeneration={hasCore ? translationGeneration : undefined}
         coreAuto={hasCore ? settled : undefined}
         coreDebounce={hasCore ? (!settled && running) : undefined}
         coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
@@ -1332,7 +1269,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
           {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {queueNotice}
-          {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
           {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
             preview={liveTurn?.info.provisionalId ? undefined : liveTurn?.info.preview}
             onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}

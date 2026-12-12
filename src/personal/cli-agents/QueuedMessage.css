@@ -11,6 +11,7 @@
   -webkit-tap-highlight-color: transparent;
 }
 [data-dark="1"] .na-queue-message { --queue-warning: #edb579; }
+.na-queue-message > .message-media { justify-content: flex-end; max-width: 100%; }
 .na-queue-text, .na-queue-editor {
   box-sizing: border-box;
   width: fit-content;

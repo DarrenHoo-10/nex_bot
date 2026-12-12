@@ -77,6 +77,14 @@ describe("persisted notes", () => {
     expect(latest.error).toBe("");
   });
 
+  it("saves both sides of the selection with the note", async () => {
+    await mount();
+    const context = { prefix: "可能发生", suffix: "，需要排查" };
+    await act(async () => { latest.update([note("a", "检查", { context })]); });
+    await settle();
+    expect(api.createNote).toHaveBeenCalledWith(KEY, expect.objectContaining({ context, quote: "竞态条件" }));
+  });
+
   it("runs an edit after the create it follows even when both happen before the create returns", async () => {
     let finish!: () => void;
     api.createNote.mockImplementationOnce((_key: string, n: Note) => new Promise((resolve) => { finish = () => resolve(saved(n, 1)); }));

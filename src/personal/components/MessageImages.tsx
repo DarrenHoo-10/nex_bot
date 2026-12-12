@@ -30,7 +30,7 @@ async function downloadImage(image: MessageImage): Promise<void> {
 /** Android WebView intercepts authenticated attachment previews, so every
  * client can use the same same-origin `?preview=1` URL. */
 function useMessageImage(image: MessageImage, tile: RefObject<HTMLButtonElement | null>) {
-  const source = usePersistentPreview(image.previewUrl, tile);
+  const source = usePersistentPreview(image.previewUrl, tile, image.localFile);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => { setFailed(false); }, [source]);
@@ -43,7 +43,8 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
   const { source, failed, setFailed } = useMessageImage(image, tile);
   const [dimensions, setDimensions] = useState<{ source: string; ratio: number }>();
   const ratio = !failed && dimensions?.source === source ? dimensions?.ratio : undefined;
-  const loading = !failed && (!source || (fitImage && ratio === undefined));
+  const local = !!image.localFile || (!image.url && (source?.startsWith("blob:") || source?.startsWith("data:")));
+  const loading = !local && !failed && (!source || (fitImage && ratio === undefined));
   const menuRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<{ timer: number; x: number; y: number } | undefined>(undefined);
   const suppressClick = useRef(0);
@@ -157,6 +158,7 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
       ref={tile}
       type="button"
       className={`message-image ${source ? "is-loaded" : ""} ${failed ? "is-failed" : ""} ${ratio !== undefined ? "is-fitted" : ""}`}
+      data-local={local || undefined}
       style={ratio !== undefined ? { "--message-image-ratio": ratio } as CSSProperties : undefined}
       aria-label={failed ? `图片无法显示：${image.name}` : loading ? `正在加载图片 ${image.name}` : `查看图片 ${image.name}`}
       aria-busy={loading || undefined}
@@ -184,7 +186,7 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
       onDragStart={(event) => event.preventDefault()}
     >
       {failed ? <span className="message-image-failed"><ImageOff size={20}/><span>{image.name}</span></span> : <>
-        {source && <img src={source} alt={image.alt} loading="lazy" decoding="async" draggable={false} onError={() => setFailed(true)}
+        {source && <img src={source} alt={image.alt} loading={local ? "eager" : "lazy"} decoding="async" draggable={false} onError={() => setFailed(true)}
           onLoad={fitImage ? ({ currentTarget: image }) => {
             if (image.naturalWidth && image.naturalHeight) setDimensions({ source, ratio: image.naturalWidth / image.naturalHeight });
           } : undefined}/>}

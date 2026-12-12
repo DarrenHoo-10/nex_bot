@@ -1,13 +1,45 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { cliImageId } from "../../shared/cli-images";
-import { localCacheScope, queueLocalCache, readLocalCache } from "./local-content-cache";
+import { localCacheScope, queueLocalCache, readLocalCache, sentPreview } from "./local-content-cache";
 
-export function usePersistentPreview(path: string, target: RefObject<HTMLElement | null>) {
+const localURLs = new WeakMap<Blob, { url: string; users: number }>();
+
+export function useLocalImageURL(bytes?: Blob) {
+  const [source, setSource] = useState<{ bytes: Blob; url: string }>();
+  useLayoutEffect(() => {
+    if (!bytes) { setSource(undefined); return; }
+    try {
+      const entry = localURLs.get(bytes) ?? { url: URL.createObjectURL(bytes), users: 0 };
+      localURLs.set(bytes, entry);
+      entry.users++;
+      setSource({ bytes, url: entry.url });
+      return () => {
+        entry.users--;
+        // The composer unmounts its thumbnail in the same commit that mounts the outgoing bubble.
+        queueMicrotask(() => {
+          if (entry.users || localURLs.get(bytes) !== entry) return;
+          localURLs.delete(bytes);
+          URL.revokeObjectURL(entry.url);
+        });
+      };
+    } catch {
+      const reader = new FileReader();
+      reader.onload = () => { if (typeof reader.result === "string") setSource({ bytes, url: reader.result }); };
+      reader.readAsDataURL(bytes);
+      return () => { reader.onload = null; reader.abort(); };
+    }
+  }, [bytes]);
+  return source?.bytes === bytes ? source?.url : undefined;
+}
+
+export function usePersistentPreview(path: string, target: RefObject<HTMLElement | null>, file?: File) {
   const cli = !!cliImageId(path);
   const url = cli ? path + "?preview=1" : path;
   const [preview, setPreview] = useState<{ url: string; source: string; scope: string | undefined }>();
   const scope = localCacheScope();
-  const eligible = !!scope && (cli || /^\/api\/attachments\/[a-zA-Z0-9_-]+\?preview=1(?:&compact=1)?$/.test(url));
+  const local = useMemo(() => file ?? sentPreview(scope, url), [file, scope, url]);
+  const localURL = useLocalImageURL(local);
+  const eligible = !local && !!scope && (cli || /^\/api\/attachments\/[a-zA-Z0-9_-]+\?preview=1(?:&compact=1)?$/.test(url));
   // If this image already rendered using the direct URL before `scope` initialized, keep showing
   // `url` while IndexedDB/blob hydration runs so the <img> never unmounts and reflashes.
   const directRenderedUrlRef = useRef<string | null>(null);
@@ -38,6 +70,7 @@ export function usePersistentPreview(path: string, target: RefObject<HTMLElement
     else start();
     return () => { abort.abort(); observer?.disconnect(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [eligible, scope, target, url]);
+  if (local) return localURL;
   if (!eligible) return url;
   if (preview?.url === url && preview.scope === scope) return preview.source;
   return directRenderedUrlRef.current === url ? url : undefined;

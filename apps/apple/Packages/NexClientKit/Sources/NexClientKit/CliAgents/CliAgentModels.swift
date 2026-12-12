@@ -675,8 +675,24 @@ public struct CliTranslationVerdict: Sendable, Hashable, Codable {
     public var verdict: String
     public var offerManual: Bool
     public var decidedBy: String?
-    public init(verdict: String, offerManual: Bool, decidedBy: String? = nil) {
+    public var decision: String?
+    public var policyVersion: Int?
+    public var sourceHash: String?
+    public var confidence: Double?
+    public var retryAt: Int?
+
+    public init(verdict: String, offerManual: Bool, decidedBy: String? = nil, decision: String? = nil,
+                policyVersion: Int? = nil, sourceHash: String? = nil, confidence: Double? = nil, retryAt: Int? = nil) {
         self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+        self.decision = decision; self.policyVersion = policyVersion; self.sourceHash = sourceHash
+        self.confidence = confidence; self.retryAt = retryAt
+    }
+
+    /// Streaming edits can preserve the item ID. Legacy and unversioned decisions cannot veto a new Core check.
+    public func skipsAutomaticTranslation(of source: String, now: Int) -> Bool {
+        guard policyVersion == 2, decision == "skip", sourceHash == LocalContentCache.digest(source) else { return false }
+        if let retryAt { return decidedBy == "rule" && retryAt > now }
+        return decidedBy == "jev"
     }
 }
 
@@ -685,8 +701,23 @@ public struct CliTranslationResponse: Sendable, Hashable, Codable {
     public var verdict: String?
     public var offerManual: Bool?
     public var decidedBy: String?
-    public init(translation: String? = nil, verdict: String? = nil, offerManual: Bool? = nil, decidedBy: String? = nil) {
+    public var decision: String?
+    public var policyVersion: Int?
+    public var sourceHash: String?
+    public var confidence: Double?
+    public var retryAt: Int?
+    public init(translation: String? = nil, verdict: String? = nil, offerManual: Bool? = nil, decidedBy: String? = nil,
+                decision: String? = nil, policyVersion: Int? = nil, sourceHash: String? = nil,
+                confidence: Double? = nil, retryAt: Int? = nil) {
         self.translation = translation; self.verdict = verdict; self.offerManual = offerManual; self.decidedBy = decidedBy
+        self.decision = decision; self.policyVersion = policyVersion; self.sourceHash = sourceHash
+        self.confidence = confidence; self.retryAt = retryAt
+    }
+
+    var tag: CliTranslationVerdict? {
+        guard let verdict, let offerManual else { return nil }
+        return CliTranslationVerdict(verdict: verdict, offerManual: offerManual, decidedBy: decidedBy, decision: decision,
+                                     policyVersion: policyVersion, sourceHash: sourceHash, confidence: confidence, retryAt: retryAt)
     }
 }
 

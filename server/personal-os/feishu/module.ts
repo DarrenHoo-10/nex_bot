@@ -15,12 +15,12 @@ import { wsTransportFactory, type FeishuTransport, type TransportFactory, type R
 import { feishuTools, parseToolCall, queryString } from "./tools.ts";
 import { ensureFeishuDeliverySchema, recentFeishuChatRows, postWindowExpired, retryAt, FEISHU_UUID_WINDOW_MS } from "./delivery.ts";
 import { FeishuStickerStore, type FeishuStickerView } from "./stickers.ts";
+import { decisionStatus } from "../decisions.ts";
 import {
   chooseGroupInteraction,
   type GroupInteraction,
   type JevAssessment,
   evaluatePreGate,
-  jevApiKey,
   judgeGroupMessageWithJev,
   resolveJevConfig,
   sanitizeJevPatch,
@@ -1332,13 +1332,16 @@ export class FeishuModule {
           ignore(); return;
         }
         const decider = this.options.jevDecider;
-        const apiKey = jevApiKey();
-        if (pre.decision === "allow" && !decider && !apiKey) {
+        const status = decisionStatus(this.store, "feishuInteraction");
+        if (pre.decision === "allow" && !decider && !status.available) {
           triggerReason = pre.reason;
           this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "allowed", reason: pre.reason });
         } else {
-          if (!decider && !apiKey) {
-            this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "error", reason: "no_api_key", error: "未配置 TYPESAFE_API_KEY" });
+          if (!decider && !status.available) {
+            this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName,
+              preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "error",
+              reason: status.configured ? "jev_error" : "no_api_key",
+              error: status.configured ? "Jev 暂不可用" : "未配置 TYPESAFE_API_KEY" });
             ignore(); return;
           }
           let imagePayload: { bytes: Buffer; mime: string } | undefined;
@@ -1383,7 +1386,7 @@ export class FeishuModule {
               ...(imagePayload ? { image: imagePayload } : {}),
               config: jevConfig,
             };
-            const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(judgeInput, apiKey!);
+            const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(this.store, judgeInput);
             if (this.closed || this.groupSetting(appId, chatId)?.version !== group?.version ||
                 canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(jevConfig)) return;
             const sticker = scores.sticker;
@@ -1564,7 +1567,7 @@ export class FeishuModule {
   private groupRows(appId: string, connectorId: string) {
     this.store.run("INSERT OR IGNORE INTO feishu_group_settings(app_id,chat_id,updated_at) SELECT app_id,chat_id,? FROM feishu_destinations WHERE app_id=? AND chat_type='group' AND enabled=1", now(), appId);
     const globalOverrides = this.globalJevOverrides();
-    const keyConfigured = !!jevApiKey() || !!this.options.jevDecider;
+    const keyConfigured = decisionStatus(this.store, "feishuInteraction").configured || !!this.options.jevDecider;
     return this.store.all("SELECT s.*,d.chat_id AS claimed FROM feishu_group_settings s LEFT JOIN feishu_destinations d ON d.app_id=s.app_id AND d.chat_id=s.chat_id AND d.chat_type='group' AND d.enabled=1 WHERE s.app_id=? AND s.in_group=1 ORDER BY s.name IS NULL,s.name,s.chat_id", appId)
       .map((row) => {
         const groupOverride = sanitizeJevPatch(safeJson(row.jev_config_json));
@@ -2102,7 +2105,7 @@ export class FeishuModule {
       overrides,
       version: Number(row?.version ?? 1),
       updatedAt: row?.updated_at ? Number(row.updated_at) : null,
-      apiKeyConfigured: !!jevApiKey() || !!this.options.jevDecider,
+      apiKeyConfigured: decisionStatus(this.store, "feishuInteraction").configured || !!this.options.jevDecider,
     };
   }
 

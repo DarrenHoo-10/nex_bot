@@ -91,6 +91,14 @@ final class CliAgentsTests: XCTestCase {
         ]
         XCTAssertEqual(CliTranscript.translatableReplies(explicitFinal, running: true), ["a1"])
 
+        let technical = "已完成检查。\n\n### Hook failed（P1）\n\n请用 PowerShell 运行 git push origin main。"
+        XCTAssertTrue(CliTranscript.hasEnglishCandidate(technical))
+        XCTAssertFalse(CliTranscript.canOfferManualTranslation(technical))
+        XCTAssertTrue(CliTranscript.hasEnglishCandidate("已更新 TokenDance Desktop UI 和 React。"))
+        XCTAssertTrue(CliTranscript.hasEnglishCandidate("结论：Restart now."))
+        XCTAssertFalse(CliTranscript.hasEnglishCandidate("检查完成。"))
+        XCTAssertFalse(CliTranscript.hasEnglishCandidate("请看 `src/api.ts`：\n```ts\nconst value = true;\n```\nINFO: application started"))
+        XCTAssertTrue(CliTranscript.hasEnglishCandidate("检查结果：The tests passed."))
         XCTAssertTrue(CliTranscript.canOfferManualTranslation("Please restart the server."))
         XCTAssertTrue(CliTranscript.canOfferManualTranslation("已修复。The streaming handler now translates properly."))
         XCTAssertFalse(CliTranscript.canOfferManualTranslation("已修复 `src/api.ts` 中的 React 问题。\n```ts\nconst restartServerNow = true;\n```"))
@@ -108,6 +116,47 @@ final class CliAgentsTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(page.translationVerdicts["a1"], CliTranslationVerdict(verdict: "chinese", offerManual: false, decidedBy: "jev"))
+    }
+
+    @MainActor
+    func testTranslationRevisionChangesWithoutTogglingTheService() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "translation-\(UUID().uuidString)"))
+        let model = CliAgentsModel(client: { fatalError("unexpected request") }, defaults: defaults)
+        model.applyTranslationEnabled(true, version: 1)
+        model.applyTranslationEnabled(true, version: 2)
+        model.applyTranslationEnabled(false, version: 1)
+        XCTAssertEqual(model.translationVersion, 2)
+        model.stop()
+        XCTAssertEqual(model.translationVersion, 0)
+    }
+
+    func testTranslationTagsRequireExactSourceAndRecheckExpiredFallbacks() throws {
+        let source = "检查完成，含 Emoji 🚀。"
+        let hash = LocalContentCache.digest(source)
+        var tag: [String: Any] = [
+            "verdict": "chinese", "offerManual": false, "decision": "skip", "decidedBy": "jev",
+            "policyVersion": 2, "sourceHash": hash, "confidence": 0.98,
+        ]
+        let page = try decode(CliItemsPage.self, ["items": [], "translationVerdicts": ["msg": tag]])
+        let verdict = try XCTUnwrap(page.translationVerdicts["msg"])
+        XCTAssertTrue(verdict.skipsAutomaticTranslation(of: source, now: 1_000))
+        XCTAssertFalse(verdict.skipsAutomaticTranslation(of: source + " Restart now.", now: 1_000))
+        XCTAssertEqual(verdict.confidence, 0.98)
+        let response = try decode(CliTranslationResponse.self, tag)
+        XCTAssertEqual(response.tag, verdict)
+        tag["decidedBy"] = "rule"
+        tag["retryAt"] = 1_500
+        tag.removeValue(forKey: "confidence")
+        let fallback = try XCTUnwrap(try decode(CliTranslationResponse.self, tag).tag)
+        XCTAssertTrue(fallback.skipsAutomaticTranslation(of: source, now: 1_499))
+        XCTAssertFalse(fallback.skipsAutomaticTranslation(of: source, now: 1_500))
+        tag["policyVersion"] = 1
+        XCTAssertFalse(try decode(CliTranslationVerdict.self, tag).skipsAutomaticTranslation(of: source, now: 1_000))
+        let legacy = CliTranslationVerdict(verdict: "chinese", offerManual: false, decidedBy: "rule")
+        XCTAssertFalse(legacy.skipsAutomaticTranslation(of: source, now: 1_000))
+        var needsTranslation = verdict
+        needsTranslation.decision = "translate"
+        XCTAssertFalse(needsTranslation.skipsAutomaticTranslation(of: source, now: 1_000))
     }
 
     func testOnlyPromptlessTailsGetExtendedPrefetch() {

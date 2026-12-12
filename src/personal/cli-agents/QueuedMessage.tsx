@@ -1,4 +1,6 @@
-import { useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { MessageImages } from "../components/MessageImages";
+import { parseMessageMedia } from "../message-media";
 import { Check, CornerUpRight, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
 import { CliApiError, cliErrorText, type CliQueueEntry } from "./api";
 import "./QueuedMessage.css";
@@ -40,6 +42,8 @@ function QueueBubble({ entry, engine, steerLabel, onSteer, onEdit, onWithdraw, o
   const notify = useRef(onEditingChange);
   useLayoutEffect(() => { notify.current = onEditingChange; }, [onEditingChange]);
 
+  const media = useMemo(() => parseMessageMedia(entry.text, true), [entry.text]);
+  const caption = media.images.length ? media.text : entry.text;
   const editing = draft !== null;
   useLayoutEffect(() => {
     if (editing) {
@@ -114,7 +118,8 @@ function QueueBubble({ entry, engine, steerLabel, onSteer, onEdit, onWithdraw, o
         <Action icon={Check} className="na-queue-save" type="submit" label="保存修改" disabled={busy || !!stale || !onEdit || !draft.text.trim()} />
       </div>
     </form> : <>
-      <div className="na-queue-text">{entry.text}</div>
+      <MessageImages images={media.images} fitImage/>
+      {caption && <div className="na-queue-text">{caption}</div>}
       {!terminal && <div className="na-queue-tools" aria-busy={busy}>
         <output data-warning={entry.status === "uncertain" || entry.status === "failed" ? true : undefined}>{statusDetail ?? statusLabel}</output>
         {mutable && entry.status === "pending" && steerLabel && onSteer && <Action icon={CornerUpRight} label={steerLabel} disabled={busy}

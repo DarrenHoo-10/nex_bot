@@ -857,6 +857,14 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliConversationSchema);
       this.insert("schema_migrations", { version: 90, checksum: hash(cliConversationSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=91")) this.transaction(() => {
+      const schema = `ALTER TABLE cli_agent_translation_verdicts ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN confidence REAL CHECK(confidence BETWEEN 0 AND 1);
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN retry_at INTEGER;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN selected_parts TEXT NOT NULL DEFAULT '[]';`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 91, checksum: hash(schema), applied_at: now() });
+    });
     this.db.exec("PRAGMA secure_delete=ON;");
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

@@ -614,6 +614,9 @@ public enum CliTranscript {
         pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
     )
     private static let englishWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{3,}"#)
+    private static let englishPhraseRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z'’-])[A-Za-z]+(?:['’-][A-Za-z]+)*(?:[ \t]+[A-Za-z]+(?:['’-][A-Za-z]+)*){2,}"#)
+    private static let commandStartRegex = try! NSRegularExpression(pattern: #"^\s*(?:git|npm|pnpm|yarn|npx|bun|node|python|pip|cargo|docker|kubectl|curl|sudo)\s"#)
+    private static let sentenceWordRegex = try! NSRegularExpression(pattern: #"\b(?:a|an|the|this|that|i|we|you|it|is|are|was|were|will|can|please)\b"#, options: .caseInsensitive)
     private static let hanRegex = try! NSRegularExpression(pattern: #"\p{Han}"#)
     private static let letterRegex = try! NSRegularExpression(pattern: #"\p{L}"#)
 
@@ -638,7 +641,8 @@ public enum CliTranscript {
             if let mark { fence = mark; continue }
             if indentedCodeLineRegex.firstMatch(in: line, range: range) != nil &&
                 listItemProseLineRegex.firstMatch(in: line, range: range) == nil { continue }
-            if literalProseLineRegex.firstMatch(in: line, range: range) != nil { continue }
+            if literalProseLineRegex.firstMatch(in: line, range: range) != nil ||
+                commandStartRegex.firstMatch(in: line, range: range) != nil { continue }
             let cleaned = inlineNonProseRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { out.append(cleaned) }
@@ -646,22 +650,31 @@ public enum CliTranscript {
         return out
     }
 
-    /// True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation.
-    public static func hasEnglishCandidate(_ source: String) -> Bool {
-        stripProseLines(source).contains { line in
-            let range = NSRange(line.startIndex..., in: line)
-            return englishWordRegex.firstMatch(in: line, range: range) != nil
+    private static func hasEnglishProse(_ prose: String) -> Bool {
+        let range = NSRange(prose.startIndex..., in: prose)
+        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hanRegex.firstMatch(in: prose, range: range) != nil else { return true }
+        return englishPhraseRegex.matches(in: prose, range: range).contains { match in
+            guard let bounds = Range(match.range, in: prose) else { return false }
+            let phrase = String(prose[bounds])
+            let span = NSRange(phrase.startIndex..., in: phrase)
+            guard commandStartRegex.firstMatch(in: phrase, range: span) == nil else { return false }
+            let words = phrase.split(whereSeparator: \.isWhitespace)
+            if words.count == 3 && sentenceWordRegex.firstMatch(in: phrase, range: span) == nil { return false }
+            return words.filter { $0.first?.isLowercase == true }.count >= 2
         }
     }
 
-    /// Fallback rule for exposing the manual "翻译成中文" button:
-    /// strip code blocks, inline code, links, paths, and filenames; if translatable English words
-    /// remain and Chinese characters make up less than 50% of the remaining prose letters, allow
-    /// showing the translation button.
+    public static func hasEnglishCandidate(_ source: String) -> Bool {
+        stripProseLines(source).contains { line in
+            englishWordRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+        }
+    }
+
     public static func canOfferManualTranslation(_ source: String) -> Bool {
         let prose = stripProseLines(source).joined(separator: "\n")
         let range = NSRange(prose.startIndex..., in: prose)
-        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hasEnglishProse(prose) else { return false }
         let letters = letterRegex.numberOfMatches(in: prose, range: range)
         guard letters > 0 else { return false }
         let han = hanRegex.numberOfMatches(in: prose, range: range)

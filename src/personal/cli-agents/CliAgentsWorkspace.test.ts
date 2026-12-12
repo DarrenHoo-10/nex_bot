@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache } from "../local-content-cache";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, rememberSentPreview } from "../local-content-cache";
 import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
@@ -1131,6 +1131,51 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-composer-note]")?.textContent).toBe("已发送，未确认");
   });
 
+  it.each(["idle", "running"] as const)("shows local images during a slow upload and keeps one copy through dispatch (%s)", async state => {
+    const row = session({ state, nativeId: `images-${state}` });
+    const images = ["one.png", "two.png"].map(name => new File([name], name, { type: "image/png" }));
+    const paths = images.map((_, i) => `/api/cli-agents/images/12345678-0000-4000-8000-00000000000${i}`);
+    const finish: Array<() => void> = [];
+    fixture.uploadAttachment.mockReset().mockImplementation((_key: string, file: File) => new Promise(resolve => {
+      const index = images.indexOf(file);
+      finish[index] = () => {
+        rememberSentPreview(localCacheScope(), paths[index], file);
+        resolve({ path: paths[index] });
+      };
+    }));
+    let acknowledge!: () => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise(resolve => { acknowledge = () => resolve({}); }));
+    const local = vi.spyOn(URL, "createObjectURL").mockImplementation(file => `blob:fixture-${images.indexOf(file as File)}`);
+    authorizeLocalCache({ cursor: 1, coreId: "core", bootId: "boot", privacyEpoch: 3 }, "image-owner");
+    try {
+      await mount({ devices: [device()], sessions: [row] }, row.key);
+      const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+      const box = composer.querySelector("textarea")!;
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: { files: images, items: [] } });
+      await act(async () => { box.dispatchEvent(paste); });
+      await typeText(box, "看这两张图");
+      await click(button("发送", composer));
+      const expectImages = () => {
+        expect([...transcript().querySelectorAll(".message-media img")].map(img => img.getAttribute("src"))).toEqual(["blob:fixture-0", "blob:fixture-1"]);
+        expect(transcript().textContent).toContain("看这两张图");
+        expect(transcript().textContent).not.toMatch(/正在上传|\/api\/cli-agents\/images\//);
+        expect(transcript().querySelector(".message-image-loading")).toBeNull();
+      };
+      expectImages();
+      await act(async () => finish[1]());
+      expectImages();
+      expect(fixture.sendMessage).not.toHaveBeenCalled();
+      await act(async () => finish[0]());
+      expectImages();
+      expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+      expect(fixture.sendMessage.mock.calls[0][1]).toBe(`看这两张图\n\n![one.png](${paths[0]})\n\n![two.png](${paths[1]})`);
+      if (state === "running") expect(queueRows()).toHaveLength(1);
+      await act(async () => acknowledge());
+      expectImages();
+    } finally { local.mockRestore(); clearLocalCache(); }
+  });
+
   it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one transcript bubble (%s)", async (order) => {
     const row = session({ state: "running" });
     const snapshot = snapshotQueue();
@@ -1529,12 +1574,12 @@ describe("new session", () => {
     await click(page.querySelector('button[type="submit"]'));
     const pane = container.querySelector("section.cli-pane")!;
     for (let i = 0; i < 10 && !pane.querySelector(".message-media img"); i++) await flush();
-    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     expect(pane.textContent).not.toContain(png.name);
     expect(fixture.uploadAttachment).not.toHaveBeenCalled();
 
     await act(async () => started({ key: "dev1:claude:new-image" }));
-    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     expect(fixture.sendMessage).not.toHaveBeenCalled();
     await act(async () => uploaded({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" }));
     expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:new-image", "![local-shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)", expect.objectContaining({ delivery: "send" }));

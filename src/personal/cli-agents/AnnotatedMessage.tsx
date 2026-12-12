@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { createPortal } from "react-dom";
 import { ArrowUp, Copy, MessageSquarePlus, MessageSquareText, Trash2 } from "lucide-react";
 import type { Note } from "./WorkbenchReview";
+import { noteContext, noteOffset } from "./note-anchor";
 
 interface PinLayout {
   note: Note;
@@ -25,7 +26,7 @@ function samePins(a: readonly PinLayout[], b: readonly PinLayout[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (
-      a[i].note.id !== b[i].note.id
+      a[i].note !== b[i].note
       || a[i].num !== b[i].num
       || a[i].draft !== b[i].draft
       || Math.round(a[i].left) !== Math.round(b[i].left)
@@ -91,22 +92,25 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       if (!el || !root) return;
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const nodes: Array<{ text: Node; offset: number }> = [];
-      let at = 0;
+      let rendered = "";
       for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-        nodes.push({ text, offset: at });
-        at += text.textContent?.length || 0;
+        nodes.push({ text, offset: rendered.length });
+        rendered += text.textContent ?? "";
       }
       const rootRect = root.getBoundingClientRect();
       const ranges: Range[] = [];
       const nextPins: PinLayout[] = [];
       for (const entry of activeNotes) {
         const { note } = entry;
-        const start = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) > note.start);
-        const end = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) >= note.end);
+        const from = noteOffset(rendered, note);
+        if (from === undefined) continue;
+        const to = from + note.quote.length;
+        const start = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) > from);
+        const end = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) >= to);
         if (!start || !end) continue;
         const r = document.createRange();
-        r.setStart(start.text, note.start - start.offset);
-        r.setEnd(end.text, note.end - end.offset);
+        r.setStart(start.text, from - start.offset);
+        r.setEnd(end.text, to - end.offset);
         if (r.toString() !== note.quote) continue;
         ranges.push(r);
         const rawRects = typeof r.getClientRects === "function" ? Array.from(r.getClientRects()) : [];
@@ -152,12 +156,17 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     before.selectNodeContents(el);
     before.setEnd(range.startContainer, range.startOffset);
     const start = before.toString().length;
+    const end = start + quote.length;
+    const rendered = el.textContent ?? "";
     const box = range.getBoundingClientRect();
-    const found = own.find((n) => n.start === start && n.quote === quote);
+    const found = own.find((n) => n.quote === quote && noteOffset(rendered, n) === start);
     setError("");
     setBody(found?.body || "");
     setEdit({
-      note: found || { id: crypto.randomUUID(), message: id, start, end: start + quote.length, quote, body: "", num: Math.max(0, ...notes.map((n) => n.num)) + 1 },
+      note: found || {
+        id: crypto.randomUUID(), message: id, start, end, quote, context: noteContext(rendered, start, end),
+        body: "", num: Math.max(0, ...notes.map((n) => n.num)) + 1,
+      },
       x: box.left,
       top: box.top,
       bottom: box.bottom,
@@ -226,9 +235,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     getSelection()?.removeAllRanges();
   }
 
-  const anchoredIds = new Set(pins.map((p) => p.note.id));
-  const fallbackNotes = own.filter((n) => !anchoredIds.has(n.id));
-
   const openExisting = (note: Note, anchorEl: HTMLElement) => {
     if (edit?.writing && edit.note.id === note.id) {
       setEdit(null);
@@ -295,25 +301,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
           {pin.num}
         </button>
       ))}
-      {fallbackNotes.length > 0 && (
-        <div className="na-ann-fallback">
-          {fallbackNotes.map((n) => {
-            const num = indexById?.get(n.id) ?? n.num;
-            return (
-              <button
-                key={n.id}
-                type="button"
-                className="na-ann-badge is-inline"
-                data-active={edit?.writing && edit.note.id === n.id ? "1" : undefined}
-                title={`${n.quote} — ${n.body}`}
-                onClick={(e) => openExisting(n, e.currentTarget)}
-              >
-                {num}
-              </button>
-            );
-          })}
-        </div>
-      )}
       {edit && createPortal(
         <div
           ref={editor}

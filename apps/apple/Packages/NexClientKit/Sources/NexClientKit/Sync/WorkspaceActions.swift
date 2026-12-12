@@ -620,13 +620,13 @@ extension WorkspaceStore {
     public func listModels(connectionID: String) async throws -> ModelCatalog { try await act(refresh: false) { try await client.listModels(connectionID: connectionID) } }
     public func cliTranslationSettings() async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.cliTranslationSettings() }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
     }
 

@@ -36,7 +36,7 @@ private struct CliSupervisionBody: Encodable { let settings: Settings
     struct Settings: Encodable { let transientRetry: Bool?; let usageLimit: Bool?; let wakeup: Bool?; let triage: Bool?; let decide: Bool?; let wake: Bool? }
 }
 
-public struct CliTranslationSelection: Codable, Sendable {
+public struct CliTranslationSelection: Codable, Sendable, Equatable {
     public let connectionId: String
     public let model: String
 
@@ -45,7 +45,7 @@ public struct CliTranslationSelection: Codable, Sendable {
     }
 }
 
-public struct CliTranslationSettings: Decodable, Sendable {
+public struct CliTranslationSettings: Decodable, Sendable, Equatable {
     public let selection: CliTranslationSelection?
     public let available: Bool
     public let version: Int
@@ -297,6 +297,10 @@ extension CoreClient {
     }
 
     public func cliUploadImage(key: CliSessionKey, image: CliImageUpload) async throws -> String {
+        try await cliUploadMedia(key: key, image: image).reference
+    }
+
+    func cliUploadMedia(key: CliSessionKey, image: CliImageUpload) async throws -> (path: String, reference: String) {
         let maxBytes = image.isVideo ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
         guard !image.data.isEmpty, image.data.count <= maxBytes else {
             throw CoreError(kind: .http, message: image.isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 5 MB", status: 413)
@@ -309,7 +313,7 @@ extension CoreClient {
             throw CoreError(kind: .unsupported, message: image.isVideo ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片")
         }
         let name = String(image.name.map { "[]\\\r\n".contains($0) ? "_" : $0 })
-        return "![\(name)](\(result.path))"
+        return (result.path, "![\(name)](\(result.path))")
     }
 
     public func cliDownloadImage(_ path: String, workspaceID: String? = nil) async throws -> Data {

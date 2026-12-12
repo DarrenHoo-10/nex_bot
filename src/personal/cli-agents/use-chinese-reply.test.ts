@@ -6,8 +6,10 @@ import { isEnglishReply, resetReplyTranslations, splitReply, STABLE_MS } from ".
 
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", { "data-testid": "rich" }, value) }));
 
-import { canOfferManualCliTranslation, hasTranslatableEnglishCandidate, translatableCliReplies, type CliSessionKey } from "../../../shared/cli-agents";
+import { CLI_TRANSLATION_POLICY_VERSION, canOfferManualCliTranslation, hasCliTranslationText, hasTranslatableEnglishCandidate, translatableCliReplies, type CliSessionKey } from "../../../shared/cli-agents";
 import { CORE_STREAM_STABLE_MS, ReplyText } from "./TranscriptView";
+import { AnnotatedMessage } from "./AnnotatedMessage";
+import { noteContext } from "./note-anchor";
 
 const ENGLISH = "Please restart the server and check the logs again.";
 const zh = (text: string) => `[中]${text}`;
@@ -31,6 +33,15 @@ async function advance(ms: number) {
 }
 const shown = () => container.querySelector("[data-testid=rich]")?.textContent;
 const button = () => container.querySelector("button")?.textContent ?? "";
+
+function skipTagFor(source: string) {
+  vi.stubGlobal("crypto", { subtle: { digest: async (_algorithm: string, data: Uint8Array) =>
+    new Uint8Array(32).fill(new TextDecoder().decode(data) === source ? 0xab : 0).buffer } });
+  return {
+    verdict: "chinese", offerManual: false, decidedBy: "jev", decision: "skip",
+    policyVersion: CLI_TRANSLATION_POLICY_VERSION, sourceHash: "ab".repeat(32), confidence: 0.98,
+  } as const;
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -182,7 +193,7 @@ describe("Core reply translation", () => {
     const chineseWithCode = "已修复 `src/api.ts` 中的 React 问题。\n```ts\nconst restartServerNow = true;\n```";
     await act(async () => { root.render(createElement(ReplyText, { source: chineseWithCode, local: false, core })); });
     expect(container.querySelector("button")).toBeNull();
-    expect(hasTranslatableEnglishCandidate(chineseWithCode)).toBe(true);
+    expect(hasTranslatableEnglishCandidate(chineseWithCode)).toBe(false);
     expect(canOfferManualCliTranslation(chineseWithCode)).toBe(false);
     expect(canOfferManualCliTranslation("请看下面：\n```ts\nconst unclosedStreamingCode = 1;")).toBe(false);
     expect(canOfferManualCliTranslation("已修复。The streaming handler now translates properly.")).toBe(true);
@@ -191,6 +202,36 @@ describe("Core reply translation", () => {
     expect(canOfferManualCliTranslation("已更新 collector-sidecar.test.ts 和 build.gradle.kts 中的配置。\n```ts\nconst fallbackRuleEnabled = true;\n```")).toBe(false);
     // Chinese ratio < 50% after stripping code blocks & filenames exposes translation as fallback.
     expect(canOfferManualCliTranslation("已修好。The worker now persists verdicts in collector-sidecar.test.ts.")).toBe(true);
+  });
+
+  it("asks Core silently about mixed technical text and keeps the strict local fallback", async () => {
+    install("available");
+    const fetchTranslation = vi.fn<typeof fetch>();
+    let finish!: (response: Response) => void;
+    fetchTranslation.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    const source = "检查完毕。\n\n### Hook failed（P1）\n\n已检查 PowerShell 配置。\n\ngit push origin main";
+    const verdict = skipTagFor(source);
+    expect(hasCliTranslationText(source)).toBe(true);
+    expect(hasTranslatableEnglishCandidate(source)).toBe(false);
+    expect(canOfferManualCliTranslation(source)).toBe(false);
+    expect(hasTranslatableEnglishCandidate("修复了 TokenDance Desktop 的 bug")).toBe(false);
+    expect(hasTranslatableEnglishCandidate("检查结果：The tests passed.")).toBe(true);
+    await render(source);
+    await advance(STABLE_MS + 10);
+    expect(availability).not.toHaveBeenCalled();
+    const core = {
+      key: "fixture:claude:session" as CliSessionKey, id: "technical",
+      verdict: { verdict: "non_chinese" as const, offerManual: true, decidedBy: "rule" as const },
+    };
+    await act(async () => { root.render(createElement(ReplyText, { source: "已完成。\n```sh\nnpm run build\n```", core })); });
+    expect(fetchTranslation).not.toHaveBeenCalled();
+    await act(async () => { root.render(createElement(ReplyText, { source, core, actions: true })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    expect(shown()).toBe(source);
+    expect(container.querySelector(".na-original")).toBeNull();
+    await act(async () => finish(Response.json({ ...verdict, translation: null })));
+    expect(container.querySelector(".na-reply-actions")?.textContent).toBe("复制");
   });
 
   it("hides the manual button when Jev/Core returns a chinese verdict and skips redundant requests for persisted verdicts", async () => {
@@ -203,22 +244,74 @@ describe("Core reply translation", () => {
     }));
     vi.stubGlobal("fetch", fetchTranslation);
 
-    const text = "修复了 TokenDance Desktop 的 bug";
+    const text = "示例句：The worker is updating the cache.";
     const autoCore = { key: "fixture:claude:session" as CliSessionKey, id: "jev-zh-1", auto: true };
     await act(async () => { root.render(createElement(ReplyText, { source: text, local: false, core: autoCore })); });
     expect(fetchTranslation).toHaveBeenCalledTimes(1);
     expect(container.querySelector("button")).toBeNull();
 
-    // A persisted chinese verdict from GET /items prevents re-requesting /translate and keeps the button hidden.
+    const source = "示例句：The task has already finished.";
     const persistedCore = {
       key: "fixture:claude:session" as CliSessionKey,
       id: "jev-zh-2",
       auto: true,
-      verdict: { verdict: "chinese" as const, offerManual: false, decidedBy: "jev" as const },
+      verdict: skipTagFor(source),
     };
-    await act(async () => { root.render(createElement(ReplyText, { source: "已处理 TokenDance Desktop UI 问题", local: false, core: persistedCore })); });
+    await act(async () => { root.render(createElement(ReplyText, { source, local: false, core: persistedCore })); });
+    await advance(60_000);
     expect(fetchTranslation).toHaveBeenCalledTimes(1);
     expect(container.querySelector("button")).toBeNull();
+    fetchTranslation.mockResolvedValueOnce(Response.json({ translation: "检查日志。" }));
+    await act(async () => { root.render(createElement(ReplyText, { source: "Check the logs.", core: persistedCore })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(2);
+    expect(shown()).toBe("检查日志。");
+  });
+
+  it("rechecks a provisional skip, honors Jev over a grammar guess and reloads after switching translation models", async () => {
+    const source = "提示：Retry later.";
+    const skip = skipTagFor(source);
+    const core = {
+      key: "fixture:codex:session" as CliSessionKey, id: "retry",
+      verdict: { ...skip, decidedBy: "rule" as const, retryAt: Date.now() + 4_000 },
+    };
+    const approved = { ...skip, decision: "translate", verdict: "non_chinese", offerManual: true };
+    const fetchTranslation = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...approved, translation: "提示：稍后重试。" }))
+      .mockResolvedValueOnce(Response.json({ ...approved, translation: "提示：请稍后再试。" }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    await act(async () => { root.render(createElement(ReplyText, { source, core })); });
+    await advance(3_999);
+    expect(fetchTranslation).not.toHaveBeenCalled();
+    expect(shown()).toBe(source);
+    expect(button()).toBe("");
+    await advance(1);
+    expect(shown()).toBe("提示：稍后重试。");
+    await advance(60_000);
+    expect(fetchTranslation).toHaveBeenCalledTimes(1);
+    await act(async () => { root.render(createElement(ReplyText, { source, core: { ...core, generation: 2 } })); });
+    expect(fetchTranslation).toHaveBeenCalledTimes(2);
+    expect(shown()).toBe("提示：请稍后再试。");
+  });
+
+  it("drops expired fallback translations when Jev decides to skip and never reuses a legacy rule tag", async () => {
+    const source = "检查完毕。Hook failed";
+    const skip = skipTagFor(source);
+    const core = {
+      key: "fixture:claude:session" as CliSessionKey, id: "fallback",
+      verdict: { verdict: "chinese" as const, offerManual: false, decidedBy: "rule" as const },
+    };
+    const fetchTranslation = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...skip, decision: "translate", verdict: "non_chinese", decidedBy: "rule",
+        translation: "检查完毕。Hook 失败", retryAt: Date.now() + 4_000 }))
+      .mockResolvedValueOnce(Response.json({ ...skip, translation: null }));
+    vi.stubGlobal("fetch", fetchTranslation);
+    await act(async () => { root.render(createElement(ReplyText, { source, core })); });
+    expect(shown()).toBe("检查完毕。Hook 失败");
+    await advance(4_000);
+    expect(shown()).toBe(source);
+    expect(button()).toBe("");
+    await advance(60_000);
+    expect(fetchTranslation).toHaveBeenCalledTimes(2);
   });
 
   it("marks settled streaming blocks translatable while leaving the active tail pending", () => {
@@ -245,6 +338,37 @@ describe("Core reply translation", () => {
 });
 
 describe("ReplyText Chinese reading", () => {
+  it("keeps one footer outside the annotated body and reanchors the quote in both languages", async () => {
+    const source = "Please check Widget again.";
+    const supplied = "请检查 Widget。";
+    const start = supplied.indexOf("Widget");
+    const note = {
+      id: "n1", message: "a1", num: 1, quote: "Widget", body: "检查版本", start, end: start + 6,
+      context: noteContext(supplied, start, start + 6),
+    };
+    const missing = { ...note, id: "n2", num: 2, quote: "查看中文" };
+    const bounds = vi.spyOn(window.Range.prototype, "getBoundingClientRect").mockImplementation(function (this: Range) {
+      return new DOMRect(this.startOffset, 20, 30, 10);
+    });
+    try {
+      await act(async () => { root.render(createElement(ReplyText, {
+        source, supplied, actions: true, onBranch: vi.fn(), execution: createElement("button", null, "执行详情"),
+        after: createElement("aside", null, "交付物"),
+        wrapContent: children => createElement(AnnotatedMessage, { id: "a1", notes: [note, missing], onNotes: vi.fn(), children }),
+      })); });
+      const footer = container.querySelector(".na-reply-actions")!;
+      expect(footer.previousElementSibling?.textContent).toBe("交付物");
+      expect([...footer.querySelectorAll("button")].map(b => b.textContent)).toEqual(["查看原文", "复制", "分支", "执行详情"]);
+      const pin = () => container.querySelector<HTMLElement>(".na-ann-badge")!;
+      for (const text of [supplied, source, supplied]) {
+        if (shown() !== text) await act(async () => { footer.querySelector("button")!.click(); });
+        expect(shown()).toBe(text);
+        expect(container.querySelectorAll(".na-ann-badge")).toHaveLength(1);
+        expect(pin().style.left).toBe(`${text.indexOf("Widget") + 30}px`);
+      }
+    } finally { bounds.mockRestore(); }
+  });
+
   it("translates automatically once the text is stable and offers the original", async () => {
     install("available");
     await render(ENGLISH);

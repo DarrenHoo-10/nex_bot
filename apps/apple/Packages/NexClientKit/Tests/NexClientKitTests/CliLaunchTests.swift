@@ -110,6 +110,26 @@ final class CliLaunchModelTests: XCTestCase {
         return (model, stub)
     }
 
+    func testLocalImageEchoAndUploadedPathUseTheSameBytes() async throws {
+        let stub = StubCore()
+        let path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000"
+        stub.handle { request in
+            if request.method == "POST", request.path == "/api/cli-agents/images" { return .json(["path": path]) }
+            return .json(["error": "unexpected image download"], status: 404)
+        }
+        let client = stub.client()
+        let model = CliAgentsModel(client: { client }, defaults: UserDefaults(suiteName: "cli-preview-\(UUID().uuidString)")!)
+        let image = CliImageUpload(name: "local.png", data: Data([137, 80, 78, 71]))
+        let message = try await model.imageMessage("d1:claude:s1", text: "检查", images: [image])
+        XCTAssertEqual(message, "检查\n\n![local.png](\(path))")
+        let preview = try await model.downloadImage(path)
+        XCTAssertEqual(preview, image.data)
+        XCTAssertEqual(stub.recorded().count, 1)
+        let launch = model.launch(CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/work/app", images: [image]))
+        XCTAssertEqual(model.echoes[launch]?.localImages, [image])
+        model.stop()
+    }
+
     func testLaunchShowsAtOnceThenHandsOverToTheSession() async {
         let core = LaunchCore()
         core.sendNotFound = 2

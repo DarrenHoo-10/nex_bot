@@ -44,7 +44,7 @@ struct AgentQueuedBubble: View {
     @FocusState private var focused: Bool
 
     private var caption: String {
-        if message.uploading { return "正在上传附件" }
+        if message.uploading { return "" }
         switch status {
         case "claimed": return "投递中"
         case "uncertain": return codex ? "Codex 投递待确认，请勿重复发送" : "待确认"

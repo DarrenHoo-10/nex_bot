@@ -25,7 +25,9 @@ import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameW
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer, transferComposerDraft } from "./Composer";
+import { Composer, transferComposerDraft, type ComposerProps } from "./Composer";
+import type { AttachmentPreview } from "./composer-additions";
+import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
@@ -90,6 +92,14 @@ export interface CliAgentsWorkspaceProps {
   /** Keep directory state without mounting a second interactive workspace. */
   active?: boolean;
   stream?: CliStream;
+}
+
+function SideDraftComposer(props: ComposerProps) {
+  const [preview, setPreview] = useState<AttachmentPreview | null>(null);
+  return <section className="na-side-blank">
+    {preview && <div className="cli-transcript"><EchoMessage {...preview}/></div>}
+    <Composer {...props} onUploadPreview={setPreview}/>
+  </section>;
 }
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
@@ -615,9 +625,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
                   onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
                 : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={canForkCliSession(side, devices.find(d => d.id===side.deviceId)) ? () => forkCliSession(side) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
-                : sideDraft && <section className="na-side-blank"><Composer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
+                : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/></section>)}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>)}
             </aside>}
           </div>
           </ExecutionDock.Provider>

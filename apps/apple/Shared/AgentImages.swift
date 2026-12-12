@@ -451,7 +451,7 @@ struct AgentImageMessage: View {
                 if !images.isEmpty || !localImages.isEmpty {
                     OutlineFlow(spacing: 6, trailing: true) {
                         ForEach(localImages) { image in
-                            AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data })
+                            AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data }, local: true)
                         }
                         ForEach(images, id: \.path) { item in
                             mediaTile(name: item.name, path: item.path)
@@ -809,6 +809,7 @@ private struct AgentImagePreview: View {
     let path: String
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var local = false
     @State private var thumbnail: CGImage?
     @State private var data: Data?
     @State private var failed = false
@@ -838,7 +839,7 @@ private struct AgentImagePreview: View {
                     RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.card)
                         .overlay {
                             if failed { Image(systemName: "photo").foregroundStyle(Theme.muted) }
-                            else { ProgressView().controlSize(.small) }
+                            else if !local { ProgressView().controlSize(.small) }
                         }
                         .frame(width: bounds.width, height: bounds.height)
                 }

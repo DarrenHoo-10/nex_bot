@@ -502,8 +502,8 @@ struct AgentSessionDetail: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
             .agentFileLinks(model: model, key: key)
-            .onChange(of: workspace.cliTranslationEnabled, initial: true) { _, enabled in
-                if let enabled { model.applyTranslationEnabled(enabled) }
+            .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
+                if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
             }
 
             if !cards.isEmpty {
@@ -1735,7 +1735,7 @@ private struct AgentTranscript: View {
                                         if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                                         if let block = entry.block {
                                             rendered(block, conclusions: display.conclusions, translatable: translatable,
-                                                     translate: t.loaded && t.translationEnabled, lastUserId: display.lastUserId, footer: entry.footer)
+                                                     translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), lastUserId: display.lastUserId, footer: entry.footer)
                                                 .id(block.id == entry.id ? "content:" + block.id : block.id)
                                         } else if let footer = entry.footer { footer }
                                     }
@@ -1777,7 +1777,6 @@ private struct AgentTranscript: View {
                                 }
                                 if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                if uploading { Text("正在上传附件").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                                 if let working {
                                     AgentWorkingRow(engine: engine, label: working, byline: awaiting || !display.seenAssistant,
                                                     preview: live?.preview, openDetails: liveTarget.map { target in
@@ -2181,6 +2180,7 @@ private struct AgentTranscript: View {
                 try await model.translateReplyOutcome(key, item: item, manual: trigger == .manual, settled: trigger == .settled)
             } : nil,
             persistedVerdict: model.transcripts[key]?.translationVerdicts[block.id],
+            translationVersion: model.translationVersion,
             autoTranslate: settled,
             debounceTranslate: !settled && running,
             actions: conclusions.contains(block.id),
@@ -2192,6 +2192,33 @@ private struct AgentTranscript: View {
             onNote: conclusions.contains(block.id) ? onNote : nil,
             footer: footer
         )
+    }
+}
+
+private struct AgentReplyActionLabel: View {
+    let title: String
+    var symbol: String? = nil
+    var busy = false
+    var disclosure = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if busy {
+                ProgressView().controlSize(.mini)
+            } else if let symbol {
+                Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+            }
+            Text(title).lineLimit(1)
+            if disclosure { Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium)) }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 4)
+        #if os(macOS)
+        .frame(minHeight: 24)
+        #else
+        .frame(minHeight: 36)
+        #endif
+        .contentShape(Rectangle())
     }
 }
 
@@ -2208,16 +2235,12 @@ private struct AgentTurnFooter: View {
     @ViewBuilder var durationLink: some View {
         if let open {
             Button(action: open) {
-                HStack(spacing: 4) {
-                    Text(duration ?? "执行详情").lineLimit(1)
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium))
-                }
-                .contentShape(Rectangle())
+                AgentReplyActionLabel(title: duration ?? "执行详情", disclosure: true)
             }
-            .font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
+            .foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
             .help("执行详情").accessibilityLabel(duration.map { $0 + "，执行详情" } ?? "执行详情")
         } else if let duration {
-            Text(duration).font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+            AgentReplyActionLabel(title: duration).foregroundStyle(Theme.nexAgentMuted)
         }
     }
 }
@@ -2232,6 +2255,7 @@ private struct AgentBlockView: View {
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
     var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
     var persistedVerdict: CliTranslationVerdict? = nil
+    var translationVersion: Int = 0
     var autoTranslate = true
     var debounceTranslate = false
     var actions = true
@@ -2274,6 +2298,7 @@ private struct AgentBlockView: View {
                 if let footer { footer }
             } else {
                 AgentReplyText(item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo, translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate, debounceTranslate: debounceTranslate, actions: actions, branching: branching, branch: branch, onNote: onNote, footer: footer)
+                    .id(translationVersion)
             }
         case .activity: EmptyView()
         case .notice(_, let level, let text):
@@ -2296,16 +2321,15 @@ private struct AgentReplyText: View {
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     var footer: AgentTurnFooter? = nil
-    @State private var translatedSource = ""
-    @State private var translatedText: String?
-    @State private var checkedSource = ""
-    @State private var verdictSource = ""
-    @State private var serverOfferManual: Bool?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var responseSource = ""
+    @State private var response: CliTranslationResponse?
     @State private var originalSource = ""
     @State private var statusSource = ""
     @State private var status: TranslationStatus = .idle
     @State private var manualSource = ""
     @State private var manualAttempt = 0
+    @State private var completedManualAttempt = 0
     @State private var copied = false
 
     private enum TranslationMode: Equatable { case none, auto, debounce, manual }
@@ -2314,20 +2338,36 @@ private struct AgentReplyText: View {
         let source: String
         let mode: TranslationMode
         let attempt: Int
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.mode == rhs.mode && lhs.attempt == rhs.attempt && lhs.source.utf8.elementsEqual(rhs.source.utf8)
+        }
     }
 
-    private var translation: String? { translatedSource == item.text ? translatedText : nil }
+    private var currentResponse: CliTranslationResponse? {
+        translate != nil && responseSource.utf8.elementsEqual(item.text.utf8) ? response : nil
+    }
+    private var translation: String? {
+        guard let text = currentResponse?.translation, !text.isEmpty, text != item.text else { return nil }
+        return text
+    }
     private var showingOriginal: Bool { originalSource == item.text }
-    private var currentStatus: TranslationStatus { statusSource == item.text ? status : .idle }
-    private var currentManualAttempt: Int { manualSource == item.text ? manualAttempt : 0 }
+    private var currentStatus: TranslationStatus { translate != nil && statusSource == item.text ? status : .idle }
+    private var currentManualAttempt: Int { manualSource.utf8.elementsEqual(item.text.utf8) ? manualAttempt : 0 }
     private var displayedText: String { showingOriginal ? item.text : translation ?? item.text }
     private var resolvedOfferManual: Bool {
-        if verdictSource == item.text, let serverOfferManual { return serverOfferManual }
-        if let persistedVerdict { return persistedVerdict.offerManual }
+        if let outcome = currentResponse {
+            if outcome.decision == "skip" { return false }
+            if outcome.decision == "translate" { return outcome.offerManual == true }
+            if outcome.offerManual == false { return false }
+            return CliTranscript.canOfferManualTranslation(item.text)
+        }
+        guard !autoTranslate else { return false }
+        if persistedVerdict?.skipsAutomaticTranslation(of: item.text, now: Int(Date().timeIntervalSince1970 * 1000)) == true { return false }
         return CliTranscript.canOfferManualTranslation(item.text)
     }
     private var taskMode: TranslationMode {
-        guard translate != nil else { return .none }
+        guard translate != nil, scenePhase != .background else { return .none }
         if currentManualAttempt > 0 { return .manual }
         if autoTranslate { return .auto }
         return debounceTranslate ? .debounce : .none
@@ -2337,9 +2377,8 @@ private struct AgentReplyText: View {
     }
 
     private func triggerManual() {
-        let next = manualSource == item.text ? manualAttempt + 1 : 1
         manualSource = item.text
-        manualAttempt = next
+        manualAttempt += 1
     }
 
     @ViewBuilder
@@ -2348,139 +2387,127 @@ private struct AgentReplyText: View {
             Button {
                 originalSource = showingOriginal ? "" : item.text
             } label: {
-                Label(showingOriginal ? "查看中文" : "查看原文", systemImage: "globe")
+                AgentReplyActionLabel(title: showingOriginal ? "查看中文" : "查看原文", symbol: "globe")
             }
-            .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent)
         } else if currentStatus == .working {
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
-                Text("正在翻译…")
-            }
-            .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-        } else if currentStatus == .failed {
-            Button {
-                triggerManual()
-            } label: {
-                Label("重试翻译", systemImage: "globe")
-            }
-            .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent)
+            AgentReplyActionLabel(title: "正在翻译…", busy: true)
         } else if currentStatus == .empty {
-            Text("无需翻译")
-                .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-        } else if translate != nil && resolvedOfferManual {
-            Button {
-                triggerManual()
-            } label: {
-                Label("翻译成中文", systemImage: "globe")
+            AgentReplyActionLabel(title: "无需翻译")
+        } else {
+            Button(action: triggerManual) {
+                AgentReplyActionLabel(title: currentStatus == .failed ? "重试翻译" : "翻译成中文", symbol: "globe")
             }
-            .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent)
+        }
+    }
+
+    @ViewBuilder
+    private var conclusionActions: some View {
+        Button {
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(displayedText, forType: .string)
+            #else
+            UIPasteboard.general.string = displayedText
+            #endif
+            copied = true
+            Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                copied = false
+            }
+        } label: {
+            AgentReplyActionLabel(title: copied ? "已复制" : "复制", symbol: copied ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(copied ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+        }
+        .help(copied ? "已复制" : "复制").accessibilityLabel("复制")
+        if let branch {
+            Button { branch(item.id) } label: {
+                AgentReplyActionLabel(title: branching ? "分支中…" : "分支", symbol: "arrow.triangle.branch", busy: branching)
+            }
+            .disabled(branching)
+            .help("分支到新会话").accessibilityLabel("分支到新会话")
+        }
+        if let onNote {
+            Button {
+                var quoted = item
+                quoted.text = displayedText
+                onNote(quoted)
+            } label: {
+                AgentReplyActionLabel(title: "笔记", symbol: "note.text.badge.plus")
+            }
+            .help("添加到会话笔记").accessibilityLabel("记笔记")
         }
     }
 
     var body: some View {
+        let showTranslation = translation != nil || currentStatus != .idle || (translate != nil && resolvedOfferManual)
         VStack(alignment: .leading, spacing: 4) {
             AgentImageMessage(text: displayedText, markdown: true, load: load, loadOriginal: loadOriginal, loadVideo: loadVideo)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            translationControl
             if let pages = footer?.pages, !pages.isEmpty { AgentPageCards(paths: pages) }
-            if actions {
-                HStack(spacing: 14) {
-                    Button {
-                        #if os(macOS)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(displayedText, forType: .string)
-                        #else
-                        UIPasteboard.general.string = displayedText
-                        #endif
-                        copied = true
-                        Task {
-                            try? await Task.sleep(for: .milliseconds(1500))
-                            copied = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11.5, weight: .medium))
-                            Text(copied ? "已复制" : "复制")
-                        }
-                        .foregroundStyle(copied ? Theme.nexAgentAccent : Theme.nexAgentMuted.opacity(0.78))
-                    }
-                    .help(copied ? "已复制" : "复制")
-                    .accessibilityLabel("复制")
-                    if let branch {
-                        Button { branch(item.id) } label: {
-                            HStack(spacing: 4) {
-                                if branching {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.triangle.branch")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                Text(branching ? "分支中…" : "分支")
-                            }
-                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
-                        }
-                        .disabled(branching)
-                        .help("分支到新会话").accessibilityLabel("分支到新会话")
-                    }
-                    if let onNote {
-                        Button { onNote(item) } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "note.text.badge.plus")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                Text("笔记")
-                            }
-                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.78))
-                        }
-                        .help("添加到会话笔记").accessibilityLabel("记笔记")
-                    }
+            if actions || showTranslation || footer?.open != nil || footer?.duration != nil {
+                OutlineFlow(spacing: 8) {
+                    if showTranslation { translationControl }
+                    if actions { conclusionActions }
                     if let footer { footer.durationLink }
                 }
-                .buttonStyle(.borderless).font(.system(size: 12))
-                .padding(.top, 5)
-            } else if let footer { footer.durationLink }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.top, 3)
+            }
         }
         .task(id: taskRequest) {
-            guard let request = taskRequest, let translate else { return }
-            let manual = request.mode == .manual
-            let debounced = request.mode == .debounce
-            if !manual && persistedVerdict?.verdict == "chinese" { return }
-            if !manual && checkedSource == request.source { return }
-            if translatedSource == request.source, translatedText != nil { return }
-            if !manual && !CliTranscript.hasEnglishCandidate(request.source) { return }
-            if manual && request.source.range(of: "[A-Za-z]{3,}", options: .regularExpression) == nil {
-                statusSource = request.source
-                status = .empty
-                return
-            }
-            if debounced {
-                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
-            }
+            if let request = taskRequest { await refreshTranslation(request) }
+        }
+    }
+
+    private func refreshTranslation(_ request: Request) async {
+        guard let translate else { return }
+        let manual = request.mode == .manual
+        let trigger: AgentTranslateTrigger = manual ? .manual : request.mode == .debounce ? .settled : .auto
+        var retryAt: Int?
+        if manual {
+            guard request.attempt != completedManualAttempt else { return }
             statusSource = request.source
             status = .working
+        } else {
+            guard CliTranscript.hasEnglishCandidate(request.source) else { return }
+            let now = Int(Date().timeIntervalSince1970 * 1000)
+            if let tag = persistedVerdict, tag.skipsAutomaticTranslation(of: request.source, now: now) {
+                response = nil
+                guard let due = tag.retryAt else { return }
+                retryAt = due
+            } else if request.mode == .debounce {
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            }
+        }
+        while !Task.isCancelled {
+            if let due = retryAt {
+                // Clock skew or an already-expired server deadline must not turn into a hot loop.
+                let remaining = max(0, due) - Int(Date().timeIntervalSince1970 * 1000)
+                let wait = remaining > 0 ? min(max(remaining, 1_000), 3_600_000) : 60_000
+                do { try await Task.sleep(for: .milliseconds(wait)) } catch { return }
+            }
             do {
-                let trigger: AgentTranslateTrigger = manual ? .manual : debounced ? .settled : .auto
                 let outcome = try await translate(item, trigger)
                 guard !Task.isCancelled else { return }
-                if let result = outcome.translation, !result.isEmpty, result != request.source {
-                    translatedSource = request.source
-                    translatedText = result
-                    checkedSource = request.source
-                    statusSource = request.source
-                    status = .idle
-                } else {
-                    if outcome.verdict != nil {
-                        checkedSource = request.source
-                        verdictSource = request.source
-                        serverOfferManual = outcome.offerManual == true
-                    }
-                    statusSource = request.source
-                    status = manual ? .empty : .idle
+                responseSource = request.source
+                response = outcome
+                if manual {
+                    completedManualAttempt = request.attempt
+                    status = translation == nil ? .empty : .idle
+                    return
                 }
+                guard let due = outcome.retryAt else { return }
+                retryAt = due
             } catch {
                 guard !Task.isCancelled else { return }
-                statusSource = request.source
-                status = .failed
+                if manual {
+                    completedManualAttempt = request.attempt
+                    status = .failed
+                } else if retryAt != nil {
+                    response = nil
+                }
+                return
             }
         }
     }

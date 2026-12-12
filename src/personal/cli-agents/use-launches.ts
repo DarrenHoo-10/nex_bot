@@ -188,8 +188,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             // the session must be listed on the computer before files can go next to it
             const references = await attachmentReferences(attempt.files, key, upload);
             const text = [launch.message.trim(), ...references].filter(Boolean).join("\n\n");
-            const existingEcho = echoes.current.get(key);
-            echoes.current.set(key, { text, at: launch.createdAt, ...(existingEcho?.images ? { images: existingEcho.images } : {}) });
+            if (!echoes.current.get(key)?.images?.length) echoes.current.set(key, { text, at: launch.createdAt });
             const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
             if (outcome.queued) echoes.current.delete(key);

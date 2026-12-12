@@ -54,6 +54,7 @@ public final class CliAgentsModel {
 
     public private(set) var devices: [CliDevice] = []
     public private(set) var summarySettingsRevision = 0
+    public private(set) var translationVersion = 0
     public private(set) var timelineRevision = 0
     public private(set) var sessions: [CliSession] = []
     public private(set) var workbench: [CliWorkbenchSession] = []
@@ -136,9 +137,15 @@ public final class CliAgentsModel {
     }
     @ObservationIgnored private var cachedTails: [CliSessionKey: StoredTail] = [:]
     private var visibleDetails: [CliSessionKey: ExecutionDetail] = [:]
+    @ObservationIgnored private let sentPreviews: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
     @ObservationIgnored private var detailTasks: [CliSessionKey: Task<Void, Never>] = [:]
     @ObservationIgnored private var recentDetails: [CliSessionKey: [StoredDetail]] = [:]
-    @ObservationIgnored private var openGeneration: [CliSessionKey: UUID] = [:]
+    private var openGeneration: [CliSessionKey: UUID] = [:]
     @ObservationIgnored private var pendingSnapshots = Set<CliSessionKey>()
     @ObservationIgnored private var readingFirstPage = Set<CliSessionKey>()
     @ObservationIgnored var contentCache = LocalContentCache.shared
@@ -265,6 +272,7 @@ public final class CliAgentsModel {
         return empty
     }
     public var connected: Bool { link == .open }
+    public func isSessionOpen(_ key: CliSessionKey) -> Bool { openGeneration[key] != nil }
 
     // MARK: Lifecycle
 
@@ -341,9 +349,11 @@ public final class CliAgentsModel {
     }
 
     private func clearWorkspace() {
+        sentPreviews.removeAllObjects()
         disconnect()
         closedTranscripts.removeAll()
         transcripts.removeAll()
+        translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
@@ -570,6 +580,7 @@ public final class CliAgentsModel {
     private func loadTranscript(_ key: CliSessionKey) async {
         guard authorized, let generation = openGeneration[key], readingFirstPage.insert(key).inserted else { return }
         defer { if openGeneration[key] == generation { readingFirstPage.remove(key) } }
+        let settingsVersion = translationVersion
         do {
             let page = try await clientProvider().cliItems(key: key)
             guard authorized, openGeneration[key] == generation else { return }
@@ -578,7 +589,7 @@ public final class CliAgentsModel {
             // A reset that arrived while the HTTP read was in flight is newer, even at the same epoch.
             let first = pendingSnapshots.remove(key) != nil
             if first { t.reset(items: page.items, more: page.more, epoch: page.epoch, view: page.view) }
-            t.translationEnabled = page.translationEnabled
+            if settingsVersion == translationVersion { t.translationEnabled = page.translationEnabled }
             if !page.translationVerdicts.isEmpty {
                 t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
             }
@@ -919,19 +930,29 @@ public final class CliAgentsModel {
         let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !images.isEmpty else { return caption }
         let client = clientProvider()
-        let links = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+        let scope = cacheScope()
+        let uploads = try await withThrowingTaskGroup(of: (Int, String, String).self) { group in
             for (index, image) in images.enumerated() {
-                group.addTask { (index, try await client.cliUploadImage(key: key, image: image)) }
+                group.addTask {
+                    let upload = try await client.cliUploadMedia(key: key, image: image)
+                    return (index, upload.path, upload.reference)
+                }
             }
-            var ordered = Array(repeating: "", count: images.count)
-            for try await (index, link) in group { ordered[index] = link }
+            var ordered = Array(repeating: (path: "", reference: ""), count: images.count)
+            for try await (index, path, reference) in group { ordered[index] = (path, reference) }
             return ordered
         }
-        return ([caption] + links).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        try Task.checkCancellation()
+        guard authorized, scope == cacheScope() else { throw CancellationError() }
+        for (image, upload) in zip(images, uploads) where !image.isVideo {
+            sentPreviews.setObject(image.data as NSData, forKey: upload.path as NSString, cost: image.data.count)
+        }
+        return ([caption] + uploads.map { $0.reference }).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     public func downloadImage(_ path: String) async throws -> Data {
-        try await clientProvider().cliDownloadImage(path, workspaceID: cacheScope())
+        if authorized, let local = sentPreviews.object(forKey: path as NSString) { return local as Data }
+        return try await clientProvider().cliDownloadImage(path, workspaceID: cacheScope())
     }
 
     public func downloadOriginalImage(_ path: String) async throws -> (data: Data, contentType: String?) {
@@ -946,15 +967,19 @@ public final class CliAgentsModel {
         try await clientProvider().cliAttachFile(key: key, name: name, data: data)
     }
 
-    public func applyTranslationEnabled(_ enabled: Bool) {
+    public func applyTranslationEnabled(_ enabled: Bool, version: Int? = nil) {
         guard authorized else { return }
+        if let version {
+            guard version >= translationVersion else { return }
+            translationVersion = version
+        }
         let scope = authorizedScope
         for key in transcripts.keys {
             if transcripts[key]?.translationEnabled != enabled {
                 transcripts[key]?.translationEnabled = enabled
             }
         }
-        for (key, var tail) in cachedTails {
+        for (key, var tail) in cachedTails where tail.translationEnabled != enabled {
             tail.translationEnabled = enabled
             cachedTails[key] = tail
             if let scope {
@@ -970,44 +995,23 @@ public final class CliAgentsModel {
     private func refreshTranslationEnabled(_ key: CliSessionKey) async {
         guard authorized, let generation = openGeneration[key], let settings = try? await clientProvider().cliTranslationSettings(),
               authorized, openGeneration[key] == generation else { return }
-        let enabled = settings.version > 0 && settings.available
-        if transcripts[key]?.translationEnabled != enabled {
-            transcripts[key]?.translationEnabled = enabled
-        }
-        if var tail = cachedTails[key], tail.translationEnabled != enabled {
-            tail.translationEnabled = enabled
-            cachedTails[key] = tail
-            if let scope = cacheScope() {
-                let persistable = tail.persistable
-                Task {
-                    guard authorized, authorizedScope == scope, openGeneration[key] != nil else { return }
-                    await contentCache.enqueue(persistable, scope: scope, key: "cli-tail:" + key)
-                }
-            }
-        }
+        applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version)
     }
 
     public func translateReplyOutcome(_ key: CliSessionKey, item: CliItem, manual: Bool = false, settled: Bool = false) async throws -> CliTranslationResponse {
-        let scope = cacheScope()
-        let cacheKey = "translation:zh:v2:" + key + ":" + item.id + ":" + LocalContentCache.digest(item.text)
-        if let scope, let cached = await contentCache.load(CliTranslationResponse.self, scope: scope, key: cacheKey), scope == cacheScope() {
-            if let text = cached.translation, !text.isEmpty, text != item.text { return cached }
-            if !manual, let verdict = cached.verdict, verdict == "chinese" || verdict == "non_chinese" { return cached }
-        }
         try Task.checkCancellation()
+        guard authorized, let generation = openGeneration[key], let epoch = transcripts[key]?.epoch,
+              transcripts[key]?.translationEnabled == true else { throw CancellationError() }
+        let version = translationVersion
+        // Core's translation cache is model-scoped. A local text-only cache would mask a new model or a recovered judge.
         let outcome = try await clientProvider().cliTranslateReplyOutcome(key: key, itemId: item.id, source: item.text, manual: manual, settled: settled)
-        if let scope, scope == cacheScope() {
-            let hasTranslation = outcome.translation.map { !$0.isEmpty && $0 != item.text } == true
-            if hasTranslation || (!manual && outcome.verdict != nil) {
-                Task { await contentCache.enqueue(outcome, scope: scope, key: cacheKey) }
-            }
-        }
-        if let verdict = outcome.verdict, let offerManual = outcome.offerManual {
-            transcripts[key]?.translationVerdicts[item.id] = CliTranslationVerdict(
-                verdict: verdict,
-                offerManual: offerManual,
-                decidedBy: outcome.decidedBy
-            )
+        try Task.checkCancellation()
+        guard authorized, generation == openGeneration[key], version == translationVersion,
+              let current = transcripts[key], current.epoch == epoch, current.translationEnabled,
+              current.items.contains(where: { $0.id == item.id && $0.text.utf8.elementsEqual(item.text.utf8) }) else { throw CancellationError() }
+        if let hash = outcome.sourceHash, hash != LocalContentCache.digest(item.text) { throw CancellationError() }
+        if !manual, let tag = outcome.tag, tag != current.translationVerdicts[item.id] {
+            transcripts[key]?.translationVerdicts[item.id] = tag
         }
         return outcome
     }
@@ -1117,7 +1121,7 @@ public final class CliAgentsModel {
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         try Task.checkCancellation()
-                        echoes[target] = CliLaunchEcho(text: outgoing ?? text)
+                        if echoes[target]?.localImages.isEmpty == true { echoes[target] = CliLaunchEcho(text: outgoing ?? text) }
                         let receipt = try await clientProvider().cliSendFirst(key: target, text: outgoing ?? text, launchID: sendId)
                         try Task.checkCancellation()
                         if receipt.dispatched { echoes[target]?.nativeQueued = receipt.nativeQueued == true }

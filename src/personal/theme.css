@@ -3373,20 +3373,6 @@
   .na-ann-badge[data-draft="1"] {
     cursor: default;
   }
-  .na-ann-badge.is-inline {
-    position: static;
-    transform: none;
-  }
-  .na-ann-badge.is-inline:hover {
-    transform: translateY(-1px);
-  }
-  .na-ann-fallback {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    margin-top: 8px;
-  }
   :root[data-dark="1"] .na-ann-badge,
   [data-dark="1"] .na-ann-badge {
     background: #2f95ff;

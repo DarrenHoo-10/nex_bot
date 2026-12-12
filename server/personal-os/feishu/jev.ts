@@ -1,10 +1,8 @@
-import type { ProxyAgent } from "undici";
+import { askDecision } from "../decisions.ts";
+import type { CoreStore } from "../store.ts";
+import type { JevAssets } from "../../decider/types.ts";
 
-const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL = "jev-1.14.0";
-const JEV_TIMEOUT_MS = 6_000;
 const MAX_JEV_IMAGE_BYTES = 4 * 1024 * 1024;
-let proxyAgent: ProxyAgent | undefined;
 
 export interface FeishuJevCriteria {
   namedTrue?: string;
@@ -142,11 +140,6 @@ export function resolveJevConfig(globalRaw?: unknown, groupRaw?: unknown): Feish
       ...o.criteria,
     },
   };
-}
-
-export function jevApiKey(): string | undefined {
-  const key = process.env.TYPESAFE_API_KEY?.trim() || process.env.OMB_JEV_API_KEY?.trim();
-  return key || undefined;
 }
 
 export function startsWithAlias(content: string, names: readonly string[]): boolean {
@@ -315,7 +308,7 @@ export type JevDeciderFn = (input: JevJudgeInput) => Promise<JevAssessment>;
 /** The context is shared by all judgments within one System One request. */
 export function buildJevGatePayload(input: JevJudgeInput) {
   const criteria = { ...DEFAULT_JEV_CRITERIA, ...input.config.criteria };
-  let assets: Record<string, { type: "image"; format: "jpeg" | "png"; data_base64: string }> | undefined;
+  let assets: JevAssets | undefined;
   let imageRef: string | undefined;
   if (input.image && input.image.bytes.length > 0 && input.image.bytes.length <= MAX_JEV_IMAGE_BYTES) {
     const format = input.image.mime === "image/png" ? "png" : input.image.mime === "image/jpeg" ? "jpeg" : undefined;
@@ -343,129 +336,64 @@ export function buildJevGatePayload(input: JevJudgeInput) {
     },
   };
   const questions = {
-    recipient: { type: "choice", instructions: "Who is the current message directed to? Use the quoted message, mentions, speaker names and recent turns.", criteria: recipients },
+    recipient: { type: "choice", instructions: "Who is the current message directed to? Use the quoted message, mentions, speaker names and recent turns.", options: recipients },
     wantsSilence: {
-      type: "noul",
+      type: "yesno",
       instructions: "Does the sender explicitly request no response at all from the assistant?",
-      criteria: { true: "No acknowledgement is wanted, even if the assistant was mentioned.", false: "An ordinary update, a request for help, or a request to acknowledge with a reaction or sticker instead of text." },
+      criteria: { yes:"No acknowledgement is wanted, even if the assistant was mentioned.", no:"An ordinary update, a request for help, or a request to acknowledge with a reaction or sticker instead of text." },
     },
     needsAnswer: {
-      type: "noul",
+      type: "yesno",
       instructions: "Is the assistant being asked for an answer, correction, clarification or action? Consider the addressee, quoted message and thread. A joking tone does not cancel a request. A short reply can answer the assistant’s question and require it to continue its task.",
-      criteria: { true: "Someone expects substantive help or continuation from this assistant or explicitly invites the group to help.", false: "A purely social acknowledgement, people talking among themselves, or an announcement." },
+      criteria: { yes:"Someone expects substantive help or continuation from this assistant or explicitly invites the group to help.", no:"A purely social acknowledgement, people talking among themselves, or an announcement." },
     },
     reaction: {
       type: "choice",
       instructions: "Which social meaning fits this message in relation to the assistant? Consider who spoke to whom and whether others have already acknowledged it. Choose none if uncertain.",
-      criteria: reactions,
+      options: reactions,
     },
     ...(input.stickers?.length ? { sticker: {
-      type: "choice",
+      type: "choice" as const,
       instructions: "Which available sticker naturally responds to this particular joke in context? Judge the name, tags and usage, including tone. Pick none for a poor fit, a serious request, or an exchange between other people.",
-      criteria: { none: "No appropriate sticker", ...Object.fromEntries(input.stickers.map(s => [s.id, { name: s.name, tags: s.tags, usage: s.usage }])) },
+      options: { none: "No appropriate sticker", ...Object.fromEntries(input.stickers.map(s => [s.id, { name: s.name, tags: s.tags, usage: s.usage }])) },
     } } : {}),
     named: {
-      type: "noul",
+      type: "yesno",
       instructions: "Is `current_message` directly naming, calling, or giving an instruction or question to `assistant`?",
       criteria: {
-        true: criteria.namedTrue,
-        false: criteria.namedFalse,
+        yes:criteria.namedTrue,
+        no:criteria.namedFalse,
       },
     },
     followup: {
-      type: "noul",
+      type: "yesno",
       instructions: "Given `recent_messages`, is `current_message` continuing or responding to `assistant`'s recent message?",
       criteria: {
-        true: criteria.followupTrue,
-        false: criteria.followupFalse,
+        yes:criteria.followupTrue,
+        no:criteria.followupFalse,
       },
     },
     banter: {
-      type: "noul",
+      type: "yesno",
       instructions: "Even though nobody called `assistant`, is `current_message` an ideal playful moment for `assistant` to drop a brief humorous remark?",
       criteria: {
-        true: criteria.banterTrue,
-        false: criteria.banterFalse,
+        yes:criteria.banterTrue,
+        no:criteria.banterFalse,
       },
     },
-  };
-  return {
-    body: {
-      model: JEV_MODEL,
-      state,
-      ...(assets ? { assets } : {}),
-      questions,
-    },
-    hasImageAsset: !!assets,
-  };
+  } as const;
+  return { body: { state, assets, questions }, hasImageAsset: !!assets };
 }
 
-/** All judgments share one context and round trip. Reject malformed answers before choosing an action. */
-export async function judgeGroupMessageWithJev(input: JevJudgeInput, apiKey: string, signal?: AbortSignal): Promise<JevAssessment> {
-  const { body, hasImageAsset } = buildJevGatePayload(input);
-  const data = await requestJev(body, apiKey, signal, hasImageAsset) as {
-    answers?: Record<string, { type?: unknown; noul?: unknown; choice?: unknown; probabilities?: Record<string, unknown> } | undefined>;
-  } | null;
-  const readNoul = (key: keyof JevGateScores | "needsAnswer" | "wantsSilence"): number => {
-    const answer = data?.answers?.[key];
-    const value = answer?.noul;
-    if (answer?.type !== "noul" || typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
-      throw new Error(`Jev 返回格式异常 (${key})`);
-    }
-    return value;
-  };
-  function selection<T extends string>(key: string, options: T[]) {
-    const answer = data?.answers?.[key];
-    const value = options.find(option => option === answer?.choice);
-    const probabilities = answer?.probabilities;
-    const probability = value && probabilities?.[value];
-    if (answer?.type !== "choice" || !value || !probabilities || typeof probability !== "number" ||
-        Object.keys(probabilities).length !== options.length || !options.every(option => {
-          const p = probabilities[option];
-          return typeof p === "number" && Number.isFinite(p) && p >= 0 && p <= 1 && p <= probability;
-        }) || Math.abs(options.reduce((sum, option) => sum + Number(probabilities[option]), 0) - 1) > 0.01)
-      throw new Error("Jev 返回无效选项 (" + key + ")");
-    return { value, probability };
-  }
+export async function judgeGroupMessageWithJev(store: CoreStore, input: JevJudgeInput, signal?: AbortSignal): Promise<JevAssessment> {
+  const { body } = buildJevGatePayload(input);
+  const result = await askDecision(store, "feishuInteraction", body, { signal });
+  if (!result.ok) throw new Error(`Jev: ${result.reason}`);
+  const { named, followup, banter, needsAnswer, wantsSilence, recipient, reaction, sticker } = result.answers;
   return {
-    named: readNoul("named"), followup: readNoul("followup"), banter: readNoul("banter"), needsAnswer: readNoul("needsAnswer"), wantsSilence: readNoul("wantsSilence"),
-    recipient: selection("recipient", Object.keys(recipients) as Array<keyof typeof recipients>),
-    reaction: selection("reaction", Object.keys(reactions) as Array<keyof typeof reactions>),
-    ...(input.stickers?.length ? { sticker: selection("sticker", ["none", ...input.stickers.map(s => s.id)]) } : {}),
+    named: named.p, followup: followup.p, banter: banter.p, needsAnswer: needsAnswer.p, wantsSilence: wantsSilence.p,
+    recipient: { value: recipient.choice, probability: recipient.pTop },
+    reaction: { value: reaction.choice, probability: reaction.pTop },
+    ...(sticker ? { sticker: { value: sticker.choice, probability: sticker.pTop } } : {}),
   };
-}
-
-export async function requestJev(payload: object, apiKey: string, signal?: AbortSignal, hasImageAsset = false): Promise<unknown> {
-  const timeout = AbortSignal.timeout(JEV_TIMEOUT_MS);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`,
-    ...(hasImageAsset ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
-  };
-  const requestOptions = {
-    method: "POST",
-    signal: combined,
-    redirect: "error" as const,
-    headers,
-    body: JSON.stringify({ model: JEV_MODEL, ...payload }),
-  };
-  let response: Response;
-  try {
-    const proxy = process.env.TYPESAFE_JEV_PROXY?.trim() || process.env.NEX_TRANSLATION_JEV_PROXY?.trim();
-    if (proxy) {
-      const { fetch: proxyFetch, ProxyAgent } = await import("undici");
-      proxyAgent ??= new ProxyAgent(proxy);
-      response = await proxyFetch(JEV_ENDPOINT, { ...requestOptions, dispatcher: proxyAgent }) as unknown as Response;
-    } else {
-      response = await fetch(JEV_ENDPOINT, requestOptions);
-    }
-  } catch (error) {
-    throw new Error(timeout.aborted ? "Jev 请求超时" : `Jev 不可达: ${error instanceof Error ? error.message : "network error"}`);
-  }
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Jev 请求失败 (HTTP ${response.status})`);
-  }
-  return response.json();
 }

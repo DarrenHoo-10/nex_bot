@@ -965,6 +965,9 @@ export class CliAgentHub {
         const wipeCache = message.reset === true && (incomingEpoch === undefined || prevEpoch === 0 || incomingEpoch > prevEpoch);
         this.cacheItems(key, items, { reset: wipeCache, spanReset: message.reset === true && !wipeCache, removeIds, epoch });
       }
+      for (const id of removeIds ?? []) {
+        this.store.run("DELETE FROM cli_agent_translation_verdicts WHERE session_key=? AND item_id=?", key, id);
+      }
     });
     if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
     this.notify(key, {

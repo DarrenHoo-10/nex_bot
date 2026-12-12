@@ -756,7 +756,8 @@ describe("notes", () => {
     // asking for notes does not create a logical row
     expect((await f.get("cli-agents")).data.workbench.find((s: any) => s.sessionKey === key)).toBeUndefined();
     const noteId = "note-" + ids.client();
-    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1 });
+    const context = { prefix: "存在并发", suffix: "的写入路径" };
+    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, context });
     expect(created.status).toBe(200);
     expect(created.data.note).toMatchObject({ id: noteId, sessionKey: key, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, version: 1 });
     // the same id again is the same note, not a second one
@@ -770,9 +771,12 @@ describe("notes", () => {
     const stored = f.app.store.all("SELECT content FROM cli_agent_notes").map((row) => String(row.content)).join("");
     expect(stored).not.toContain("竞态条件");
     expect(stored).not.toContain("这里要加锁");
+    expect(stored).not.toContain(context.prefix);
+    expect(stored).not.toContain(context.suffix);
+    expect(listed[0]?.context).toEqual(context);
 
     const edited = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "改成读写锁" });
-    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件" });
+    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件", context });
     const stale = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "旧版本的修改" });
     expect(stale.status).toBe(409);
     expect((await f.call("cli-agents/notes/delete", { id: noteId, expectedVersion: 1 })).status).toBe(409);
@@ -809,6 +813,8 @@ describe("notes", () => {
       { key: a, message: "m", quote: "q", body: "" },
       { key: a, message: "m", quote: "q", body: "x", start: 5, end: 5 },
       { key: a, message: "m", quote: "q", body: "x", start: 1 },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: 0, suffix: "" } },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: "", suffix: "s".repeat(33) } },
       { key: "not a key", message: "m", quote: "q", body: "x" },
     ]) expect((await f.call("cli-agents/notes", bad)).status).toBe(400);
     expect((await f.call("cli-agents/notes", { key: a, message: "m", quote: "q", body: "x".repeat(4001) })).status).toBe(413);

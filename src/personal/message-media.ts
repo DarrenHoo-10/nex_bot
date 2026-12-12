@@ -15,6 +15,8 @@ export interface MessageImage {
   url: string;
   /** Inline preview or playback URL. */
   previewUrl: string;
+  /** Only present on an outgoing local bubble; never serialized into the message. */
+  localFile?: File;
   /** Name used when the media is saved. */
   name: string;
   alt: string;

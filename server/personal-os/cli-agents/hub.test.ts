@@ -8,13 +8,14 @@ import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CoreStore } from "../store.ts";
 import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
 import { CliTranslation } from "./translation.ts";
+import { flushDeciderLog } from "../../decider/log.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
@@ -449,15 +450,17 @@ describe("assistant translation", () => {
       }
       return originalFetch(input, init);
     });
+    cleanups.push(() => flushDeciderLog(f.app.store.dir));
     cleanups.push(() => { fetch.mockRestore(); });
 
-    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```");
+    const technical = item(0, "本机检查已结束。\n\n### Hook failed（P1）\n\n已检查 PowerShell 配置。");
+    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```\n\ngit push origin main");
     const paragraphs = [
       "修复完成。Tests pass. See `src/cache.ts`.", "已修复 React 页面。", "Perhaps a heading",
       "```sh\necho sensitive fixture\n```", "2026-11-25 10:00 private log line", "| internal header |\n| --- |\n| private row |",
     ];
     const mixed = item(2, paragraphs.join("\n\n"));
-    device.send({ type: "cli.items", ref: "claude:a", items: [chinese, mixed] });
+    device.send({ type: "cli.items", ref: "claude:a", items: [technical, chinese, mixed] });
     await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, mixed.id), "cached original");
     const translate = (reply: typeof mixed) => f.call("cli-agents/translate", { key, itemId: reply.id, source: reply.text });
     expect((await translate(mixed)).data.translation).toBeNull();
@@ -481,7 +484,7 @@ describe("assistant translation", () => {
     expect(Object.keys(judgeRequests[0]!.state.paragraphs)).toHaveLength(3);
     expect(prompts).toHaveLength(0);
     device.onOp = message => message.op === "read"
-      ? { ok: true, result: { items: [chinese, mixed, ended], more: false } }
+      ? { ok: true, result: { items: [technical, chinese, mixed, ended], more: false } }
       : defaultOp(message);
     const page = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
     expect(page.data.items).toContainEqual(expect.objectContaining({ id: mixed.id, text: mixed.text }));
@@ -489,16 +492,54 @@ describe("assistant translation", () => {
     await until(() => f.app.cliHub.session(key)?.state === "idle", "ready for the next turn");
     expect((await f.call("cli-agents/send", { key, text: "Next prompt" })).status).toBe(200);
 
-    respondToJudge[0]!(Response.json({ answers: { p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 } } }));
-    expect((await translation).data.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    const score = (noul: number) => ({ type: "noul", noul });
+    respondToJudge[0]!(Response.json({ answers: { message: score(0.94), p1: score(0.7), p2: score(0.1) } }));
+    const fallback = (await translation).data;
+    expect(fallback.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    expect(fallback).toMatchObject({ decidedBy: "rule", decision: "translate", retryAt: expect.any(Number) });
+    expect((await translate(mixed)).data).toEqual(fallback);
+    expect(judgeRequests).toHaveLength(1);
     expect(prompts).toEqual(["Perhaps a heading"]);
+    f.app.store.run("UPDATE cli_agent_translation_verdicts SET retry_at=1 WHERE session_key=? AND item_id=?", key, mixed.id);
     const retry = translate(mixed);
     await until(() => judgeRequests.length === 2, "Jev retry started");
-    respondToJudge[1]!(Response.json({ answers: {
-      p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 }, p3: { type: "noul", noul: 0.69 },
-    } }));
-    expect((await retry).data.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    respondToJudge[1]!(Response.json({ answers: { message: score(0.92), p1: score(0.7), p2: score(0.1), p3: score(0.69) } }));
+    const judged = (await retry).data;
+    expect(judged.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    expect(judged).toMatchObject({ decidedBy: "jev", decision: "translate", confidence: 0.92, policyVersion: 2 });
+    expect(judged.retryAt).toBeUndefined();
     expect(prompts).toEqual(["Perhaps a heading", "修复完成。Tests pass. See [[NEX_0]]."]);
+
+    const hash = createHash("sha256").update(technical.text).digest("hex");
+    f.app.store.run(`INSERT INTO cli_agent_translation_verdicts(session_key,item_id,source_hash,verdict,offer_manual,decided_by,updated_at)
+      VALUES(?,?,?,'chinese',0,'rule',1)`, key, technical.id, hash);
+    const skipped = translate(technical);
+    await until(() => judgeRequests.length === 3, "technical message judgment");
+    expect(judgeRequests[2]!.state.paragraphs).toEqual({ p1: "Hook failed（P1）", p2: "已检查 PowerShell 配置。" });
+    respondToJudge[2]!(Response.json({ answers: { message: score(0.02), p1: score(0.95), p2: score(0.01) } }));
+    expect((await skipped).data).toMatchObject({ decision: "skip", decidedBy: "jev", translation: null, offerManual: false });
+    expect(prompts).toHaveLength(2);
+    const fresh = new CliTranslation(f.app.store);
+    expect(fresh.verdictsForItems(key, [{ ...technical, text: mixed.text }])).toEqual({});
+    expect(fresh.saveSettings({ version: 1, selection: { connectionId, model: "fixture-model" } }).version).toBe(2);
+    expect(await fresh.translate(technical.text, { sessionKey: key, itemId: technical.id })).toBeNull();
+    expect(await fresh.translate(mixed.text, { sessionKey: key, itemId: mixed.id })).toBe(judged.translation);
+    expect(prompts[2]).toBe("修复完成。Tests pass. See [[NEX_0]].");
+    expect(judgeRequests).toHaveLength(3);
+
+    let current = true;
+    const stale = fresh.translateDetailed("Please review the changed source.", {
+      sessionKey: key, itemId: technical.id, stillCurrent: () => current,
+    });
+    await until(() => judgeRequests.length === 4, "edited source judgment");
+    current = false;
+    respondToJudge[3]!(Response.json({ answers: { message: score(1), p1: score(1) } }));
+    expect(await stale).toEqual({ translation: null });
+    expect(fresh.verdictsForItems(key, [technical])[technical.id]).toMatchObject({ sourceHash: hash, decision: "skip", decidedBy: "jev" });
+    expect(prompts).toHaveLength(3);
+    device.send({ type: "cli.items", ref: "claude:a", items: [], removeIds: [technical.id] });
+    await until(() => !f.app.cliHub.cachedReply(key, technical.id), "explicitly removed reply");
+    expect(fresh.verdictsForItems(key, [technical])).toEqual({});
   });
 
   it("persists encrypted translations in SQLite and supports streaming settlement and manual trigger", async () => {
@@ -583,6 +624,12 @@ describe("assistant translation", () => {
     expect(waitingRes.data.translation).toBe(`中文译文：${waitingReply.text}`);
     expect(upstreamCalls).toBe(4);
 
+    const technical = "已检查。\n\nHook failed";
+    const translator = new CliTranslation(f.app.store);
+    expect(await translator.translate(technical, { manual: true })).toContain("中文译文");
+    expect(await translator.translate(technical)).toBeNull();
+    expect(upstreamCalls).toBe(5);
+
     // Clearing translation settings wipes persisted translations, while persisted verdicts remain for /items.
     expect((await f.call("cli-agents/translation-settings", { version: 1, selection: null })).status).toBe(200);
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0)).toBe(0);
@@ -599,7 +646,10 @@ describe("assistant translation", () => {
       ? { ok: true, result: { items: [chineseReply], more: false } }
       : defaultOp(message);
     const itemsPage = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
-    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toEqual({ verdict: "chinese", offerManual: false, decidedBy: "rule" });
+    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toMatchObject({
+      decision: "skip", verdict: "chinese", offerManual: false, decidedBy: "rule", policyVersion: 2,
+      sourceHash: expect.stringMatching(/^[a-f0-9]{64}$/), retryAt: expect.any(Number),
+    });
   });
 });
 

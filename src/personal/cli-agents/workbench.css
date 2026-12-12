@@ -191,11 +191,11 @@
 .na-stage .cli-app .na-reply-actions button:focus-visible,.na-stage .cli-app .na-working-indicator:focus-visible,.na-execution :is(summary,button):focus-visible{outline:2px solid var(--na-accent);outline-offset:1px}
 .na-avatar{display:inline-grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--na-inset);color:var(--na-ink)}
 .na-avatar.claude{color:#aa5a3d;background:#f7e9e1}
-.na-stage .cli-app .na-reply-actions{display:inline-flex;align-items:center;flex-wrap:wrap;max-width:100%;gap:3px 12px;margin:7px 0 0 -5px;color:var(--na-muted);font-variant-numeric:tabular-nums}
-.na-stage .cli-app .na-reply-actions button{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 5px;border:0;border-radius:6px;background:transparent;color:inherit;font-size:12px;font-weight:450;line-height:1;opacity:.72;cursor:pointer;transition:opacity 140ms ease,background 140ms ease,color 140ms ease}
-.na-stage .cli-app .na-reply-actions button:hover,.na-stage .cli-app .na-reply-actions button:active{opacity:1;background:var(--secondary);color:var(--na-ink)}
-@media (pointer:coarse){.na-stage .cli-app .na-reply-actions{gap:10px;margin-left:-6px}.na-stage .cli-app .na-reply-actions button{min-height:30px;padding:0 6px}}
-.na-stage .cli-app .na-original{display:inline-flex;gap:5px;align-items:center;margin-top:5px;color:var(--na-muted);font-size:11px;background:transparent;padding:2px 0}
+.na-stage .cli-app .na-reply-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin-top:7px;color:var(--na-muted);font-variant-numeric:tabular-nums}
+.na-stage .cli-app .na-reply-actions > :is(button,span){display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:inherit;font-size:12px;font-weight:450;line-height:1;white-space:nowrap}
+.na-stage .cli-app .na-reply-actions button:enabled{cursor:pointer;transition:background 140ms ease,color 140ms ease}
+.na-stage .cli-app .na-reply-actions button:enabled:is(:hover,:active){background:var(--secondary);color:var(--na-ink)}
+@media (pointer:coarse){.na-stage .cli-app .na-reply-actions > :is(button,span){min-height:36px}}
 .na-stage .cli-app .cli-composer{max-width:810px;width:calc(100% - clamp(32px,6vw,92px));margin:10px auto 22px;padding:8px 9px;border-radius:14px;border:1px solid var(--na-line);background:var(--na-paper);box-shadow:0 2px 8px #1c29200a,0 1px 2px #1c292009;align-items:center;gap:5px}
 .na-stage .cli-app .cli-composer:focus-within{border-color:#8eb79c;box-shadow:0 0 0 2px #38996315,0 2px 8px #1c292009}
 .na-stage .cli-app .cli-composer textarea{flex:1 0 100%;width:100%;min-height:44px;font-size:14px;padding:5px 6px;line-height:1.6}

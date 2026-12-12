@@ -2,7 +2,7 @@ import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, ty
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
-import {localCacheScope, queueLocalCache} from "../local-content-cache";
+import { localCacheScope } from "../local-content-cache";
 
 export interface PickedFile {id:string; file:File}
 export interface RestoredAttachment {
@@ -14,8 +14,7 @@ export interface RestoredAttachment {
 }
 export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
-const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
-const localImageURLs = new WeakMap<File, Promise<string>>();
+const deliveredFiles=new WeakMap<File,{key:string;scope?:string;reference:string}>();
 export const isPickedVideo = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
 export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
@@ -29,19 +28,6 @@ export function attachmentPreview(text: string, files: readonly File[]): Attachm
   return { text: [text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
 }
 
-/** The composer and its outgoing bubble can reuse the same local image. */
-export function localImageURL(file: File): Promise<string> {
-  const cached = localImageURLs.get(file);
-  if (cached) return cached;
-  const url = new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
-    reader.onerror = () => resolve("");
-    reader.readAsDataURL(file);
-  });
-  localImageURLs.set(file, url);
-  return url;
-}
 const goalKey=(key:string)=>"nexagent.goal."+key;
 export function getExtras(key:string):ComposerExtras {
   const saved=extras.get(key);
@@ -123,15 +109,13 @@ export function transferGoal(from:string,to:string){
  * function that puts the file on the session's computer, or false where only small text files go inline. */
 export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:boolean|((file:File)=>Promise<{path:string}>)):Promise<string>{
   const {file}=entry;
+  const scope = localCacheScope();
   const cached=deliveredFiles.get(file);
-  if(cached?.key===key)return cached.reference;
+  if(cached?.key===key && cached.scope===scope)return cached.reference;
   if(typeof upload==="function" || (upload===false && isPickedMedia(file))){
-    const scope = localCacheScope();
     const {path}=await (typeof upload==="function" ? upload(file) : uploadAttachment(key,file));
-    const image = cliImageId(path);
-    if (image && isPickedImage(file) && file.size < 2 * 1024 * 1024) queueLocalCache(scope, "image:" + path, file);
-    const reference=image ? cliImageReference(file.name,path) : "附件："+file.name+"\n"+path;
-    deliveredFiles.set(file,{key,reference});return reference;
+    const reference=cliImageId(path) ? cliImageReference(file.name,path) : "附件："+file.name+"\n"+path;
+    deliveredFiles.set(file,{key,scope,reference});return reference;
   }
   if(!upload){
     if(file.size<=MAX_SEND_TEXT){
@@ -148,7 +132,7 @@ export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:bo
   const result=await response.json();
   if(!response.ok || typeof result.path!=="string")throw Error(result.error||"附件未能送达");
   const reference="附件："+file.name+"\n"+result.path;
-  deliveredFiles.set(file,{key,reference});return reference;
+  deliveredFiles.set(file,{key,scope,reference});return reference;
 }
 
 export async function attachmentReferences(files: readonly PickedFile[], key: CliSessionKey, upload: Parameters<typeof fileReference>[2]): Promise<string[]> {

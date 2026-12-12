@@ -52,8 +52,9 @@ public final class WorkspaceStore {
     public private(set) var currentSessionID: String?
     /// The signed-in NexorAI account (display name), loaded when the store starts; nil until then or if unavailable.
     public private(set) var account: AccountStatus?
-    /// Latest known Core NexAgent translation availability (`nil` until loaded or modified).
-    public internal(set) var cliTranslationEnabled: Bool?
+    /// Changing a model can leave translation enabled while invalidating its result text.
+    public internal(set) var cliTranslationState: CliTranslationSettings?
+    public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
     var pendingAgentModels: [String: AgentModelChoice] = [:]
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
@@ -649,6 +650,7 @@ public final class WorkspaceStore {
             Task { await LocalContentCache.shared.clear(scope) }
         }
         state = nil; sync = nil; sessions = []; managedDevices = []
+        cliTranslationState = nil
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }

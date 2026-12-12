@@ -73,7 +73,7 @@ export function WorkbenchProvider({children}:{children:ReactNode}) {
   }
   return <Context.Provider value={snapshot && records ? {...snapshot,records,translations:previewTranslations,run,rename}:null}>{children}</Context.Provider>;
 }
-export interface Note { id:string; message:string; start:number; end:number; quote:string; body:string; num:number }
+export type Note = Omit<import("./api").CliNote, "version">;
 export function readNotes(key:string):Note[]{
   try{return JSON.parse(sessionStorage.getItem("nexagent.notes."+key)||"[]")}catch{return []}
 }

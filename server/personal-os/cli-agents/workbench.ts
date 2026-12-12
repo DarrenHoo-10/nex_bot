@@ -13,6 +13,8 @@ import {
   type CliDelivery,
   type CliDeliveryAction,
   type CliErrorCode,
+  type CliNoteContext,
+  parseCliNoteContext,
   type CliQueueEntryView,
   type CliQueueStatus,
   type CliQueueView,
@@ -73,6 +75,7 @@ export interface CliNoteInput {
   id?: string;
   message: string;
   quote: string;
+  context?: CliNoteContext;
   body: string;
   num?: number;
   start?: number;
@@ -87,6 +90,7 @@ export interface CliNoteView {
   start: number | null;
   end: number | null;
   quote: string;
+  context?: CliNoteContext;
   body: string;
   version: number;
   createdAt: number;
@@ -383,7 +387,7 @@ export class CliAgentWorkbench {
     this.store.insert("cli_agent_notes", {
       id: noteId, workbench_id: String(row.id), message_id: input.message, num: input.num ?? count + 1,
       sel_start: input.start ?? null, sel_end: input.end ?? null,
-      content: this.store.encrypt(JSON.stringify({ quote: input.quote, body: input.body })),
+      content: this.store.encrypt(JSON.stringify({ quote: input.quote, context: input.context, body: input.body })),
       version: 1, created_at: at, updated_at: at,
     });
     return this.noteView(this.noteRow(noteId), row);
@@ -395,7 +399,7 @@ export class CliAgentWorkbench {
     const content = this.noteContent(current);
     const changes = Number(this.store.run(
       "UPDATE cli_agent_notes SET content=?,version=version+1,updated_at=? WHERE id=? AND version=?",
-      this.store.encrypt(JSON.stringify({ quote: content.quote, body })), now(), noteId, expectedVersion,
+      this.store.encrypt(JSON.stringify({ ...content, body })), now(), noteId, expectedVersion,
     ).changes);
     if (!changes) throw new CliOpError("conflict");
     return this.noteView(this.noteRow(noteId), this.rowOf(String(current.workbench_id)));
@@ -413,17 +417,20 @@ export class CliAgentWorkbench {
     return row;
   }
 
-  private noteContent(row: Row): { quote: string; body: string } {
+  private noteContent(row: Row): Pick<CliNoteView, "quote" | "body" | "context"> {
     try {
-      const value = JSON.parse(this.store.decrypt(String(row.content))) as { quote?: string; body?: string };
-      return { quote: typeof value.quote === "string" ? value.quote : "", body: typeof value.body === "string" ? value.body : "" };
+      const value = JSON.parse(this.store.decrypt(String(row.content))) as Record<string, unknown>;
+      return {
+        quote: typeof value.quote === "string" ? value.quote : "",
+        body: typeof value.body === "string" ? value.body : "",
+        context: parseCliNoteContext(value.context),
+      };
     } catch {
       return { quote: "", body: "" };
     }
   }
 
   private noteView(row: Row, workbench: Row | undefined): CliNoteView {
-    const { quote, body } = this.noteContent(row);
     return {
       id: String(row.id),
       sessionKey: workbench?.session_key == null ? null : (String(workbench.session_key) as CliSessionKey),
@@ -431,8 +438,7 @@ export class CliAgentWorkbench {
       num: Number(row.num),
       start: row.sel_start === null ? null : Number(row.sel_start),
       end: row.sel_end === null ? null : Number(row.sel_end),
-      quote,
-      body,
+      ...this.noteContent(row),
       version: Number(row.version),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),

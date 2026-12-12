@@ -498,12 +498,19 @@ const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|
 const HAN_CHAR = /\p{Script=Han}/gu;
 const LETTER_CHAR = /\p{L}/gu;
 
+export const CLI_TRANSLATION_POLICY_VERSION = 2;
 export type CliTranslationVerdict = "chinese" | "non_chinese";
 export type CliTranslationDecider = "jev" | "rule";
 export interface CliTranslationVerdictRecord {
   verdict: CliTranslationVerdict;
   offerManual: boolean;
   decidedBy: CliTranslationDecider;
+  decision?: "skip" | "translate";
+  sourceHash?: string;
+  policyVersion?: number;
+  confidence?: number;
+  /** Only provisional rule decisions expire (Unix milliseconds). */
+  retryAt?: number;
 }
 
 function stripCliProseLines(source: string): string[] {
@@ -517,29 +524,48 @@ function stripCliProseLines(source: string): string[] {
     }
     if (mark) { fence = mark; continue; }
     if (/^(?: {4}|\t)/.test(line) && !LIST_ITEM_PROSE_LINE.test(line)) continue;
-    if (LITERAL_PROSE_LINE.test(line)) continue;
+    if (isCliLiteralLine(line)) continue;
     const cleaned = line.replace(INLINE_NON_PROSE, " ").trim();
     if (cleaned) out.push(cleaned);
   }
   return out;
 }
 
-/** True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation. */
-export function hasTranslatableEnglishCandidate(source: string): boolean {
-  return stripCliProseLines(source).some((line) => /[a-z]{3,}/i.test(line));
+const COMMAND_START = /^(?:git|npm|pnpm|yarn|npx|bun|node|python|pip|cargo|docker|kubectl|curl|sudo)\s/;
+export function isCliLiteralLine(line: string): boolean {
+  return LITERAL_PROSE_LINE.test(line) || COMMAND_START.test(line.trimStart());
 }
 
-/**
- * Fallback rule for exposing the manual "翻译成中文" button:
- * strip code blocks, inline code, links, paths, and filenames; if translatable English words
- * remain and Chinese characters make up less than 50% of the remaining prose letters, allow
- * showing the translation button.
- */
+const ENGLISH_PHRASE = /(?<![A-Za-z'’-])[A-Za-z]+(?:['’-][A-Za-z]+)*(?:[ \t]+[A-Za-z]+(?:['’-][A-Za-z]+)*){2,}/g;
+const SENTENCE_WORD = /\b(?:a|an|the|this|that|i|we|you|it|is|are|was|were|will|can|please)\b/i;
+
+// In Chinese replies, Latin character counts alone give long product names more
+// weight than whole sentences. Require a clause, not isolated labels or commands.
+function hasEnglishProse(prose: string): boolean {
+  if (!/[a-z]{3,}/i.test(prose)) return false;
+  if (!/\p{Script=Han}/u.test(prose)) return true;
+  for (const [phrase] of prose.matchAll(ENGLISH_PHRASE)) {
+    if (COMMAND_START.test(phrase)) continue;
+    const words = phrase.split(/[ \t]+/);
+    if (words.length === 3 && !SENTENCE_WORD.test(phrase)) continue;
+    if (words.filter(word => /^[a-z]/.test(word)).length >= 2) return true;
+  }
+  return false;
+}
+
+/** Core owns the semantic decision. Clients only exclude text with no candidate prose. */
+export function hasCliTranslationText(source: string): boolean {
+  return stripCliProseLines(source).some(line => /[a-z]{3,}/i.test(line));
+}
+
+export function hasTranslatableEnglishCandidate(source: string): boolean {
+  return hasEnglishProse(stripCliProseLines(source).join("\n"));
+}
+
 export function canOfferManualCliTranslation(source: string): boolean {
   const prose = stripCliProseLines(source).join("\n");
-  if (!/[a-z]{3,}/i.test(prose)) return false;
+  if (!hasEnglishProse(prose)) return false;
   const letters = prose.match(LETTER_CHAR)?.length ?? 0;
-  if (letters === 0) return false;
   const han = prose.match(HAN_CHAR)?.length ?? 0;
   return han * 2 < letters;
 }
@@ -2902,6 +2928,20 @@ export function parseUserMessageParts(text: string): CliUserMessagePart[] {
 
 export function isPlainUserMessageParts(parts: readonly CliUserMessagePart[]): boolean {
   return parts.length === 1 && parts[0].kind === "text" && parts[0].segments.length === 1 && parts[0].segments[0].kind === "text";
+}
+
+export const CLI_NOTE_CONTEXT = 32;
+export interface CliNoteContext {
+  prefix: string;
+  suffix: string;
+}
+
+export function parseCliNoteContext(value: unknown): CliNoteContext | undefined {
+  if (value === undefined) return;
+  return guard(() => {
+    const o = rec(value);
+    return { prefix: str(o.prefix, CLI_NOTE_CONTEXT), suffix: str(o.suffix, CLI_NOTE_CONTEXT) };
+  }) ?? undefined;
 }
 
 export interface CliSentAnnotation {

@@ -7,7 +7,8 @@ import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,localImageURL,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
+import { useLocalImageURL } from "../use-persistent-preview";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
 import { useAnchoredPopover } from "../components/anchored-popover";
@@ -362,7 +363,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
     setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
     setError("");setNote("");
     if (keepFocus) draftRef.current?.focus({ preventScroll: true });
-    // uploads take a while: the button shows it, typing stays open
     const uploads=kept.files.length>0;
     submitting.current = true;
     setSending(true);
@@ -376,7 +376,6 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       const value=[body,...references].filter(Boolean).join("\n\n");
       if(utf8ByteLength(value)>MAX_SEND_TEXT)throw Error("消息和附件内容超过可发送长度");
       rememberSent(session.key, body, kept.files, kept.restored);
-      if (uploads) onUploadPreview?.(null);
       // a resend replaces the message the agent is on: it goes now, never into the queue
       result = active&&review&&!revision ? await review.run("queue",session.key,{text:value})
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
@@ -430,7 +429,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
         const remove=()=>changeExtra({...extra,files:extra.files.filter(f=>f.id!==entry.id)});
         // images and videos show only their thumbnail, which opens the lightbox; other files keep their name
         return isPickedVideo(entry.file)?<VideoDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
-          :entry.file.type.startsWith("image/")?<ImageDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
+          :isPickedImage(entry.file)?<ImageDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
           :<span key={entry.id} className="na-file-chip"><Paperclip size={14}/><span title={entry.file.name}>{entry.file.name}</span><button type="button" disabled={busy} aria-label={"移除 "+entry.file.name} onClick={remove}><X size={12}/></button></span>;
       })}</div>}
       {extra.goal!==null && <div className="na-goal-field"><Target size={15}/><label>目标<input autoFocus ref={goalField} aria-label="会话目标" placeholder="想持续完成什么？" value={extra.goal} disabled={busy} onChange={e=>changeExtra({...extra,goal:e.target.value})}/></label><button type="button" disabled={busy} aria-label="退出目标模式" onClick={()=>changeExtra({...extra,goal:null})}><X size={13}/></button></div>}
@@ -668,17 +667,9 @@ function RestoredImageDraft({name,src,busy,onRemove}:{name:string;src:string;bus
   </span>;
 }
 
-/** An image about to be sent: its thumbnail, which opens the full picture (closed from its top-right corner),
- * and a remove button on the thumbnail's corner.
- * A data: URL, since the page's CSP refuses blob: images. */
 function ImageDraft({file,busy,onRemove}:{file:File;busy:boolean;onRemove():void}) {
-  const [url,setUrl]=useState("");
+  const url = useLocalImageURL(file);
   const [open,setOpen]=useState(false);
-  useEffect(() => {
-    let live = true;
-    void localImageURL(file).then(value => { if (live) setUrl(value); });
-    return () => { live = false; };
-  }, [file]);
   return <span className="na-file-chip" data-image>
     <button type="button" className="na-file-view" disabled={!url} aria-label={"查看图片 "+file.name} title={file.name} onClick={()=>setOpen(true)}>{url?<img className="na-file-thumb" src={url} alt=""/>:<ImagePlus size={16}/>}</button>
     <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+file.name} onClick={onRemove}><X size={11}/></button>
