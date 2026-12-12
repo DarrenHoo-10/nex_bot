@@ -339,11 +339,8 @@
 .na-stage .cli-app .na-working{display:grid;justify-items:start;gap:4px;min-width:0;max-width:100%}
 .na-stage .cli-app .na-working-indicator{display:inline-flex;align-items:center;gap:9px;min-width:0;max-width:100%;padding:6px 2px}
 .na-stage .cli-app .na-working-dots{flex:none;display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:0;background:transparent;box-shadow:none}
-.na-stage .cli-app .na-working-dots>span{width:5.5px;height:5.5px;border-radius:50%;background:color-mix(in srgb,var(--na-accent) 72%,var(--na-muted));opacity:.28;will-change:transform,opacity;animation:na-working-wave 1.35s cubic-bezier(.45,.05,.55,.95) infinite}
-.na-stage .cli-app .na-working[data-engine="codex"] .na-working-dots>span{background:color-mix(in srgb,#10a37f 68%,var(--na-muted))}
-.na-stage .cli-app .na-working[data-engine="agy"] .na-working-dots>span{background:color-mix(in srgb,#3186ff 72%,var(--na-muted))}
-.na-stage .cli-app .na-working[data-engine="zcode"] .na-working-dots>span{background:color-mix(in srgb,var(--na-ink) 58%,var(--na-muted))}
-.na-stage .cli-app .na-working-dots>span:nth-child(2){animation-delay:.16s}.na-stage .cli-app .na-working-dots>span:nth-child(3){animation-delay:.32s}
+.na-stage .cli-app .na-working-dots:not([data-kind])>span{width:5.5px;height:5.5px;border-radius:50%;background:color-mix(in srgb,var(--na-accent) 72%,var(--na-muted));opacity:.28;will-change:transform,opacity;animation:na-working-wave 1.35s cubic-bezier(.45,.05,.55,.95) infinite}
+.na-stage .cli-app .na-working-dots:not([data-kind])>span:nth-child(2){animation-delay:.16s}.na-stage .cli-app .na-working-dots:not([data-kind])>span:nth-child(3){animation-delay:.32s}
 @keyframes na-working-wave{0%,68%,100%{transform:translate3d(0,0,0) scale(.72);opacity:.26}34%{transform:translate3d(0,-2.5px,0) scale(1.12);opacity:.95}}
 
 /* Claude authentic hand-drawn starburst with calm terracotta ember breathing (Option C) */
