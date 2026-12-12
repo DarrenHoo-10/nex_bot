@@ -61,8 +61,9 @@ try {
   await until(() => evaluate("!!document.querySelector('.home')"), "homepage after brand click");
   if (!await evaluate("document.querySelector('.app').getClientRects().length===0 && !document.querySelector('.login-form')")) throw new Error('Workspace not hidden or login lost');
   await click('a[href="#platforms"]');
-  await until(() => evaluate("location.hash==='#platforms'"));
-  if (!await evaluate("document.querySelectorAll('.home-platforms > a').length===5 && !document.body.innerText.includes('需从源码构建')")) throw new Error('Missing download cards');
+  await until(() => evaluate(`location.hash==='#platforms' && !!document.querySelector('.home-platforms[aria-busy="false"]')`), 'download manifest or release fallback');
+  if (!await evaluate(`['windows','mac','android','ios'].every(id => document.querySelector('.home-platforms [data-platform="'+id+'"] a[href]'))
+    && document.querySelector('.home-downloads a[href="#workspace"]') && !document.body.innerText.includes('需从源码构建')`)) throw new Error('Missing client download or web entry');
   await screenshot('homepage-downloads');
   await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   if (!await evaluate("document.documentElement.scrollWidth<=innerWidth")) throw new Error('Mobile homepage overflows');
@@ -77,7 +78,7 @@ try {
   await click('.home-nav-actions a[href="#workspace"]');
   await until(() => evaluate("!document.querySelector('.home') && !!document.querySelector('.composer')"), 'return after refresh');
   if (exceptions.length) throw new Error('Renderer exceptions: '+exceptions.join(','));
-  const report = { passed: true, cases: ['brand-home-link', 'authenticated-homepage', 'five-platform-cards', 'mobile-no-overflow', 'draft-preserved', 'browser-back', 'refresh-keeps-homepage-and-session', 'return-to-workspace'], liveDataUsed: false };
+  const report = { passed: true, cases: ['brand-home-link', 'authenticated-homepage', 'four-client-downloads-and-web-entry', 'mobile-no-overflow', 'draft-preserved', 'browser-back', 'refresh-keeps-homepage-and-session', 'return-to-workspace'], liveDataUsed: false };
   writeFileSync(path.join(output, 'navigation-verification.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report));
 } catch (error) { console.error(error, logs.slice(-5000)); if (command) { await screenshot("failure").catch(() => {}); console.error(await evaluate("document.body.innerText").catch(() => "")); } throw error; }

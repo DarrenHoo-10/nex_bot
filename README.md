@@ -6,7 +6,7 @@
 
 电脑端保持登录并在线时，用同一个账号在手机或网页上切到 NexAgent，就能新建或接手电脑上的编程会话。需要分工时，在对话中提出协作，主会话会分派任务并汇总结果。
 
-[打开网页版](https://bot.nexorai.com.cn) · [注册账号](https://user.nexorai.com.cn/register/nexbot) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
+[打开网页版](https://bot.nexorai.com.cn) · [下载客户端](https://bot.nexorai.com.cn/#platforms) · [注册账号](https://user.nexorai.com.cn/register/nexbot) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
 
 ![NexBot 对话界面](doc/ui/account-menu-light.png)
 

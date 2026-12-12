@@ -1,10 +1,11 @@
 import {
-  ArrowDownToLine, ArrowUpRight, FolderOpen, FolderSearch, Globe,
-  Laptop, MessagesSquare, Network, PanelsTopLeft, Smartphone, UsersRound, X,
+  ArrowDownToLine, ChevronDown, FolderOpen, FolderSearch, Globe, Info,
+  MessagesSquare, Network, PanelsTopLeft, UsersRound, X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import { HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
+import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
 import assistantDemo from "./assets/home-assistant-demo.svg";
 import agentDemo from "./assets/home-agent-demo.svg";
 
@@ -12,15 +13,20 @@ const repo = "https://github.com/DarrenHoo-10/nex_bot";
 export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
 const links = { releases: `${repo}/releases` };
 
-interface ClientDownload { name?: string; url: string; version: string; publishedAt: string; tag?: string; notarized?: boolean; testFlightUrl?: string; appStoreUrl?: string }
-interface ClientDownloads { windows?: ClientDownload; android?: ClientDownload; mac?: ClientDownload; ios?: ClientDownload }
+interface ClientDownload { name?: string; url: string; size?: number; version: string; publishedAt: string; tag?: string; notarized?: boolean; testFlightUrl?: string; appStoreUrl?: string }
+type Platform = "windows" | "mac" | "android" | "ios";
+type ClientDownloads = Partial<Record<Platform, ClientDownload>>;
+
 /** Core resolves the shared release manifest; unavailable platforms fall back to the release list. */
 function useClientDownloads() {
-  const [downloads, setDownloads] = useState<ClientDownloads>({});
+  const [downloads, setDownloads] = useState<ClientDownloads>();
   useEffect(() => {
-    let live = true;
-    void fetch("/api/client/downloads").then((response) => response.ok ? response.json() as Promise<ClientDownloads> : {}).then((value) => { if (live) setDownloads(value); }).catch(() => {});
-    return () => { live = false; };
+    const controller = new AbortController();
+    void fetch("/api/client/downloads", { signal: controller.signal })
+      .then(response => response.ok ? response.json() as Promise<ClientDownloads> : {})
+      .catch(() => ({}))
+      .then(value => { if (!controller.signal.aborted) setDownloads(value ?? {}); });
+    return () => controller.abort();
   }, []);
   return downloads;
 }
@@ -46,25 +52,104 @@ const modes = [
   },
 ];
 
-function platforms({ windows, android, mac, ios }: ClientDownloads) {
-  const windowsFormat = windows?.name?.endsWith("-Client-Setup.exe") ? "x64 安装版" : "x64 便携版，免安装";
+export function downloadPlatform({ userAgent, platform, maxTouchPoints }: Pick<Navigator, "userAgent" | "platform" | "maxTouchPoints">): Platform | undefined {
+  if (/Android/i.test(userAgent)) return "android";
+  // iPadOS can request the desktop site with the same platform string as a Mac.
+  if (/iPhone|iPad|iPod/i.test(userAgent) || (maxTouchPoints > 1 && /Mac/i.test(platform || userAgent))) return "ios";
+  if (/Windows/i.test(userAgent) || /^Win/i.test(platform)) return "windows";
+  if (/Macintosh/i.test(userAgent) || /^Mac/i.test(platform)) return "mac";
+}
+
+interface ClientOption {
+  id: Platform;
+  name: string;
+  format: string;
+  extension: string;
+  note: string;
+  install?: string;
+}
+
+function clientOptions({ windows, mac }: ClientDownloads): ClientOption[] {
+  const portable = windows?.name?.endsWith("-Client-Portable.exe");
   return [
-    { icon: Laptop, name: "Windows", detail: windows ? `${windows.version} · ${windowsFormat}` : "Windows x64", note: windows?.name?.endsWith("-Client-Setup.exe") ? "运行安装向导；覆盖安装沿用原目录" : "可让助手操作这台电脑", href: windows?.url ?? links.releases, action: windows ? "下载 EXE" : "前往 GitHub 下载" },
-    { icon: Smartphone, name: "Android", detail: android ? `${android.version} · Android 8.0 及以上` : "Android 8.0 及以上", note: "查看消息、发送任务、处理审批。已同步的历史消息保存在本机。", href: android?.url ?? links.releases, action: android ? "下载 APK" : "前往 GitHub 下载" },
-    { icon: Laptop, name: "Mac", detail: mac ? `${mac.version} · Apple 芯片，macOS 14 及以上` : "Apple 芯片，macOS 14 及以上", note: mac?.notarized ? "Apple 已公证，打开 DMG 后拖入「应用程序」" : "临时签名，尚未公证", href: mac?.url ?? links.releases, action: mac ? "下载 DMG" : "前往 GitHub 下载" },
-    { icon: Smartphone, name: "iPhone", detail: ios ? `${ios.version} · iOS 17 及以上` : "iOS 17 及以上", note: ios?.appStoreUrl && ios?.testFlightUrl ? "非中国大陆区可通过 App Store 下载；中国大陆区请使用下方 TestFlight 链接" : ios?.appStoreUrl ? "通过 Apple App Store 安装和更新" : ios?.testFlightUrl ? "通过 Apple TestFlight 安装和更新预览版" : "侧载 IPA，需自行签名安装", href: ios?.appStoreUrl ?? ios?.testFlightUrl ?? ios?.url ?? links.releases, action: ios?.appStoreUrl ? "App Store 下载" : ios?.testFlightUrl ? "加入 TestFlight" : ios ? "下载 IPA" : "前往 GitHub 下载" },
-    { icon: Globe, name: "网页版", detail: "浏览器直接使用", note: "对话和管理助手，无需安装", href: "#login", action: "立即登录" },
+    { id: "windows", name: "Windows", extension: "EXE", format: portable ? "x64 便携版" : "x64 安装版",
+      note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。" },
+    { id: "mac", name: "Mac", extension: "DMG", format: "Apple 芯片 · macOS 14+",
+      note: mac?.notarized ? "已通过 Apple 公证" : "临时签名，尚未公证", install: "打开 DMG，将 NexBot 拖入「应用程序」。" },
+    { id: "android", name: "Android", extension: "APK", format: "Android 8.0+", note: "安装包使用测试签名" },
+    { id: "ios", name: "iPhone", extension: "IPA", format: "iOS 17 及以上", note: "侧载 IPA 需自行签名" },
   ];
 }
+
+function ClientEntry({ option, downloads, featured = false, current = false }: {
+  option: ClientOption; downloads?: ClientDownloads; featured?: boolean; current?: boolean;
+}) {
+  const { id, name, format, extension, note, install } = option;
+  const file = downloads?.[id];
+  const stores = id === "ios" && !!(file?.testFlightUrl || file?.appStoreUrl);
+  const size = featured && !stores && file?.size && file.size > 0 ? ` · ${Math.round(file.size / 1024 ** 2)} MB` : "";
+  const versionInRegion = featured && stores && !!file.testFlightUrl;
+  const href = file?.url ?? links.releases;
+  return <article className="home-client" data-platform={id}>
+    <div className="home-client-info">
+      <h3>{name}{current && <span>当前设备</span>}</h3>
+      {file && !versionInRegion && <span className="home-version">{file.version}{(featured || id === "ios") && " 预览版"}</span>}
+      <span className="home-format">{format}{size}</span>
+    </div>
+    {!downloads && featured && <span role="status" className="home-signature">正在获取下载链接…</span>}
+    {stores ? <div className="home-regions">
+      {file.testFlightUrl && <a href={file.testFlightUrl} {...external(file.testFlightUrl)}>
+        <span>中国大陆区{featured && <small>{file.version} 预览版</small>}</span><b>TestFlight</b>
+      </a>}
+      {file.appStoreUrl && <a href={file.appStoreUrl} {...external(file.appStoreUrl)}>
+        <span>{file.testFlightUrl ? "其他地区" : "非中国大陆区"}{featured && <small>正式版</small>}</span><b>App Store</b>
+      </a>}
+    </div> : downloads && <>
+      {file && <span className="home-signature">{featured && <Info size={16} aria-hidden="true"/>}{note}</span>}
+      <a className={featured ? "home-button" : "home-file"} href={href} {...external(href)}>
+        <ArrowDownToLine size={featured ? 20 : 17} aria-hidden="true"/>
+        {!file ? "前往 GitHub 下载" : featured ? `下载 ${name} 版` : `下载 ${extension}`}
+      </a>
+      {file && install && <details className="home-install">
+        <summary>安装说明<ChevronDown size={16} aria-hidden="true"/></summary>
+        <p>{install}</p>
+      </details>}
+    </>}
+  </article>;
+}
+
+function ClientPlatforms({ downloads }: { downloads?: ClientDownloads }) {
+  const device = downloadPlatform(navigator);
+  const options = clientOptions(downloads ?? {});
+  const primary = options.find(item => item.id === device) ?? options[0];
+  const mobile = device === "ios" || device === "android";
+  return <div className="home-platforms" aria-busy={!downloads}>
+    <div className="home-primary" data-mobile={mobile || undefined}>
+      <ClientEntry option={primary} downloads={downloads} featured current={!!device}/>
+      <div className="home-download-art">
+        <DownloadCompanions/>
+        {!mobile && <div className="home-phone">
+          <strong>扫码下载手机端</strong>
+          <QRCodeSVG value="https://bot.nexorai.com.cn/#platforms" title="手机端下载二维码" level="M" size={148} marginSize={4}/>
+          <span>iPhone · Android</span>
+        </div>}
+      </div>
+    </div>
+    <div className="home-others">
+      {options.filter(item => item.id !== primary.id).map(item => <ClientEntry key={item.id} option={item} downloads={downloads}/>)}
+    </div>
+  </div>;
+}
+
 export function latestClientRelease({ windows, android, mac, ios }: ClientDownloads) {
   return [windows, android, mac, ios]
     .filter((client) => client !== undefined)
     .sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))[0];
 }
 
-function releaseNote(published?: string) {
-  const date = published ? new Date(published).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" }) : "";
-  return `${date ? `最新预览版发布于 ${date}。` : "安装包发布在 GitHub。"}Windows 包尚无发布者签名，Android 包为测试签名。`;
+function releaseDate(published?: string) {
+  if (!published || !Number.isFinite(Date.parse(published))) return null;
+  return new Date(published).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
 }
 
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
@@ -105,8 +190,14 @@ type HomePageProps = { login: ReactNode; signedIn?: false } | { login?: never; s
 
 export function HomePage({ login, signedIn = false }: HomePageProps) {
   const downloads = useClientDownloads();
-  const publishedClient = latestClientRelease(downloads);
+  const publishedClient = downloads && latestClientRelease(downloads);
+  const published = releaseDate(publishedClient?.publishedAt);
   const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    // The browser may resolve the QR fragment while LoginGate is still showing its splash.
+    const hash = location.hash;
+    if (hash === "#platforms" || hash === "#features") document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: "instant" });
+  }, []);
   useEffect(() => {
     const node = dialog.current;
     if (!node) return;
@@ -155,22 +246,15 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
       </section>
       <ProductFeatures/>
       <section id="platforms" className="home-width home-downloads">
-        <div>
+        <div className="home-download-head">
           <h2>下载客户端</h2>
-          <p>{releaseNote(publishedClient?.publishedAt)}</p>
+          <a className="home-web" {...webLink}><Globe size={18} aria-hidden="true"/>{signedIn ? "进入工作台" : "登录网页版"}</a>
         </div>
-        <div className="home-platforms">
-          {platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) =>
-            <a key={name} {...(href === "#login" ? webLink : { href, ...external(href) })}>
-              <Icon size={25} aria-hidden="true"/>
-              <span><strong>{name}</strong><span>{detail}</span><small>{note}</small></span>
-              <b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowUpRight size={17}/></b>
-            </a>)}
-        </div>
+        <ClientPlatforms downloads={downloads}/>
         <div className="home-releases">
-          {downloads.ios?.appStoreUrl && downloads.ios?.testFlightUrl && <a href={downloads.ios.testFlightUrl} {...external(downloads.ios.testFlightUrl)}>iPhone 中国大陆区 TestFlight 下载</a>}
-          <a href={publishedClient?.tag ? `${links.releases}/tag/${encodeURIComponent(publishedClient.tag)}` : links.releases} {...external(repo)}>{publishedClient?.version ? `${publishedClient.version} 预览版发布说明` : "客户端发布说明"}</a>
-          <a href={links.releases} {...external(links.releases)}>查看全部版本与校验文件</a>
+          {published && <span>预览版更新于 {published}</span>}
+          <a href={publishedClient?.tag ? `${links.releases}/tag/${encodeURIComponent(publishedClient.tag)}` : links.releases} {...external(repo)}>发布说明</a>
+          <a href={links.releases} {...external(links.releases)}>全部版本与校验文件</a>
         </div>
       </section>
     </main>

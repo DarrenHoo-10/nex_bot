@@ -107,11 +107,46 @@ it("uses manifest downloads for all four clients and keeps source links out of t
   vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => downloads } as Response);
   history.replaceState(null, "", "/#home");
   await render();
-  for (const { url, version } of Object.values(downloads)) {
-    expect(host.querySelector(`.home-platforms a[href="${url}"]`)?.textContent).toContain(version);
+  for (const [platform, { url, version }] of Object.entries(downloads)) {
+    const card = host.querySelector(`.home-platforms [data-platform="${platform}"]`);
+    expect(card?.textContent).toContain(version);
+    expect(card?.querySelector("a")?.getAttribute("href")).toBe(url);
   }
-  expect(host.querySelectorAll(".home-platforms > a").length).toBe(5);
-  expect(host.querySelector('.home-platforms a[href="#workspace"]')).not.toBeNull();
+  expect(host.querySelectorAll(".home-primary [data-platform]")).toHaveLength(1);
+  expect(host.querySelectorAll(".home-others [data-platform]")).toHaveLength(3);
+  expect(host.querySelector('.home-downloads a[href="#workspace"]')).not.toBeNull();
   expect(host.textContent).not.toContain("需从源码构建");
   expect(host.querySelector('a[href*="tree/main/apps/apple"]')).toBeNull();
+});
+
+it("lands a scanned iPhone link on both regional stores without promoting the unsigned IPA", async () => {
+  vi.stubGlobal("navigator", { userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 5 });
+  const ios = { version: "1.2.3", url: "/unsigned.ipa", testFlightUrl: "https://testflight.apple.com/join/example", appStoreUrl: "https://apps.apple.com/app/id123" };
+  vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ ios }) } as Response);
+  history.replaceState(null, "", "/#platforms");
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  try {
+    await render();
+    expect(scroll.mock.contexts).toContain(host.querySelector("#platforms"));
+  } finally { scroll.mockRestore(); }
+  const card = host.querySelector('.home-primary [data-platform="ios"]');
+  expect(card?.textContent).toContain("当前设备");
+  expect(card?.querySelector(`a[href="${ios.testFlightUrl}"]`)?.textContent).toContain("中国大陆区1.2.3 预览版");
+  expect(card?.querySelector(`a[href="${ios.appStoreUrl}"]`)?.textContent).toContain("其他地区正式版");
+  expect(host.querySelector('.home-phone,a[href="/unsigned.ipa"]')).toBeNull();
+});
+
+it("features the Windows installer with its manifest size, an independent mobile QR and a web login", async () => {
+  vi.stubGlobal("navigator", { userAgent: "Windows NT 10.0", platform: "Win32", maxTouchPoints: 0 });
+  fixture.api.mockResolvedValue({ authenticated: false, initialized: true });
+  const windows = { version: "1.2.3", name: "NexBot-1.2.3-x64-Client-Setup.exe", size: 154183014, url: "https://downloads.example.test/setup?signature=temporary" };
+  vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ windows }) } as Response);
+  await render();
+  const card = host.querySelector('.home-primary [data-platform="windows"]');
+  expect(card?.textContent).toContain("147 MB");
+  expect(card?.querySelector("a")?.getAttribute("href")).toBe(windows.url);
+  expect(card?.querySelector("details")?.open).toBe(false);
+  expect(host.querySelector(".home-phone svg title")?.textContent).toBe("手机端下载二维码");
+  expect(host.querySelector('.home-downloads a[href="#login"]')).not.toBeNull();
+  expect(host.querySelectorAll('.home-others a[href$="/releases"]')).toHaveLength(3);
 });

@@ -146,6 +146,14 @@ export function ShowcasePortrait({ agent }: { agent: boolean }) {
   </div>;
 }
 
+export function DownloadCompanions() {
+  const { art, active } = useArtworkMotion();
+  return <div className="home-download-pair" ref={art} aria-hidden="true" data-paused={!active || undefined}>
+    <span className="home-green"><Plush agent portrait/></span>
+    <span className="home-blue"><Plush portrait/></span>
+  </div>;
+}
+
 export function HomeCompanions() {
   const { art, motion, active, fallback } = useArtworkMotion();
   return <div className="home-art" ref={art} data-paused={!active || undefined}>
