@@ -94,13 +94,11 @@
 }
 .home-copy { width: 49%; }
 .home-copy h1 {
-  font-size: clamp(54px, min(7.65vw, 12.6svh), 116px);
+  font-size: clamp(50px, min(7vw, 12.6svh), 106px);
   font-weight: 800;
-  letter-spacing: -.07em;
-  line-height: 1.12;
-  margin-left: -.044em;
+  letter-spacing: -.052em;
+  line-height: 1.06;
   white-space: nowrap;
-  -webkit-text-stroke: .012em;
 }
 .home-copy h1 span { display: block; color: var(--home-blue); }
 .home-cta { gap: clamp(22px, 2.2vw, 36px); margin-top: clamp(28px, 2.8vw, 44px); }
@@ -125,11 +123,36 @@
   background: radial-gradient(ellipse, var(--home-shadow), transparent 69%);
   filter: blur(13px);
 }
-.home-art img { position: absolute; height: auto; }
-.home-duo { inset: 0; width: 100%; }
+.home-art img { display: block; height: auto; }
+.home-art > img, .home-pair, .home-enter, .home-enter img, .home-mascot, .home-plush, .home-face { position: absolute; }
+.home-duo, .home-pair, .home-enter img, .home-plush { inset: 0; width: 100%; }
 .home-command, .home-prompt { filter: drop-shadow(0 16px 15px #10285426); }
 .home-command { left: -3.8%; top: -3.6%; width: 21.45%; }
 .home-prompt { right: -6%; bottom: 20%; width: 27%; }
+.home-pair[data-move="loading"] { visibility: hidden; }
+/* All crops share a 1520 × 1484 camera frame; each face is relative to its own fur layer. */
+.home-enter { left: 0; bottom: 0; width: 78.9474%; aspect-ratio: 2; transform-origin: 50% 100%; }
+.home-enter-light { opacity: 0; }
+.home-art .home-mascot {
+  display: block;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  transition: none;
+}
+.home-blue { left: 0; top: 8.0863%; width: 65.7895%; aspect-ratio: 1; transform-origin: 50% 96%; }
+.home-green { left: 50%; top: 0; width: 50%; aspect-ratio: 760 / 720; transform-origin: 50% 60%; }
+.home-plush { pointer-events: none; transform-origin: inherit; }
+.home-plush img { width: 100%; }
+.home-face { transform: translate(-50%, -50%); }
+.home-blue .home-face { left: 41.4%; top: 54.2%; width: 42%; }
+.home-green .home-face { left: 45.5263%; top: 50.2778%; width: 42.1053%; }
+.home-blue .home-face img { rotate: -9.4deg; }
+.home-green .home-face img { rotate: 8.6deg; }
 
 .home-showcase {
   --home-blue: #fff;
@@ -293,7 +316,7 @@ html:has(.home-auth[open]) { overflow: hidden; }
   .home-poster { grid-template-columns: minmax(0, 1fr); min-height: 0; justify-items: center; gap: 30px; padding-block: 28px 52px; }
   .home-art { position: relative; grid-row: 1; width: clamp(min(62vw, 225px), 40svh, min(78vw, 392px)); inset: auto; transform: none; }
   .home-copy { width: 100%; text-align: center; }
-  .home-copy h1 { font-size: min(13.6vw, 72px); margin-left: .38em; letter-spacing: -.065em; }
+  .home-copy h1 { font-size: min(14.5vw, 76px); }
   .home-cta { justify-content: center; margin-top: 26px; }
   .home-cta :is(.home-link,.home-button), .home-guide .home-button { font-size: 15px; gap: 7px; min-height: 48px; }
   .home-cta .home-button, .home-guide .home-button { padding-inline: 20px; }
@@ -327,16 +350,84 @@ html:has(.home-auth[open]) { overflow: hidden; }
 @media (prefers-reduced-motion: no-preference) {
   html:has(.home) { scroll-behavior: smooth; }
   .home-splash .nex-brand-mark { animation: home-breathe 1.6s ease-in-out infinite; }
-  .home-duo { animation: home-land .85s cubic-bezier(.21,1.2,.42,1) both; }
-  .home-command { animation: home-drift 6s ease-in-out infinite alternate; }
-  .home-prompt { animation: home-drift 4.8s ease-in-out infinite alternate-reverse; }
+  .home-command { --drift: 6s ease-in-out infinite alternate; --depth: 32%; }
+  .home-prompt { --drift: 4.8s ease-in-out infinite alternate-reverse; --depth: -24%; }
+  .home-command, .home-prompt { animation: home-drift var(--drift); }
+  .home-plush { transition: scale .24s, rotate .32s; }
+  .home-blue .home-plush { animation: home-inhale 3.6s ease-in-out infinite; }
+  .home-green .home-plush { animation: home-bob 4.7s ease-in-out infinite; }
+  .home-face img { translate: var(--gaze, 0% 0%); transition: translate .18s ease-out; animation: home-blink 17s linear infinite; }
+  .home-green .home-face img { animation-duration: 19s; animation-delay: -9s; }
+  @media (hover: hover) {
+    .home-mascot:hover .home-plush { scale: 1.02; rotate: 2deg; }
+    .home-green:hover .home-plush { rotate: -4deg; }
+  }
+  .home-mascot:active .home-plush { scale: .98 .95; }
+  .home-pair[data-move="peek"] .home-blue .home-face img { translate: 12% -13%; }
+  .home-pair[data-move="peek"] .home-green .home-face img { translate: -12% 12%; }
+  .home-pair[data-move="jump"] .home-green .home-face img { translate: -12% 3%; }
+  .home-poster:has(.home-cta .home-button:is(:hover,:focus-visible)) .home-face img { translate: -15% 12%; }
+  @media (max-width: 767px) {
+    .home-poster:has(.home-cta .home-button:is(:hover,:focus-visible)) .home-face img { translate: -4% 16%; }
+  }
+
+  /* Start at the apex on arrival. The shadow, key travel and landing share the same clock. */
+  .home-pair { --jump: .96s ease-in-out var(--takeoff, 0s) both; }
+  .home-pair[data-move="land"] { --takeoff: -.384s; }
+  .home-pair:is([data-move="land"], [data-move="jump"]) .home-blue { animation: home-hop var(--jump); }
+  .home-pair:is([data-move="land"], [data-move="jump"]) .home-enter { animation: home-press var(--jump); }
+  .home-pair:is([data-move="land"], [data-move="jump"]) .home-enter-light { animation: home-lift var(--jump); }
+  /* The green mascot's animationend unlocks the next gesture, so its reaction must finish last. */
+  .home-pair[data-move="land"] .home-green { animation: home-emerge .96s ease-in-out both; }
+  .home-pair[data-move="jump"] .home-green { animation: home-react var(--jump); }
+  .home-pair[data-move="peek"] .home-green { animation: home-tilt 1.1s ease-in-out both; }
+  .home-art[data-paused] *, .home-pair[data-move="loading"] *, .home:has(.home-auth[open]) .home-art * { animation-play-state: paused !important; }
   .home-scene .home-portrait { animation: home-peek .54s cubic-bezier(.19,1.2,.32,1) both; }
   .home-auth[open] { animation: home-reveal .36s ease-out both; }
   @supports (animation-timeline: view()) {
     .home-art { animation: home-away linear both; animation-timeline: --poster; animation-range: exit 0% exit 95%; }
+    .home-command, .home-prompt {
+      animation: home-drift var(--drift), home-depth linear both;
+      animation-timeline: auto, --poster;
+      animation-range: normal, exit 0% exit 95%;
+    }
   }
+  @keyframes home-depth { to { translate: 0 var(--depth); } }
   @keyframes home-breathe { 50% { opacity: .55; transform: scale(.96); } }
-  @keyframes home-land { from { transform: translateY(-5%) rotate(4deg) scale(.95); } }
+  @keyframes home-inhale { 50% { transform: scale(.992, 1.018) rotate(.65deg); } }
+  @keyframes home-bob { 50% { transform: translate(1%, -2.6%) rotate(2deg) scale(1.01); } }
+  @keyframes home-blink {
+    9%, 10%, 32%, 33%, 62%, 63%, 63.6%, 64.6%, 87%, 88% { transform: scaleY(1); }
+    9.4%, 32.4%, 62.4%, 64%, 87.4% { transform: scaleY(.065); }
+  }
+  @keyframes home-hop {
+    12% { transform: translateY(1%) rotate(-2deg) scale(1.04, .91); animation-timing-function: cubic-bezier(.18,.7,.36,1); }
+    40% { transform: translateY(-13%) rotate(4deg) scale(.985, 1.015); animation-timing-function: cubic-bezier(.55,0,.88,.5); }
+    65% { transform: scale(.98, 1.03); }
+    72% { transform: translateY(2.6%) scale(1.065, .885); }
+    85% { transform: translateY(-.5%) scale(.985, 1.026); }
+  }
+  @keyframes home-press {
+    12% { transform: translateY(.5%) scaleY(.986); }
+    22%, 65% { transform: none; }
+    72% { transform: translateY(1%) scaleY(.95); }
+    85% { transform: translateY(-.3%) scaleY(1.008); }
+  }
+  @keyframes home-lift { 12%, 65% { opacity: 0; } 28%, 50% { opacity: 1; } }
+  @keyframes home-emerge {
+    0%, 19% { transform: translate(-70%, 34%) rotate(-14deg) scale(.7); }
+    72% { transform: translate(3%, -3%) rotate(6deg); }
+  }
+  @keyframes home-react {
+    22% { transform: translate(-1%, 2%) rotate(-4deg); }
+    46% { transform: translate(4%, -5%) rotate(7deg); }
+    74% { transform: translate(-2%, 2%) rotate(-3deg); }
+  }
+  @keyframes home-tilt {
+    20% { transform: translate(-13%, 12%) rotate(-7deg) scale(.96); }
+    47%, 65% { transform: translate(5%, -4%) rotate(12deg); }
+    84% { transform: rotate(-3deg); }
+  }
   @keyframes home-drift { to { transform: translateY(-8%) rotate(-8deg); } }
   @keyframes home-peek { from { transform: translateY(88%); } }
   @keyframes home-reveal { from { opacity: .3; transform: translateY(8px); } }
