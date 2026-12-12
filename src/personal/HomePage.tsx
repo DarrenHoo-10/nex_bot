@@ -6,6 +6,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
 import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
+import { NexBotWordmark } from "./components/NexBotWordmark";
 import assistantDemo from "./assets/home-assistant-demo.svg";
 import agentDemo from "./assets/home-agent-demo.svg";
 
@@ -231,7 +232,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     <a className="home-skip" href="#top">跳到正文</a>
     <header className="home-nav">
       <div className="home-width home-bar">
-        <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><strong>NexBot</strong></a>
+        <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><NexBotWordmark className="home-wordmark"/></a>
         <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a></nav>
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>

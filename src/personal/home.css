@@ -57,7 +57,9 @@
 .home-nav { position: sticky; top: 0; background: var(--home-sky); z-index: 1; }
 .home-bar { height: var(--home-nav-height); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; font-size: 15px; font-weight: 550; }
 .home-logo, .home-bar nav, .home-nav-actions, .home-cta, .home-footer nav, .home-footer > span { display: flex; align-items: center; }
-.home-logo { justify-self: start; font-size: 25px; font-weight: 750; letter-spacing: -.055em; margin-left: -5px; gap: 6px; }
+.home-logo { justify-self: start; margin-left: -5px; gap: 6px; }
+/* Outlined wordmark: its cap height matches the former 25px bold text on every platform. */
+.home-wordmark { display: block; height: 18px; width: auto; }
 .home-bar nav { gap: clamp(26px, 3.2vw, 54px); color: var(--home-text); }
 .home-nav-actions { justify-self: end; gap: 26px; }
 .home-bar nav a, .home-nav-actions > a:not(.home-button) { padding-block: 10px; }
@@ -364,8 +366,9 @@ html:has(.home-auth[open]) { overflow: hidden; }
 @media (max-width: 767px) {
   .home { --home-nav-height: 64px; --home-gutter: max(16px, 5vw); }
   .home-bar { font-size: 14px; }
-  .home-logo { font-size: 21px; gap: 4px; }
+  .home-logo { gap: 4px; }
   .home-logo img { width: 36px; height: 36px; }
+  .home-wordmark { height: 15px; }
   .home-nav-actions { gap: 17px; }
   .home-bar .home-button { min-height: 38px; padding-inline: 15px; }
   .home-poster { grid-template-columns: minmax(0, 1fr); min-height: 0; justify-items: center; gap: 30px; padding-block: 28px 52px; }
