@@ -13,7 +13,7 @@ function invalid(): never { throw new Error("无法读取此文档"); }
 function parts(data: Uint8Array, type: string): Unzipped {
   let count = 0, left = 32 * 1024 * 1024;
   const allow = type === "xlsx"
-    ? /^(?:\[Content_Types\]\.xml|_rels\/\.rels|xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|(?:styles|sharedStrings)\.xml|worksheets\/sheet\d+\.xml))$/i
+    ? /^(?:\[Content_Types\]\.xml|_rels\/\.rels|xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|(?:styles|sharedStrings|metadata)\.xml|worksheets\/sheet\d+\.xml))$/i
     : /^(?:word\/(?:document\.xml|_rels\/document\.xml\.rels)|ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/(?:slide\d+\.xml|_rels\/slide\d+\.xml\.rels))|(?:ppt|word)\/media\/[\w.-]+\.(?:png|jpe?g|gif|webp))$/i;
   return unzipSync(data, { filter(entry) {
     if (++count > 4000) invalid();

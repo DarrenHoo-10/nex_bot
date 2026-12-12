@@ -125,7 +125,7 @@ beforeEach(() => {
   fixture.fetchStatsOverview.mockResolvedValue({ configured: false, period: "today", calendar: [], devices: [], availableAgents: [], availableModels: [] });
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
-  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "uploadAttachment", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchTurnDetails.mockReset().mockResolvedValue({ items: [], more: false });

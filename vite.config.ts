@@ -21,7 +21,7 @@ export default defineConfig({
     // contracts they share. Everything else was removed on 2026-11-21 (AGENTS.md).
     include: [
       "server/personal-os/**/*.test.ts",
-      "src/personal/**/*.test.ts",
+      "src/personal/**/*.test.{ts,tsx}",
       "shared/**/*.test.ts",
     ],
     setupFiles: ["server/testing/setup.ts"],

@@ -336,7 +336,8 @@ it("saves spoken text to draft on unexpected pointercancel and cancels on Escape
 });
 
 it("keeps touch taps on the native editor and starts dictation only on hold", async () => {
-  vi.useFakeTimers();
+  // Preserve the performance.now() spy that measures the hold after the timer fires.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     (window as unknown as { nex?: { platform: string } }).nex = { platform: "android" };
     await act(async () => root.render(<Composer key="touch-composer" initial=""/>));
