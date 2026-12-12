@@ -125,7 +125,7 @@ struct ConnectedView: View {
             preferences.selectedAgentID = botID
             workspace.select(botID)
         }
-        AgentNotifier.shared.activeBotID = { nav.agentMode ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
+        AgentNotifier.shared.activeBotID = { nav.agentMode || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
             nav.agentMode = false
             preferences.selectedAgentID = botID

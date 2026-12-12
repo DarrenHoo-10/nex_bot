@@ -40,9 +40,14 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                TodosRailButton(active: ui.todosVisible, collapsed: collapsed, disabled: workspace.state == nil,
-                                count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true) {
-                    ui.todosVisible = true
+                WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
+                                    summary: workspace.state?.todoSummary) { ui.page = .todos }
+                    .disabled(workspace.state == nil)
+                if !ui.agentsVisible {
+                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                        ui.page = .library
+                    }
+                    .disabled(workspace.state == nil)
                 }
                 if !collapsed {
                     HStack {
@@ -133,7 +138,7 @@ struct ContactsList: View {
         let isAgent = ui.agentsVisible
         let waiting = isAgent ? 0 : agentWaitingCount
         let nextLabel = isAgent ? "NexBot" : "NexAgent"
-        return Button { ui.agentsVisible.toggle() } label: {
+        return Button { ui.toggleMode() } label: {
             HStack(spacing: 8) {
                 BrandMark(size: 28, agent: isAgent)
                 Text(isAgent ? "NexAgent" : "NexBot")
@@ -160,7 +165,7 @@ struct ContactsList: View {
 
     private var modeToggleCollapsed: some View {
         let waiting = ui.agentsVisible ? 0 : agentWaitingCount
-        return Button { ui.agentsVisible.toggle() } label: {
+        return Button { ui.toggleMode() } label: {
             ZStack(alignment: .topTrailing) {
                 BrandMark(size: 22, agent: !ui.agentsVisible)
                     .frame(width: 40, height: 36)
@@ -226,25 +231,25 @@ struct ContactsList: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
             }
             ForEach(bots) { bot in
+                let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
                 Button {
-                    ui.todosVisible = false
-                    ui.agentsVisible = false
+                    ui.page = .conversation
                     preferences.selectedAgentID = bot.id
                     workspace.showLatest(botID: bot.id)
                     workspace.select(bot.id)
                 } label: {
                     if collapsed {
-                        DockRow(bot: bot, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id), selected: !ui.todosVisible && !ui.agentsVisible && workspace.selectedBotID == bot.id)
+                        DockRow(bot: bot, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id), selected: selected)
                     } else {
                         ContactRow(bot: bot, workspace: workspace, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id),
                                    phrase: workspace.state?.workingPhrase(botID: bot.id) ?? "",
-                                   selected: !ui.todosVisible && !ui.agentsVisible && workspace.selectedBotID == bot.id)
+                                   selected: selected)
                     }
                 }
                 .buttonStyle(.plain)
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
-                .accessibilityAddTraits(workspace.selectedBotID == bot.id ? .isSelected : [])
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
@@ -296,31 +301,32 @@ struct ContactsList: View {
     private var accountName: String { workspace.account?.displayName ?? "NexorAI 账号" }
 }
 
-private struct TodosRailButton: View {
+private struct WorkspaceRailButton: View {
+    let title: String
+    let symbol: String
     let active: Bool
     let collapsed: Bool
-    let disabled: Bool
-    let count: Int
-    let attention: Bool
+    var summary: TodoSummary? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let count = summary?.total ?? 0
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "checklist").font(.system(size: 16, weight: .medium))
+                Image(systemName: symbol).font(.system(size: 16, weight: .medium)).frame(width: 20)
                     .overlay(alignment: .topTrailing) {
-                        if collapsed && attention {
-                            TodoCountBadge(count: count, attention: true)
+                        if collapsed, let summary, summary.attention {
+                            TodoCountBadge(count: summary.total, attention: true)
                                 .fixedSize().offset(x: 10, y: -8)
                         }
                     }
                 if !collapsed {
-                    Text("待办").font(.system(size: 13, weight: active ? .semibold : .medium))
+                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium))
                     Spacer()
-                    TodoCountBadge(count: count, attention: attention)
+                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention) }
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
@@ -341,8 +347,9 @@ private struct TodosRailButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .accessibilityLabel(count > 0 ? "待办，\(count) 项需要处理" : "待办")
-        .disabled(disabled)
+        .help(collapsed ? title : "")
+        .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

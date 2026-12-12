@@ -23,14 +23,11 @@ struct MainView: View {
     }
 
     private var panelOpen: Bool {
-        !ui.todosVisible && !ui.agentsVisible && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
+        ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
-    var body: some View {
-        let _ = nexAgentSkinRaw
-        let reader = AgentUI.shared.reader
-        let reading = reader != nil && reader?.botID == workspace.selectedBotID && !ui.agentsVisible && !ui.todosVisible && workspace.state != nil
-        HStack(spacing: 0) {
+    @ViewBuilder private var contactRail: some View {
+        if ui.page != .library {
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
                     .frame(width: ui.railOpen ? (ui.agentsVisible ? ui.agentRailWidth : 252) : 74)
@@ -82,19 +79,32 @@ struct MainView: View {
                         .offset(x: 4)
                 }
             }
+        }
+    }
+
+    var body: some View {
+        let _ = nexAgentSkinRaw
+        let reader = AgentUI.shared.reader
+        let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        HStack(spacing: 0) {
+            contactRail
             VStack(spacing: 0) {
                 UpdateBanner()
                 NoticeBanner(workspace: workspace)
                 Group {
-                    if ui.todosVisible {
-                        TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.todosVisible = false; workspace.select(id) }
-                    } else if ui.agentsVisible {
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.agentsVisible = false; workspace.select(id) }
-                    } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                        if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                        else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
-                    } else {
-                        if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
+                    switch ui.page {
+                    case .todos:
+                        TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
+                    case .library:
+                        MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
+                            .padding(.top, 28).background(Theme.card)
+                    case .agents:
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                    case .conversation:
+                        if let id = workspace.selectedBotID, workspace.bot(id) != nil {
+                            if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
+                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
+                        } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
                         else { EmptyChat(noAgents: false) }
                     }
                 }
@@ -133,9 +143,9 @@ struct MainView: View {
         .ignoresSafeArea(.container, edges: .top)
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
             selectedTodo = id
-            ui.todosVisible = true
+            ui.page = .todos
         })
-        .onChange(of: ui.todosVisible) { _, visible in
+        .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
         .overlay { if ui.accountMenuOpen { accountMenuLayer } }
@@ -157,16 +167,14 @@ struct MainView: View {
                     if workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
-            AgentNotifier.shared.activeBotID = { !ui.agentsVisible && !ui.todosVisible ? workspace.selectedBotID : nil }
+            AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
-                ui.todosVisible = false
-                ui.agentsVisible = false
+                ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
-                ui.todosVisible = false
-                ui.agentsVisible = true
+                ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentComposing = nil
                 agents.start()
@@ -179,7 +187,10 @@ struct MainView: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
         .onDisappear {
-            if model.workspace !== workspace { agents.stop() }
+            if model.workspace !== workspace {
+                agents.stop()
+                if ui.page == .library { ui.page = .conversation }
+            }
             AgentUI.shared.reader = nil
             AppUpdater.shared.stop()
         }
@@ -187,9 +198,9 @@ struct MainView: View {
             workspace.recoverAfterWake()
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
-        .onChange(of: ui.todosVisible || ui.agentsVisible, initial: true) { _, hidden in
-            if hidden { AgentUI.shared.reader = nil }
-            workspace.setChatVisible(!hidden)
+        .onChange(of: ui.page == .conversation, initial: true) { _, visible in
+            if !visible { AgentUI.shared.reader = nil }
+            workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil

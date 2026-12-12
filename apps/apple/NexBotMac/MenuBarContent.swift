@@ -26,8 +26,7 @@ struct MenuBarContent: View {
             Text(approvals.isEmpty ? "没有待批准的操作" : "待批准 \(approvals.count) 项")
             ForEach(approvals) { approval in
                 Button("\(workspace.bot(approval.botID)?.name ?? "Agent") · \(approval.title)") {
-                    ui.todosVisible = false
-                    ui.agentsVisible = false
+                    ui.page = .conversation
                     workspace.select(approval.botID)
                     show()
                 }

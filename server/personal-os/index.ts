@@ -46,6 +46,7 @@ import { MessageActions } from "./message-actions.ts";
 import { AgentModule } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
@@ -230,6 +231,8 @@ export async function createPersonalApp(options: AppOptions) {
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
   runtime.memory.personal.external = () => nexagentMemory.process();
+  const bookshelf = new MemoryBookshelf(runtime.memory);
+  runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
   // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
   const bridge = bridgeFromEnvironment();
   if (bridge) {
@@ -910,6 +913,14 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/retrieval" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取记忆检索设置的权限" }); return; }
         json(response, 200, runtime.memory.retrieval.config.view()); return;
+      }
+      if (url.pathname === "/api/memory/library" || url.pathname.startsWith("/api/memory/library/")) {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有查看知识库的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        const path = url.pathname.slice("/api/memory/library/".length);
+        json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
       }
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
