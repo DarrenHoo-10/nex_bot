@@ -77,7 +77,8 @@ function clientOptions({ windows, mac }: ClientDownloads): ClientOption[] {
       note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。" },
     { id: "mac", name: "Mac", extension: "DMG", format: "Apple 芯片 · macOS 14+",
       note: mac?.notarized ? "已通过 Apple 公证" : "临时签名，尚未公证", install: "打开 DMG，将 NexBot 拖入「应用程序」。" },
-    { id: "android", name: "Android", extension: "APK", format: "Android 8.0+", note: "安装包使用测试签名" },
+    { id: "android", name: "Android", extension: "APK", format: "Android 8.0+", note: "安装包使用测试签名",
+      install: "在手机上打开 APK。同签名的旧版可直接覆盖安装。" },
     { id: "ios", name: "iPhone", extension: "IPA", format: "iOS 17 及以上", note: "侧载 IPA 需自行签名" },
   ];
 }
