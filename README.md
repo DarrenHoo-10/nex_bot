@@ -1,6 +1,6 @@
 # NexBot
 
-把 AI 助手放进你的日常工作。为不同事情创建专属助手，在电脑和手机上继续对话，让助手处理文件、调用工具，并按计划完成例行任务。
+**日常交给 NexBot，编程交给 NexAgent。** 用 NexBot 的 AI 助手整理文件、跟进待办、按计划完成例行任务。电脑端保持登录并在线时，用同一个账号在手机或网页上切到 NexAgent，就能接手电脑上的编程会话。
 
 [打开网页版](https://bot.nexorai.com.cn) · [注册账号](https://user.nexorai.com.cn/register/nexbot) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
 

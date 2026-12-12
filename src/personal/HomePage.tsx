@@ -1,8 +1,11 @@
-import { ArrowRight, ArrowUp, Bot, CalendarClock, Check, Cpu, Download, FileText, Globe, Laptop, LoaderCircle, MonitorSmartphone, Plug, Plus, ShieldCheck, Smartphone, SquareTerminal } from "lucide-react";
+import {
+  ArrowRight, ArrowUpRight, Bot, CalendarClock, Download, FileText, FolderSearch, GitBranch,
+  Globe, Laptop, MonitorSmartphone, Network, ShieldCheck, Smartphone, SquareTerminal,
+} from "lucide-react";
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import { AgentAvatar } from "./components/AgentAvatar";
-import type { Appearance } from "./avatars/appearance";
+import todos from "./assets/home-todos.png";
+import session from "./assets/home-session.png";
 
 const repo = "https://github.com/DarrenHoo-10/nex_bot";
 export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
@@ -21,20 +24,31 @@ function useClientDownloads() {
   return downloads;
 }
 
-const work: Appearance = { kind: "companion", shape: "soft", color: "blue" };
-const research: Appearance = { kind: "companion", shape: "bean", color: "plum" };
-const writing: Appearance = { kind: "companion", shape: "pebble", color: "clay" };
-
-const features = [
-  { icon: Bot, title: "专属助手", text: "为写作、研究、工作整理分别创建助手，支持预设角色与上传自定义头像，随任务状态显示表情与动作。" },
-  { icon: MonitorSmartphone, title: "跨设备接着聊", text: "在电脑、手机和网页上接着聊。按住麦克风说话，松开后文字填入草稿，可编辑再发送。" },
-  { icon: FileText, title: "处理文件", text: "上传文档、PDF 和图片，让助手阅读、总结和整理。" },
-  { icon: SquareTerminal, title: "操作电脑", text: "Windows 和 Mac 客户端登录后连接本机，助手可读取文件、运行命令。" },
-  { icon: Plug, title: "连接工具", text: "添加 MCP 连接器或连接 Gmail，所有助手即可使用。" },
-  { icon: CalendarClock, title: "后台与定时任务", text: "长任务交给后台执行，主对话随时能继续聊，也能点开任务直接和子代理对话；定时任务按时独立运行，完成后回到对话汇报。" },
-  { icon: Check, title: "统一待办", text: "在对话里记录、修改和验收待办，按日、周、月查看。新待办默认安排在今天，选「无日期」即可放入收件箱。" },
-  { icon: Cpu, title: "自选模型", text: "按助手切换模型和思考强度，调整上下文与输出。在助手设置中查看累计 Token 用量。" },
-  { icon: ShieldCheck, title: "关键操作你来定", text: "删除、覆盖、发消息等操作先请你批准，随时可以停止。" },
+const modes = [
+  {
+    name: "NexBot", role: "个人助手",
+    example: "在对话里记下待办，交给助手跟进，完成后由你验收。",
+    image: todos, alt: "NexBot 日视图中正在进行的待办：整理本周工作计划",
+    features: [
+      { icon: Bot, title: "专属助手", text: "为每个助手设定角色和头像，选择模型与思考强度。" },
+      { icon: FileText, title: "文件与工具", text: "让助手阅读文档、PDF 和图片，或连接 Gmail 和 MCP 工具。" },
+      { icon: MonitorSmartphone, title: "跨设备对话", text: "在电脑、手机和网页上接着聊。语音转成文字后，可编辑再发送。" },
+      { icon: Laptop, title: "操作电脑", text: "登录 Windows 或 Mac 客户端，让助手在这台电脑上读取文件、运行命令。" },
+      { icon: CalendarClock, title: "后台与定时任务", text: "长任务在后台执行，例行工作按时开始，结果回到对话里。" },
+    ],
+  },
+  {
+    name: "NexAgent", role: "编程工作台",
+    example: "电脑保持登录并在线，手机用同一账号就能接手编程会话。",
+    image: session, alt: "NexAgent 中的 Claude Code 会话：检查会话目录和消息发送",
+    features: [
+      { icon: FolderSearch, title: "项目与会话", text: "按电脑和项目查找 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。" },
+      { icon: SquareTerminal, title: "远程终端", text: "从网页打开电脑上的终端，实时查看输出、输入命令。" },
+      { icon: GitBranch, title: "独立工作树", text: "新建会话时单独开一个 Git 工作树，并行修改不同分支。" },
+      { icon: Network, title: "多 Agent 协作", text: "让多个 Agent 分头执行任务，回到主会话查看进度和结果。" },
+      { icon: ShieldCheck, title: "提问与审批", text: "会话需要你决定时，直接在手机上回答问题或批准操作。" },
+    ],
+  },
 ];
 
 function platforms({ windows, android, mac, ios }: ClientDownloads) {
@@ -74,84 +88,82 @@ function toLogin(event: MouseEvent) {
   email?.focus({ preventScroll: true });
 }
 
-function ProductPreview() {
-  return <div className="home-preview" aria-hidden="true">
-    <div className="home-window">
-      <div className="home-window-bar"><i/><i/><i/><span>bot.nexorai.com.cn</span></div>
-      <div className="home-window-body">
-        <aside className="home-mock-sidebar">
-          <div className="home-mock-brand"><BrandMark size={22}/><strong>NexBot</strong><Plus size={15}/></div>
-          <div className="home-mock-search">搜索会话记录</div>
-          <p className="home-mock-label">对话</p>
-          <div className="home-mock-contact is-selected"><AgentAvatar appearance={work} size={34} state="working" animate/><div><strong>工作助手</strong><span>正在生成周报草稿…</span></div></div>
-          <div className="home-mock-contact"><AgentAvatar appearance={research} size={34}/><div><strong>研究伙伴</strong><span>找到 3 篇相关资料</span></div></div>
-          <div className="home-mock-contact"><AgentAvatar appearance={writing} size={34}/><div><strong>写作搭子</strong><span>初稿已保存到文档</span></div></div>
-        </aside>
-        <div className="home-mock-chat">
-          <header><AgentAvatar appearance={work} size={34} state="working" animate/><div><strong>工作助手</strong><span>正在执行</span></div></header>
-          <div className="home-mock-transcript">
-            <p className="home-mock-user">把本周的项目进展整理成周报，发给团队前先给我看一下。</p>
-            <p className="home-mock-reply">好的。我先读取项目记录，按模块汇总进展和风险。</p>
-            <ul className="home-mock-steps">
-              <li><Check size={13}/>读取 项目记录 / 第 42 周</li>
-              <li><Check size={13}/>汇总 6 项进展、2 个风险</li>
-              <li className="is-running"><LoaderCircle size={13}/>生成 周报草稿.docx</li>
-            </ul>
-            <div className="home-mock-approval"><ShieldCheck size={16}/><div><strong>发送给团队前需要你确认</strong><span>收件人：项目组 · 附件：周报草稿.docx</span></div><b>确认发送</b></div>
-          </div>
-          <div className="home-mock-composer"><Plus size={15}/><span>给 工作助手 发消息…</span><i><ArrowUp size={14}/></i></div>
+function ProductFeatures() {
+  return <section id="features" className="home-modes" aria-label="功能">
+    {modes.map(({ name, role, example, image, alt, features }) =>
+      <article className="home-mode" data-mode={name} key={name}>
+        <div className="home-preview">
+          <h2>{name}<span>{role}</span></h2>
+          <p>{example}</p>
+          <img src={image} alt={alt} width={608} height={340} loading="lazy"/>
         </div>
-      </div>
-    </div>
-    <div className="home-float home-float-routine"><CalendarClock size={16}/><div><strong>每周五 17:00</strong><span>整理工作周报</span></div><i className="home-toggle"/></div>
-    <div className="home-float home-float-device"><span className="home-dot"/><div><strong>我的电脑</strong><span>在线 · 可执行任务</span></div></div>
-  </div>;
+        <ul className="home-features">
+          {features.map(({ icon: Icon, title, text }) =>
+            <li key={title}>
+              <Icon size={19} aria-hidden="true"/>
+              <div><h3>{title}</h3><p>{text}</p></div>
+            </li>)}
+        </ul>
+      </article>)}
+  </section>;
 }
 
 export function HomePage({ login, signedIn = false }: { login: ReactNode; signedIn?: boolean }) {
   const downloads = useClientDownloads();
   const publishedClient = latestClientRelease(downloads);
   return <div className="home">
+    <a className="home-skip" href="#top">跳到正文</a>
     <header className="home-nav">
-      <a className="home-logo" href="#top"><BrandMark size={30}/><strong>NexBot</strong></a>
+      <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={34}/><strong>NexBot</strong></a>
       <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a><a href="#start">上手</a></nav>
       <div className="home-nav-actions">{signedIn ? <a className="home-button is-dark" href="#workspace">进入工作台</a> : <><a href="#login" onClick={toLogin}>登录</a><a className="home-button is-dark" href={registerUrl} {...external(registerUrl)}>注册</a></>}</div>
     </header>
-    <main id="top">
+    <main id="top" tabIndex={-1}>
       <section className="home-hero">
         <div className="home-hero-copy">
-          <p className="home-eyebrow">NexorAI · 个人 AI 助手</p>
-          <h1>把 AI 助手<br/>放进你的日常工作</h1>
-          <p className="home-lede">为不同事情创建专属助手。在电脑、手机和网页上接着聊，让助手处理文件、调用工具，按计划完成例行任务。</p>
+          <h1>
+            <span>日常交给 <span aria-hidden="true"><BrandMark size={68}/></span>NexBot</span>
+            <span>编程交给 <span aria-hidden="true"><BrandMark size={68} agent/></span>NexAgent</span>
+          </h1>
+          <p className="home-lede">让 AI 助手整理文件、跟进待办。离开电脑，也能在手机上继续 Claude Code 和 Codex 会话。</p>
           <div className="home-cta">
-            <a className="home-button is-primary" href={signedIn ? "#workspace" : registerUrl} {...external(signedIn ? "#workspace" : registerUrl)}>{signedIn ? "进入工作台" : "注册账号"}<ArrowRight size={16}/></a>
-            <a className="home-button" href="#platforms"><Download size={16}/>下载客户端</a>
+            <a className="home-button is-dark" href="#platforms"><Download size={17}/>下载客户端</a>
+            {!signedIn && <a className="home-link" href={registerUrl} {...external(registerUrl)}>注册账号<ArrowUpRight size={16}/></a>}
           </div>
-          <ul className="home-proof"><li>Windows</li><li>Android</li><li>Mac</li><li>iPhone</li><li>网页</li></ul>
         </div>
         <div id="login" className="home-login login-screen">{login}</div>
       </section>
-      <section className="home-showcase"><ProductPreview/></section>
-      <section id="features" className="home-section">
-        <div className="home-section-head"><p className="home-eyebrow">功能</p><h2>一个账号，一组各司其职的助手</h2></div>
-        <div className="home-features">{features.map(({ icon: Icon, title, text }) => <article key={title}><span className="home-icon"><Icon size={19}/></span><h3>{title}</h3><p>{text}</p></article>)}</div>
-      </section>
+      <ProductFeatures/>
       <section id="platforms" className="home-section">
-        <div className="home-section-head"><p className="home-eyebrow">下载</p><h2>在常用的设备上使用</h2><p>{releaseNote(publishedClient?.publishedAt)}</p></div>
-        <div className="home-platforms">{platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) => <a key={name} href={signedIn && href === "#login" ? "#workspace" : href} {...external(href)} onClick={!signedIn && href === "#login" ? toLogin : undefined}>
-          <span className="home-icon"><Icon size={19}/></span><strong>{name}</strong><span>{detail}</span><small>{note}</small><b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowRight size={14}/></b>
-        </a>)}</div>
-        {downloads.ios?.appStoreUrl && downloads.ios?.testFlightUrl && <p className="home-release-link"><a href={downloads.ios.testFlightUrl} {...external(downloads.ios.testFlightUrl)}>iPhone 中国大陆区 TestFlight 下载</a></p>}
-        <p className="home-release-link"><a href={publishedClient?.tag ? `${links.releases}/tag/${encodeURIComponent(publishedClient.tag)}` : links.releases} {...external(repo)}>{publishedClient?.version ? `${publishedClient.version} 预览版发布说明` : "客户端发布说明"}</a></p>
-        <p className="home-release-link"><a href={links.releases} {...external(links.releases)}>查看全部版本与校验文件</a></p>
+        <h2>下载客户端</h2>
+        <p>{releaseNote(publishedClient?.publishedAt)}</p>
+        <div className="home-platforms">
+          {platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) =>
+            <a key={name} href={signedIn && href === "#login" ? "#workspace" : href} {...external(href)} onClick={!signedIn && href === "#login" ? toLogin : undefined}>
+              <Icon size={21} aria-hidden="true"/><strong>{name}</strong>
+              <span>{detail}</span><small>{note}</small>
+              <b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowRight size={15}/></b>
+            </a>)}
+        </div>
+        <div className="home-releases">
+          {downloads.ios?.appStoreUrl && downloads.ios?.testFlightUrl && <a href={downloads.ios.testFlightUrl} {...external(downloads.ios.testFlightUrl)}>iPhone 中国大陆区 TestFlight 下载</a>}
+          <a href={publishedClient?.tag ? `${links.releases}/tag/${encodeURIComponent(publishedClient.tag)}` : links.releases} {...external(repo)}>{publishedClient?.version ? `${publishedClient.version} 预览版发布说明` : "客户端发布说明"}</a>
+          <a href={links.releases} {...external(links.releases)}>查看全部版本与校验文件</a>
+        </div>
       </section>
-      <section id="start" className="home-section">
-        <div className="home-section-head"><p className="home-eyebrow">上手</p><h2>三步开始</h2></div>
-        <ol className="home-steps">{steps.map(({ title, text }, index) => <li key={title}><span>{index + 1}</span><h3>{title}</h3><p>{text}</p></li>)}</ol>
-      </section>
-      <section className="home-closing">
-        <h2>交给助手的第一件事，现在就可以开始</h2>
-        <div className="home-cta"><a className="home-button is-primary" href={signedIn ? "#workspace" : "#login"} onClick={signedIn ? undefined : toLogin}>{signedIn ? "进入工作台" : "登录网页版"}<ArrowRight size={16}/></a>{!signedIn && <a className="home-button is-ghost" href={registerUrl} {...external(registerUrl)}>注册账号</a>}</div>
+      <section id="start" className="home-section home-start">
+        <h2>三步开始使用 NexBot</h2>
+        <ol className="home-steps">
+          {steps.map(({ title, text }, index) =>
+            <li key={title}>
+              <span aria-hidden="true">{index + 1}</span>
+              <div><h3>{title}</h3><p>{text}</p></div>
+            </li>)}
+        </ol>
+        <div className="home-cta">
+          <a className="home-button is-primary" href={signedIn ? "#workspace" : "#login"} onClick={signedIn ? undefined : toLogin}>{signedIn ? "进入工作台" : "登录网页版"}<ArrowRight size={16}/></a>
+          {!signedIn && <a className="home-link" href={registerUrl} {...external(registerUrl)}>注册账号<ArrowUpRight size={16}/></a>}
+        </div>
       </section>
     </main>
     <footer className="home-footer"><span><BrandMark size={20}/>NexBot · NexorAI</span><nav><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={repo} {...external(repo)}>GitHub</a></nav></footer>
