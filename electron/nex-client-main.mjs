@@ -6,7 +6,7 @@ import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { trustedMicrophoneAllowed } from "./app-permissions.mjs";
+import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
@@ -247,13 +247,15 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
-    const microphoneAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
-      && trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
-      && trustedMicrophoneAllowed(permission, requesting, origin, details);
+    const permissionAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
+      && ((trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
+          && trustedMicrophoneAllowed(permission, requesting, origin, details))
+        || (remoteClipboardWriteAllowed(permission, contents.getURL(), origin, details)
+          && remoteClipboardWriteAllowed(permission, requesting, origin, details)));
     window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) =>
-      callback(microphoneAllowed(contents, permission, details.requestingUrl, details)));
+      callback(permissionAllowed(contents, permission, details.requestingUrl, details)));
     window.webContents.session.setPermissionCheckHandler((contents, permission, requesting, details) =>
-      microphoneAllowed(contents, permission, requesting, details));
+      permissionAllowed(contents, permission, requesting, details));
     ipcMain.handle("client:connection", (event) => { validate(event, true); return { origin: saved?.origin ?? targetOrigin ?? defaultOrigin, name: saved?.name || os.hostname() || "我的电脑", saved: !!saved, resuming, error: connectionError }; });
     ipcMain.handle("client:list-models", async (event, settings) => {
       validate(event);

@@ -35,12 +35,48 @@ function writeWeb(text: string): Promise<boolean> {
   });
 }
 
+/** Synchronous DOM copy fallback for Electron/WebView contexts where
+ * `navigator.clipboard.writeText` is denied despite an active user click gesture. */
+function writeExecCommand(text: string): boolean {
+  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") return false;
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const selection = document.getSelection?.() ?? null;
+  const savedRanges: Range[] = [];
+  if (selection) {
+    for (let i = 0; i < selection.rangeCount; i++) {
+      savedRanges.push(selection.getRangeAt(i).cloneRange());
+    }
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.cssText = "position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none";
+  document.body.appendChild(textarea);
+  let ok = false;
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    ok = document.execCommand("copy") === true;
+  } catch {
+    ok = false;
+  } finally {
+    textarea.remove();
+    if (selection) {
+      selection.removeAllRanges();
+      for (const range of savedRanges) selection.addRange(range);
+    }
+    active?.focus?.({ preventScroll: true });
+  }
+  return ok;
+}
+
 /**
  * Writes `text` to the clipboard and says whether it landed. The web
  * Clipboard API is tried first; it rejects when the page is not focused, the
  * permission is denied, or the context is insecure (where `navigator.clipboard`
- * is absent), and a write that never settles times out. Only then does the
- * desktop bridge's explicit clipboard channel run, when the shell provides it.
+ * is absent), and a write that never settles times out. If that fails, it tries
+ * the desktop bridge and a transient-gesture DOM `execCommand("copy")` fallback.
  * Never throws.
  */
 export async function copyText(text: string): Promise<CopyResult> {
@@ -49,8 +85,9 @@ export async function copyText(text: string): Promise<CopyResult> {
   try {
     if (typeof window !== "undefined" && (await window.ogb?.copyText?.(text)) === true) return "copied";
   } catch {
-    // both mechanisms failed
+    // bridge unavailable or failed; fall through to DOM copy
   }
+  if (writeExecCommand(text)) return "copied";
   return "failed";
 }
 

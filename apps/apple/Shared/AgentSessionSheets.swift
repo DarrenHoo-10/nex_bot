@@ -122,35 +122,27 @@ private struct CodexStepBlossom: View {
 
     private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
         if staticMode { return (0, 1, 0.9) }
-        if p < 0.18 {
-            let t = smoothstep(0, 0.18, p)
-            return (-6 * t, 1.0 - 0.09 * t, 0.90 - 0.14 * t)
-        } else if p < 0.46 {
-            let t = smoothstep(0.18, 0.46, p)
-            return (-6 + 68 * t, 0.91 + 0.13 * t, 0.76 + 0.24 * t)
-        } else if p < 0.58 {
-            let t = smoothstep(0.46, 0.58, p)
-            return (62 - 2 * t, 1.04 - 0.04 * t, 1.0 - 0.10 * t)
+        if p < 0.55 {
+            let t = smoothstep(0, 0.55, p)
+            return (60.0 * t, 0.95 + 0.10 * t, 0.90 + 0.10 * t)
         }
-        return (60, 1.0, 0.90)
+        let t = smoothstep(0.55, 1.0, p)
+        return (60.0, 1.05 - 0.10 * t, 1.0 - 0.10 * t)
     }
 
     private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
         if staticMode { return (1.0, 0.35) }
-        if p < 0.38 {
-            let t = smoothstep(0, 0.38, p)
-            return (0.78 + 0.40 * t, 0.25 + 0.55 * t)
-        } else if p < 0.65 {
-            let t = smoothstep(0.38, 0.65, p)
-            return (1.18 - 0.32 * t, 0.80 - 0.45 * t)
+        if p < 0.55 {
+            let t = smoothstep(0, 0.55, p)
+            return (0.78 + 0.40 * t, 0.26 + 0.56 * t)
         }
-        let t = smoothstep(0.65, 1.0, p)
-        return (0.86 - 0.08 * t, 0.35 - 0.10 * t)
+        let t = smoothstep(0.55, 1.0, p)
+        return (1.18 - 0.40 * t, 0.82 - 0.56 * t)
     }
 
     var body: some View {
-        let p = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.16) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let p = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.16) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
         let step = evalStep(p)
         let halo = evalHalo(p)
         let inner = evalHalo(pInner)

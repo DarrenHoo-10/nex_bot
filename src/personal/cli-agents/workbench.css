@@ -357,19 +357,19 @@
 @keyframes na-claude-halo{0%,100%{transform:scale(.72);opacity:.25}50%{transform:scale(1.24);opacity:.92}}
 @keyframes na-claude-ember{0%,100%{transform:scale(.91) rotate(-3deg);opacity:.74}50%{transform:scale(1.06) rotate(3deg);opacity:1}}
 
-/* Codex (ChatGPT) 6-petal blossom with precision damped 60° aperture step (Option B) */
+/* Codex (ChatGPT) 6-petal blossom with unidirectional clockwise 60° damped step */
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]{position:relative;display:block;width:21px;height:21px;color:#171717}
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
 .na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]{color:#ecebe6}
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
-.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo{inset:-3px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(23,23,23,.12) 0%,transparent 70%);animation:na-codex-halo 2.6s ease-in-out infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo{inset:-3px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(23,23,23,.12) 0%,transparent 70%);animation:na-codex-halo 2.2s ease-in-out infinite;animation-delay:0s}
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,
 .na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]>.na-codex-halo{background:radial-gradient(circle,rgba(236,235,230,.16) 0%,transparent 70%)}
-.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(16,163,127,.14) 0%,transparent 65%);animation:na-codex-halo 2.6s ease-in-out infinite;animation-delay:.16s}
-.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-mark{animation:na-codex-step 2.6s cubic-bezier(.42,0,.2,1) infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(16,163,127,.14) 0%,transparent 65%);animation:na-codex-halo 2.2s ease-in-out infinite;animation-delay:.16s}
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-mark{animation:na-codex-step 2.2s cubic-bezier(.45,0,.25,1) infinite;animation-delay:0s}
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-mark>svg{display:block;width:100%;height:100%}
-@keyframes na-codex-halo{0%,100%{transform:scale(.78);opacity:.25}38%{transform:scale(1.18);opacity:.8}65%{transform:scale(.86);opacity:.35}}
-@keyframes na-codex-step{0%{transform:rotate(0deg) scale(1);opacity:.9}18%{transform:rotate(-6deg) scale(.91);opacity:.76}46%{transform:rotate(62deg) scale(1.04);opacity:1}58%,100%{transform:rotate(60deg) scale(1);opacity:.9}}
+@keyframes na-codex-halo{0%,100%{transform:scale(.78);opacity:.26}55%{transform:scale(1.18);opacity:.82}}
+@keyframes na-codex-step{0%{transform:rotate(0deg) scale(.95);opacity:.9}55%{transform:rotate(60deg) scale(1.05);opacity:1}100%{transform:rotate(60deg) scale(.95);opacity:.9}}
 
 /* Antigravity (Google Gemini) 4-point sparkle with unidirectional clockwise 360° damped 90° steps */
 .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]{position:relative;display:block;width:22px;height:22px}
