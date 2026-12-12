@@ -854,9 +854,9 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 89, checksum: hash(schema), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=92")) this.transaction(() => {
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=93")) this.transaction(() => {
       this.db.exec(memoryLibrarySchema);
-      this.insert("schema_migrations", { version: 92, checksum: hash(memoryLibrarySchema), applied_at: now() });
+      this.insert("schema_migrations", { version: 93, checksum: hash(memoryLibrarySchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

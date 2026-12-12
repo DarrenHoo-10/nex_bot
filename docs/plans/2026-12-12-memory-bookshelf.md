@@ -223,7 +223,7 @@ Source  = evidenceKey, kind, contributor?, occurredAt?, updatedAt, excerpt, scop
 
 ## 7. 初版实现对照（2026-12-13，开发分支）
 
-- **数据。** 迁移 92 新增 `library_settings`、`library_reading`、`library_drafts`、`library_inputs`。普通书稿按需从当前有效记忆编排，不保存第二份原文。书、章与段落标识由来源和结构确定，没有独立的实体表。插图为本地资源，前端叠加真实书名。没有建立跨改名、合并、拆分的永久别名表；找不到旧锚点时按当前记录回退。
+- **数据。** 迁移 93 新增 `library_settings`、`library_reading`、`library_drafts`、`library_inputs`。普通书稿按需从当前有效记忆编排，不保存第二份原文。书、章与段落标识由来源和结构确定，没有独立的实体表。插图为本地资源，前端叠加真实书名。没有建立跨改名、合并、拆分的永久别名表；找不到旧锚点时按当前记录回退。
 - **接口。** 以 `shared/memory-library.ts` 的 `LibraryRequests` 为准。`reading-state` 的 `{ initialize: shelf.revision }` 仅供首次登记已存在的章节；普通进度和收藏使用章版本，来源抽屉使用书版本。读接口不登记已读，不调用模型。搜索覆盖正文与记忆依据，不是全量聊天搜索。仅有一条经核验、适合展示的用户消息时才能附上短原话。
 - **可选编写。** `POST /api/memory/library/options` 的 `composeEnabled` 默认关闭。开启后，长期记忆后台可对有 2–24 份材料的合规主题和项目决定章节分别编写、核对；每次只选一章。两次请求使用原记忆预算、备用模型和取消机制。受限内容、超出窗口或预算的章节保留基础版。源数据变化时校验输入指纹；撤回依赖时由 SQLite 触发器移除对应读稿。关闭此选项会清除派生读稿，不清除原记忆。
 - **交付边界。** 截图仍是 V3 的设计参照，不是运行产品后的验收截图。回归用例在 `server/personal-os/memory-topics.test.ts` 和 `src/personal/AgentDesktop.input.test.ts`；运行验证、Apple 编译和发布按仓库的 CI / 发布准备规则安排。
