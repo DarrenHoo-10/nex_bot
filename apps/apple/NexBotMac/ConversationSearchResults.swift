@@ -5,6 +5,7 @@ import NexClientKit
 /// conversation around that message. The parent gives it a new identity per query and sync generation.
 struct ConversationSearchResults: View {
     let workspace: WorkspaceStore
+    @Environment(UIState.self) private var ui
     @State private var search: ConversationSearch
 
     init(workspace: WorkspaceStore, query: String) {
@@ -16,7 +17,7 @@ struct ConversationSearchResults: View {
         ScrollView {
             LazyVStack(spacing: 2) {
                 ForEach(search.results) { match in
-                    Button { workspace.openSearchResult(match) } label: { row(match) }
+                    Button { ui.page = .conversation; workspace.openSearchResult(match) } label: { row(match) }
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(match.botName)：\(match.snippet)")
                 }

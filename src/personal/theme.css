@@ -29,6 +29,7 @@
 @import "./components/secret-cards.css" layer(legacy);
 @import "./finance-topics.css" layer(legacy);
 @import "./todo/todo.css" layer(legacy);
+@import "./memory-library.css" layer(components);
 @import "./cli-agents/cli-agents.css" layer(legacy);
 @import "./cli-agents/workbench.css" layer(legacy);
 @import "./cli-agents/button-feedback.css" layer(legacy);

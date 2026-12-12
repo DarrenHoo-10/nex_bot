@@ -16,6 +16,7 @@ import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
 import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { memoryLibrarySchema } from "./memory-library-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
@@ -852,6 +853,10 @@ CREATE TABLE personal_connector_deliveries (
         ) BEGIN UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1; END;`;
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 89, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=92")) this.transaction(() => {
+      this.db.exec(memoryLibrarySchema);
+      this.insert("schema_migrations", { version: 92, checksum: hash(memoryLibrarySchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

@@ -86,6 +86,111 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
+  const book = { id: "A/B", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter], updatedAt: 10 };
+  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true };
+  const blocks = [
+    { id: "heading", kind: "heading", text: "任务范围", sourceIds: [] },
+    { id: "text", kind: "paragraph", text: "先看**预览**再`打包`。", sourceIds: ["one"] },
+    { id: "table", kind: "table", text: "", rows: [["阶段", "步骤"], ["日常", "静态检查"]], sourceIds: [] },
+  ];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return shelf;
+    if (route === "memory/library/book?bookId=A%2FB") return { ...book, chapters: [{ ...chapter, blocks, changedBlockIds: [] }],
+      sourceIds: ["one"], memoryCount: 1, documentCount: 0, related: [] };
+    if (route === "memory/library/sources") return { sources: [{ id: "one", chapterId: "first", title: "约定", origin: "user", updatedAt: 4, content: "发布前先预览" }] };
+    return fallback(route);
+  });
+  const requests = () => fixture.api.mock.calls.filter(([route]) => route.startsWith("memory/library")).map(([route, body]) => [route, body]);
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  expect(requests()).toEqual([]);
+  await press('button[aria-label="知识库"]');
+  expect(container.querySelector(".contact-sidebar")).toBeNull();
+  expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  await press(".lib-volume");
+  expect(container.querySelector(".lib-manuscript h3")?.textContent).toBe("任务范围");
+  expect(container.querySelector(".lib-manuscript table")?.textContent).toContain("静态检查");
+  expect(requests()).toHaveLength(3);
+  await press('.lib-toolbar [aria-label="在文档中查找"]');
+  const input = container.querySelector<HTMLInputElement>(".lib-find input")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "预览再打包");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(container.querySelectorAll('.lib-manuscript mark[data-hit="0"]')).toHaveLength(3);
+  await press('[aria-label="关闭查找"]');
+  await press(".lib-cite");
+  expect(requests().at(-1)).toEqual(["memory/library/sources", { bookId: "A/B", revision: "book" }]);
+  expect(container.querySelector(".lib-reference")?.textContent).toContain("发布前先预览");
+  expect(container.querySelector(".lib-reference")?.textContent).not.toContain("原话");
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  await press(".lib-manuscript .lib-star");
+  expect(requests().at(-1)).toEqual(["memory/library/reading-state", { bookId: "A/B", chapterId: "first", revision: "edition", saved: true }]);
+  await press(".lib-path button");
+  await press('[aria-label="我的收藏"]');
+  expect(container.querySelector(".lib-result")?.textContent).toContain("工程约定");
+  expect(requests().filter(([route]) => route === "memory/library/options" || route === "memory/library")).toHaveLength(0);
+});
+
+it("opens the pending items only on request and keeps all memories accessible without a book", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return { enabled: true, composeEnabled: false, revision: "empty", books: [], pendingCount: 1 };
+    if (route === "memory/library") return { enabled: true, items: [{ id: "loose", kind: "fact", title: "偏好", content: "早上", origin: "user",
+      scope: "workspace", assistants: [], evidence: [], pending: true, updatedAt: 4 }] };
+    return fallback(route);
+  });
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  expect(container.querySelector(".lib-volume")).toBeNull();
+  expect(fixture.api.mock.calls.some(([route]) => route === "memory/library")).toBe(false);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".lib-memory-links button:last-child")!.click(); });
+  expect(container.querySelector('.library-filters button[aria-pressed="true"]')?.textContent).toBe("待整理");
+  expect(container.querySelector(".library-item")?.textContent).toContain("偏好");
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="返回书架"]')!.click(); });
+  expect(container.querySelector(".library-layout")).toBeNull();
+  expect(container.querySelector(".lib-memory-links")?.textContent).toContain("全部记忆");
+});
+
+it("does not fall back to the item browser after a permission failure", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") throw Object.assign(new Error("无权查看"), { status: 403 });
+    return fallback(route);
+  });
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  expect(container.querySelector('.memory-library [role="alert"]')?.textContent).toContain("无权查看");
+  expect(fixture.api.mock.calls.some(([path]) => path === "memory/library")).toBe(false);
+});
+
+it("falls back on a shelf 404 and searches topic evidence locally", async () => {
+  const reads = () => fixture.api.mock.calls.filter(([path]) => path === "memory/library");
+  expect(reads()).toHaveLength(0);
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => route === "memory/library/shelf" ? Promise.reject(Object.assign(new Error(), { status: 404 })) : route === "memory/library" ? {
+    enabled: false, items: [
+      { id: "one", kind: "core", title: "关于我", content: "使用中文", origin: "core", scope: "workspace", assistants: [], evidence: [], updatedAt: 2 },
+      { id: "two", kind: "topic", title: "周报", content: "本周进展", origin: "summary", scope: "restricted", assistants: ["研究助手"], updatedAt: 1,
+        evidence: [{ content: "每周五交付", origin: "user", assistant: "研究助手", updatedAt: 1 }] },
+    ],
+  } : fallback(route));
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  const library = container.querySelector<HTMLElement>(".memory-library")!;
+  expect(library.textContent).toContain("长期记忆已关闭");
+  expect(library.querySelectorAll(".library-item")).toHaveLength(2);
+  const search = library.querySelector<HTMLInputElement>('input[aria-label="搜索记忆"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "周五");
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(library.querySelectorAll(".library-item")).toHaveLength(1);
+  await act(async () => { library.querySelector<HTMLButtonElement>(".library-item")!.click(); });
+  expect(library.querySelector("article h2")?.textContent).toBe("周报");
+  expect(library.querySelector("details[open]")?.textContent).toContain("每周五交付");
+  expect(reads()).toHaveLength(1);
+});
+
 it("opens the authenticated Feishu settings from a Stock management link", async () => {
   const previous = location.href;
   try {

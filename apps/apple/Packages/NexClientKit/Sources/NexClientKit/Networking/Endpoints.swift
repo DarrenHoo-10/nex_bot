@@ -154,6 +154,32 @@ public struct ModelSettings: Sendable, Hashable, Encodable {
 
 // MARK: - Responses
 
+/// Owner's read-only snapshot, including saved items when long-term memory is disabled.
+public struct MemoryLibrary: Decodable, Sendable {
+    public enum Kind: String, Decodable, Sendable { case core, topic, fact, experience, document }
+    public enum Origin: String, Decodable, Sendable { case core, summary, user, assistant, tool, conversation, nexagent, manual }
+    public enum Scope: String, Decodable, Sendable { case workspace, bot, restricted }
+
+    public struct Evidence: Decodable, Sendable {
+        public let content, assistant: String
+        public let origin: Origin
+        public let updatedAt: Double
+    }
+    public struct Item: Decodable, Sendable, Identifiable {
+        public let id, title, content: String
+        public let preview: String?
+        public let kind: Kind
+        public let updatedAt: Double
+        public let origin: Origin
+        public let scope: Scope
+        public let assistants: [String]
+        public let evidence: [Evidence]
+        public let pending: Bool?
+    }
+    public let enabled: Bool
+    public let items: [Item]
+}
+
 /// `memory/recall` result.
 public struct MemoryFact: Sendable, Hashable, Identifiable {
     public var ref: String
@@ -654,6 +680,7 @@ extension CoreClient {
     }
 
     // Memory
+    public func memoryLibrary() async throws -> MemoryLibrary { try await get("/api/memory/library") }
     public func saveMemory(_ draft: MemoryDraft) async throws -> MemorySaveResult { try await post("/api/memory", body: draft) }
     public func deleteMemory(id: String, version: Int) async throws { try await post("/api/memory/delete", body: MemoryDeleteBody(id: id, version: version)) }
     public func recallMemory(bot: String, query: String) async throws -> MemoryRecall {

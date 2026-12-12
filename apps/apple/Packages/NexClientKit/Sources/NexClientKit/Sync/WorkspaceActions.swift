@@ -431,6 +431,33 @@ extension WorkspaceStore {
 
     // MARK: Memory
 
+    public func memoryLibrary() async throws -> MemoryLibrary {
+        try await act(refresh: false) { try await client.memoryLibrary() }
+    }
+
+    // Library changes never invalidate the conversation feed or start a workspace reload.
+    public func memoryShelf() async throws -> MemoryShelf {
+        try await act(refresh: false) { try await client.memoryShelf() }
+    }
+    public func memoryBook(id: String) async throws -> LibraryBook {
+        try await act(refresh: false) { try await client.memoryBook(id: id) }
+    }
+    public func searchLibrary(query: String) async throws -> [LibrarySearchHit] {
+        try await act(refresh: false) { try await client.searchLibrary(query: query) }
+    }
+    public func librarySources(bookID: String, revision: String) async throws -> [LibrarySource] {
+        try await act(refresh: false) { try await client.librarySources(bookID: bookID, revision: revision) }
+    }
+    public func initializeLibraryReading(revision: String) async throws {
+        try await act(refresh: false) { try await client.initializeLibraryReading(revision: revision) }
+    }
+    public func updateLibraryReading(_ update: LibraryReadingUpdate) async throws {
+        try await act(refresh: false) { try await client.updateLibraryReading(update) }
+    }
+    public func setLibraryComposition(enabled: Bool) async throws {
+        try await act(refresh: false) { try await client.setLibraryComposition(enabled: enabled) }
+    }
+
     /// Adds (`existing == nil`) or edits a memory. For an existing one the scope cannot change and its version is echoed.
     @discardableResult
     public func saveMemory(botID: String, existing: Memory? = nil, title: String, content: String, scope: String = "bot") async throws -> MemorySaveResult {

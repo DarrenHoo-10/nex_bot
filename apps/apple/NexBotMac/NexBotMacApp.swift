@@ -32,9 +32,11 @@ final class UIState {
     var accountMenuOpen = false
     /// The sidebar search text; non-empty replaces the contact list with message hits.
     var contactSearch = ""
-    /// 待办 and Agent 会话 take the place of the conversation; only one of them at a time.
-    var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
-    var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
+    /// One main pane at a time; switching back to NexBot restores the selected conversation.
+    enum Page { case conversation, todos, library, agents }
+    var page = Page.conversation
+    var agentsVisible: Bool { page == .agents }
+    func toggleMode() { page = agentsVisible ? .conversation : .agents }
     var agentTimeline = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?

@@ -16,7 +16,8 @@ struct ContactsView: View {
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searching: Bool { !trimmedQuery.isEmpty }
-    private var isSplit: Bool { sizeClass == .regular && !nav.agentMode }
+    // The library supplies its own shelf navigation / outline, including on iPad.
+    private var isSplit: Bool { sizeClass == .regular && !nav.agentMode && !nav.path.contains(.library) }
 
     var body: some View {
         Group {
@@ -88,18 +89,25 @@ struct ContactsView: View {
                 }
                 AgentDirectoryAccountButton(workspace: workspace)
             } else {
-                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                    HStack {
-                        Label("待办", systemImage: "checklist")
-                        Spacer()
-                        if let summary = workspace.state?.todoSummary {
-                            TodoCountBadge(count: summary.total, attention: summary.attention)
+                HStack(spacing: 0) {
+                    Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                        HStack(spacing: 6) {
+                            Label("待办", systemImage: "checklist")
+                            if let summary = workspace.state?.todoSummary {
+                                TodoCountBadge(count: summary.total, attention: summary.attention)
+                            }
                         }
-                        Image(systemName: "chevron.right").font(.caption)
+                        .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
                     }
-                        .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
-                }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
+                    Divider().frame(height: 20)
+                    Button { nav.push(.library) } label: {
+                        Label("知识库", systemImage: "books.vertical")
+                            .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
+                .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
+                .padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
                 content
             }
         }

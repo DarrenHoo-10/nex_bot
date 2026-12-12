@@ -40,6 +40,7 @@ import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./
 import { PixelCompanions } from "./components/PixelCompanions";
 import { readCompanionsEnabled } from "./cli-agents/composer-telemetry";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
+import { MemoryLibrary } from "./MemoryLibrary";
 import { WorkspaceAccount } from "./components/WorkspaceAccount";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import type { ConversationMatch } from "./components/ConversationSearch";
@@ -311,12 +312,12 @@ export function AgentDesktop() {
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
-  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo">("agent");
+  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library">("agent");
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory) => {
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
-      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" ? "todo" : "agent");
+      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" || page === "library" ? page : "agent");
     }
     if (category) {
       setSettingsCategory(category);
@@ -529,7 +530,7 @@ export function AgentDesktop() {
   const prevChatInView = useRef(false);
   const prevChatVisible = useRef(false);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
-  const section = page === "settings" ? "settings" : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
+  const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
     : (detail && tab === "settings") || modelChooserOpen ? "chat-settings" : detail ? "work" : "chat";
   const sectionRef = useRef(section);
   sectionRef.current = section;
@@ -574,6 +575,7 @@ export function AgentDesktop() {
   const todoCache = useTodoCache(workspaceScope, needsTodos, todoRevision);
   const [todoTarget, setTodoTarget] = useState<{ scope: string; id?: string; date?: string; sequence: number }>();
   const todoBackRef = useRef<(() => boolean) | undefined>(undefined);
+  const libraryBackRef = useRef<(() => boolean) | undefined>(undefined);
   const openTodo = useCallback((item?: TodoItem) => {
     setDaily(current => ({ ...current, open: false }));
     setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
@@ -613,7 +615,9 @@ export function AgentDesktop() {
       if (closeTopLayer()) return;
       if (dialog) { setDialog(null); return; }
       if (preview) { setPreview(undefined); return; }
-      if (detail) { setDetail(false); return; }
+      if (page === "library") {
+        if (libraryBackRef.current?.()) return;
+      } else if (detail) { setDetail(false); return; }
       if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
@@ -1169,6 +1173,23 @@ export function AgentDesktop() {
       void reload(false).catch(() => {});
     }
   }, [chatInView, chatVisible, botId, conversation, draftKey, armChatEntry, reload]);
+  useEffect(() => {
+    if (page !== "library" || desktop || window.matchMedia("(min-width: 721px)").matches) return;
+    // One opaque history entry for mobile browsers, never the book, query or source.
+    const marker = crypto.randomUUID();
+    const keep = () => history.pushState({ ...history.state, library: marker }, "");
+    const back = () => {
+      if (history.state?.library === marker) return;
+      if (closeTopLayer() || libraryBackRef.current?.()) keep();
+      else { setPage("agent"); setSidebarOpen(true); }
+    };
+    keep();
+    window.addEventListener("popstate", back);
+    return () => {
+      window.removeEventListener("popstate", back);
+      if (history.state?.library === marker) history.back();
+    };
+  }, [page]);
   const fileHistoryEntry = useRef<string | undefined>(undefined);
   const openFilePreview = useCallback((path: string) => {
     if (!desktop && !window.matchMedia("(min-width: 721px)").matches && !fileHistoryEntry.current) {
@@ -1761,7 +1782,7 @@ export function AgentDesktop() {
       return;
     }
     if (target === "todo") setTodoTarget(undefined);
-    if (target === "todo" || (target === "cli" && agentSection)) { setPage(target); setSidebarOpen(false); }
+    if (target === "todo" || target === "library" || (target === "cli" && agentSection)) { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
@@ -1776,11 +1797,12 @@ export function AgentDesktop() {
     select(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
+  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库" }[settingsReturnPage];
   const settingsMain = page === "settings" ? <>
     <header>
       <div className="header-side">{!wide && settingsDetailOpen && !settingsDirectOpen
         ? <button type="button" className="icon-button mobile-menu settings-back-button" aria-label="返回设置" onClick={() => setSettingsDetailOpen(false)}><ChevronLeft size={20}/></button>
-        : <button type="button" className="settings-exit-button" aria-label={settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"} onClick={closeSettings}><ChevronLeft size={18}/><span>{settingsReturnPage === "cli" ? "返回 NexAgent" : settingsReturnPage === "todo" ? "返回待办" : "返回"}</span></button>}</div>
+        : <button type="button" className="settings-exit-button" aria-label={settingsBackLabel} onClick={closeSettings}><ChevronLeft size={18}/><span>{settingsBackLabel}</span></button>}</div>
       <div className="contact-heading who"><strong>{!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置"}</strong></div>
       <div className="header-actions"/>
     </header>
@@ -1802,10 +1824,12 @@ export function AgentDesktop() {
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
-    {sidebarNode}
+    {page !== "library" && sidebarNode}
 
     <main inert={!!preview && !wide}>
-      {page === "settings" ? settingsMain : <>
+      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} userName={userDisplayName}
+        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("memory")}/>
+        : page === "settings" ? settingsMain : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
         {page === "agent" && bot

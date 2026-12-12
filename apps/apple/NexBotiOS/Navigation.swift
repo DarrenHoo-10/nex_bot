@@ -17,7 +17,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
-    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, agentSessions }
+    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, library, agentSessions }
     var selectedTodo: String?
     var path: [Route] = []
     /// Top-level dual-brand mode (`NexBot` vs `NexAgent`), matching Android/Web and Mac.
@@ -99,6 +99,12 @@ final class Navigation {
                 .toolbarRole(.editor)
                 .toolbar(.visible, for: .navigationBar)
                 .toolbarBackground(Theme.background, for: .navigationBar)
+        case .library:
+            MemoryLibraryView(workspace: workspace) {
+                if self.path.last == .library { self.path.removeLast() }
+            }
+            .navigationBarBackButtonHidden()
+            .toolbar(.hidden, for: .navigationBar)
         case .agentSessions:
             VStack(spacing: 0) {
                 AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }

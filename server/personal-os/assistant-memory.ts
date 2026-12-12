@@ -59,6 +59,7 @@ export class AssistantMemory {
   health?: MemoryHealth;
   /** Workspace-wide upkeep that is not one assistant's, run from the pump while memory is on and nothing runs: the NexAgent decisions (nexagent-memory.ts). */
   external?: () => Promise<unknown>;
+  composeLibrary?: (settings: Row, signal: AbortSignal) => Promise<void>;
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
@@ -261,7 +262,12 @@ export class AssistantMemory {
       const botId = String(settings.bot_id);
       if (!this.enabled(botId)) continue;
       this.controller = new AbortController(); this.activeBot = botId;
-      try { await this.process(settings, this.controller.signal); }
+      try {
+        const signal = this.controller.signal;
+        await this.process(settings, signal);
+        // A failed reading edition must not roll back the extraction checkpoint or trigger extraction backoff.
+        if (!signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
+      }
       catch (error) { this.store.run('UPDATE assistant_memory_settings SET last_error=?,next_attempt=? WHERE bot_id=? AND version=?', this.controller.signal.aborted ? null : error instanceof Error ? error.message : '记忆整理失败', now()+60000, botId, settings.version); }
       finally { this.controller = undefined; this.activeBot = undefined; }
       break; // One bank per tick; round-robin by last_success.
