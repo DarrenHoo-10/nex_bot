@@ -311,7 +311,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 }
                 // NexAgent file viewer bytes and sandboxed page previews keep Core's headers (CSP sandbox, CORS).
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
-                    (WorkspaceTransport.isCliSite(uri.encodedPath.orEmpty()) || WorkspaceTransport.isCliFileRaw(path))) {
+                    (WorkspaceTransport.isCliSite(uri.encodedPath.orEmpty()) || WorkspaceTransport.isFileRaw(path))) {
                     return try {
                         val file = transport.streamFile(uri.encodedPath.orEmpty() + uri.encodedQuery?.let { "?$it" }.orEmpty())
                         val mime = file.contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
@@ -329,7 +329,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 return try {
                     val asset = if (path == "/") "index.html" else path.removePrefix("/")
                     val mime = when (asset.substringAfterLast('.')) {
-                        "html" -> "text/html"; "js" -> "application/javascript"; "css" -> "text/css"
+                        "html" -> "text/html"; "js", "mjs" -> "application/javascript"; "css" -> "text/css"
                         "svg" -> "image/svg+xml"; "png" -> "image/png"; "webp" -> "image/webp"; else -> "application/octet-stream"
                     }
                     response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html")
@@ -418,7 +418,11 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     val response = if (compact) cachedImage(route) else transport.request(path, method, body)
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
-                    if (preview && response.status == 200 && mime in setOf("image/png", "image/jpeg", "image/webp")) {
+                    if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
+                        if (response.body.size <= 8 * 1024 * 1024) JSONObject().put("status", 200).put("mime", "application/octet-stream")
+                            .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
+                        else JSONObject().put("status", 413)
+                    } else if (preview && response.status == 200 && mime in setOf("image/png", "image/jpeg", "image/webp")) {
                         if (response.body.size <= 2 * 1024 * 1024) JSONObject().put("status", 200).put("mime", mime)
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
@@ -461,7 +465,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         val data = JSONObject(value)
                         val url = data.getString("url")
                         val route = url.substringBefore('?')
-                        require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route)) { "附件地址无效" }
+                        require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "附件地址无效" }
                         preparingDownload = true
                         try { prepareAttachmentSave(id, url, data.optString("name").ifBlank { "附件" }) }
                         finally { preparingDownload = false }

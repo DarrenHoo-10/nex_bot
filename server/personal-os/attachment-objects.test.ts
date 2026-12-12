@@ -49,6 +49,34 @@ it('migrates encrypted attachments, preserves links, survives restart and serves
   await expect(new ChatFiles(f.app.store).file(file.id, peer)).rejects.toThrow('不可访问');
 });
 
+it('keeps attachment previews, raw bytes and notes bound to the visible message and assistant', async () => {
+  const f = await fixture(), file = f.publish(), other = f.app.store.createBot('Peer');
+  f.app.store.attachmentObjects = f.storage;
+  await new ChatFiles(f.app.store).persist(file.id);
+  const headers = { Authorization: `Bearer ${f.token}`, 'Content-Type': 'application/json' };
+  const root = `${f.app.origin}/api/preview`;
+  const query = `?bot=${f.bot}&attachmentId=${file.id}`;
+  for (const url of [root, `${root}/raw`]) {
+    expect((await fetch(url + query)).status).toBe(401);
+    expect((await fetch(`${url}${query}&path=private.txt`, { headers })).ok).toBe(false);
+    expect((await fetch(`${url}?bot=${other}&attachmentId=${file.id}`, { headers })).ok).toBe(false);
+  }
+  const preview = await (await fetch(root + query, { headers })).json() as { revision: string };
+  expect(preview).toMatchObject({ fileKind: 'text', title: file.name, content: 'private fixture content', canDownload: true });
+  const bytes = await fetch(`${root}/raw${query}`, { headers });
+  expect(bytes.headers.get('Content-Disposition')).toContain('attachment;');
+  expect(await bytes.text()).toBe('private fixture content');
+  const note = { id: 'read', botId: f.bot, attachmentId: file.id, revision: preview.revision, start: 0, end: 7, body: '核对' };
+  const post = (botId: string) => fetch(`${root}/annotations`, { method: 'POST', headers, body: JSON.stringify({ ...note, botId }) });
+  expect((await post(other)).ok).toBe(false);
+  expect((await post(f.bot)).status).toBe(200);
+  expect(await (await fetch(root + query, { headers })).json()).toMatchObject({ annotations: [{ body: note.body }] });
+  f.beforeRead(() => f.app.store.run("UPDATE agent_messages SET content='[redacted]'"));
+  expect((await fetch(`${root}/raw${query}`, { headers })).ok).toBe(false);
+  expect((await fetch(root + query, { headers })).ok).toBe(false);
+  expect((await post(f.bot)).ok).toBe(false);
+});
+
 it('retains local data on upload or verification failure, retries idempotently and checks redaction after remote reads', async () => {
   const f = await fixture(), file = f.publish(), files = new ChatFiles(f.app.store);
   f.app.store.attachmentObjects = f.storage; f.fail(true);

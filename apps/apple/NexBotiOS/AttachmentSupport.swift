@@ -28,22 +28,24 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-/// Quick Look preview of one file (its toolbar offers sharing).
-struct QuickLookSheet: UIViewControllerRepresentable {
+/// Embedded Quick Look for an allowlisted local Office file. The reader owns navigation and saving.
+struct OfficePreview: UIViewControllerRepresentable {
     let url: URL
     func makeCoordinator() -> Coordinator { Coordinator(url) }
-    func makeUIViewController(context: Context) -> UINavigationController {
+    func makeUIViewController(context: Context) -> QLPreviewController {
         let controller = QLPreviewController()
         controller.dataSource = context.coordinator
-        return UINavigationController(rootViewController: controller)
+        controller.delegate = context.coordinator
+        return controller
     }
-    func updateUIViewController(_ controller: UINavigationController, context: Context) {}
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
 
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
         let url: URL
         init(_ url: URL) { self.url = url }
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
+        func previewController(_ controller: QLPreviewController, shouldOpen url: URL, for item: QLPreviewItem) -> Bool { false }
     }
 }
 
@@ -67,22 +69,24 @@ struct AttachmentCards: View {
     var trailing = false
     @State private var loading: String?
     @State private var errorText: String?
-    @State private var preview: SharedFile?
+    @Environment(Navigation.self) private var nav
     @State private var shareFile: SharedFile?
     @State private var imagePreview: ImagePreview?
     @State private var videoPreview: ChatVideoPreview?
+    @State private var failedMedia: Set<String> = []
 
     var body: some View {
         VStack(alignment: trailing ? .trailing : .leading, spacing: 6) {
             ForEach(links) { link in
-                if link.isVideo {
+                if failedMedia.contains(link.id) { card(link) }
+                else if link.isVideo {
                     VideoThumbnail(link: link, workspace: workspace, onOpen: { url, contentType in
                         videoPreview = ChatVideoPreview(url: url, name: link.name, contentType: contentType, delete: {
                             try await conversation.deleteImage(link, messageID: messageID)
                         })
                     }, onSave: { url, contentType in
                         Task { await saveVideo(url: url, name: link.name, contentType: contentType) }
-                    })
+                    }, onFailure: { failedMedia.insert(link.id) })
                 } else if link.isImage {
                     ImageThumbnail(link: link, workspace: workspace, onOpen: { image, data in
                         imagePreview = ImagePreview(image: image, animationData: data, prepareSave: {
@@ -90,47 +94,43 @@ struct AttachmentCards: View {
                         }, onDelete: {
                             try await conversation.deleteImage(link, messageID: messageID)
                         })
-                    }, onSave: { Task { await save(link) } })
+                    }, onSave: { Task { await save(link) } }, onFailure: { failedMedia.insert(link.id) })
                 }
                 else { card(link) }
             }
             if let errorText { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
         }
-        .sheet(item: $preview) { file in QuickLookSheet(url: file.url).ignoresSafeArea() }
         .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
         .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
         .fullScreenCover(item: $videoPreview) { preview in ChatVideoViewer(preview: preview) { videoPreview = nil } }
         .onDebugUI { cmd, arg in
-            if cmd == "openattachment", let link = links.first(where: { arg.isEmpty || $0.name.contains(arg) }) { Task { await open(link) } }
+            if cmd == "openattachment", let link = links.first(where: { arg.isEmpty || $0.name.contains(arg) }) { open(link) }
         }
     }
 
     private func card(_ link: AttachmentLink) -> some View {
-        Button { Task { await open(link) } } label: {
-            HStack(spacing: 8) {
-                Image(systemName: attachmentIcon(link.name)).foregroundStyle(Theme.brand)
-                Text(link.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle).foregroundStyle(Theme.foreground)
-                if loading == link.id { ProgressView().controlSize(.small) }
-                else { Image(systemName: "arrow.down.circle").font(.footnote).foregroundStyle(Theme.muted) }
+        HStack(spacing: 0) {
+            Button { open(link) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: attachmentIcon(link.name)).foregroundStyle(Theme.brand)
+                    Text(link.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle).foregroundStyle(Theme.foreground)
+                }
+                .padding(.leading, 12).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .frame(maxWidth: 260, alignment: .leading)
-            .cardStyle(radius: 10)
-            .contentShape(Rectangle())
+            .accessibilityLabel("预览 \(link.name)")
+            Button { Task { await save(link) } } label: {
+                Group {
+                    if loading == link.id { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.down.circle").foregroundStyle(Theme.muted) }
+                }.frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .disabled(loading != nil).accessibilityLabel("存储 \(link.name)")
         }
-        .buttonStyle(.plain)
-        .disabled(loading != nil)
-        .accessibilityLabel("附件 \(link.name)")
+        .frame(maxWidth: 260).cardStyle(radius: 10).buttonStyle(.plain)
     }
 
-    private func open(_ link: AttachmentLink) async {
-        loading = link.id; errorText = nil
-        defer { loading = nil }
-        do {
-            let file = try await workspace.downloadAttachment(id: link.id)
-            let name = file.filename == "attachment" ? (link.picture ? link.name + ".png" : link.name) : file.filename
-            preview = SharedFile(url: try TempFiles.write(file.data, name: name))
-        } catch { errorText = coreMessage(error) }
+    private func open(_ link: AttachmentLink) {
+        nav.push(.file(bot: conversation.botID, target: .attachment(link)))
     }
 
     private func prepareShareURL(_ link: AttachmentLink) async throws -> URL {
@@ -162,10 +162,10 @@ struct VideoThumbnail: View {
     let workspace: WorkspaceStore
     let onOpen: (URL, String?) -> Void
     let onSave: (URL, String?) -> Void
+    let onFailure: () -> Void
     @State private var fileURL: URL?
     @State private var contentType: String?
     @State private var info: VideoPreviewInfo?
-    @State private var failed = false
 
     var body: some View {
         Button {
@@ -189,10 +189,7 @@ struct VideoThumbnail: View {
                 } else {
                     RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
                         .frame(width: 240, height: 160)
-                        .overlay {
-                            if failed { Image(systemName: "film").font(.title3).foregroundStyle(Theme.muted) }
-                            else { ProgressView() }
-                        }
+                        .overlay { ProgressView() }
                 }
             }
         }
@@ -212,7 +209,7 @@ struct VideoThumbnail: View {
                 let previewInfo = await VideoPreviewInfo.load(url: loaded.url, maxDimension: 480)
                 if !Task.isCancelled { info = previewInfo }
             } catch {
-                if !Task.isCancelled { failed = true }
+                if !Task.isCancelled { onFailure() }
             }
         }
     }
@@ -224,9 +221,9 @@ struct ImageThumbnail: View {
     let workspace: WorkspaceStore
     let onOpen: (UIImage, Data?) -> Void
     let onSave: () -> Void
+    let onFailure: () -> Void
     @State private var image: UIImage?
     @State private var animationData: Data?
-    @State private var failed = false
 
     var body: some View {
         Button { if let image { onOpen(image, animationData) } } label: {
@@ -239,10 +236,7 @@ struct ImageThumbnail: View {
                 } else {
                     RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
                         .frame(width: 240, height: 160)
-                        .overlay {
-                            if failed { Image(systemName: "photo").font(.title3).foregroundStyle(Theme.muted) }
-                            else { ProgressView() }
-                        }
+                        .overlay { ProgressView() }
                 }
             }
         }
@@ -252,11 +246,11 @@ struct ImageThumbnail: View {
         .task(id: link.id) {
             do {
                 let bytes = try await workspace.attachmentImage(id: link.id)
+                guard !Task.isCancelled else { return }
                 animationData = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
                 image = UIImage(data: bytes)
-                failed = image == nil
-            }
-            catch { failed = true }
+                if image == nil { onFailure() }
+            } catch { if !Task.isCancelled { onFailure() } }
         }
     }
 }

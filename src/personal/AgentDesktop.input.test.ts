@@ -369,6 +369,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     fixture.api.mockImplementation((route: string, body?: { clientId?: string }) => {
       if (route.startsWith("state?view=workspace")) return Promise.resolve(state);
       if (route === "attachments") return Promise.resolve({ id: "file-1", name: filename, size: 4 });
+      if (route === "preview?bot=agent&attachmentId=file-1") return Promise.resolve({ exists: true, title: filename, fileKind: "binary", canDownload: true });
       if (route === "agents/input") {
         clientId = String(body?.clientId ?? "");
         return new Promise((resolve) => { releaseInput = () => resolve({}); });
@@ -407,6 +408,10 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(links).toHaveLength(1);
     expect(links[0].getAttribute("href")).toBe("/api/attachments/file-1");
     expect(links[0].textContent).toBe(filename);
+    expect(links[0].getAttribute("aria-label")).toBe(`预览 ${filename}`);
+    await act(async () => { links[0].click(); });
+    expect(fixture.api.mock.calls.some(([route]) => route === "preview?bot=agent&attachmentId=file-1")).toBe(true);
+    expect(container.querySelector(".chat-file-reader a[download]")?.getAttribute("href")).toBe("/api/preview/raw?bot=agent&attachmentId=file-1&download=1");
   });
 
   it("keeps the in-progress row when a newer sync supersedes the send reload", async () => {
@@ -736,6 +741,40 @@ it("opens an inline finance topic in the shared chat and replies to its original
   expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
 });
 
+it("reveals quote and copy for just the tapped message and dismisses them without hiding timestamps", async () => {
+  const messages = [
+    { id: "question", role: "user", kind: "message", content: "用户问题", created_at: 1, seq: 1 },
+    { id: "first", role: "assistant", kind: "message", content: "连续回复一", created_at: 2, seq: 2 },
+    { id: "last", role: "assistant", kind: "message", content: "连续回复二", created_at: 3, seq: 3 },
+  ];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages, streaming: [], hasMore: false };
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "tap-actions" })); });
+  const row = (id: string) => container.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+  const tap = (id: string) => act(async () => { row(id).querySelector<HTMLElement>(".bubble p")!.click(); });
+  const tools = () => container.querySelectorAll(".message-tools");
+  expect(tools()).toHaveLength(0);
+  expect(row("question").querySelector(".message-meta")).toBeNull();
+  expect(row("last").querySelector("time")).not.toBeNull();
+  await tap("question");
+  expect(row("question").querySelector(".message-tools")?.textContent).toBe("引用复制");
+  await tap("first");
+  expect(tools()).toHaveLength(1);
+  expect(row("first").querySelector('[title="复制内容"]')).not.toBeNull();
+  await tap("first");
+  expect(tools()).toHaveLength(0);
+  await tap("last");
+  await act(async () => { container.querySelector<HTMLElement>(".transcript")!.click(); });
+  expect(tools()).toHaveLength(0);
+  await tap("question");
+  await act(async () => { row("question").querySelector<HTMLButtonElement>('[title="引用回复"]')!.click(); });
+  expect(tools()).toHaveLength(0);
+  expect(container.querySelector(".composer-dock")?.textContent).toContain("用户问题");
+});
+
 describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
   it("expands a memory-write step in place instead of opening the side panel", async () => {
     const history = [{ id: "m1", role: "assistant", kind: "message", content: "已写入长期记忆。", stream_progress: "正在记录偏好", created_at: 1, seq: 1, tool_steps: [{ id: "call1", tool_name: "memory.write", status: "succeeded", summary: "写作偏好", preview: "", created_at: 1 }] }];
@@ -757,6 +796,7 @@ describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
     expect(row?.textContent).toContain("写入长期记忆");
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
     await act(async () => { row!.click(); });
+    expect(container.querySelector(".message-tools")).toBeNull();
     const detail = container.querySelector(".step-detail");
     expect(detail?.textContent).toContain("写入内容");
     expect(detail?.textContent).toContain("报告用中文写，先给结论再给依据。");

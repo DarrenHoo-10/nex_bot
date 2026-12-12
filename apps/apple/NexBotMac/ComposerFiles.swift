@@ -273,20 +273,26 @@ struct AttachmentCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button(action: download) {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.text").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    Text(link.name).font(.system(size: 13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle).frame(maxWidth: 280, alignment: .leading)
-                    if downloading { ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 14, height: 14) }
-                    else { Image(systemName: "arrow.down.to.line").font(.system(size: 11)).foregroundStyle(Theme.muted) }
+            HStack(spacing: 4) {
+                Button { AgentUI.shared.reader = (conversation.botID, .attachment(link)) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.text").font(.system(size: 13)).foregroundStyle(Theme.muted)
+                        Text(link.name).font(.system(size: 13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle).frame(maxWidth: 280, alignment: .leading)
+                    }
+                    .padding(.leading, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(hover ? Theme.secondary : Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
-                .contentShape(Rectangle())
+                .help("预览 \(link.name)").accessibilityLabel("预览 \(link.name)")
+                Button(action: download) {
+                    Group {
+                        if downloading { ProgressView().controlSize(.small).scaleEffect(0.6) }
+                        else { Image(systemName: "arrow.down.to.line").font(.system(size: 11)).foregroundStyle(Theme.muted) }
+                    }.frame(width: 34, height: 30).contentShape(Rectangle())
+                }
+                .disabled(downloading).help("下载 \(link.name)").accessibilityLabel("下载 \(link.name)")
             }
             .buttonStyle(.plain).onHover { hover = $0 }
-            .help("下载 \(link.name)").accessibilityLabel("下载 \(link.name)")
+            .background(hover ? Theme.secondary : Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
             if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
         }
     }
@@ -298,7 +304,7 @@ struct AttachmentCard: View {
             defer { downloading = false }
             do {
                 let file = try await conversation.download(link)
-                _ = try FilePanels.save(file.data, suggested: file.filename)
+                _ = try FilePanels.save(file.data, suggested: file.filename == "attachment" ? CliFileRefs.fileName(link.name) : file.filename)
             } catch { self.error = message(of: error) }
         }
     }

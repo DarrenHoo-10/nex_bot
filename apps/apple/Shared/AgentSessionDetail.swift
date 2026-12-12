@@ -2283,7 +2283,8 @@ private struct AgentBlockView: View {
                 HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 3) {
-                        AgentImageMessage(text: fullUserText, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+                        AgentImageMessage(text: fullUserText, linkSentFiles: !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:"),
+                                          load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                         HStack(spacing: 8) {
                             if canEditUser, let onEditUser {
                                 Button { onEditUser(item.id, fullUserText) } label: {

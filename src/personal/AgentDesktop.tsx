@@ -1,7 +1,7 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
-import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
+import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { AssistantActionDialog } from "./components/AssistantActions";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicSource, type FinanceTopic } from './FinanceTopics';
@@ -12,8 +12,9 @@ import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
 import { ChatFileReader } from "./components/ChatFileReader";
+import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
-import { parseFileRef, type FileRef } from "../../shared/cli-files";
+import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
@@ -104,17 +105,18 @@ function MarkdownPre({ node, children, ...props }: ComponentProps<'pre'> & Extra
   }
   return <pre {...props}>{children}</pre>;
 }
-const FilePreviewContext = createContext<((path: string) => void) | undefined>(undefined);
+type ChatFileHandler = (target: ChatPreviewTarget) => void;
+const FilePreviewContext = createContext<ChatFileHandler | undefined>(undefined);
 /** NexAgent: open a file the reply names (the second argument says whether Ctrl/⌘ was held). */
 export type OpenFileHandler = (ref: FileRef, external: boolean) => void;
 const FileOpenContext = createContext<OpenFileHandler | undefined>(undefined);
 // Inline code inside a file link stays code: a button must not nest in a button.
 const InsideFileLink = createContext(false);
 function FileRefButton({ fileRef, code = false, children }: { fileRef: FileRef; code?: boolean; children: ReactNode }) {
-  const openFile = useContext(FileOpenContext)!;
+  const openFile = useContext(FileOpenContext), preview = useContext(FilePreviewContext);
   const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
-  return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
-    onClick={(event) => { event.preventDefault(); openFile(fileRef, event.ctrlKey || event.metaKey); }}>
+  return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={openFile && desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
+    onClick={(event) => { event.preventDefault(); if (openFile) openFile(fileRef, event.ctrlKey || event.metaKey); else preview?.(fileRef); }}>
     <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
   </button>;
 }
@@ -142,7 +144,9 @@ const downloadChatFile: NonNullable<ComponentProps<"a">["onClick"]> = (event) =>
     .catch(() => window.dispatchEvent(new CustomEvent("nex-download-error")));
 };
 
-function MessageFileCard({ file, pending }: { file: MessageFile; pending: boolean }) {
+function MessageFileCard({ file, pending, preview }: { file: MessageFile; pending: boolean; preview: ChatFileHandler }) {
+  const attachmentId = /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(file.url)?.[1];
+  const open = attachmentId && canPreviewFile(file.name) ? { path: file.name, attachmentId } : undefined;
   // Keep the end of the name (including its extension) visible when the leading span shrinks.
   const tail = file.name.match(/.{1,4}(?:\.[a-z0-9]{1,12})?$/iu)?.[0] ?? "";
   const label = <>
@@ -153,14 +157,17 @@ function MessageFileCard({ file, pending }: { file: MessageFile; pending: boolea
   </>;
   return pending
     ? <span className="message-file-card" title={file.name}>{label}</span>
-    : <a className="message-file-card" href={file.url} title={file.name} aria-label={`下载 ${file.name}`} download onClick={downloadChatFile}>{label}</a>;
+    : <a className="message-file-card" href={file.url} title={file.name} aria-label={`${open ? "预览" : "下载"} ${file.name}`} download onClick={event => {
+      if (!open) return downloadChatFile(event);
+      event.preventDefault(); preview(open);
+    }}>{label}</a>;
 }
 
 function MarkdownLink({ href, children, ...props }: ComponentProps<'a'> & ExtraProps) {
-  const openFile = useContext(FileOpenContext), inside = useContext(InsideFileLink);
+  const openFile = useContext(FileOpenContext), preview = useContext(FilePreviewContext), inside = useContext(InsideFileLink);
   const fileTarget = (props as Record<string, unknown>)["data-file-ref"];
   if (typeof fileTarget === "string") {
-    const fileRef = openFile && !inside ? parseFileRef(fileTarget, { loose: true }) : undefined;
+    const fileRef = (openFile || preview) && !inside ? parseFileRef(fileTarget, { loose: true }) : undefined;
     return fileRef ? <FileRefButton fileRef={fileRef}>{children}</FileRefButton> : <a>{children}</a>;
   }
   const attachment = href ? /^\/api\/attachments\/([a-zA-Z0-9-]+)$/.exec(href)?.[1] : undefined, label = String(children ?? "");
@@ -169,6 +176,11 @@ function MarkdownLink({ href, children, ...props }: ComponentProps<'a'> & ExtraP
     : attachment && isVideoFileName(label)
       ? <video className="generated-chat-video" src={`/api/attachments/${attachment}?preview=1`} controls playsInline preload="metadata" aria-label={label}/>
       : undefined;
+  if (preview && attachment && !media && !chatArchiveMime(label)) {
+    return <button type="button" className="file-chip" onClick={() => preview({ attachmentId: attachment, path: label })}>
+      <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
+    </button>;
+  }
   return <>{media}<a href={href} target={href?.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={href?.startsWith("/api/attachments/") ? "file-chip" : undefined} download={href?.startsWith("/api/attachments/") || undefined} onClick={(e) => {
     if (href?.startsWith("/api/attachments/")) {
       downloadChatFile(e);
@@ -180,9 +192,9 @@ function MarkdownLink({ href, children, ...props }: ComponentProps<'a'> & ExtraP
 function MarkdownCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
   const onPreviewFile = useContext(FilePreviewContext), openFile = useContext(FileOpenContext), inside = useContext(InsideFileLink), raw = String(children ?? "").trim();
   // inline code only: a fenced block's text ends with its newline
-  const fileRef = !className && openFile && !inside && !String(children ?? "").endsWith("\n") ? parseFileRef(raw) : undefined;
+  const fileRef = !className && (openFile || onPreviewFile) && !inside && !String(children ?? "").endsWith("\n")
+    ? parseFileRef(raw) ?? (onPreviewFile && isChatFilePath(raw) ? { path: raw } : undefined) : undefined;
   if (fileRef) return <FileRefButton fileRef={fileRef} code><code>{children}</code></FileRefButton>;
-  if (!className && onPreviewFile && isChatFilePath(raw)) return <button type="button" className="file-chip" onClick={() => onPreviewFile(raw)} title={`预览 ${raw}`}><FileText size={11}/><span>{raw}</span></button>;
   return <code className={className}>{children}</code>;
 }
 // Stable component types preserve focused links/buttons across conversation
@@ -229,8 +241,8 @@ const MarkdownChunk = memo(function MarkdownChunk({ source, withFiles }: { sourc
 });
 
 /** `onOpenFile` (NexAgent) turns the files a reply names into links that open the file viewer. */
-export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFile, pending = false }: { value: string; onPreviewFile?: (path: string) => void; onOpenFile?: OpenFileHandler; pending?: boolean }) {
-  const withFiles = Boolean(onOpenFile);
+export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFile, pending = false }: { value: string; onPreviewFile?: ChatFileHandler; onOpenFile?: OpenFileHandler; pending?: boolean }) {
+  const withFiles = Boolean(onOpenFile || onPreviewFile);
   const parts = useMemo(() => htmlPreviewParts(value), [value]);
   return <div className="markdown"><FilePreviewContext.Provider value={onPreviewFile}><FileOpenContext.Provider value={onOpenFile}>{parts.map((part, index) => part.kind === 'preview'
     ? <HtmlPreview key={index} source={part.source} complete={part.complete} pending={pending}/>
@@ -519,7 +531,7 @@ export function AgentDesktop() {
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
-  const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<string>();
+  const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<ChatPreviewTarget>();
   const chatVisible = page === "agent" && !jobView;
   const hasUnfinishedReply = useRef(false);
   hasUnfinishedReply.current = chatVisible && !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
@@ -1170,12 +1182,12 @@ export function AgentDesktop() {
     }
   }, [chatInView, chatVisible, botId, conversation, draftKey, armChatEntry, reload]);
   const fileHistoryEntry = useRef<string | undefined>(undefined);
-  const openFilePreview = useCallback((path: string) => {
+  const openFilePreview = useCallback((target: ChatPreviewTarget) => {
     if (!desktop && !window.matchMedia("(min-width: 721px)").matches && !fileHistoryEntry.current) {
       fileHistoryEntry.current = crypto.randomUUID();
       history.pushState({ ...history.state, fileReader: fileHistoryEntry.current }, "");
     }
-    setPreview(path);
+    setPreview(target);
   }, []);
   useEffect(() => {
     const back = () => {
@@ -1539,6 +1551,7 @@ export function AgentDesktop() {
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
   const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
+  const { active: actionMessage, toggle: toggleActions } = useMessageActions(draftKey, !!messageSelection || !showingChat);
   useEffect(() => setMessageSelection(null), [draftKey, showingChat]);
   const toggleSelected = useCallback((id: string) => setMessageSelection(current => {
     const next = new Set(current);
@@ -1671,11 +1684,11 @@ export function AgentDesktop() {
       return <div key={transcriptMessageKey(m)} data-find-id={msgId || undefined} data-find-hit={isFindHit ? "1" : undefined} data-find-active={isFindActive ? "1" : undefined} data-search-match={m.id===focusedMessage?"true":undefined} data-unread-target={isUnreadTarget?"true":undefined} className={m.id===focusedMessage?"search-message-target":undefined}>
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -1879,7 +1892,7 @@ export function AgentDesktop() {
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
               <Avatar bot={bot} allBots={state.bots} size={26} state={avatarState}/>
               <div className="message-body">
-                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "Agent"} pending/></> : <><div className="bubble"><RichText value={s.text} pending/></div><span className="muted">正在回复…</span></>}
+                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "Agent"} pending/></> : <><div className="bubble"><RichText value={s.text} pending onPreviewFile={openFilePreview}/></div><span className="muted">正在回复…</span></>}
               </div>
             </article>;
           })}
@@ -1958,8 +1971,8 @@ export function AgentDesktop() {
       </>}
     </main>
 
-    {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} path={preview} mobile={!wide} close={closeFilePreview}
-      copy={value => void copyText(`file:${preview}`, value)} copied={copiedId === `file:${preview}`}/>}
+    {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
+      copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && bot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
         <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${bot.name} 的头像`} onClick={editAvatar}><span className="hero-halo"><Avatar bot={bot} allBots={state.bots} size={96} state={avatarState} animate/></span></button>
@@ -2059,11 +2072,11 @@ function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[] }; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: (path: string) => void; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[] }; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const toggleStep = (step: ToolStep) => {
-    if (step.tool_name === "device.read" && step.summary) { onPreviewFile(step.summary); return; }
+    if (step.tool_name === "device.read" && step.summary) { onPreviewFile({ path: step.summary }); return; }
     if (stepDetail?.id === step.id) { setStepDetail(undefined); return; }
     onDetach();
     setStepDetail({ id: step.id, loading: true });
@@ -2081,6 +2094,8 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, op
   if (direction === "sent" || direction === "returned" || direction === "received") return <><A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>{cards}</>;
   if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;
   const canAct = m.role === "user" || m.role === "assistant" || m.role === "peer";
+  const showTime = m.role !== "user" && (groupEnd || m.role !== "assistant");
+  const showActions = canAct && actionsOpen;
   const steps = Array.isArray(m.tool_steps) ? m.tool_steps : [];
   const earliestStep = steps.reduce((min, step) => step.created_at > 0 && (min === 0 || step.created_at < min) ? step.created_at : min, 0);
   const messageAt = Number(m.created_at) || 0;
@@ -2090,7 +2105,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, op
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
   return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={str(m.id)}>
     {assistant ? groupEnd ? <Avatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/> : null}
-    <div className="message-body">
+    <div className="message-body" {...(canAct && messageActionTarget(str(m.id), showActions, toggleActions))}>
       {m.role === "user" && jobId ? <div className="job-reply-label">回复后台任务：{job?.title ?? str(m.job_title)}</div> : null}
       {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "Agent"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}
       {m.stream_progress || steps.length > 0 ? <MoreContent durationMs={progressDurationMs} onDetach={onDetach}>{() => <>
@@ -2101,11 +2116,17 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, op
       {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
         {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
         {!!files?.length && <div className="message-files">
-          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} pending={str(m.id).startsWith("optimistic:")}/>)}
+          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={str(m.id).startsWith("optimistic:")}/>)}
         </div>}
       </div> : null}
       {cards}
-      <div className="message-meta">{m.role !== "user" && (groupEnd || !assistant) ? <time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time> : null}{canAct ? <span className="message-tools"><button type="button" className="tool-link" onClick={() => onQuote(m)} title="引用回复"><CornerUpLeft size={11}/>引用</button><button type="button" className="tool-link" onClick={() => onCopy(str(m.id), str(m.content))} title="复制内容">{copiedId === str(m.id) ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button></span> : null}</div>
+      {(showTime || showActions) && <div className="message-meta">
+        {showTime && <time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time>}
+        {showActions && <span className="message-tools">
+          <button type="button" className="tool-link" onClick={() => { onQuote(m); toggleActions(str(m.id)); }} title="引用回复"><CornerUpLeft size={11}/>引用</button>
+          <button type="button" className="tool-link" onClick={() => onCopy(str(m.id), str(m.content))} title="复制内容">{copiedId === str(m.id) ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button>
+        </span>}
+      </div>}
     </div>
   </article>;
 });

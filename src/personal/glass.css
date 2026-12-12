@@ -170,14 +170,9 @@
 .rk-workspace .message-meta { display: flex; align-items: center; gap: 10px; min-height: 18px; margin: 0; padding: 0 4px; font-size: 11px; color: var(--muted-foreground); opacity: 1; }
 .rk-workspace .message-meta time { margin: 0; font-size: 10.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .rk-workspace .message.user .message-meta { justify-content: flex-end; }
-.rk-workspace .message-tools { display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .14s ease 200ms; }
-.rk-workspace .message:hover .message-tools, .rk-workspace .message:focus-within .message-tools { opacity: 1; transition-delay: 0s; }
+.rk-workspace .message-tools { display: inline-flex; align-items: center; gap: 2px; }
 .rk-workspace .message-tools button { padding: 2px 6px; border: 0; border-radius: 6px; background: none; font-size: 11px; color: var(--muted-foreground); }
 .rk-workspace .message-tools button:hover { background: var(--wash); color: var(--foreground); }
-/* Inside a group the actions float over the gap, so only the last message adds a time row. */
-.rk-workspace .message.assistant:not(.group-end) .message-meta { position: absolute; left: 12px; bottom: -13px; z-index: 2; min-height: 0; padding: 1px 4px; border-radius: 999px; background: var(--glass-strong); box-shadow: var(--shadow-card); pointer-events: none; opacity: 0; transition: opacity .14s ease; }
-.rk-workspace .message.assistant:not(.group-end):hover .message-meta, .rk-workspace .message.assistant:not(.group-end):focus-within .message-meta { opacity: 1; pointer-events: auto; }
-.rk-workspace .message.assistant:not(.group-end) .message-tools { opacity: 1; }
 
 /* ---------- Document card ---------- */
 .rk-workspace .doc { width: 100%; overflow: hidden; border-radius: 20px; background: var(--card); box-shadow: var(--shadow-card); }
@@ -335,7 +330,7 @@
   .rk-workspace .header-actions .memory-pill { display: none; }
   .rk-workspace .transcript { padding: 8px 12px 16px; }
   .rk-workspace .message.user .message-body { max-width: 86%; }
-  .rk-workspace .message-tools { opacity: 1; }
+  .rk-workspace .message-tools button { min-height: 32px; }
   .rk-workspace .composer-area { padding: 0 10px max(12px, env(safe-area-inset-bottom)); }
   .rk-workspace .inspector.ds-drawer { top: 0; right: 0; bottom: 0; width: min(340px, 94vw); border-radius: 24px 0 0 24px; }
   .app.rk-workspace[data-right="closed"] .inspector.ds-drawer { transform: translateX(100%); }

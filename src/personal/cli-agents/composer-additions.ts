@@ -146,7 +146,7 @@ export async function attachmentReferences(files: readonly PickedFile[], key: Cl
   return references;
 }
 
-const FILE_ATTACHMENT_BLOCK = /(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)/g;
+export const FILE_ATTACHMENT_BLOCK = /(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)/g;
 
 /** Extract media links and file attachment references from a recorded user message
  * so edit-and-resend restores clean text plus attachment chips even after a page reload

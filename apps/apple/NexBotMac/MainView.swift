@@ -106,8 +106,8 @@ struct MainView: View {
                 }
             }
             if reading, let reader {
-                ChatFileReader(workspace: workspace, botID: reader.botID, path: reader.path) { AgentUI.shared.reader = nil }
-                    .id(reader.path)
+                ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
+                    .id(reader.target)
                     .frame(width: min(560, max(248, windowWidth * 0.32)))
                     .padding(.top, 28)
                     .overlay(alignment: .leading) { Divider() }

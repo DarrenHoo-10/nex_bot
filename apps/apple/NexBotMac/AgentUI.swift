@@ -38,10 +38,10 @@ final class AgentUI {
     func editPolicy(_ botID: String) { policy = BotRef(id: botID) }
     func editMemory(botID: String, existing: Memory? = nil) { memory = MemoryRequest(botID: botID, existing: existing) }
 
-    var reader: (botID: String, path: String)?
+    var reader: (botID: String, target: ChatFileTarget)?
 
     func previewFile(_ path: String, botID: String) {
-        reader = (botID, path)
+        reader = (botID, .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
     }
 
     /// Opens a tool step: device.read with a summary previews that path; otherwise the call record, falling back to the step's own preview.

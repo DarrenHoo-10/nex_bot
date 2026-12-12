@@ -9,7 +9,8 @@ import os from "node:os";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
-import { changeFileAnnotation, filePreview } from "./file-preview.ts";
+import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes } from "./file-preview.ts";
+import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
 import { DeviceGateway, normalizeMachineId } from "./devices.ts";
@@ -1147,6 +1148,29 @@ export async function createPersonalApp(options: AppOptions) {
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
         json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
       }
+      const loadPreviewAttachment = async (bot: unknown, attachmentId: unknown, hasPath: boolean, raw: boolean) => {
+        if (hasPath) throw new IdentityError(400, "请指定一个文件");
+        const botId = text(bot, 100), id = text(attachmentId, 100);
+        const source = await previewAttachment(files, botId, id, raw);
+        if (!await authenticate(token)) throw new IdentityError(401, "登录已失效");
+        files.authorize(id, botId);
+        return source;
+      };
+      if (isReadMethod && url.pathname === "/api/preview/raw") {
+        if (!targetBot || !store.get("SELECT 1 FROM bots WHERE id=? AND status!='deleted'", targetBot)) throw new IdentityError(404, "助手不存在");
+        const { name, bytes } = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), true)
+          : sharedFileBytes(node.config?.root, text(url.searchParams.get("path"), 1024));
+        const kind = fileKind(name);
+        const inline = url.searchParams.get("download") !== "1" && (kind === "image" || kind === "audio" || kind === "video");
+        writeMediaBytes(bytes, {
+          "Content-Type": inline ? fileMime(name) : "application/octet-stream",
+          "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+          "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store",
+        }, inline && kind !== "image");
+        return;
+      }
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
           const callId = text(url.searchParams.get("callId"), 100);
@@ -1170,7 +1194,10 @@ export async function createPersonalApp(options: AppOptions) {
           }
           json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
-        json(response, 200, filePreview(store, node.config?.root, text(url.searchParams.get("path"), 1024), targetBot)); return;
+        const source = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), false)
+          : text(url.searchParams.get("path"), 1024);
+        json(response, 200, filePreview(store, node.config?.root, source, targetBot)); return;
       }
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
@@ -1189,7 +1216,8 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
       if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); cliRoutes.files.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
       if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
-        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
+        const source = data.attachmentId !== undefined ? await loadPreviewAttachment(data.botId, data.attachmentId, data.path !== undefined, false) : undefined;
+        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
       if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
@@ -1509,7 +1537,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
-    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
+    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";

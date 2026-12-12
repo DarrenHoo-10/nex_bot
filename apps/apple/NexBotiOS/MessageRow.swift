@@ -48,11 +48,12 @@ struct ChatMarkdown: View {
 }
 
 /// One conversation message: user gradient bubble, assistant card bubble or document card, A2A markers, the tool
-/// capsule and the long-press actions 引用 / 复制. Consecutive replies of one group show the avatar and time once.
+/// capsule and message actions. Consecutive replies of one group show the avatar and time once.
 struct MessageRow: View {
     let message: AgentMessage
     let workspace: WorkspaceStore
     let botName: String
+    @Binding var actionMessageID: String?
     var bot: Bot?
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
@@ -65,6 +66,7 @@ struct MessageRow: View {
     var onReplyJob: (Job) -> Void = { _ in }
     @Environment(\.colorScheme) private var scheme
     @State private var folded = true
+    @State private var copied = false
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
     private var peer: Bot? { peerID.flatMap { workspace.bot($0) } }
@@ -146,16 +148,24 @@ struct MessageRow: View {
                 assistantColumn.padding(.horizontal, 34).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .contentShape(Rectangle())
-        .contextMenu {
-            if message.streamProgress.isEmpty { messageActions }
-        }
     }
 
     @ViewBuilder private var messageActions: some View {
-        if quotable {
-            Button { onQuote(author, parsed.body) } label: { Label("引用", systemImage: "arrow.turn.up.left") }
-            Button { UIPasteboard.general.string = parsed.body } label: { Label("复制", systemImage: "doc.on.doc") }
+        if actionMessageID == message.id && quotable {
+            HStack(spacing: 14) {
+                Button { actionMessageID = nil; onQuote(author, parsed.body) } label: {
+                    Label("引用", systemImage: "arrow.turn.up.left")
+                }
+                Button {
+                    UIPasteboard.general.string = parsed.body
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.8)); copied = false }
+                } label: {
+                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+            }
+            .font(.caption).foregroundStyle(Theme.muted).buttonStyle(.plain).labelStyle(.titleAndIcon)
+            .frame(minHeight: 32)
         }
     }
 
@@ -178,10 +188,12 @@ struct MessageRow: View {
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark), in: Bubble.user)
                     .shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6)
+                    .chatActionTrigger(message.id, active: $actionMessageID)
             }
             if !files.isEmpty {
                 AttachmentCards(links: files, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
             }
+            messageActions
         }
     }
 
@@ -203,10 +215,15 @@ struct MessageRow: View {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id)
             }
             if !body.isEmpty {
-                if message.streamProgress.isEmpty { reply(body) }
-                else { reply(body).contextMenu { messageActions } }
+                if quotable && !replied { reply(body).chatActionTrigger(message.id, active: $actionMessageID) }
+                else { reply(body) }
             }
-            if groupEnd || message.role != "assistant" { time.padding(.horizontal, 4) }
+            if groupEnd || message.role != "assistant" || actionMessageID == message.id {
+                HStack(spacing: 10) {
+                    if groupEnd || message.role != "assistant" { time }
+                    messageActions
+                }.padding(.horizontal, 4)
+            }
         }
     }
 

@@ -13,7 +13,7 @@ import {
   type GroupRules,
 } from "../../shared/personal-groups";
 import "./groups.css";
-import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
+import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 
 type Input = Record<string, unknown>;
 async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal): Promise<T> {
@@ -450,6 +450,7 @@ function GroupChat({
   const [optimisticMessages, setOptimisticMessages] = useState<Array<GroupMessage & { afterSeq: number }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
   const [selection,setSelection] = useState<Set<string> | null>(null);
+  const { active: actionMessage, toggle: toggleActions } = useMessageActions(id, !!selection);
   const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before }, { keepPreviousData: true });
   const field = useRef<HTMLTextAreaElement>(null);
@@ -740,7 +741,7 @@ function GroupChat({
             if (next.has(id)) next.delete(id); else next.add(id);
             return next;
           })}>
-          <article id={"group-message-" + m.id} data-mine={!m.senderId}>
+          <article id={"group-message-" + m.id} data-mine={!m.senderId} {...messageActionTarget(m.id, actionMessage === m.id, toggleActions)}>
             <strong className="group-author">
               {m.senderId && <AgentAvatar bot={bots.find((b) => b.id === m.senderId)} allBots={bots} size={22} />}{" "}
               {m.author}
@@ -760,7 +761,7 @@ function GroupChat({
             ))}
             <div className="group-actions">
               <small>{m.note || routeLabels[m.route]}</small>
-              <button onClick={() => setQuote(m)}>引用</button>
+              {actionMessage === m.id && <button onClick={() => { setQuote(m); toggleActions(m.id); }}>引用</button>}
               {!group.archived && !m.senderId && ["quiet", "manual", "choose", "pending"].includes(m.route) && (
                 <button
                   onClick={() => {

@@ -5,7 +5,7 @@ import path from "node:path";
 // Keep the original Core origin and session: only static assets are overridden.
 export function installLocalUi(session, directory, getOrigin) {
   if (!existsSync(path.join(directory, "index.html"))) return false;
-  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".txt": "text/plain; charset=utf-8" };
+  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".txt": "text/plain; charset=utf-8" };
   const files = new Map();
   function collect(folder, prefix = "") {
     for (const item of readdirSync(folder, { withFileTypes: true })) {

@@ -872,7 +872,7 @@ private struct AgentSideChatBody: View {
                             } else if item.kind == .user {
                                 HStack {
                                     Spacer(minLength: 28)
-                                    Text(item.text)
+                                    Text(ChatLinks.sentFileText(item.text, enabled: !item.queued))
                                         .font(.system(size: 13))
                                         .foregroundStyle(Theme.nexAgentInk)
                                         .textSelection(.enabled)

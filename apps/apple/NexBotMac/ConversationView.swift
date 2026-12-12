@@ -230,6 +230,7 @@ private struct MessageList: View {
     let bot: Bot?
     let isActive: Bool
     @Binding var messageSelection: Set<String>?
+    @State private var actionMessageID: String?
     let onOpenImage: (ChatImagePreview) -> Void
     let onOpenVideo: (ChatVideoPreview) -> Void
     let onOpenTopic: (String) -> Void
@@ -367,7 +368,7 @@ private struct MessageList: View {
                                 if focusedID == nil && message.id == conversation.unreadAnchorID {
                                     UnreadDivider()
                                 }
-                                MessageRow(message: message, bot: bot, workspace: workspace, joined: joined,
+                                MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
                                            groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                                     .overlay {
                                         if message.id == focusedID {
@@ -465,6 +466,12 @@ private struct MessageList: View {
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            .onTapGesture { actionMessageID = nil }
+            .onChange(of: messageSelection != nil) { actionMessageID = nil }
+            .onChange(of: isActive) { actionMessageID = nil }
+            .onChange(of: actionMessageID) {
+                if actionMessageID != nil && atBottom && focusedID == nil { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             // The transcript fades out at both edges instead of ending in a hard line.
             .mask {
                 VStack(spacing: 0) {
@@ -545,6 +552,7 @@ private struct MessageList: View {
                 }
             }
             .onChange(of: botID) { _, _ in
+                actionMessageID = nil
                 findOpen = false
                 findQuery = ""
                 findSelectedID = nil
@@ -567,6 +575,7 @@ private struct MessageList: View {
                 if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: conversation.sendRevision) {
+                actionMessageID = nil
                 atBottom = true; unseenCount = 0; proxy.scrollTo("bottom", anchor: .bottom)
             }
             .task(id: loadKey) {
@@ -576,26 +585,7 @@ private struct MessageList: View {
             }
             .task(id: focusKey) { await scrollToFocused(proxy) }
         }
-        .environment(\.openURL, OpenURLAction { url in
-            if let path = ChatLinks.path(from: url) {
-                let id = botID
-                Task { @MainActor in AgentUI.shared.previewFile(path, botID: id) }
-                return .handled
-            }
-            if let link = ChatLinks.attachment(from: url) {
-                let conv = conversation
-                Task { @MainActor in
-                    if let file = try? await conv.download(link) {
-                        let name = file.filename == "attachment" ? link.name : file.filename
-                        _ = try? FilePanels.save(file.data, suggested: name)
-                    }
-                }
-                return .handled
-            }
-            guard Markdown.isOpenable(url) else { return .discarded }
-            NSWorkspace.shared.open(url)
-            return .handled
-        })
+        .chatFileLinks { AgentUI.shared.reader = (botID, $0) }
     }
 
     // MARK: Search
@@ -722,6 +712,7 @@ private struct MessageRow: View {
     let message: AgentMessage
     let bot: Bot?
     let workspace: WorkspaceStore
+    @Binding var actionMessageID: String?
     /// Continues the previous reply's group: a small gap and no avatar above it.
     var joined = false
     /// Last message of its group: it carries the avatar and the time.
@@ -731,14 +722,12 @@ private struct MessageRow: View {
     let onOpenVideo: (ChatVideoPreview) -> Void
     @Environment(UIState.self) private var ui
     @Environment(\.colorScheme) private var scheme
-    @State private var hover = false
-    @State private var hideActions: Task<Void, Never>?
     @State private var copied = false
 
     private var peer: Bot? { workspace.bot(message.a2aPeerID ?? message.senderBotID ?? "") }
     private var botID: String { bot?.id ?? "" }
     private var accentHex: UInt32 { bot.map { workspace.appearance($0).accentHex } ?? Theme.defaultAccent }
-    private var actionsVisible: Bool { hover || copied || AgentUI.shared.alwaysShowActions }
+    private var actionsVisible: Bool { canAct && (actionMessageID == message.id || AgentUI.shared.alwaysShowActions) }
 
     var body: some View {
         if message.todos.isEmpty {
@@ -793,16 +782,10 @@ private struct MessageRow: View {
             userRow
         } else if message.role == "assistant" {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: groupEnd) { assistantBody }
-                .contentShape(Rectangle())
-                .onHover(perform: updateHover)
-                .onDisappear { hideActions?.cancel() }
         } else {
             assistantBody
                 .padding(.leading, 34).padding(.trailing, 34)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onHover(perform: updateHover)
-                .onDisappear { hideActions?.cancel() }
         }
     }
 
@@ -836,17 +819,15 @@ private struct MessageRow: View {
                     .padding(.horizontal, 16).padding(.vertical, 9)
                     .background(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark), in: Bubble.user)
                     .shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6)
+                    .chatActionTrigger(message.id, active: $actionMessageID)
             }
             ForEach(files) { link in
                 AttachmentCard(link: link, conversation: workspace.conversation(for: botID))
             }
-            meta
+            if actionsVisible { meta }
         }
         .padding(.leading, 56)
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .contentShape(Rectangle())
-        .onHover(perform: updateHover)
-        .onDisappear { hideActions?.cancel() }
     }
 
     // MARK: Assistant and peer
@@ -875,6 +856,7 @@ private struct MessageRow: View {
                     Text(message.content).font(.system(size: 14)).foregroundStyle(Theme.danger).textSelection(.enabled)
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .cardSurface(Bubble.assistant(tail: groupEnd))
+                        .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)
                     let body = AttachmentLink.stripped(message.content)
@@ -885,18 +867,10 @@ private struct MessageRow: View {
                             }
                         }
                     }
-                    if !body.isEmpty { replyCard(body) }
+                    if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 }
             }
-            if message.role != "assistant" || groupEnd { meta }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if message.role == "assistant" && !groupEnd && canAct {
-                actions.padding(.horizontal, 8).padding(.vertical, 2)
-                    .glass(Capsule(), strong: true, lift: .card)
-                    .offset(y: 8).padding(.trailing, 8)
-                    .opacity(actionsVisible ? 1 : 0).allowsHitTesting(actionsVisible)
-            }
+            if message.role != "assistant" || groupEnd || actionsVisible { meta }
         }
     }
 
@@ -909,15 +883,6 @@ private struct MessageRow: View {
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .cardSurface(Bubble.assistant(tail: groupEnd && message.role == "assistant"))
                 .overlay { if message.role == "peer" { Bubble.assistant(tail: false).strokeBorder(Theme.border) } }
-        }
-    }
-
-    private func updateHover(_ inside: Bool) {
-        hideActions?.cancel()
-        if inside { hover = true; return }
-        hideActions = Task { @MainActor in
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            hover = false
         }
     }
 
@@ -941,11 +906,10 @@ private struct MessageRow: View {
         .font(.system(size: 11)).foregroundStyle(Theme.muted)
     }
 
-    /// Short time plus the hover actions 引用 and 复制.
     private var meta: some View {
         HStack(spacing: 10) {
-            if !message.isFromUser, let at = message.createdAt { Text(TimeFormat.formatShortTime(at)).font(.system(size: 10.5).monospacedDigit()).help(TimeFormat.formatTime(at)) }
-            if canAct { actions.opacity(actionsVisible ? 1 : 0) }
+            if !message.isFromUser, groupEnd || message.role != "assistant", let at = message.createdAt { Text(TimeFormat.formatShortTime(at)).font(.system(size: 10.5).monospacedDigit()).help(TimeFormat.formatTime(at)) }
+            if actionsVisible { actions }
         }
         .font(.system(size: 10.5)).foregroundStyle(Theme.muted)
         .padding(.horizontal, 4).frame(minHeight: 18)
@@ -961,6 +925,7 @@ private struct MessageRow: View {
     }
 
     private func quote() {
+        actionMessageID = nil
         AgentUI.shared.quotes[botID] = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: message.content)
         ui.composerFocusTick += 1
     }

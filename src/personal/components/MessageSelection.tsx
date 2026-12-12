@@ -1,7 +1,44 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { api, desktop } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import "./message-selection.css";
+
+export function useMessageActions(scope: string, disabled: boolean) {
+  const [active, setActive] = useState<string>();
+  const toggle = useCallback((id: string) => setActive(current => current === id ? undefined : id), []);
+  useEffect(() => { setActive(undefined); }, [scope, disabled]);
+  useEffect(() => {
+    if (!active) return;
+    const outside = (event: Event) => {
+      if (!(event.target instanceof Element && event.target.closest('[data-message-actions="open"]'))) setActive(undefined);
+    };
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") setActive(undefined); };
+    document.addEventListener("click", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [active]);
+  return { active: disabled ? undefined : active, toggle };
+}
+
+export function messageActionTarget(id: string, open: boolean, toggle: (id: string) => void) {
+  return {
+    "data-message-actions": open ? "open" : "closed",
+    tabIndex: 0,
+    "aria-keyshortcuts": "Enter Space",
+    onClick(event: MouseEvent<HTMLElement>) {
+      if (event.defaultPrevented || event.button !== 0 || event.detail > 1 || window.getSelection()?.isCollapsed === false) return;
+      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [role="button"], [role="link"], [contenteditable], audio, video, img, .message-tools, .html-preview')) return;
+      toggle(id);
+    },
+    onKeyDown(event: KeyboardEvent<HTMLElement>) {
+      if (event.target !== event.currentTarget || event.repeat || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault(); toggle(id);
+    },
+  };
+}
 
 export function SelectableMessage({ id, selection, toggle, children, disabled }: {
   id: string; selection: Set<string> | null; toggle: (id: string) => void; children: ReactNode; disabled?: boolean;

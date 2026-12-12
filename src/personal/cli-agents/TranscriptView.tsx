@@ -29,7 +29,8 @@ import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
-import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { FILE_ATTACHMENT_BLOCK } from "./composer-additions";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { PageCards } from "./PageCard";
@@ -538,7 +539,22 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
   );
 }
 
+function userAttachmentLinks(text: string): ReactNode {
+  if (!text.includes("附件：")) return text;
+  const nodes: ReactNode[] = [];
+  let start = 0;
+  for (const match of text.matchAll(FILE_ATTACHMENT_BLOCK)) {
+    const ref = parseFileRef(match[2].trim(), { loose: true });
+    if (!ref || !/^(?:[A-Za-z]:[\\/]|\/)/.test(ref.path)) continue;
+    const offset = match.index + (match[0].startsWith("\n") ? 1 : 0);
+    nodes.push(text.slice(start, offset), <FileRefInline key={offset} fileRef={ref}>附件：{match[1]}</FileRefInline>);
+    start = match.index + match[0].length;
+  }
+  return nodes.length ? [...nodes, text.slice(start)] : text;
+}
+
 function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text: string; localImages?: readonly MessageImage[] }) {
+  const openFile = useSessionFileOpener();
   const text = unwrapPastedContent(raw);
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
@@ -554,7 +570,7 @@ function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text
     {hasMedia ? <MessageImages images={images} fitImage/> : null}
     {bodyText ? (
       <div className="cli-bubble" data-media={hasMedia ? true : undefined}>
-        {plain ? bodyText : (
+        {plain ? (openFile ? userAttachmentLinks(bodyText) : bodyText) : (
           <div className="na-user-parts">
             {parts.map((part, index) => (
               part.kind === "quote"
@@ -566,7 +582,7 @@ function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text
                             <Quote size={10} aria-hidden="true"/>
                             <span>引用</span>
                           </span>
-                        : <span key={`s-${segIndex}`}>{seg.text}</span>
+                        : <span key={`s-${segIndex}`}>{openFile ? userAttachmentLinks(seg.text) : seg.text}</span>
                     ))}
                   </div>
             ))}

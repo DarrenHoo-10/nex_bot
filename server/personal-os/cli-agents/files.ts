@@ -18,6 +18,7 @@ import {
   fileKind,
   fileMime,
   fileName,
+  hasRenderedSource,
   relativeInside,
   type CliFileView,
 } from "../../../shared/cli-files.ts";
@@ -82,15 +83,15 @@ export class CliFiles {
   /** `GET /api/cli-agents/file`: the file for the viewer. Text up to CLI_FILE_VIEW_BYTES. */
   async view(owner: string, key: string, path: string): Promise<CliFileView> {
     const kind = fileKind(path);
-    const textual = kind === "text" || kind === "markdown" || kind === "html";
+    const textual = kind === "text" || hasRenderedSource(kind, path);
     this.store.audit("cli.file", "cli_session", key, { sessionId: owner });
     const read = await this.hub.file(owner, key, path, { maxBytes: textual ? CLI_FILE_VIEW_BYTES : 1 });
     const name = fileName(read.path);
     const view: CliFileView = { path: read.path, name, kind, size: read.size, updatedAt: read.mtime, truncated: textual && read.truncated };
     if (!textual) return view;
     const bytes = Buffer.from(read.data, "base64");
-    if (bytes.subarray(0, 8000).includes(0)) return { ...view, kind: "binary", truncated: false };
     const content = decodeText(bytes, read.truncated);
+    if (content.includes("\0")) return { ...view, kind: "binary", truncated: false };
     const format = chatFileFormat(name);
     return {
       ...view,

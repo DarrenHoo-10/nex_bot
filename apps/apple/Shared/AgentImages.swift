@@ -412,6 +412,7 @@ private struct AgentImageDraft: View {
 struct AgentImageMessage: View {
     let text: String
     var markdown = false
+    var linkSentFiles = false
     var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -459,7 +460,7 @@ struct AgentImageMessage: View {
                     }
                 }
                 if !bodyText.isEmpty {
-                    AgentUserCaptionView(caption: bodyText)
+                    AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
                         .padding(.horizontal, 15).padding(.vertical, 10)
                         .background(Theme.nexAgentUserBubble, in: Bubble.user)
                         .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
@@ -544,11 +545,12 @@ private struct AgentSentAnnotationsPill: View {
 
 private struct AgentUserCaptionView: View {
     let caption: String
+    let linkSentFiles: Bool
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
-            Text(caption)
+            Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
                 .font(.system(size: 15))
                 .lineSpacing(4)
                 .foregroundStyle(Theme.nexAgentInk)
@@ -561,7 +563,7 @@ private struct AgentUserCaptionView: View {
                         AgentUserQuoteCard(text: text)
                             .padding(.top, Self.quoteTopPadding(at: index, in: parts))
                     case .text(let segments):
-                        AgentUserInlineText(segments: segments)
+                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles)
                     }
                 }
             }
@@ -628,37 +630,22 @@ private struct AgentUserQuoteCard: View {
 
 private struct AgentUserInlineText: View {
     let segments: [CliUserInlineSegment]
+    let linkSentFiles: Bool
 
     var body: some View {
-        let hasChip = segments.contains { segment in
-            if case .quoteChip = segment { return true }
-            return false
-        }
-        if !hasChip {
-            let plain = segments.compactMap { segment -> String? in
-                if case .text(let s) = segment { return s }
-                return nil
-            }.joined()
-            Text(plain)
-                .font(.system(size: 15))
-                .lineSpacing(4)
-                .foregroundStyle(Theme.nexAgentInk)
-                .textSelection(.enabled)
-        } else {
-            Text(Self.attributed(segments))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-        }
+        Text(attributed())
+            .lineSpacing(4)
+            .foregroundStyle(Theme.nexAgentInk)
+            .textSelection(.enabled)
     }
 
-    private static func attributed(_ segments: [CliUserInlineSegment]) -> AttributedString {
+    private func attributed() -> AttributedString {
         var result = AttributedString()
         for (index, segment) in segments.enumerated() {
             switch segment {
             case .text(let text):
-                var run = AttributedString(text)
+                var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
                 run.font = .system(size: 15)
-                run.foregroundColor = Theme.nexAgentInk
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool

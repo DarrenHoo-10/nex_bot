@@ -260,6 +260,19 @@ public struct PreviewImage: Identifiable, Hashable, Sendable {
     }
 }
 
+/// One identifier for the reader, original bytes and annotations. An attachment's label is never a path.
+public enum ChatFileTarget: Hashable, Sendable {
+    case path(CliFileRef)
+    case attachment(AttachmentLink)
+
+    public var parameter: (key: String, value: String) {
+        switch self {
+        case .path(let ref): ("path", ref.path)
+        case .attachment(let link): ("attachmentId", link.id)
+        }
+    }
+}
+
 /// `preview`: a file or a tool call shown in the 资料 tab.
 public struct PreviewItem: RowBacked {
     public let row: Row
@@ -267,6 +280,13 @@ public struct PreviewItem: RowBacked {
     /// `file` or `tool`.
     public var kind: String { row.string("kind") ?? "file" }
     public var isTool: Bool { kind == "tool" }
+    public var fileKind: CliFileKind {
+        if let kind = row.string("fileKind") { return CliFileKind(rawValue: kind) ?? .binary }
+        // Older preview endpoints only returned text, even for historical reads of binary files.
+        let inferred = CliFileRefs.kindByName(title)
+        return inferred == .markdown || inferred == .html ? inferred : .text
+    }
+    public var canDownload: Bool { row.bool("canDownload") == true }
     public var path: String? { row.string("path") }
     /// Tool-call id for tool previews, else the path.
     public var id: String { row.string("id") ?? path ?? "" }
@@ -297,6 +317,19 @@ public struct PreviewItem: RowBacked {
         }
         return [path, size.map { "\($0) B" }].compactMap { $0 }.joined(separator: " · ")
     }
+    /// An older Core can return attachment bytes but no preview metadata or annotation revision.
+    public static func legacyAttachment(name: String, bytes: Data) -> PreviewItem {
+        var kind = CliFileRefs.kindByName(name)
+        var content = ""
+        if CliFileRefs.canHaveSource(kind, name: name) {
+            if bytes.count <= 2 * 1024 * 1024, !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) {
+                content = text
+            } else if kind != .image { kind = .binary }
+        }
+        return PreviewItem(row: ["title": .string(name), "fileKind": .string(kind.rawValue), "content": .string(content),
+                                 "canDownload": .bool(bytes.count <= CliFileView.rawLimit), "size": .number(Double(bytes.count))])
+    }
+
     /// Local fallback card when `preview?callId=` fails (web: `暂无输出内容`).
     public static func fallback(step: ToolStep) -> PreviewItem {
         PreviewItem(row: ["kind": .string("tool"), "id": .string(step.id), "title": .string(step.toolName), "status": .string(step.status), "content": .string(step.preview.isEmpty ? "暂无输出内容" : step.preview)])
@@ -688,6 +721,14 @@ extension CoreClient {
     // Preview
     /// `GET /api/preview?path=`.
     public func preview(path: String) async throws -> PreviewItem { try await get("/api/preview", query: [("path", path)]) }
+
+    public func preview(botID: String, target: ChatFileTarget) async throws -> PreviewItem {
+        try await get("/api/preview", query: [("bot", botID), target.parameter])
+    }
+
+    public func previewRaw(botID: String, target: ChatFileTarget) async throws -> Data {
+        try await getData("/api/preview/raw", query: [("bot", botID), target.parameter]).data
+    }
     /// `GET /api/preview?callId=`.
     public func preview(callID: String) async throws -> PreviewItem { try await get("/api/preview", query: [("callId", callID)]) }
 }

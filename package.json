@@ -88,6 +88,7 @@
   },
   "dependencies": {
     "@clack/prompts": "1.7.0",
+    "@e965/xlsx": "0.20.3",
     "@earendil-works/pi-coding-agent": "1.0.4",
     "@google-cloud/speech": "8.2.1",
     "@hpke/core": "1.9.0",
@@ -104,6 +105,7 @@
     "ajv-formats": "3.0.1",
     "clsx": "^2.1.1",
     "croner": "10.0.1",
+    "fflate": "0.8.2",
     "hast-util-sanitize": "5.0.2",
     "jose": "6.2.10",
     "lucide-react": "^0.539.0",
@@ -116,6 +118,7 @@
     "react-markdown": "^10.1.0",
     "rehype-raw": "7.0.0",
     "remark-gfm": "^4.0.1",
+    "saxes": "6.0.0",
     "tailwind-merge": "^3.3.1",
     "tar": "7.5.22",
     "undici": "7.29.0",
