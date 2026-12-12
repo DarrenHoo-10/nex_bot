@@ -75,9 +75,9 @@ describe("TranscriptReader initial page", () => {
   it("folds a summary into the preceding compaction boundary across a live append, not into the next boundary", async () => {
     const file = path.join(dir, "compact.jsonl");
     const boundary = (uuid: string) => JSON.stringify({ type: "system", subtype: "compact_boundary", uuid, timestamp: "2026-11-26T01:00:00Z" });
-    writeFileSync(file, boundary("first") + "\n");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(boundary("first")), compactMetadata: { preTokens: 526617, postTokens: 38000 } }) + "\n");
     const { reader, items } = make(file, "claude");
-    expect((await reader.start()).items.map(item => item.id)).toEqual(["first"]);
+    expect((await reader.start()).items).toMatchObject([{ id: "first", text: "上下文已压缩 · 527K → 38K" }]);
     appendFileSync(file, JSON.stringify({ type: "user", isCompactSummary: true, uuid: "summary", timestamp: "2026-11-26T01:00:01Z" }) + "\n" + boundary("second") + "\n");
     await reader.poll();
     expect(items.flat().map(item => item.id)).toEqual(["second"]);

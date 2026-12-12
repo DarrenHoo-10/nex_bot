@@ -128,6 +128,76 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
+describe("native context compaction", () => {
+  it("orders one compact before queued text, waits for a native receipt and never steers it", async () => {
+    const f = await fixture({ graceMs: 0, opTimeoutMs: 4000 });
+    const device = await connectDevice(f, "compact");
+    const key = await sessionOn(f, device, "compact1");
+    const handle = device.onOp;
+    device.onOp = message => message.op === "compact" ? undefined : handle(message);
+    await f.call("cli-agents/send", { key, text: "next", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const input = { key, requestId: ids.request(), instructions: "保留\n设计决定" };
+    const queued = await f.call("cli-agents/compact", input);
+    expect(queued.status).toBe(200);
+    const [entry, next] = queued.data.queue.entries;
+    expect(entry).toMatchObject({ status: "pending", command: "compact", text: "/compact 保留 设计决定" });
+    expect(next.text).toBe("next");
+    expect((await f.call("cli-agents/compact", input)).data.queue).toEqual(queued.data.queue);
+    expect((await f.call("cli-agents/compact", { ...input, requestId: ids.request() })).data.code).toBe("busy");
+    const action = { entryId: entry.id, expectedVersion: entry.version };
+    expect((await f.call("cli-agents/queue/steer", action)).data.code).toBe("invalid");
+    expect((await f.call("cli-agents/queue/edit", { ...action, text: "not a command" })).data.code).toBe("invalid");
+    expect(device.ops("compact")).toHaveLength(0);
+    device.sessions([runningWire("compact1", { state: "idle" })]);
+    device.turn("compact1", 1);
+    const op = await until(() => device.ops("compact")[0]);
+    expect(op.args).toEqual({ ref: "claude:compact1", instructions: "保留 设计决定", requestedAt: entry.createdAt });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0].status).toBe("claimed");
+    expect(device.ops("send")).toHaveLength(0);
+    device.send({ type: "cli.reply", opId: op.opId, ok: true, result: { skipped: false } });
+    await until(() => device.ops("send").length);
+    expect(device.ops("send").map(m => m.args.text)).toEqual(["next"]);
+    expect((await f.call("cli-agents/compact", input)).data.queue.entries.some((e: { command?: string }) => e.command)).toBe(false);
+    expect(device.ops("compact")).toHaveLength(1);
+  });
+
+  it("lets either client cancel or retry, never retrying an uncertain delivery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "manual");
+    const key = await sessionOn(f, device, "compact2", "waiting");
+    const request = () => f.call("cli-agents/compact", { key, requestId: ids.request() });
+    const entry = (await request()).data.queue.entries[0];
+    expect((await f.call("cli-agents/queue/withdraw", { entryId: entry.id, expectedVersion: entry.version })).status).toBe(200);
+    await request();
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    const handle = device.onOp;
+    device.onOp = m => m.op === "compact" ? { ok: false, error: { code: "read_only" } } : handle(m);
+    device.sessions([runningWire("compact2", { state: "idle" })]);
+    const failed = await until(() => queue()?.entries.find(e => e.status === "failed"));
+    expect(device.ops("compact")).toHaveLength(1);
+    device.onOp = m => m.op === "compact" ? { ok: false, error: { code: "unknown" } } : handle(m);
+    const retry = { key, requestId: ids.request(), retryEntryId: failed.id, expectedVersion: failed.version };
+    expect((await f.call("cli-agents/compact", retry)).status).toBe(200);
+    const uncertain = await until(() => queue()?.entries.find(e => e.status === "uncertain"));
+    expect((await f.call("cli-agents/compact", { ...retry, requestId: ids.request(), retryEntryId: uncertain.id, expectedVersion: uncertain.version })).data.code).toBe("conflict");
+    expect((await f.call("cli-agents/queue/withdraw", { entryId: uncertain.id, expectedVersion: uncertain.version })).status).toBe(200);
+    expect(queue()).toMatchObject({ entries: [], paused: false });
+    expect(device.ops("compact")).toHaveLength(2);
+  });
+
+  it("refuses external channels and unsupported engines rather than sending literal text", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "outside");
+    device.sessions([runningWire("external", { liveIn: "background", terminal: undefined, sendVia: "inbox" }), runningWire("other", { engine: "agy" })], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 2);
+    for (const session of f.app.cliHub.list().sessions) {
+      expect((await f.call("cli-agents/compact", { key: session.key, requestId: ids.request() })).status).not.toBe(200);
+    }
+    expect(device.ops("compact")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+});
+
 describe("queue delivery", () => {
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
     const f = await fixture();

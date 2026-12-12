@@ -1168,15 +1168,19 @@ export class HerdrCore extends EventEmitter<HcEvents> {
    * send and leaves the draft untouched (docs/verification/agent-mode-draft-
    * 20261115.md). Fails with kind `hc_draft`. A genuinely slow core looks the
    * same, and a send that lands just as we give up is possible but harmless. */
-  async sendGuarded(params: HcSendParams, options: { giveUpMs?: number; beforeSend?: () => Promise<void> } = {}): Promise<HcSendResult> {
+  async sendGuarded(params: HcSendParams, options: { giveUpMs?: number; beforeSend?: () => Promise<void>; signal?: AbortSignal } = {}): Promise<HcSendResult> {
     await this.ensureStarted();
+    options.signal?.throwIfAborted();
     const giveUpMs = options.giveUpMs ?? DRAFT_GIVE_UP_MS;
     const side = new HerdrCore({ ...this.initial, reconnect: false });
+    const abort = () => side.close();
+    options.signal?.addEventListener("abort", abort, { once: true });
     try {
       await side.ensureStarted();
       // Connect first. Once the screen/deadline check passes, write on this very
       // connection, without an intervening reconnect or another readiness wait.
       await options.beforeSend?.();
+      options.signal?.throwIfAborted();
       return await side.request<HcSendResult>("terminal.send", { ...params }, giveUpMs);
     } catch (error) {
       if (error instanceof HcError && error.kind === "hc_timeout") {
@@ -1184,6 +1188,7 @@ export class HerdrCore extends EventEmitter<HcEvents> {
       }
       throw error;
     } finally {
+      options.signal?.removeEventListener("abort", abort);
       side.close();
     }
   }

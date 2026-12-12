@@ -6,8 +6,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
+import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
+import { isLaunchKey } from "./launch-key";
+import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
@@ -191,7 +192,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   useEffect(() => {
     if (replacementKey.current === session.key) replacementKey.current = null;
   }, [session.key]);
-  const { queue, refreshQueue } = useCliQueue(stream, session.key, false);
+  const { queue, refreshQueue, syncQueue } = useCliQueue(stream, session.key, false);
+  const canCompact = !review && !isLaunchKey(session.key) && canCompactSession(session, features);
+  const compactEntry = queue?.entries.find(entry => entry.command === "compact" &&
+    (entry.status === "pending" || entry.status === "claimed" || entry.status === "failed" || entry.status === "uncertain"));
+  const compactLock = useRef(false);
+  const [compactBusy, setCompactBusy] = useState(false);
+  const compactOutstanding = compactBusy || !!compactEntry;
+  const compactClaimed = compactEntry?.status === "claimed";
+  const compactPaused = (compactEntry?.status === "failed" || compactEntry?.status === "uncertain") && queue?.pauseReason === compactEntry.status;
   const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
     if (!optimisticQueue.length) return queue;
@@ -233,6 +242,31 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }, [queue, optimisticQueue.length]);
   const [guides, setGuides] = useState<GuideMessage[]>([]);
   const [queueError, setQueueError] = useState("");
+  async function changeCompact(action: "request" | "retry" | "withdraw", instructions?: string) {
+    if (compactLock.current || (action !== "withdraw" && !canCompact)) return false;
+    if (action === "request" ? compactEntry : !compactEntry || compactClaimed) return false;
+    compactLock.current = true;
+    setCompactBusy(true);
+    setQueueError("");
+    try {
+      if (action === "withdraw" && compactEntry) {
+        await withdrawQueued(compactEntry.id, compactEntry.version);
+        await refreshQueue();
+      } else {
+        const options = action === "retry" && compactEntry
+          ? { retryEntryId: compactEntry.id, expectedVersion: compactEntry.version } : { instructions };
+        await syncQueue(() => compactSession(session.key, options));
+      }
+      return true;
+    } catch (cause) {
+      setQueueError(cliErrorText(cause));
+      await refreshQueue();
+      return false;
+    } finally {
+      compactLock.current = false;
+      setCompactBusy(false);
+    }
+  }
   async function guideEntry(id: string, version: number) {
     setQueueError("");
     const entry = queue?.entries.find(row => row.id === id);
@@ -481,7 +515,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   /** Stopping pauses this session's queue in Core before the interrupt leaves. */
   const stop = () => stopSession(session.key, crypto.randomUUID());
   const managedTerminal = shown.liveIn === "nexbot" && !!shown.terminal;
-  const canSteer = shown.online && !effectiveQueue?.paused && (
+  const canSteer = shown.online && !compactOutstanding && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
   );
@@ -589,12 +623,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
             onWithdraw: review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } },
           }}
           queueNotice={<>
-            {!review && effectiveQueue?.paused && effectiveQueue.entries.some(isVisibleQueueEntry) && <div className="na-queued-paused" role="status">
+            {!review && effectiveQueue?.paused && !compactPaused && (compactEntry || effectiveQueue.entries.some(isVisibleQueueEntry)) && <div className="na-queued-paused" role="status">
               队列已暂停{queuePauseReasons[effectiveQueue.pauseReason ?? ""]}
               <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
             </div>}
             {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+          </>} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact || compactClaimed ? undefined : edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -650,8 +684,18 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
       </div>}
       </div>
+      {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
+        <span title={compactEntry.errorMessage}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
+          : compactEntry.status === "failed" ? compactEntry.errorMessage || "压缩失败" : "压缩结果待确认"}</span>
+        {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
+        {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
+          {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
+        </button>}
+      </div>}
       <Composer
         session={shown} notes={notes} onNotes={updateNotes}
+        onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
+        compactOutstanding={compactOutstanding}
         features={features} launch={launch} onLaunch={chooseLaunch}
         permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
         onSend={send} onUploadPreview={setUploadPreview}

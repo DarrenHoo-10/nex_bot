@@ -200,6 +200,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/start": return await this.start(request, data);
         case "/api/cli-agents/continue": return await this.continueSession(request, data);
         case "/api/cli-agents/send": return await this.send(request, data);
+        case "/api/cli-agents/compact": return this.compact(request, data);
         case "/api/cli-agents/steer-waiting": return await this.steerWaiting(request, data);
         case "/api/cli-agents/interrupt": return await this.interrupt(request, data);
         case "/api/cli-agents/probe": {
@@ -248,6 +249,20 @@ export class CliAgentRoutes {
       if (error instanceof CliOpError) return cliErrorResult(error.code, error.message);
       throw error;
     }
+  }
+
+  private compact(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    const workbench = this.extras.workbench;
+    if (!workbench) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    const { requestId, instructions, retryEntryId, expectedVersion } = data;
+    if (!key || typeof requestId !== "string" || !requestId || requestId.length > 128) return cliErrorResult("invalid");
+    if (instructions !== undefined && typeof instructions !== "string") return cliErrorResult("invalid");
+    const retry = this.entryInput({ entryId: retryEntryId, expectedVersion });
+    if ((retryEntryId !== undefined || expectedVersion !== undefined) && (!retry || instructions !== undefined)) return cliErrorResult("invalid");
+    const queue = workbench.compact(key, requestId, instructions, retry ?? undefined);
+    this.store.audit("cli.compact", "cli_session", key, { sessionId: request.sessionId, retry: !!retry });
+    return { status: 200, body: { queue } };
   }
 
   private queueEdit(data: Record<string, unknown>): CliRouteResult | Promise<CliRouteResult> {
@@ -1071,6 +1086,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/start",
   "/api/cli-agents/continue",
   "/api/cli-agents/send",
+  "/api/cli-agents/compact",
   "/api/cli-agents/steer-waiting",
   "/api/cli-agents/interrupt",
   "/api/cli-agents/probe",

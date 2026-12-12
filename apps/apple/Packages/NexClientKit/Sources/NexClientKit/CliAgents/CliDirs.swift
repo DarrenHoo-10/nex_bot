@@ -314,9 +314,11 @@ public enum CliPaths {
 }
 
 public enum CliContext {
+    /// Clamp only the graphic; a harness can report more than the nominal window.
     public static func share(_ usage: CliContextUsage?) -> Double? {
         guard let usage, let window = usage.window, window > 0 else { return nil }
-        return min(1, Double(usage.used) / Double(window))
+        let ratio = max(0, Double(usage.used) / Double(window))
+        return Int(exactly: (ratio * 100).rounded()) == nil ? nil : ratio
     }
 
     public enum Level: String, Sendable { case none, low, high, full }

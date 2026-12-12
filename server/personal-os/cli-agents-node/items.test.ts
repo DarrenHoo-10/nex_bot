@@ -400,6 +400,7 @@ describe("codex: v2 item_completed", () => {
 
   it("maps ContextCompaction and SubAgentActivity to notices", () => {
     expect(codex(completed({ type: "ContextCompaction", id: "k1" }), v2()).items).toEqual([{ kind: "notice", id: "k1", ts: MS, level: "info", text: "上下文已压缩" }]);
+    expect(codex(completed({ type: "ContextCompaction", id: "kx", status: "failed" }), v2()).items).toEqual([]);
     const sub = codex(completed({ type: "SubAgentActivity", id: "k2", description: "reviewer" }), v2());
     expect(sub.items[0]).toMatchObject({ kind: "notice", id: "k2", level: "info" });
   });

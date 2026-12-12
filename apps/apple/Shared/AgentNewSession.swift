@@ -428,9 +428,10 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong }
+    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: text) == nil }
     private var status: String? {
         if deviceId.isEmpty { return "等待电脑连接" }
+        if CliCompact.instructions(in: text) != nil { return "仅可在已有会话中压缩上下文" }
         return blocker ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
     }
 

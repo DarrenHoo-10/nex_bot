@@ -5,9 +5,9 @@
 import { watch, type FSWatcher } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, type CliEngine, type CliItem } from "../../../shared/cli-agents.ts";
+import { MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, isCliCompactNotice, type CliEngine, type CliItem } from "../../../shared/cli-agents.ts";
 import { harnessFor, type HarnessTranscriptStrategy } from "./harness.ts";
-import { COMPACT_TEXT, imageLocator, itemHasImage, localImageLinks, type TranscriptImage, type ItemContext, type RowUpdate, type ToolItem } from "./items.ts";
+import { imageLocator, itemHasImage, localImageLinks, type TranscriptImage, type ItemContext, type RowUpdate, type ToolItem } from "./items.ts";
 
 export interface ReaderPage {
   /** oldest first, newest last */
@@ -483,7 +483,7 @@ export class TranscriptReader {
     const notice = mapped.items[0];
     const row = record as { type?: string; subtype?: string; isCompactSummary?: boolean; payload?: { type?: string } };
     const source = row.isCompactSummary ? "summary" : row.subtype ?? row.payload?.type ?? row.type;
-    if (notice.kind !== "notice" || notice.text !== COMPACT_TEXT || !source || !["summary", "compact_boundary", "compacted", "context_compacted", "item_completed"].includes(source)) {
+    if (notice.kind !== "notice" || !isCliCompactNotice(notice.text) || !source || !["summary", "compact_boundary", "compacted", "context_compacted", "item_completed"].includes(source)) {
       ctx.compact = undefined;
       return mapped;
     }

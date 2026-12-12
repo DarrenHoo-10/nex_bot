@@ -279,7 +279,7 @@ describe("constants and tables", () => {
       archive: 20_000,
       delete: 20_000,
     });
-    expect([...CLI_OP_MUTATING].sort()).toEqual(["answer", "archive", "continue", "delete", "interrupt", "send", "start", "steer"]);
+    expect([...CLI_OP_MUTATING].sort()).toEqual(["answer", "archive", "compact", "continue", "delete", "interrupt", "send", "start", "steer"]);
   });
 });
 
@@ -503,6 +503,21 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("allows a single compact command, with bounded instructions only on Claude", () => {
+    const args = { ref: `claude:${UUID}`, requestedAt: 12345, instructions: "保留设计决定" };
+    expect(parseCliOpArgs("compact", args)).toEqual(args);
+    for (const instructions of ["a\n/exit", "a\r/exit", "\x1b", "a".repeat(4097)]) {
+      expect(parseCliOpArgs("compact", { ...args, instructions })).toBeNull();
+    }
+    expect(parseCliOpArgs("compact", { ...args, ref: `codex:${UUID}` })).toBeNull();
+    expect(parseCliOpArgs("compact", { ref: `agy:${UUID}`, requestedAt: 1 })).toBeNull();
+    const op = { type: "cli.op", op: "compact", opId: "op-compact", args, deadlineMs: CLI_OP_TIMEOUT_MS.compact };
+    expect(parseCoreCliMessage(op)).toEqual(op);
+    expect(parseCoreCliMessage({ ...op, deadlineMs: op.deadlineMs + 1 })).toBeNull();
+    expect(parseCliOpResult("compact", {})).toBeNull();
+    expect(parseCliOpResult("compact", { skipped: false })).toEqual({ skipped: false });
+  });
+
   it("accepts valid args for every op", () => {
     const ref = `claude:${UUID}`;
     expect(parseCliOpArgs("read", { ref })).toEqual({ ref });
@@ -725,6 +740,7 @@ describe("parseCoreCliMessage", () => {
       start: { engine: "claude", cwd: "D:\\work", cols: 120, rows: 36 },
       continue: { ref },
       send: { ref, text: "go" },
+      compact: { ref, requestedAt: 12345 },
       steer: { ref, text: "补充一句，别改方向" },
       interrupt: { ref },
       answer: { id: "req-1", decision: "allow", answers: { "Which one?": "A" }, message: "ok" },

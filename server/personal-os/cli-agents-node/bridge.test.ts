@@ -1078,6 +1078,104 @@ describe("send and interrupt", () => {
   });
 });
 
+describe("native context compaction", () => {
+  async function idle(engine: "claude" | "codex") {
+    const file = engine === "claude" ? claudeTranscript(CID(1), "history") : codexRollout(XID(1), "history");
+    const ref: CliSessionRef = engine === "claude" ? `claude:${CID(1)}` : `codex:${XID(1)}`;
+    const t = setup({ screenPromptMs: 0 });
+    await t.start();
+    expect((await t.call("continue", { ref })).ok).toBe(true);
+    const term = hc.last();
+    term.status = { state: "idle" };
+    term.screen = engine === "codex" ? "› Ask a follow-up question\n  ? for shortcuts" : "❯ \n────────\n  ? for shortcuts";
+    const append = (row: object) => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...row }) + "\n");
+    return { ...t, term, append, args: { ref, requestedAt: Date.now() } };
+  }
+
+  it("uses Claude's native command once, waits for its boundary and skips an already satisfied request", async () => {
+    const { call, term, args, append } = await idle("claude");
+    append({ type: "system", subtype: "compact_boundary", timestamp: new Date(args.requestedAt - 5000).toISOString() });
+    const pending = call("compact", { ...args, instructions: " keep tests " }, "once", 300_000);
+    await until(() => term.sent.length === 1);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact keep tests", if: "idle" }]);
+    append({ type: "system", subtype: "compact_boundary", sessionId: CID(1) });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(await call("compact", args)).toMatchObject({ ok: true, result: { skipped: true } });
+    expect(term.sent).toHaveLength(1);
+  });
+
+  it("checks the Codex composer again and never uses a queue or a message receipt", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const empty = term.screen;
+    term.screen = "› local draft\n  ? for shortcuts";
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "read_only" } });
+    term.screen = empty;
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
+    append({ type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.pressed).toEqual([]);
+  });
+
+  it("does not paste after a change of terminal or an automatic compact during preflight", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const read = hc.read.bind(hc);
+    let frames = 0;
+    hc.read = async address => {
+      if (++frames === 2) append({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } });
+      return read(address);
+    };
+    expect(await call("compact", args)).toMatchObject({ ok: true, result: { skipped: true } });
+    term.labels["nexbot.native"] = CID(2);
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "stopped" } });
+    expect(term.sent).toHaveLength(0);
+  });
+
+  it("does not confirm an echo, another session's marker or an ambiguous timeout, and never replays it", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const pending = call("compact", args, "ambiguous", 1500);
+    await until(() => term.sent.length === 1);
+    append({ type: "assistant", message: { content: "上下文已压缩" } });
+    append({ type: "system", sessionId: CID(2), subtype: "compact_boundary" });
+    expect(await pending).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(await call("compact", args, "ambiguous")).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.sent).toHaveLength(1);
+  });
+
+  it("never writes through a late beforeSend callback after a disconnect", async () => {
+    const { call, args, bridge, link, term } = await idle("claude");
+    const send = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = (params, options) => {
+      bridge.unlink();
+      bridge.link(link);
+      return send(params, options);
+    };
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.sent).toHaveLength(0);
+  });
+
+  it("reports a native rejection as definite without returning its contents", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "user", message: { content: "<local-command-stderr>Error during compaction: private details</local-command-stderr>" } });
+    const reply = await pending;
+    expect(reply).toMatchObject({ ok: false, error: { code: "invalid" } });
+    expect(reply.error?.message).not.toContain("private details");
+  });
+
+  it("keeps Stop available during the receipt wait, but not another dispatch", async () => {
+    const { call, term, args } = await idle("codex");
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(await call("interrupt", { ref: args.ref })).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.interrupts).toBe(1);
+  });
+});
+
 describe("terminal streams", () => {
   async function running() {
     claudeTranscript(CID(1), "streaming");
@@ -1449,7 +1547,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {

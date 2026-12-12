@@ -19,16 +19,17 @@ import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 
-// Drafts live as long as the page, one per session.
-const drafts = new Map<string, string>();
+// Keep the command chip with its focus text across session switches: the focus
+// must never come back as an ordinary message draft.
+const drafts = new Map<string, { text: string; compact?: boolean }>();
 
 export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string){
   if(from===to)return;
-  const text=drafts.get(from);
-  if(text && !drafts.get(to))drafts.set(to,text);
+  const draft=drafts.get(from);
+  if(draft && !drafts.has(to))drafts.set(to,draft);
   const extra=getExtras(from), current=getExtras(to);
   if((extra.files.length||extra.restored.length) && !current.files.length && !current.restored.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored});
   transferGoal(from,to);
@@ -82,6 +83,9 @@ export interface ComposerProps {
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
   onSend(text: string, delivery?: "send"|"queue"|"steer"): Promise<unknown>;
+  /** Only an existing session with native compaction support supplies this action. */
+  onCompact?(instructions?: string): Promise<boolean>;
+  compactOutstanding?: boolean;
   /** fork an externally opened session into a managed terminal, optionally delivering the current draft */
   onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
@@ -103,7 +107,7 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, onSend, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -122,9 +126,11 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const canListSkills = !!previewSkills || features?.includes("skills");
   const loadSkills = useCallback(async (signal: AbortSignal) => {
     if (previewSkills) return previewSkills.map(name => ({ name: name.replace(/^[/\u0024]/, ""), description: "" }));
+    if (!canListSkills && slashSearch) return [];
     if (!canListSkills) throw new Error("请更新会话所在电脑的客户端后使用技能");
-    return fetchSkills(session.deviceId, session.engine, session.cwd, skillKey, signal);
-  }, [previewSkills, canListSkills, session.deviceId, session.engine, session.cwd, skillKey]);
+    const rows = await fetchSkills(session.deviceId, session.engine, session.cwd, skillKey, signal);
+    return session.engine === "claude" ? rows.filter(row => row.name.toLowerCase() !== "compact") : rows;
+  }, [previewSkills, canListSkills, slashSearch, session.deviceId, session.engine, session.cwd, skillKey]);
   const [skill,setSkill]=useState("");
   const [editingNote,setEditingNote]=useState<{id:string;body:string}|null>(null);
   const editingNoteRef=useRef(editingNote);
@@ -187,7 +193,8 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   // edit-and-resend: the message's words (and its files, when this page sent it) come back
   // into the box like any draft; emptying the box drops the edit
   const revisionId = revision?.messageId ?? null;
-  const [text, setText] = useState(() => revision?.text ?? drafts.get(key) ?? "");
+  const [text, setText] = useState(() => revision?.text ?? drafts.get(key)?.text ?? "");
+  const [compactSelected, setCompactSelected] = useState(() => !revision && !!drafts.get(key)?.compact);
   const [sending,setSending]=useState(false);
   const [takingOver, setTakingOver] = useState(false);
   const submitting = useRef(false);
@@ -251,7 +258,8 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
     const words = recalled ? recalled.body : extracted!.body;
     const files = recalled ? recalled.files : [];
     const restored = recalled ? recalled.restored : extracted!.attachments;
-    if (words) drafts.set(key, words); else drafts.delete(key);
+    setCompactSelected(false);
+    if (words) drafts.set(key, { text: words }); else drafts.delete(key);
     saveExtras(key, { ...getExtras(key), files, restored });
     setText(words); setExtra(getExtras(key)); setError(""); setNote("");
     draftRef.current?.focus();
@@ -261,15 +269,17 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   // another session: its own draft, no stale error
   useEffect(() => {
     if (revisionId) return;
-    setText(drafts.get(key) ?? "");setExtra(getExtras(key));
+    const saved = drafts.get(key);
+    setText(saved?.text ?? "");setCompactSelected(!!saved?.compact);setExtra(getExtras(key));
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  const change = (value: string) => {
+  const change = (value: string, asCompact = compactSelected) => {
     setText(value);
-    if (value) drafts.set(key, value);
+    setCompactSelected(asCompact);
+    if (value || asCompact) drafts.set(key, { text: value, compact: asCompact });
     else drafts.delete(key);
     if (error) setError("");
     if (note) setNote("");
@@ -295,17 +305,21 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const goal=extra.goal?.trim();
   const invocation = skill && mode.kind === "send" && mode.outside && session.sendVia === "inbox" ? `请调用 Skill 工具使用「${skill.slice(1)}」技能。` : skill;
   const body=[invocation,goal?"当前目标："+goal:"",text.trim(),...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
+  const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  const compactCommand = compactSelected || !!compactMatch;
   const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
   const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
+  const mixedCommand = !!revision || !!skill || !!notes.length || hasAttachments || extra.goal !== null;
   // a new session may start without a message: it only opens the CLI in that folder
-  const canSubmit = (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
-  const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments);
+  const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
+  const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting");
+  const queuesWhileBusy = mode.kind === "send" && !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding);
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
+    if (compactCommand) { setError("当前会话不支持压缩上下文"); return; }
     const hasDraft = !!(body || hasAttachments);
     if (hasDraft) {
       if (tooLarge) { setError("内容太长"); return; }
@@ -334,7 +348,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
         return value;
       });
     } catch (cause) {
-      if (forkedKey && kept.text) drafts.set(forkedKey, kept.text);
+      if (forkedKey && kept.text) drafts.set(forkedKey, { text: kept.text });
       if (mounted.current) setError(cliErrorText(cause));
     } finally {
       submitting.current = false;
@@ -348,7 +362,30 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
   const submit = async () => {
     if (dictating) return;
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
+    // Selecting a partial command is the same from the touch send button and Enter.
+    if (!compactCommand && panel === "skill" && slashSearch) {
+      const command = formRef.current?.querySelector<HTMLButtonElement>(".skill-command");
+      if (command) { command.click(); return; }
+    }
     const keepFocus = document.activeElement === draftRef.current || Boolean(formRef.current?.contains(document.activeElement));
+    // Session commands never become ordinary messages, including on an unsupported device.
+    if (compactCommand) {
+      setPanel(null);
+      if (!onCompact) { setError("当前会话不支持压缩上下文"); return; }
+      if (mixedCommand) { setError("压缩命令需单独发送"); return; }
+      const instructions = (compactMatch ? compactMatch[1] : text.trim())?.replace(/\s+/g, " ") || undefined;
+      if (instructions && session.engine === "codex") { setError("Codex 压缩不接受参数"); return; }
+      if (instructions && instructions.length > 4096) { setError("压缩指令不能超过 4096 个字符"); return; }
+      setError("");
+      if (keepFocus) draftRef.current?.focus({ preventScroll: true });
+      const submitted = drafts.get(key);
+      if (await onCompact(instructions) && drafts.get(key) === submitted) {
+        drafts.delete(key);
+        if (mounted.current) { setText(""); setCompactSelected(false); }
+      }
+      return;
+    }
+    if (revision && compactOutstanding) { setError("请在压缩结束后重新发送"); return; }
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
       drafts.delete(key);saveExtras(key,{files:[],goal:null});
@@ -384,7 +421,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       // the message goes back in the box, unless something new was typed meanwhile
       const currentExtras = getExtras(key);
       if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length) {
-        if (kept.text) drafts.set(key, kept.text);
+        if (kept.text) drafts.set(key, { text: kept.text });
         saveExtras(key,{files:kept.files,restored:kept.restored,goal:kept.goal});
         if (kept.notes.length) onNotes?.(kept.notes);
         if (mounted.current) { setText(kept.text); setExtra(getExtras(key)); setSkill(kept.skill); }
@@ -444,8 +481,10 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
           </button>
         </div>
       ) : null}
-      {(skill || notes.length > 0) && (
+      {(compactSelected || skill || notes.length > 0) && (
         <div className="na-composer-chips">
+          {compactSelected && <button className="na-skill-chip" type="button" aria-label="移除压缩上下文"
+            onClick={() => { change(text, false); draftRef.current?.focus(); }}>压缩上下文 ×</button>}
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
           {notes.length > 0 ? (
             <span className="na-notes-chip" data-panel-trigger="notes" data-open={panel === "notes" ? "1" : undefined}>
@@ -464,10 +503,16 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       )}
       <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
-        placeholder={starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
+        placeholder={compactSelected ? (session.engine === "claude" ? "希望保留什么？（选填）" : "")
+          : starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
         rows={1}
         value={text}
-        onChange={(event) => {change(event.target.value);const slash = !!canListSkills && /^\/\S*$/.test(event.target.value); setSlashSearch(slash); setPanel(slash ? "skill" : null)}}
+        onChange={(event) => {
+          change(event.target.value);
+          const slash = !compactSelected && !!(canListSkills || onCompact) && /^\/\S*$/.test(event.target.value);
+          setSlashSearch(slash);
+          setPanel(slash ? "skill" : null);
+        }}
         onCompositionEnd={() => { imeEndedAt.current = Date.now(); }}
         onPaste={(event) => {
           // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
@@ -478,6 +523,10 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;
+          if (event.key === "ArrowDown" && panel === "skill" && slashSearch) {
+            const first = formRef.current?.querySelector<HTMLButtonElement>("[data-skill-result]:enabled");
+            if (first) { event.preventDefault(); first.focus(); }
+          }
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             void submit();
@@ -486,7 +535,9 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
       />
       {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
         popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>
-        <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}/>
+        <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}
+          heading={onCompact && session.engine === "claude" ? "压缩窗口" : undefined}
+          compactOutstanding={compactOutstanding} onCompact={onCompact && (() => { setPanel(null); void onCompact(); })}/>
       </div>}
       {panel && panel !== "context" && (panel !== "model" || review) && (panel !== "notes" || notes.length > 0) ? <div className="na-compose-pop" data-panel={panel}>
         {panel==="add" && <div className="na-add-menu" role="group" onKeyDown={event=>{
@@ -502,11 +553,21 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined} select={row => {
-          setSkill((session.engine === "codex" ? "$" : "/") + row.name);
-          if (slashSearch) change("");
-          setPanel(null); draftRef.current?.focus();
-        }}/>}
+        {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined}
+          pinned={slashSearch && onCompact ? {
+            name: "compact", description: "压缩上下文", disabled: compactOutstanding,
+            select: () => {
+              setPanel(null);
+              if (mixedCommand) setError("压缩命令需单独发送");
+              else change("", true);
+              draftRef.current?.focus();
+            },
+          } : undefined}
+          select={row => {
+            setSkill((session.engine === "codex" ? "$" : "/") + row.name);
+            if (slashSearch) change("");
+            setPanel(null); draftRef.current?.focus();
+          }}/>}
         {panel==="model"&&review?<><label>模型<select aria-label="模型" value={model} onChange={e=>configure(e.target.value,effort)}>{(review.models[session.engine]??[]).map(m=><option key={m}>{m}</option>)}</select></label><label>推理强度<select aria-label="推理强度" value={effort} onChange={e=>configure(model!,e.target.value)}><option>标准</option><option>高</option></select></label></>:null}
         {panel === "notes" ? (
           <div className="na-notes-list" role="list" aria-label="注释列表">
@@ -634,7 +695,7 @@ export function Composer({ session, onSend, onTakeover, onUploadPreview, onInter
 /** Tokens as the CLIs and the assistant's usage show them: 950, 47.5K, 475K, 1M. */
 export const tokenText = formatCompactTokens;
 export function contextShare(usage: CliContextUsage | undefined): number | null {
-  return usage?.window ? Math.min(1, usage.used / usage.window) : null;
+  return usage?.window ? usage.used / usage.window : null;
 }
 /** calm below 70%, a warning to 90%, then the session is about to compact */
 export function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "high" | "full" {
@@ -655,7 +716,7 @@ function ContextRing({ usage }: { usage: CliContextUsage | undefined }) {
   return <svg className="na-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
     <circle cx="8" cy="8" r={r} fill="none" strokeWidth="2" className="na-context-track"/>
     <circle cx="8" cy="8" r={r} fill="none" strokeWidth="2" strokeLinecap="round" className="na-context-fill"
-      strokeDasharray={`${Math.max(0.6, share * length)} ${length}`} transform="rotate(-90 8 8)"/>
+      strokeDasharray={`${Math.max(0.6, Math.min(1, share) * length)} ${length}`} transform="rotate(-90 8 8)"/>
   </svg>;
 }
 

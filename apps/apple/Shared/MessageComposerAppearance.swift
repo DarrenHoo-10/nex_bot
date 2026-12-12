@@ -47,7 +47,7 @@ struct ComposerContextIndicator: View {
             ZStack {
                 if let share = fraction {
                     Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
-                    Circle().trim(from: 0, to: max(0.04, share))
+                    Circle().trim(from: 0, to: min(1, max(0.04, share)))
                         .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 } else {

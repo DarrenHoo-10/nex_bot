@@ -65,6 +65,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
+    private var compactRequests: [CliSessionKey: UUID] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
     /// user records already present before dispatch until the session subscription closes.
     public struct QueueAnchor: Sendable {
@@ -345,7 +346,7 @@ public final class CliAgentsModel {
         closedTranscripts.removeAll()
         transcripts.removeAll()
         devices = []; sessions = []; loaded = false; loadError = nil
-        requests = CliRequestStore(); queues.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
+        requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
         deletedKeys.removeAll(); setWorkbench([]); setTeams([])
         for task in launchTasks.values { task.cancel() }
@@ -863,12 +864,52 @@ public final class CliAgentsModel {
         try await clientProvider().cliSteer(key: key, text: text, questionId: questionId, interruptWaiting: interruptWaiting)
     }
 
+    public func supportsCompact(_ session: CliSession) -> Bool {
+        guard !CliLaunches.isLaunchKey(session.key), !isArchived(session), !isDeleted(session),
+              session.engine == .claude || session.engine == .codex,
+              CliSessions.canAttach(session), session.terminal?.isEmpty == false,
+              let host = device(session.deviceId), host.online else { return false }
+        return host.cliAgents?.features.contains("compact") == true
+    }
+
+    public func hasCompact(_ key: CliSessionKey) -> Bool {
+        compactRequests[key] != nil || queues[key]?.compactEntry != nil
+    }
+
+    public func compactBlocker(_ session: CliSession, instructions: String, retry: CliQueuedEntry? = nil) -> String? {
+        guard supportsCompact(session) else { return "当前会话不支持压缩上下文" }
+        if session.engine == .codex && !instructions.isEmpty { return "Codex 压缩不接受参数" }
+        if instructions.utf16.count > 4096 { return "压缩指令不能超过 4096 个字符" }
+        if instructions.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return "压缩指令含无效字符" }
+        let current = queues[session.key]?.compactEntry
+        guard compactRequests[session.key] == nil, current == retry, retry == nil || retry?.status == "failed" else {
+            return "已有压缩请求或状态已更新"
+        }
+        return nil
+    }
+
+    public func compact(_ session: CliSession, instructions: String = "", retry: CliQueuedEntry? = nil) async throws {
+        if let reason = compactBlocker(session, instructions: instructions, retry: retry) {
+            throw CoreError(kind: .unsupported, message: reason)
+        }
+        let key = session.key
+        let requestId = UUID(), generation = openGeneration[key]
+        compactRequests[key] = requestId
+        defer { if compactRequests[key] == requestId { compactRequests[key] = nil } }
+        let queue = try await clientProvider().cliCompact(key: key, requestId: requestId, instructions: instructions, retry: retry)
+        guard subscribed[key] != nil, openGeneration[key] == generation, queue.sessionKey == key,
+              compactRequests[key] == requestId else { return }
+        receiveQueue(queue)
+    }
+
     private func receiveQueue(_ queue: CliSessionQueue) {
         let key = queue.sessionKey
+        // A live claim or even completion can beat the POST response. Never restore its stale snapshot.
+        if compactRequests[key] != nil, queue.compactEntry != queues[key]?.compactEntry { compactRequests[key] = nil }
         let previous = queues[key]?.entries ?? []
         let waiting = Set(previous.filter { $0.status == "pending" || $0.status == "claimed" }.map(\.id))
         var anchors = queueAnchors[key] ?? [:]
-        for entry in queue.entries {
+        for entry in queue.entries where !entry.isCompact {
             switch entry.status {
             case "claimed", "sent", "confirmed", "uncertain":
                 guard entry.delivery != "send", entry.delivery != "steer" else { continue }
@@ -1230,7 +1271,7 @@ public final class CliAgentsModel {
     // MARK: Workbench mutations, Git & Notes
 
     public func sendIdempotent(_ key: CliSessionKey, text: String, clientMessageId: String, requestId: String) async throws -> CliSendResult {
-        try await clientProvider().cliSendIdempotent(key: key, text: text, clientMessageId: clientMessageId, requestId: requestId)
+        try await clientProvider().cliSendIdempotent(key: key, text: text, clientMessageId: clientMessageId, requestId: requestId, queued: hasCompact(key))
     }
 
     public func renameWorkbenchSession(_ session: CliSession, title: String, expectedId: String? = nil, expectedVersion: Int? = nil) async throws {

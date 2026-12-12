@@ -252,6 +252,23 @@ describe("conversation projection", () => {
     expect(turn.legacyDetails).toBeUndefined();
   });
 
+  it("keeps one enriched compact notice after a projected final without a command bubble", () => {
+    const notice = { kind: "notice" as const, level: "info" as const, ts: 202, text: "上下文已压缩" };
+    const summary = "上下文已压缩 · 527K → 38K";
+    const turns = conversationTurns([
+      user,
+      { kind: "assistant", id: "reply", text: "完成", ts: 200, replyPhase: "final", turnId },
+      { ...notice, id: "boundary", turnId },
+      { ...userItem("command", 203, "/compact 保留接口"), turnId: "next", turnInfo: info },
+      { ...notice, id: "summary", turnId: "next", text: summary },
+      { ...notice, id: "repeat", turnId: "next" },
+    ], false);
+    expect(turns[0].conclusion).toBe("reply");
+    const blocks = turns.flatMap(turn => turn.blocks);
+    expect(blocks.map(block => block.id)).toEqual(["u1", "reply", "boundary"]);
+    expect(blocks.at(-1)).toMatchObject({ kind: "notice", text: summary });
+  });
+
   it("updates metadata in place and retracts a provisional answer even on a shorter reset", () => {
     const initial = { epoch: 1, view: "conversation" as const, items: [user, provisional], more: false };
     const updated = { ...user, turnInfo: { ...info, preview: "发现问题", revision: "r2" } };

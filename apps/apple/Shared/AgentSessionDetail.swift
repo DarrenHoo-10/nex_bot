@@ -1648,13 +1648,14 @@ private struct AgentTranscript: View {
         let uploading = sent.contains(where: \.uploading)
         let awaitingCodexReply = engine == .codex && !active && direct.last?.awaitingAgent(in: t.items) == true
         let display = presentation(t, direct: direct)
-        let displayList = rowsWithQueue(display.rows, entries: queue?.entries ?? [])
+        let chatEntries = queue?.entries.filter { !$0.isCompact } ?? []
+        let displayList = rowsWithQueue(display.rows, entries: chatEntries)
         let timelineTurns = display.turns
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: running) : Set<String>()
         let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
         let awaiting = !sent.isEmpty || echo != nil || (awaitingCodexReply && live == nil)
         let working: String? = {
-            guard !suppressWaiting, !uploading else { return nil }
+            guard !suppressWaiting, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
             if awaiting { return engine == .codex ? "输出中" : "等待回复" }
             guard session.online, session.state != .waiting, session.state != .stopped else { return nil }
             if let live {
@@ -1784,7 +1785,9 @@ private struct AgentTranscript: View {
                                                         { openExecution(target) }
                                                     })
                                 }
-                                if let queue, queue.paused, queue.entries.contains(where: Self.isLive) { pausedQueue(queue) }
+                                if let queue, queue.paused,
+                                   chatEntries.contains(where: Self.isLive) || queue.compactEntry?.status == "pending",
+                                   queue.compactEntry == nil || queue.compactEntry?.status != queue.pauseReason { pausedQueue(queue) }
                                 if !queueError.isEmpty {
                                     Text(queueError).font(.caption).foregroundStyle(Theme.danger)
                                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1924,7 +1927,7 @@ private struct AgentTranscript: View {
     }
     private var interruptWaiting: Bool { canSetOnSend && session.state == .waiting && pendingRequests.isEmpty }
     private var canSteer: Bool {
-        guard session.online else { return false }
+        guard session.online, !model.hasCompact(key) else { return false }
         if steerQuestionId != nil || interruptWaiting { return true }
         guard pendingRequests.isEmpty else { return false }
         guard session.state == .running else { return false }
@@ -1933,6 +1936,7 @@ private struct AgentTranscript: View {
     private var steerLabel: String { steerQuestionId != nil ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导本轮" }
 
     private func steerQueuedEntry(_ entry: CliQueuedEntry) {
+        guard canSteer, !entry.isCompact else { return }
         let items = model.transcript(session.key).items
         let guide = AgentGuide(key: session.key, entry: entry,
                                at: Int(Date().timeIntervalSince1970 * 1000), known: Set(items.map(\.id)),
@@ -2114,6 +2118,7 @@ private struct AgentTranscript: View {
                                      guard let original = editing, writable else { return }
                                      let value = editedText.trimmingCharacters(in: .whitespacesAndNewlines)
                                      guard !value.isEmpty else { return }
+                                     guard CliCompact.instructions(in: value) == nil else { queueError = "请在输入框单独发送压缩命令"; return }
                                      queueAction { try await model.editQueued(original, text: value); editing = nil }
                                  }, cancel: { editing = nil; queueError = "" }, withdraw: {
                                      guard let original = editing, writable else { return }
@@ -2164,7 +2169,8 @@ private struct AgentTranscript: View {
             return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : "投递中"
         }
         let canEditUser: Bool = {
-            guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued, !item.id.hasPrefix("guide:"), !item.id.hasPrefix("pending:") else { return false }
+            guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued,
+                  !model.hasCompact(key), !item.id.hasPrefix("guide:"), !item.id.hasPrefix("pending:") else { return false }
             _ = onEdit
             let ageMs = model.now - item.ts
             return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 20_000)
@@ -3243,6 +3249,57 @@ struct AgentRequestCard: View {
 
 // MARK: Composer (Direct stopped typing, Inset Queue + Withdraw, Goal Mode, Files, Notes, Edit-Resend, Slash Skills)
 
+struct AgentCompactStatus: View {
+    let model: CliAgentsModel
+    let session: CliSession
+    let entry: CliQueuedEntry
+    @Binding var error: String
+    @State private var changing = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            switch entry.status {
+            case "pending":
+                Text("本轮结束后压缩")
+                action("撤销")
+            case "claimed":
+                Text("正在压缩上下文…")
+            case "failed":
+                Text(entry.errorMessage ?? "压缩失败")
+                action("重试", retry: true).disabled(!model.supportsCompact(session))
+                action("取消")
+            case "uncertain":
+                Text("压缩结果待确认")
+                action("关闭")
+            default: EmptyView()
+            }
+        }
+        .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+        .lineLimit(1).buttonStyle(.plain).disabled(changing)
+        .padding(.horizontal, 12).padding(.top, 6)
+    }
+
+    private func action(_ label: String, retry: Bool = false) -> some View {
+        Button {
+            guard !changing else { return }
+            changing = true; error = ""
+            Task {
+                defer { changing = false }
+                do {
+                    if retry { try await model.compact(session, retry: entry) }
+                    else { try await model.withdrawQueued(entry) }
+                } catch { self.error = CliErrorText.text(for: error) }
+            }
+        } label: {
+            Text(label).foregroundStyle(Theme.nexAgentAccent)
+                #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+        }
+    }
+}
+
 private struct AgentComposer: View {
     let client: CoreClient
     @StateObject private var dictation = DictationController()
@@ -3288,6 +3345,33 @@ private struct AgentComposer: View {
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
     private var canSetOnResume: Bool { features.contains("launchOptions") }
     private var canListSkills: Bool { features.contains("skills") && (session.engine == .claude || session.engine == .codex || session.engine == .zcode) }
+    private var supportsCompact: Bool { model.supportsCompact(session) }
+    private var canOpenSkills: Bool { canListSkills || supportsCompact }
+    private var compactInstructions: String? { CliCompact.instructions(in: draft) }
+    private var compactDisabled: Bool { sending || takingOver || model.hasCompact(session.key) }
+    // Keep the command in the stored draft so its focus can never be restored as an ordinary prompt.
+    private var compactPrefix: String { CliCompact.command + " " }
+    private var showsCompactChip: Bool { supportsCompact && draft.hasPrefix(compactPrefix) }
+    private var compactFocus: Binding<String> {
+        Binding(get: { String(draft.dropFirst(compactPrefix.count)) },
+                set: { if showsCompactChip { draft = compactPrefix + $0 } })
+    }
+    private var compactCommand: ChatSkillPicker.SessionCommand? {
+        // The add menu can also open this sheet over an existing draft. Never replace that draft.
+        guard supportsCompact, draft.isEmpty || (draft.hasPrefix("/") && !draft.contains(where: \.isWhitespace)) else { return nil }
+        return .init(name: CliCompact.command, title: "压缩上下文", enabled: !compactDisabled) {
+            draft = compactPrefix
+            skillQuery = ""
+            composerFocused = session.engine == .claude
+        }
+    }
+    private var compactIssue: String? {
+        guard let instructions = compactInstructions else { return nil }
+        if !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty || goal != nil || revision != nil {
+            return "请单独发送压缩命令"
+        }
+        return model.compactBlocker(session, instructions: instructions)
+    }
     private var managedProtocol: Bool { (session.engine == .agy && session.sendVia == "acp") || (session.engine == .zcode && session.sendVia == "host" && session.liveIn == .background) }
     private var canConfigureProtocol: Bool { managedProtocol && session.state == .idle && canSetOnResume }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
@@ -3311,6 +3395,7 @@ private struct AgentComposer: View {
         }
     }
     private var canStop: Bool {
+        if model.queues[session.key]?.compactEntry?.status == "claimed" { return false }
         if case .send(let running) = composerMode { return running }
         return false
     }
@@ -3368,13 +3453,17 @@ private struct AgentComposer: View {
     private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
     private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
     private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty }
-    private var canSend: Bool { !dictating && hasPayload && !goalBlocked && !tooLong && !sending && !takingOver }
+    private var canSend: Bool {
+        !dictating && hasPayload && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
+            && (revision == nil || !model.hasCompact(session.key))
+    }
 
     var body: some View {
         let _ = nexAgentSkinRaw
         VStack(alignment: .leading, spacing: 6) {
             composerCard(running: canStop, stopped: session.state == .stopped)
-            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 4) }
+            let issue = sending || model.hasCompact(session.key) ? error : (compactIssue ?? error)
+            if !issue.isEmpty { Text(issue).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 4) }
         }
         #if os(macOS)
         .frame(maxWidth: 820)
@@ -3420,15 +3509,15 @@ private struct AgentComposer: View {
             }
             composerFocused = true
         }
-        .onChange(of: draft) { _, text in
+        .onChange(of: draft) { previous, text in
             AgentDrafts.texts[session.key] = text
             if text.isEmpty && revision != nil && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
                 onCancelRevision()
             }
-            // Inline "/" slash trigger for skills (aligned with Web Composer.tsx:379)
-            if canListSkills && text.hasPrefix("/") && !text.contains(" ") && !text.contains("\n") && text.count <= 24 {
+            if canOpenSkills && text.hasPrefix("/") && !text.contains(where: \.isWhitespace) && text.count <= 24 {
                 skillQuery = String(text.dropFirst())
-                if !showingSkills && text.count == 1 { showingSkills = true }
+                let pastedQuery = previous.isEmpty && compactInstructions == nil && compactCommand?.matches(skillQuery.lowercased()) == true
+                if !showingSkills && (text.count == 1 || pastedQuery) { showingSkills = true }
             }
         }
         .onChange(of: images) { _, value in AgentDrafts.images[session.key] = value.isEmpty ? nil : value }
@@ -3444,8 +3533,12 @@ private struct AgentComposer: View {
         }
         .sheet(isPresented: $showingSkills) {
             ChatSkillPicker(
-                load: { try await model.skills(deviceId: session.deviceId, engine: session.engine, cwd: session.cwd, key: session.key) },
-                initialQuery: skillQuery
+                load: {
+                    guard canListSkills else { return [] }
+                    return try await model.skills(deviceId: session.deviceId, engine: session.engine, cwd: session.cwd, key: session.key)
+                },
+                initialQuery: skillQuery,
+                command: compactCommand
             ) { skill in
                 let baseDraft = draft.hasPrefix("/") && !draft.contains(" ") ? "" : draft
                 draft = session.engine == .claude && session.sendVia == "inbox"
@@ -3467,8 +3560,33 @@ private struct AgentComposer: View {
         #endif
     }
 
+    private var compactEditor: some View {
+        HStack(spacing: 8) {
+            Button {
+                draft = ""; error = ""; composerFocused = true
+            } label: {
+                Text("压缩上下文 ×")
+                    .font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentInk)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Theme.nexAgentInset, in: Capsule())
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("移除压缩上下文命令")
+            if session.engine == .claude || compactInstructions?.isEmpty == false {
+                TextField(session.engine == .claude ? "希望保留什么？（选填）" : "", text: compactFocus, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(1...6)
+                    .focused($composerFocused)
+                    .onSubmit { if canSend { Task { await send() } } }
+            } else { Spacer() }
+        }
+        .padding(.horizontal, 14).padding(.top, 4)
+    }
+
     private func composerCard(running: Bool, stopped: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let entry = model.queues[session.key]?.compactEntry {
+                AgentCompactStatus(model: model, session: session, entry: entry, error: $error).disabled(sending)
+            }
             // 0. Fork takeover bar for externally opened sessions
             if let hint = blockedTakeoverHint {
                 HStack(spacing: 8) {
@@ -3490,7 +3608,7 @@ private struct AgentComposer: View {
                             .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(sending || takingOver)
+                    .disabled(sending || takingOver || compactInstructions != nil)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -3603,38 +3721,43 @@ private struct AgentComposer: View {
             // 5. Text input + 6. Action bar (morphs inline during voice dictation)
             DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !clearingNotes && !tooLong) {
                 VStack(spacing: 0) {
-                    TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 使用技能", text: $draft, axis: .vertical)
-                        .lineLimit(2...6)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 14))
-                        .focused($composerFocused)
-                        .frame(minHeight: 34, alignment: .topLeading)
-                        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
-                        .onSubmit { if canSend { Task { await send() } } }
-                        .dictationHoldField(
-                            controller: dictation,
-                            client: client,
-                            draft: $draft,
-                            focused: composerFocused,
-                            disabled: sending,
-                            onTapToType: { composerFocused = true },
-                            onSend: { Task { await send() } },
-                            onError: { error = $0 }
-                        )
-                        #if os(macOS)
-                        .agentImagePaste(active: composerFocused, images: $images, error: $error)
-                        #endif
+                    if showsCompactChip {
+                        compactEditor
+                    } else {
+                        TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 使用技能", text: $draft, axis: .vertical)
+                            .lineLimit(2...6)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14))
+                            .focused($composerFocused)
+                            .frame(minHeight: 34, alignment: .topLeading)
+                            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+                            .onSubmit { if canSend { Task { await send() } } }
+                            .dictationHoldField(
+                                controller: dictation,
+                                client: client,
+                                draft: $draft,
+                                focused: composerFocused,
+                                disabled: sending || compactInstructions != nil,
+                                onTapToType: { composerFocused = true },
+                                onSend: { Task { await send() } },
+                                onError: { error = $0 }
+                            )
+                            #if os(macOS)
+                            .agentImagePaste(active: composerFocused, images: $images, error: $error)
+                            #endif
+                    }
 
                     HStack(spacing: 8) {
                         AgentComposerAdd(
                             images: $images,
                             files: $files,
                             error: $error,
-                            openSkills: canListSkills ? { skillQuery = ""; showingSkills = true } : nil,
+                            openSkills: canOpenSkills ? { skillQuery = ""; showingSkills = true } : nil,
                             goalActive: goal != nil,
                             onToggleGoal: { goal = (goal == nil ? "" : nil) },
                             permissions: permissionChoice
                         )
+                        .disabled(compactInstructions != nil)
                         if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
                         Spacer(minLength: 8)
                         modelChip
@@ -3647,9 +3770,12 @@ private struct AgentComposer: View {
                             usage: session.context,
                             modelName: chosenModel.isEmpty ? session.model : chosenModel,
                             telemetry: telemetry,
-                            onPulse: { localCelebrate += 1 }
+                            onPulse: { localCelebrate += 1 },
+                            contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
+                            onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
+                            compactDisabled: compactDisabled
                         )
-                        DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending,
+                        DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
                                         onSend: { Task { await send() } }) { error = $0 }
                             .id([session.key, revision?.messageId ?? ""])
                         if running && !sending && !hasPayload {
@@ -3961,7 +4087,7 @@ private struct AgentComposer: View {
     }
 
     private func takeover() async {
-        guard !sending, !takingOver else { return }
+        guard !sending, !takingOver, compactInstructions == nil else { return }
         if hasPayload {
             if tooLong { error = "内容和附件内容超过可发送长度"; return }
             if goalBlocked { error = "请填写会话目标"; return }
@@ -4027,8 +4153,27 @@ private struct AgentComposer: View {
         }
     }
 
+    /// Only a successful slash submission consumes text. A popover action never owns the draft.
+    private func requestCompact(instructions: String? = nil) async {
+        guard supportsCompact, !compactDisabled else { return }
+        let submitted: String? = instructions == nil ? nil : draft
+        sending = true; error = ""
+        defer { sending = false }
+        do {
+            try await model.compact(session, instructions: instructions ?? "")
+            if let submitted {
+                if AgentDrafts.texts[session.key] == submitted { AgentDrafts.texts[session.key] = nil }
+                if draft == submitted { draft = "" }
+            }
+        } catch { self.error = CliErrorText.text(for: error, fallback: "没能压缩上下文") }
+    }
+
     private func send() async {
         guard canSend else { return }
+        if let instructions = compactInstructions {
+            await requestCompact(instructions: instructions)
+            return
+        }
         let keepKeyboard = composerFocused
         let rawDraft = draft
         let submittedBody = composedText
@@ -4039,8 +4184,9 @@ private struct AgentComposer: View {
         let currentRevision = revision
         let wasStopped = session.state == .stopped
         let canDispatchQueued = showsQueue
+        let compactPending = model.hasCompact(session.key)
         let queued = canDispatchQueued && currentRevision == nil && !wasStopped
-            && (session.state == .running || session.state == .waiting)
+            && (compactPending || session.state == .running || session.state == .waiting)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || managedProtocol)
 
         let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]
@@ -4097,7 +4243,7 @@ private struct AgentComposer: View {
                     if let mode { tookPermission(targetKey, mode) }
                 }
             }
-            if canDispatchQueued && !wasStopped && canSetOnSend {
+            if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.hasCompact(targetKey) {
                 let applied = AgentDrafts.appliedModels[targetKey]
                 let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
                 if let wanted, wanted != applied {
@@ -4110,10 +4256,14 @@ private struct AgentComposer: View {
                     AgentDrafts.appliedEfforts[targetKey] = level
                 }
             }
+            // Another client may have requested compaction while these files were uploaded.
+            let compactNow = model.hasCompact(targetKey)
+            if compactNow && currentRevision != nil { throw CoreError(kind: .unsupported, message: "压缩期间不能编辑重发") }
             if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].text = message
                 pending[index].localImages = []
                 pending[index].uploading = false
+                pending[index].queueSubmission = queued || compactNow
             }
 
             // Edit-and-resend interrupts a running turn without pausing the existing queue (requestId: nil).
@@ -4121,7 +4271,7 @@ private struct AgentComposer: View {
                 try? await model.interrupt(targetKey, requestId: nil)
             }
 
-            if queued {
+            if queued || compactNow {
                 let receipt = try await model.enqueue(targetKey, text: message, clientMessageId: entry.id)
                 if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                     pending[index].outboxID = receipt.messageId
@@ -4174,7 +4324,7 @@ struct AgentContextRing: View {
             ZStack {
                 if let share = CliContext.share(usage) {
                     Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
-                    Circle().trim(from: 0, to: max(0.04, share)).stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round)).rotationEffect(.degrees(-90))
+                    Circle().trim(from: 0, to: min(1, max(0.04, share))).stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round)).rotationEffect(.degrees(-90))
                 } else {
                     Circle().stroke(Theme.nexAgentMuted, style: StrokeStyle(lineWidth: 1.4, dash: [2, 2]))
                 }
@@ -4195,7 +4345,7 @@ struct AgentContextRing: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Theme.nexAgentInset)
-                            Capsule().fill(color).frame(width: max(4, geo.size.width * share))
+                            Capsule().fill(color).frame(width: max(4, geo.size.width * min(1, share)))
                         }
                     }
                     .frame(height: 6)
