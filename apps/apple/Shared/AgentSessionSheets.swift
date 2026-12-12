@@ -213,37 +213,33 @@ private struct GeminiStepSparkle: View {
 
     private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
         if staticMode { return (0, 1, 0.92) }
-        if p < 0.20 {
-            let t = smoothstep(0, 0.20, p)
-            return (-10 * t, 1.0 - 0.16 * t, 0.92 - 0.16 * t)
-        } else if p < 0.50 {
-            let t = smoothstep(0.20, 0.50, p)
-            return (-10 + 103 * t, 0.84 + 0.23 * t, 0.76 + 0.24 * t)
-        } else if p < 0.62 {
-            let t = smoothstep(0.50, 0.62, p)
-            return (93 - 3 * t, 1.07 - 0.07 * t, 1.0 - 0.08 * t)
+        let quad = floor(p * 4.0)
+        let local = p * 4.0 - quad
+        let baseAngle = quad * 90.0
+        if local < 0.60 {
+            let t = smoothstep(0, 0.60, local)
+            return (baseAngle + 90.0 * t, 0.95 + 0.11 * t, 0.90 + 0.10 * t)
         }
-        return (90, 1.0, 0.92)
+        let t = smoothstep(0.60, 1.0, local)
+        return (baseAngle + 90.0, 1.06 - 0.11 * t, 1.0 - 0.10 * t)
     }
 
     private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
         if staticMode { return (1.0, 0.35) }
-        if p < 0.42 {
-            let t = smoothstep(0, 0.42, p)
-            return (0.74 + 0.50 * t, 0.24 + 0.64 * t)
-        } else if p < 0.68 {
-            let t = smoothstep(0.42, 0.68, p)
-            return (1.24 - 0.38 * t, 0.88 - 0.54 * t)
+        if p < 0.55 {
+            let t = smoothstep(0, 0.55, p)
+            return (0.76 + 0.46 * t, 0.26 + 0.60 * t)
         }
-        let t = smoothstep(0.68, 1.0, p)
-        return (0.86 - 0.12 * t, 0.34 - 0.10 * t)
+        let t = smoothstep(0.55, 1.0, p)
+        return (1.22 - 0.46 * t, 0.86 - 0.60 * t)
     }
 
     var body: some View {
-        let p = (time / 2.5).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.18) / 2.5 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let step = evalStep(p)
-        let halo = evalHalo(p)
+        let pStep = (time / 4.8).truncatingRemainder(dividingBy: 1.0)
+        let pHalo = (time / 1.2).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.16) / 1.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let step = evalStep(pStep)
+        let halo = evalHalo(pHalo)
         let inner = evalHalo(pInner)
 
         ZStack {

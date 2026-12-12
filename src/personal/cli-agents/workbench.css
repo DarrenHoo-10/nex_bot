@@ -371,17 +371,17 @@
 @keyframes na-codex-halo{0%,100%{transform:scale(.78);opacity:.25}38%{transform:scale(1.18);opacity:.8}65%{transform:scale(.86);opacity:.35}}
 @keyframes na-codex-step{0%{transform:rotate(0deg) scale(1);opacity:.9}18%{transform:rotate(-6deg) scale(.91);opacity:.76}46%{transform:rotate(62deg) scale(1.04);opacity:1}58%,100%{transform:rotate(60deg) scale(1);opacity:.9}}
 
-/* Antigravity (Google Gemini) 4-point sparkle with precision damped 90° step (Option A) */
+/* Antigravity (Google Gemini) 4-point sparkle with unidirectional clockwise 360° damped 90° steps */
 .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]{position:relative;display:block;width:22px;height:22px}
 .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
-.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo{inset:-4px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(66,133,244,.24) 0%,transparent 72%);animation:na-agy-halo 2.5s ease-in-out infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo{inset:-4px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(66,133,244,.24) 0%,transparent 72%);animation:na-agy-halo 1.2s ease-in-out infinite;animation-delay:0s}
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,
 .na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo{background:radial-gradient(circle,rgba(106,164,255,.28) 0%,transparent 72%)}
-.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(251,188,4,.16) 0%,transparent 65%);animation:na-agy-halo 2.5s ease-in-out infinite;animation-delay:.18s}
-.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-mark{animation:na-agy-step 2.5s cubic-bezier(.42,0,.2,1) infinite;animation-delay:0s}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(251,188,4,.16) 0%,transparent 65%);animation:na-agy-halo 1.2s ease-in-out infinite;animation-delay:.16s}
+.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-mark{animation:na-agy-step 4.8s cubic-bezier(.45,0,.25,1) infinite;animation-delay:0s}
 .na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-mark>svg{display:block;width:100%;height:100%}
-@keyframes na-agy-halo{0%,100%{transform:scale(.74);opacity:.24}42%{transform:scale(1.24);opacity:.88}68%{transform:scale(.86);opacity:.34}}
-@keyframes na-agy-step{0%{transform:rotate(0deg) scale(1);opacity:.92}20%{transform:rotate(-10deg) scale(.84);opacity:.76}50%{transform:rotate(93deg) scale(1.07);opacity:1}62%,100%{transform:rotate(90deg) scale(1);opacity:.92}}
+@keyframes na-agy-halo{0%,100%{transform:scale(.76);opacity:.26}55%{transform:scale(1.22);opacity:.86}}
+@keyframes na-agy-step{0%{transform:rotate(0deg) scale(.95);opacity:.9}15%{transform:rotate(90deg) scale(1.06);opacity:1}25%{transform:rotate(90deg) scale(.95);opacity:.9}40%{transform:rotate(180deg) scale(1.06);opacity:1}50%{transform:rotate(180deg) scale(.95);opacity:.9}65%{transform:rotate(270deg) scale(1.06);opacity:1}75%{transform:rotate(270deg) scale(.95);opacity:.9}90%{transform:rotate(360deg) scale(1.06);opacity:1}100%{transform:rotate(360deg) scale(.95);opacity:.9}}
 
 /* NexAgent default / ZCode companion with attentive blink & thinking glance (Option A) */
 .na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]{position:relative;display:block;width:23px;height:23px}
