@@ -1,9 +1,15 @@
 import {
-  ArrowRight, ArrowUpRight, Bot, CalendarClock, Download, FileText, FolderSearch, GitBranch,
-  Globe, Laptop, MonitorSmartphone, Network, ShieldCheck, Smartphone, SquareTerminal,
+  ArrowRight, ArrowUpRight, CalendarClock, Download, Files, FolderSearch, GitBranch,
+  Globe, Laptop, ListChecks, Network, Smartphone, X,
 } from "lucide-react";
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
+import duo from "./assets/home-duo.webp";
+import duoSmall from "./assets/home-duo-small.webp";
+import commandKey from "./assets/home-command.webp";
+import promptKey from "./assets/home-prompt.webp";
+import bot from "./assets/home-bot.webp";
+import agent from "./assets/home-agent.webp";
 import todos from "./assets/home-todos.png";
 import session from "./assets/home-session.png";
 
@@ -26,27 +32,21 @@ function useClientDownloads() {
 
 const modes = [
   {
-    name: "NexBot", role: "个人助手",
-    example: "在对话里记下待办，交给助手跟进，完成后由你验收。",
+    name: "NexBot", portrait: bot, title: "日常交给个人助手。",
     image: todos, alt: "NexBot 日视图中正在进行的待办：整理本周工作计划",
     features: [
-      { icon: Bot, title: "专属助手", text: "为每个助手设定角色和头像，选择模型与思考强度。" },
-      { icon: FileText, title: "文件与工具", text: "让助手阅读文档、PDF 和图片，或连接 Gmail 和 MCP 工具。" },
-      { icon: MonitorSmartphone, title: "跨设备对话", text: "在电脑、手机和网页上接着聊。语音转成文字后，可编辑再发送。" },
-      { icon: Laptop, title: "操作电脑", text: "登录 Windows 或 Mac 客户端，让助手在这台电脑上读取文件、运行命令。" },
-      { icon: CalendarClock, title: "后台与定时任务", text: "长任务在后台执行，例行工作按时开始，结果回到对话里。" },
+      { icon: ListChecks, title: "从对话安排待办", text: "把会议纪要整理成待办，交给助手跟进，完成后由你验收。" },
+      { icon: Files, title: "处理电脑上的文件", text: "让助手读文档、运行命令，也能接入 Gmail 和 MCP 工具。" },
+      { icon: CalendarClock, title: "让例行工作按时开始", text: "比如每周五整理一份周报。助手在后台执行，结果发回对话。" },
     ],
   },
   {
-    name: "NexAgent", role: "编程工作台",
-    example: "电脑保持登录并在线，手机用同一账号就能接手编程会话。",
+    name: "NexAgent", portrait: agent, title: "在手机上继续编程。",
     image: session, alt: "NexAgent 中的 Claude Code 会话：检查会话目录和消息发送",
     features: [
-      { icon: FolderSearch, title: "项目与会话", text: "按电脑和项目查找 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。" },
-      { icon: SquareTerminal, title: "远程终端", text: "从网页打开电脑上的终端，实时查看输出、输入命令。" },
-      { icon: GitBranch, title: "独立工作树", text: "新建会话时单独开一个 Git 工作树，并行修改不同分支。" },
-      { icon: Network, title: "多 Agent 协作", text: "让多个 Agent 分头执行任务，回到主会话查看进度和结果。" },
-      { icon: ShieldCheck, title: "提问与审批", text: "会话需要你决定时，直接在手机上回答问题或批准操作。" },
+      { icon: FolderSearch, title: "找回电脑上的会话", text: "按项目查找 Claude Code、Codex、ZCode 和 Antigravity CLI 会话。" },
+      { icon: GitBranch, title: "在独立分支上改代码", text: "新会话可单独创建 Git 工作树，也能从网页打开远程终端。" },
+      { icon: Network, title: "让多个 Agent 分工", text: "在主会话里看进度，随时用手机回答提问、处理审批。" },
     ],
   },
 ];
@@ -79,70 +79,113 @@ const steps = [
 ];
 
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
-/** Login lives in the hero; every "登录" link brings it into view and puts the cursor in the email field. */
-function toLogin(event: MouseEvent) {
-  const card = document.getElementById("login"), email = card?.querySelector<HTMLInputElement>('input[name="email"]');
-  if (!card) return;
-  event.preventDefault();
-  card.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
-  email?.focus({ preventScroll: true });
+
+function HeroArt() {
+  return <div className="home-art" aria-hidden="true">
+    <img className="home-command" src={commandKey} width={326} height={296} alt=""/>
+    <img className="home-duo" src={duo} srcSet={`${duoSmall} 800w, ${duo} 1520w`}
+      sizes="(max-width: 767px) 80vw, (max-width: 1440px) 48vw, 720px"
+      width={1520} height={1484} fetchPriority="high" alt=""/>
+    <img className="home-prompt" src={promptKey} width={410} height={378} alt=""/>
+  </div>;
 }
 
 function ProductFeatures() {
-  return <section id="features" className="home-modes" aria-label="功能">
-    {modes.map(({ name, role, example, image, alt, features }) =>
-      <article className="home-mode" data-mode={name} key={name}>
-        <div className="home-preview">
-          <h2>{name}<span>{role}</span></h2>
-          <p>{example}</p>
-          <img src={image} alt={alt} width={608} height={340} loading="lazy"/>
-        </div>
+  const [mode, setMode] = useState(modes[0]);
+  return <section id="features" className="home-showcase" data-mode={mode.name} aria-label="功能">
+    <div className="home-width home-stage">
+      <div className="home-switch" role="group" aria-label="切换产品介绍">
+        {modes.map(item => <button type="button" key={item.name} onClick={() => setMode(item)}
+          aria-pressed={mode === item} aria-controls="home-description">
+          <span aria-hidden="true"><BrandMark size={25} agent={item.name === "NexAgent"}/></span>{item.name}
+        </button>)}
+      </div>
+      <div id="home-description" aria-live="polite" aria-atomic="true">
+        <h2>{mode.title}</h2>
         <ul className="home-features">
-          {features.map(({ icon: Icon, title, text }) =>
-            <li key={title}>
-              <Icon size={19} aria-hidden="true"/>
-              <div><h3>{title}</h3><p>{text}</p></div>
-            </li>)}
+          {mode.features.map(({ icon: Icon, title, text }) => <li key={title}>
+            <Icon size={22} aria-hidden="true"/>
+            <div><h3>{title}</h3><p>{text}</p></div>
+          </li>)}
         </ul>
-      </article>)}
+      </div>
+      <figure className="home-scene" key={mode.name}>
+        <img className="home-portrait" src={mode.portrait} alt="" width={560} height={448} loading="lazy"/>
+        <img className="home-screen" src={mode.image} alt={mode.alt} width={608} height={340} loading="lazy"/>
+      </figure>
+    </div>
   </section>;
 }
 
-export function HomePage({ login, signedIn = false }: { login: ReactNode; signedIn?: boolean }) {
+function showLogin(dialog: HTMLDialogElement) {
+  if (!dialog.open) dialog.showModal();
+  dialog.querySelector<HTMLInputElement>('input[name="email"]')?.focus({ preventScroll: true });
+}
+
+type HomePageProps = { login: ReactNode; signedIn?: false } | { login?: never; signedIn: true };
+
+export function HomePage({ login, signedIn = false }: HomePageProps) {
   const downloads = useClientDownloads();
   const publishedClient = latestClientRelease(downloads);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    const sync = () => {
+      if (location.hash === "#login") showLogin(node);
+      else if (node.open) node.close();
+    };
+    // The gate can send a signed-in visitor back here with a session-expired error.
+    if (node.querySelector('[role="alert"]')) showLogin(node);
+    else sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, [signedIn]);
+  function toLogin(event: MouseEvent) {
+    if (!dialog.current || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    showLogin(dialog.current);
+  }
+  const webLink = signedIn ? { href: "#workspace" } : { href: "#login", onClick: toLogin, "aria-haspopup": "dialog" as const };
   return <div className="home">
     <a className="home-skip" href="#top">跳到正文</a>
     <header className="home-nav">
-      <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={34}/><strong>NexBot</strong></a>
-      <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a><a href="#start">上手</a></nav>
-      <div className="home-nav-actions">{signedIn ? <a className="home-button is-dark" href="#workspace">进入工作台</a> : <><a href="#login" onClick={toLogin}>登录</a><a className="home-button is-dark" href={registerUrl} {...external(registerUrl)}>注册</a></>}</div>
+      <div className="home-width home-bar">
+        <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><strong>NexBot</strong></a>
+        <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a><a href="#start">上手</a></nav>
+        <div className="home-nav-actions">
+          {signedIn ? <a className="home-button" {...webLink}>进入工作台<ArrowUpRight size={16}/></a> : <>
+            <a {...webLink}>登录</a>
+            <a className="home-button" href={registerUrl} {...external(registerUrl)}>注册</a>
+          </>}
+        </div>
+      </div>
     </header>
     <main id="top" tabIndex={-1}>
       <section className="home-hero">
-        <div className="home-hero-copy">
-          <h1>
-            <span>日常交给 <span aria-hidden="true"><BrandMark size={68}/></span>NexBot</span>
-            <span>编程交给 <span aria-hidden="true"><BrandMark size={68} agent/></span>NexAgent</span>
-          </h1>
-          <p className="home-lede">让 AI 助手整理文件、跟进待办。离开电脑，也能在手机上继续 Claude Code 和 Codex 会话。</p>
-          <div className="home-cta">
-            <a className="home-button is-dark" href="#platforms"><Download size={17}/>下载客户端</a>
-            {!signedIn && <a className="home-link" href={registerUrl} {...external(registerUrl)}>注册账号<ArrowUpRight size={16}/></a>}
+        <div className="home-width home-poster">
+          <div className="home-copy">
+            <h1>电脑留下，<span>AI 跟你走。</span></h1>
+            <div className="home-cta">
+              <a className="home-button" href="#platforms"><Download size={19}/>下载客户端</a>
+              <a className="home-link" {...webLink}>{signedIn ? "进入工作台" : "登录网页版"}</a>
+            </div>
           </div>
+          <HeroArt/>
         </div>
-        <div id="login" className="home-login login-screen">{login}</div>
       </section>
       <ProductFeatures/>
-      <section id="platforms" className="home-section">
-        <h2>下载客户端</h2>
-        <p>{releaseNote(publishedClient?.publishedAt)}</p>
+      <section id="platforms" className="home-width home-downloads">
+        <div>
+          <h2>下载客户端</h2>
+          <p>{releaseNote(publishedClient?.publishedAt)}</p>
+        </div>
         <div className="home-platforms">
           {platforms(downloads).map(({ icon: Icon, name, detail, note, href, action }) =>
-            <a key={name} href={signedIn && href === "#login" ? "#workspace" : href} {...external(href)} onClick={!signedIn && href === "#login" ? toLogin : undefined}>
-              <Icon size={21} aria-hidden="true"/><strong>{name}</strong>
-              <span>{detail}</span><small>{note}</small>
-              <b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowRight size={15}/></b>
+            <a key={name} {...(href === "#login" ? webLink : { href, ...external(href) })}>
+              <Icon size={25} aria-hidden="true"/>
+              <span><strong>{name}</strong><span>{detail}</span><small>{note}</small></span>
+              <b>{signedIn && href === "#login" ? "进入工作台" : action}<ArrowUpRight size={17}/></b>
             </a>)}
         </div>
         <div className="home-releases">
@@ -151,21 +194,29 @@ export function HomePage({ login, signedIn = false }: { login: ReactNode; signed
           <a href={links.releases} {...external(links.releases)}>查看全部版本与校验文件</a>
         </div>
       </section>
-      <section id="start" className="home-section home-start">
-        <h2>三步开始使用 NexBot</h2>
-        <ol className="home-steps">
-          {steps.map(({ title, text }, index) =>
-            <li key={title}>
-              <span aria-hidden="true">{index + 1}</span>
-              <div><h3>{title}</h3><p>{text}</p></div>
-            </li>)}
-        </ol>
-        <div className="home-cta">
-          <a className="home-button is-primary" href={signedIn ? "#workspace" : "#login"} onClick={signedIn ? undefined : toLogin}>{signedIn ? "进入工作台" : "登录网页版"}<ArrowRight size={16}/></a>
-          {!signedIn && <a className="home-link" href={registerUrl} {...external(registerUrl)}>注册账号<ArrowUpRight size={16}/></a>}
+      <section id="start" className="home-start">
+        <div className="home-width home-guide">
+          <h2>创建第一个助手</h2>
+          <ol className="home-steps">
+            {steps.map(({ title, text }, index) =>
+              <li key={title}>
+                <span aria-hidden="true">{index + 1}</span>
+                <div><h3>{title}</h3><p>{text}</p></div>
+              </li>)}
+          </ol>
+          <a className="home-button" {...webLink}>{signedIn ? "进入工作台" : "登录网页版"}<ArrowRight size={18}/></a>
         </div>
       </section>
     </main>
-    <footer className="home-footer"><span><BrandMark size={20}/>NexBot · NexorAI</span><nav><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={repo} {...external(repo)}>GitHub</a></nav></footer>
+    <footer className="home-width home-footer">
+      <span><BrandMark size={26}/>NexBot · NexorAI</span>
+      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={repo} {...external(repo)}>GitHub</a></nav>
+    </footer>
+    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} aria-label="登录 NexBot"
+      onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}
+      onClose={() => { if (location.hash === "#login") history.replaceState(history.state, "", "#home"); }}>
+      <div className="home-login login-screen">{login}</div>
+      <button type="button" className="home-close" aria-label="关闭登录" onClick={() => dialog.current?.close()}><X size={20}/></button>
+    </dialog>}
   </div>;
 }

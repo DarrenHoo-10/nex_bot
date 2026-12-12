@@ -1509,7 +1509,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
-    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
+    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";
