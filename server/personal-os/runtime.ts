@@ -23,7 +23,7 @@ import type { ForgetPlan } from "./memory-privacy.ts";
 import { changeSkill, listSkills, readBotSkill, skillList } from "./skills.ts";
 import { computerReads, isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
-import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens, type FallbackModel } from './assistant-model.ts';
+import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens } from './assistant-model.ts';
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, taskAudience, type Audience } from './memory-scope.ts';
@@ -526,23 +526,26 @@ export class TaskRuntime {
   /**
    * The tidy-up model: every summarizer request (tool result digests, turn summaries, background maintenance,
    * episode archives) goes to the assistant's memory model when one is set, else to the conversation's chat
-   * model. Size batches for both the primary and the last-resort chat model.
+   * model. Size batches for every eligible connection, including the backup and the last-resort chat model.
    */
   tidyModel(botId: string, taskId?:string) {
     const chat = taskId?this.store.taskModelConfig(taskId):this.store.modelConfig(botId);
-    let configured = "", fallback: FallbackModel | undefined;
-    try { configured = String(this.memory.personal.settings(botId).model ?? "").trim(); fallback = this.memory.personal.fallback(); } catch { /* unknown assistant: chat model */ }
-    // A configured memory model is one of the default provider's models; otherwise tidy-up uses the chat model.
-    const connection = configured ? this.store.defaultConnection() : undefined;
-    const provider = connection ? String(connection.provider_id) : chat.provider, endpoint = connection ? String(connection.endpoint) : chat.endpoint;
-    const model = configured || chat.model, limits = this.store.modelLimitSettings({ provider, endpoint, model });
-    const connectionId = connection ? String(connection.id) : chat.connectionId;
+    const memory = this.memory.personal, settings = memory.globalSettings();
+    let fallback = memory.fallback(settings);
+    let configured = memory.selected(settings);
+    if (settings.model && !configured) {
+      configured = fallback;
+      fallback = undefined;
+    }
+    const limits = configured ? this.store.modelConfig(undefined, configured) : chat;
+    const { model, connectionId } = limits;
+    const backupWindow = fallback ? this.store.modelConfig(undefined, fallback).contextWindow : Infinity;
     // Keep the selection bound to this turn, including a one-off provider override.
     const chatFallback = connectionId === chat.connectionId && model === chat.model ? undefined : { connectionId: chat.connectionId, model: chat.model };
     return {
       connectionId, model, ...(fallback ? { fallback } : {}), ...(chatFallback ? { chatFallback } : {}),
       contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens,
-      batchWindow: Math.min(limits.contextWindow, chat.contextWindow),
+      batchWindow: Math.min(limits.contextWindow, chat.contextWindow, backupWindow),
     };
   }
   /**

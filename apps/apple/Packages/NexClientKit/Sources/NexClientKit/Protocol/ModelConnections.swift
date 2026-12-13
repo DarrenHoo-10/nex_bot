@@ -127,7 +127,7 @@ extension WorkspaceState {
 struct ConnectionBody: Encodable {
     let id: String?, version: Int?, name: String, provider: String, endpoint: String, apiKey: String?, enabled: Bool?, defaultModel: String?
 }
-struct ConnectionRef: Encodable { let id: String; let version: Int? }
+struct ConnectionRef: Encodable { let id: String; let version: Int?; var model: String? = nil }
 struct ConnectionSaved: Decodable, Sendable { let id: String }
 struct ModelOptionsBody: Encodable {
     let connectionId: String, model: String, version: Int, imageInput: Bool, reasoning: [String]
@@ -161,7 +161,9 @@ extension CoreClient {
         return saved.id
     }
     /// `POST /api/connections/default` (owner only).
-    public func setDefaultConnection(id: String) async throws { try await post("/api/connections/default", body: ConnectionRef(id: id, version: nil)) }
+    public func setDefaultConnection(id: String, model: String? = nil, version: Int? = nil) async throws {
+        try await post("/api/connections/default", body: ConnectionRef(id: id, version: version, model: model))
+    }
     /// `POST /api/connections/remove` (owner only): erases its key; its assistants go back to the default provider.
     public func removeConnection(id: String, version: Int) async throws { try await post("/api/connections/remove", body: ConnectionRef(id: id, version: version)) }
     /// `POST /api/connections/model` (owner only): image input, reasoning levels and limits (nil = automatic) of one model.

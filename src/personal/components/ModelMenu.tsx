@@ -14,9 +14,10 @@ const formatLabel = (connection: Connection) => connection.provider === "anthrop
  * The chat model menu: the provider on top (switch it in a sub-list), that provider's enabled models, and the
  * reasoning choices for the selected model.
  */
-export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, triggerClassName, displayValue, composer = false, selectionOnly = false }: {
+export function ModelMenu({ connections, choice, onChange, disabled, label = "选择模型", open: controlledOpen, onOpenChange, triggerClassName, displayValue, composer = false, selectionOnly = false, allowCustom = false }: {
   connections: Connection[]; choice: ModelChoice; onChange: (choice: ModelChoice) => void; disabled?: boolean; label?: string;
   open?: boolean; onOpenChange?: (open: boolean) => void; triggerClassName?: string; displayValue?: string; composer?: boolean; selectionOnly?: boolean;
+  allowCustom?: boolean;
 }) {
   const compact = useCompactComposer();
   const [localOpen, setLocalOpen] = useState(false);
@@ -41,7 +42,8 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
 
   useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 320, "start", compact);
 
-  const effective = provider && provider.id === current?.id ? choice.model || (selectionOnly ? "" : provider.defaultModel) : "";
+  const effective = provider && provider.id === current?.id && (!selectionOnly || choice.connectionId === provider.id)
+    ? choice.model || (selectionOnly ? "" : provider.defaultModel) : "";
   const models = useMemo(() => {
     if (!open || picking || !provider) return [];
     const listed = provider.models ?? catalogs[provider.id]?.models ?? [];
@@ -54,6 +56,8 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
     });
   }, [open, picking, provider, catalogs, effective, query, selectionOnly]);
 
+  const customAllowed = allowCustom && provider?.models === null;
+  const custom = customAllowed && query.trim().length <= 200 && !models.length ? query.trim() : "";
   const chosenModel = current ? choice.model || current.defaultModel : "";
   const offered = chosenModel ? defaultReasoningLevels : [];
   const resolved = resolveReasoning(choice.reasoning === "off" ? null : choice.reasoning, offered);
@@ -87,12 +91,12 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
             <span>{provider?.name}</span><ChevronRight size={14}/>
           </button>}
         </div> : <>
-          <button type="button" className="model-menu-provider" aria-label={`切换供应商，当前：${provider?.name}`} disabled={usable.length < 2} onClick={() => setPicking(true)}><span>{provider?.name}</span><span className="model-menu-tag">{provider ? formatLabel(provider) : ""}</span>{usable.length > 1 ? <ChevronRight size={15}/> : null}</button>
+          <button type="button" className="model-menu-provider" aria-label={`切换供应商，当前：${provider?.name}`} disabled={usable.length < 2} onClick={() => setPicking(true)}><span>{provider?.name}</span><span className="model-menu-tag">{selectionOnly && usable.length > 1 ? "切换供应商" : provider ? formatLabel(provider) : ""}</span>{usable.length > 1 ? <ChevronRight size={15}/> : null}</button>
           <div className="model-menu-heading">模型</div>
         </>}
         {!selectionOnly && offered.length > 0 && provider?.id === current?.id &&
           <EffortChoices levels={offered} value={resolved === "off" ? undefined : resolved} label={(level) => reasoningLabels[level]} onChange={commitLevel} disabled={disabled}/>}
-        {composer || models.length > 8 || query ? <label className="model-menu-search"><Search size={14}/><input aria-label="搜索模型" placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} autoFocus={!compact && !composer}/></label> : null}
+        {composer || customAllowed || models.length > 8 || query ? <label className="model-menu-search"><Search size={14}/><input aria-label="搜索模型" placeholder={customAllowed ? "搜索或输入模型 ID" : "搜索模型"} value={query} onChange={(event) => setQuery(event.target.value)} autoFocus={!compact && !composer}/></label> : null}
         <div className="model-menu-list" role="listbox" aria-label="可用模型">
           {models.map((model) => {
             const options = provider?.options[model];
@@ -102,7 +106,9 @@ export function ModelMenu({ connections, choice, onChange, disabled, label = "�
           })}
           {provider && catalogs[provider.id]?.loading ? <div className="model-menu-status" role="status">正在获取模型…</div> : null}
           {provider && catalogs[provider.id]?.error ? <div className="model-menu-status" role="alert">{catalogs[provider.id]?.error}</div> : null}
-          {!models.length && !(provider && catalogs[provider.id]?.loading) ? <div className="model-menu-status">没有可用的模型</div> : null}
+          {custom ? <button type="button" role="option" aria-selected={false} className="model-menu-row" disabled={disabled} onClick={() => pick(custom)}>
+            <span className="model-menu-name">使用「{custom}」</span>
+          </button> : !models.length && !(provider && catalogs[provider.id]?.loading) ? <div className="model-menu-status">没有可用的模型</div> : null}
         </div>
       </>}
     </div>}

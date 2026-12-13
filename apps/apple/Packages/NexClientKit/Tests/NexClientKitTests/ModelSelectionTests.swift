@@ -70,7 +70,7 @@ final class ModelSelectionTests: XCTestCase {
         let (core, store) = await loaded { r in
             switch r.path {
             case "/api/memory/summary": .json(["enabled": 1, "model": "", "version": 5, "totalTokens": 12345, "incomplete": true])
-            case "/api/memory/settings": .json(["enabled": true, "model": "fixture-model", "fallbackModel": "fixture-backup", "version": 6, "totalTokens": 12345, "incomplete": false])
+            case "/api/memory/settings": .json(["enabled": true, "model": "fixture-model", "modelConnectionId": "primary", "fallbackModel": "fixture-backup", "fallbackConnectionId": "other", "version": 6, "totalTokens": 12345, "incomplete": false])
             default: .json(["ok": true])
             }
         }
@@ -78,15 +78,24 @@ final class ModelSelectionTests: XCTestCase {
         XCTAssertTrue(s.enabled); XCTAssertEqual(s.model, ""); XCTAssertEqual(s.version, 5); XCTAssertEqual(s.totalLabel, "≥ 12,345")
         XCTAssertEqual(s.fallbackModel, "", "an older Core without the field: no backup model")
         XCTAssertEqual(core.recorded("/api/memory/summary")[0].method, "POST")
-        let next = try await store.saveMemorySettings(enabled: true, model: "fixture-model", version: s.version)
+        XCTAssertNil(s.modelConnectionId)
+        let next = try await store.saveMemorySettings(enabled: true, model: "fixture-model", modelConnectionId: "primary", version: s.version)
+        XCTAssertEqual(next.modelConnectionId, "primary")
+        XCTAssertEqual(next.fallbackConnectionId, "other")
         XCTAssertEqual(next.version, 6); XCTAssertEqual(next.totalLabel, "12,345"); XCTAssertEqual(next.fallbackModel, "fixture-backup")
         let j = core.recorded("/api/memory/settings")[0].json
         XCTAssertEqual(j["enabled"] as? Bool, true); XCTAssertEqual(j["model"] as? String, "fixture-model"); XCTAssertEqual(j["version"] as? Int, 5)
         XCTAssertNil(j["botId"], "the unified switch never sends a bot id")
+        XCTAssertEqual(j["modelConnectionId"] as? String, "primary")
         XCTAssertNil(j["fallbackModel"], "an unchanged backup model is left out, so Core keeps it")
+        XCTAssertNil(j["fallbackConnectionId"])
         _ = try await store.saveMemorySettings(enabled: false, version: 6)
         XCTAssertNil(core.recorded("/api/memory/settings")[1].json["model"])
         _ = try await store.saveMemorySettings(enabled: true, fallbackModel: "", version: 6)
         XCTAssertEqual(core.recorded("/api/memory/settings")[2].json["fallbackModel"] as? String, "", "\"\" removes the backup model")
+        _ = try await store.saveMemorySettings(enabled: true, fallbackModel: "fixture-model", fallbackConnectionId: "other", version: 6)
+        let backup = core.recorded("/api/memory/settings")[3].json
+        XCTAssertEqual(backup["fallbackConnectionId"] as? String, "other")
+        XCTAssertNil(backup["modelConnectionId"])
     }
 }

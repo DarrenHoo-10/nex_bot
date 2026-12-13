@@ -105,11 +105,18 @@ private struct ProviderForm: View {
                         .toggleStyle(.switch).tint(Theme.brand).labelsHidden().controlSize(.small).disabled(saving || connection.isDefault)
                         .help(connection.isDefault ? "默认供应商不能停用" : "启用供应商").accessibilityLabel("启用供应商")
                     Menu {
-                        Button(connection.isDefault ? "已是默认供应商" : "设为默认供应商") { run { try await workspace.setDefaultConnection(id: connection.id) } }.disabled(connection.isDefault)
                         Button("删除供应商", role: .destructive) { confirmRemove = true }.disabled(connection.isDefault)
                     } label: { Image(systemName: "ellipsis").font(.system(size: 13)).foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
                 }
+            }
+            if let connection, connection.configured {
+                ProviderDefaultModel(workspace: workspace, connection: connection, saving: saving, onDefault: {
+                    run { try await workspace.setDefaultConnection(id: connection.id, version: connection.version) }
+                }, onModel: { model in
+                    run { try await workspace.updateConnection(connection, defaultModel: model) }
+                })
+                Divider()
             }
             MBInput(label: "名称", text: edit($name), placeholder: "例如：公司 API", mono: false)
             MBInput(label: "Base URL", text: edit($endpoint), placeholder: "https://api.example.com/v1", mono: false)

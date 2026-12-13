@@ -159,11 +159,18 @@ private struct ProviderFormIOS: View {
                     Toggle("启用供应商", isOn: Binding(get: { connection.enabled }, set: { value in run { try await workspace.updateConnection(connection, enabled: value) } }))
                         .labelsHidden().disabled(saving || connection.isDefault)
                     Menu {
-                        Button(connection.isDefault ? "已是默认供应商" : "设为默认供应商") { run { try await workspace.setDefaultConnection(id: connection.id) } }.disabled(connection.isDefault)
                         Button("删除供应商", role: .destructive) { confirmRemove = true }.disabled(connection.isDefault)
                     } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.muted) }
                         .accessibilityLabel("更多操作")
                 }
+            }
+            if let connection, connection.configured {
+                ProviderDefaultModel(workspace: workspace, connection: connection, saving: saving, onDefault: {
+                    run { try await workspace.setDefaultConnection(id: connection.id, version: connection.version) }
+                }, onModel: { model in
+                    run { try await workspace.updateConnection(connection, defaultModel: model) }
+                })
+                Divider()
             }
             FormField(title: "名称") { TextField("例如：公司 API", text: edited($name)).autocorrectionDisabled() }
             FormField(title: "Base URL") {

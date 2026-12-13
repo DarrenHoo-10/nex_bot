@@ -44,7 +44,7 @@ struct MemorySettingsSection: View {
                 HStack {
                     Label("记忆与压缩", systemImage: "brain").font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(saving ? "保存中…" : summary == nil && error.isEmpty ? "读取中…" : provider?.name ?? "请先连接模型")
+                    Text(saving ? "保存中…" : summary == nil && error.isEmpty ? "读取中…" : "")
                         .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                 }
                 #if os(macOS)
@@ -104,22 +104,29 @@ struct MemorySettingsSection: View {
 
     private func modelField(backup: Bool) -> some View {
         let title = backup ? "备用模型" : "记忆模型"
-        let value = backup ? summary?.fallbackModel : summary?.model
-        let disabled = summary == nil || saving || config == nil
+        let value = (backup ? summary?.fallbackModel : summary?.model) ?? ""
+        let selectedID = (backup ? summary?.fallbackConnectionId : summary?.modelConnectionId) ?? provider?.id
+        let providers = (workspace.state?.connections ?? []).filter(\.usable)
+        let selected = providers.first { $0.id == selectedID }
+        let unavailable = !value.isEmpty && (selected == nil || selected?.models?.contains(value) == false)
+        let disabled = summary == nil || saving
         let empty = backup ? "不使用" : "默认模型 · \(defaultModel)"
-        let change: (String) -> Void = { value in
-            if backup { save(fallbackModel: value) } else { save(model: value) }
+        return VStack(alignment: .leading, spacing: 6) {
+            SettingsModelField(workspace: workspace, label: "选择" + title, title: title, providers: providers,
+                               selectedID: selectedID, value: unavailable ? "" : value, emptyLabel: empty, disabled: disabled,
+                               identifier: backup ? "memory-fallback-model" : "memory-model",
+                               isOpen: backup ? $fallbackPickerOpen : $pickerOpen) { connection, model in
+                let id = model.isEmpty ? nil : connection.id
+                if backup { save(fallbackModel: model, fallbackConnectionId: id) }
+                else { save(model: model, modelConnectionId: id) }
+            }
+            if unavailable {
+                Text("所选模型不可用 · " + value).font(.caption).foregroundStyle(Theme.danger)
+                Button(backup ? "不使用备用模型" : "恢复默认记忆模型") {
+                    if backup { save(fallbackModel: "") } else { save(model: "") }
+                }.disabled(disabled)
+            }
         }
-        #if os(macOS)
-        return ModelPickerField(label: "选择" + title, title: title, value: value ?? "", emptyLabel: empty,
-                                models: workspace.state?.modelVisibility.models, source: workspace.savedModelSource(), disabled: disabled,
-                                identifier: backup ? "memory-fallback-model" : "memory-model", debugPrefix: backup ? "mf" : "mp",
-                                names: provider?.names ?? [:], isOpen: backup ? $fallbackPickerOpen : $pickerOpen, onChange: change)
-        #else
-        return ModelPickerField(label: "选择" + title, title: title, value: value ?? "", emptyLabel: empty,
-                                models: workspace.state?.modelVisibility.models, source: workspace.savedModelSource(), disabled: disabled,
-                                names: provider?.names ?? [:], isOpen: backup ? $fallbackPickerOpen : $pickerOpen, onChange: change)
-        #endif
     }
 
     private func message(_ error: Error) -> String {
@@ -142,7 +149,8 @@ struct MemorySettingsSection: View {
         }
     }
 
-    private func save(enabled: Bool? = nil, model: String? = nil, fallbackModel: String? = nil) {
+    private func save(enabled: Bool? = nil, model: String? = nil, modelConnectionId: String? = nil,
+                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil) {
         guard active, let current = summary, !saving else { return }
         let mine = generation
         saving = true
@@ -151,7 +159,8 @@ struct MemorySettingsSection: View {
             defer { saving = false }
             do {
                 let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model,
-                                                                  fallbackModel: fallbackModel, version: current.version)
+                                                                  modelConnectionId: modelConnectionId, fallbackModel: fallbackModel,
+                                                                  fallbackConnectionId: fallbackConnectionId, version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

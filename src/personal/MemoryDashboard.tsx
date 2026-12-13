@@ -4,7 +4,11 @@ import { ChevronRight } from 'lucide-react';
 import { api, type State } from './api';
 import { CoreMemoryEditor } from './CoreMemoryEditor';
 
-type Summary = { enabled: number; model: string; fallbackModel?: string; version: number; totalTokens: number; incomplete: boolean };
+type Summary = {
+  enabled: number; model: string; modelConnectionId?: string | null;
+  fallbackModel?: string; fallbackConnectionId?: string | null;
+  version: number; totalTokens: number; incomplete: boolean;
+};
 // The two pages edit one versioned record. Share one poller and save lock across navigation.
 export function useMemorySettings(state: State, active: boolean) {
   const [summary, setSummary] = useState<Summary>();
@@ -29,12 +33,12 @@ export function useMemorySettings(state: State, active: boolean) {
     void load(); const timer = setInterval(() => void load(), 5000);
     return () => { generation.current++; clearInterval(timer); };
   }, [active, state.sync.privacyEpoch]);
-  async function save(change: { enabled?: boolean; model?: string; fallbackModel?: string }) {
+  async function save(change: { enabled?: boolean } | { model: string; modelConnectionId: string | null } | { fallbackModel: string; fallbackConnectionId: string | null }) {
     if (!summary || saving.current) return;
     const current = generation.current;
     saving.current = true; setBusy(true); setError('');
     try {
-      const value = await api<Summary>('memory/settings', { enabled: !!summary.enabled, model: summary.model, ...change, version: summary.version });
+      const value = await api<Summary>('memory/settings', { enabled: !!summary.enabled, ...change, version: summary.version });
       if (generation.current === current) setSummary(value);
     } catch (failure) {
       if (generation.current === current) {

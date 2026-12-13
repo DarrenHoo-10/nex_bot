@@ -306,6 +306,84 @@ describe('Continuous personal assistant and memory',()=>{
     await expect(assistantCompletion(app.store,{...call,chatFallback:{model:'unavailable'}})).rejects.toThrow('503');
     expect(fake.requests.splice(0).map(request=>request.model)).toEqual(['unavailable']);
   });
+  it('routes memory and compaction to their saved connections, even with identical IDs and no provider default', async () => {
+    const {app,bot,fake}=await fixture(), other=await startFakePersonalMemory();
+    try {
+      const memory=app.runtime.memory.personal, model='fixture-memory';
+      const original=String(app.store.defaultConnection()!.id);
+      const connectionId=app.store.saveConnection({name:'Other',provider:'openai',endpoint:other.origin+'/v1',apiKey:'synthetic-only'});
+      app.store.saveModelOptions({connectionId,model,contextWindow:32000,version:0});
+      const saved=memory.saveGlobal({version:0,enabled:true,model,modelConnectionId:connectionId,
+        fallbackModel:model,fallbackConnectionId:original});
+      expect(saved).toMatchObject({modelConnectionId:connectionId,fallbackConnectionId:original});
+      expect(memory.window(memory.settings(bot))).toBe(8000);
+      const tidy=app.runtime.tidyModel(bot);
+      expect(tidy).toMatchObject({model,connectionId,contextWindow:32000,batchWindow:32000,
+        fallback:{model,connectionId:original},chatFallback:{connectionId:original,model:'fixture-chat'}});
+      const success={choices:[{finish_reason:'stop',message:{content:'{"ok":true}'}}],usage:{prompt_tokens:11,completion_tokens:4}};
+      other.setOverride(()=>success);
+      await expect(memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal)).resolves.toMatchObject({ok:true});
+      expect(fake.requests).toHaveLength(0);
+      other.setOverride(()=>new Response(null,{status:503}));
+      fake.setOverride(()=>success);
+      await memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal);
+      await assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',...tidy});
+      expect(other.requests.map(r=>r.model)).toEqual([model,model,model]);
+      expect(fake.requests.map(r=>r.model)).toEqual([model,model]);
+      const version=Number(app.store.connection(connectionId)!.version);
+      app.store.saveConnection({id:connectionId,version,name:'Other',provider:'openai',endpoint:other.origin+'/v1',enabled:false});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model});
+      expect(()=>memory.saveGlobal({version:1,enabled:true,fallbackModel:model,fallbackConnectionId:connectionId})).toThrow('不可用');
+      app.store.removeConnection({id:connectionId,version:version+1});
+      expect(memory.summary()).toMatchObject({modelConnectionId:connectionId});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model});
+      expect(()=>memory.saveGlobal({version:1,enabled:true,model,modelConnectionId:connectionId})).toThrow('不可用');
+      memory.saveGlobal({version:1,enabled:true,fallbackModel:''});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-chat'});
+      await expect(memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal)).rejects.toThrow('记忆模型不可用');
+      expect(fake.requests).toHaveLength(2);
+    } finally { await other.close(); }
+  });
+  it('pins pre-migration model IDs to the provider that was default and leaves blank choices automatic', async () => {
+    const { app }=await fixture();
+    const id=app.store.saveConnection({name:'Selected',provider:'openai',endpoint:'https://selected.example.invalid/v1',
+      defaultModel:'model-on-second',apiKey:'synthetic-only'});
+    app.store.setDefaultConnection({id});
+    app.store.run("UPDATE workspace_memory_settings SET model='pinned',fallback_model='',version=7 WHERE id=1");
+    app.store.run('ALTER TABLE workspace_memory_settings DROP COLUMN model_connection_id');
+    app.store.run('ALTER TABLE workspace_memory_settings DROP COLUMN fallback_connection_id');
+    app.store.run('DELETE FROM schema_migrations WHERE version=95');
+    const {CoreStore}=await import('./store.ts');
+    for (let round=0;round<2;round++) {
+      const reopened=new CoreStore(app.store.dir,app.store.key,'synthetic-token');
+      try {
+        expect(reopened.get('SELECT * FROM workspace_memory_settings WHERE id=1')).toMatchObject({
+          model:'pinned',model_connection_id:id,fallback_connection_id:null,version:7,
+        });
+        if (!round) reopened.setDefaultConnection({id:'default'});
+      } finally { reopened.close(); }
+    }
+  });
+  it('updates both defaults atomically and preserves legacy bindings across switches, toggles and resets', async () => {
+    const {app,bot}=await fixture(), memory=app.runtime.memory.personal;
+    const original=String(app.store.defaultConnection()!.id);
+    const id=app.store.saveConnection({name:'Other',provider:'openai',endpoint:'https://second.example.invalid/v1',apiKey:'synthetic-only'});
+    const version=Number(app.store.connection(id)!.version);
+    memory.saveGlobal({version:0,enabled:false,model:'fixture-memory',fallbackModel:'backup'});
+    expect(()=>app.store.setDefaultConnection({id})).toThrow('选择默认模型');
+    expect(()=>app.store.setDefaultConnection({id,model:'other-model',version:version+1})).toThrow('已在其他设备修改');
+    expect(app.store.defaultConnection()?.id).toBe(original);
+    app.store.setDefaultConnection({id,model:'other-model',version});
+    expect(app.store.defaultConnection()).toMatchObject({id,default_model:'other-model'});
+    const saved=memory.saveGlobal({version:1,enabled:true,model:'fixture-memory'});
+    expect(saved).toMatchObject({modelConnectionId:original,fallbackConnectionId:original});
+    expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-memory'});
+    expect(app.store.modelConfig(bot).connectionId).toBe(original);
+    expect(app.store.modelConfig(app.store.createBot('合成新助手'))).toMatchObject({connectionId:id,model:'other-model'});
+    const cleared=memory.saveGlobal({version:2,enabled:true,model:'',fallbackModel:''});
+    expect(cleared).toMatchObject({modelConnectionId:null,fallbackConnectionId:null});
+    expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-chat'});
+  });
   it('uses the one-turn connection even when its model ID matches the failed memory model',async()=>{
     const {app,bot,fake}=await fixture(),other=await startFakePersonalMemory();
     try{
