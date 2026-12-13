@@ -33,6 +33,8 @@ export const HERDR_CORE_VERSION = "0.1.21";
 export const MAX_SEND_TEXT = 32 * 1024;
 export const TOOL_OUTPUT_MAX = 64 * 1024;
 export const SUMMARY_MAX = 2 * 1024;
+/** live process commentary shown while a turn is running */
+export const TURN_PREVIEW_MAX = 32 * 1024;
 /** user and assistant text; larger replies are cut by the device */
 export const ITEM_TEXT_MAX = 256 * 1024;
 export const PAGE_SIZE = 40;
@@ -1724,7 +1726,7 @@ function turnInfo(value: unknown): CliTurnInfo {
     nativeComplete: optBool(o, "nativeComplete"),
     hasDetails: bool(o.hasDetails),
     revision: str(o.revision, 128, 1),
-    preview: optStr(o, "preview", SUMMARY_MAX),
+    preview: optStr(o, "preview", TURN_PREVIEW_MAX),
     activity: optStr(o, "activity", CLI_LIMITS.message),
     provisionalId: optStr(o, "provisionalId", CLI_LIMITS.itemId, 1),
     pages: present(o, "pages") ? arr(o.pages, 20).map(path => str(path, CLI_LIMITS.cwd, 1)) : undefined,

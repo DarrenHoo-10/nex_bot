@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseCliItems, type CliItem } from "../../shared/cli-agents.ts";
+import { SUMMARY_MAX, TURN_PREVIEW_MAX, parseCliItems, type CliItem } from "../../shared/cli-agents.ts";
 import { conversationPage, projectConversation } from "./cli-conversation.ts";
 
 const user = (i: number): CliItem => ({ kind: "user", id: `u${i}`, text: `prompt ${i}`, ts: i, seq: i });
@@ -120,5 +120,20 @@ describe("conversation and execution are separate feeds", () => {
     expect(interrupted.items.at(-1)).toMatchObject({ kind: "notice", text: "已中断" });
     expect(failed.items[0].turnInfo?.state).toBe("failed");
     expect(failed.items.at(-1)?.kind).toBe("notice");
+  });
+
+  it("preserves long live commentary beyond SUMMARY_MAX up to TURN_PREVIEW_MAX", () => {
+    const longCommentary = "过程结论 ".repeat(400).trim();
+    expect(Buffer.byteLength(longCommentary)).toBeGreaterThan(SUMMARY_MAX);
+    expect(Buffer.byteLength(longCommentary)).toBeLessThan(TURN_PREVIEW_MAX);
+    const raw: CliItem[] = [
+      { kind: "turn", id: "t1", phase: "started", ts: 1 },
+      user(2),
+      { kind: "assistant", id: "c1", ts: 3, text: longCommentary, replyPhase: "commentary" },
+      { kind: "tool", id: "op", name: "Bash", input: "test", status: "running", ts: 4 },
+    ];
+    const [running] = projectConversation(raw, true);
+    expect(running.items[0].turnInfo?.preview).toBe(longCommentary);
+    expect(parseCliItems(running.items)).toEqual(running.items);
   });
 });

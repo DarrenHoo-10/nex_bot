@@ -53,6 +53,7 @@ import {
   parseServerMessage,
   summarizeUserMessage,
   SUMMARY_MAX,
+  TURN_PREVIEW_MAX,
   TERM_DEFAULT,
   TERM_LIMITS,
   TOOL_OUTPUT_MAX,
@@ -398,7 +399,8 @@ describe("conversation transport", () => {
     expect(parseCliOpResult("read", { view, items, more: false })).toEqual({ view, items, more: false });
     expect(parseDeviceCliMessage({ type: "cli.items", ref, view, items })).toMatchObject({ view, items });
     expect(parseServerMessage({ type: "items", key, view, items })).toMatchObject({ view, items });
-    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(SUMMARY_MAX + 1) } })).toBeNull();
+    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(TURN_PREVIEW_MAX) } })).not.toBeNull();
+    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(TURN_PREVIEW_MAX + 1) } })).toBeNull();
   });
 });
 

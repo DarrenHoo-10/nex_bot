@@ -340,7 +340,9 @@
 .na-stage .cli-app .na-launch-reply .na-launch-error{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0;text-align:left}
 .na-stage .cli-app .na-launch-reply .na-launch-error span{flex:1 1 200px}
 .na-stage .cli-app .na-working{display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:4px;min-width:0;max-width:100%}
-.na-stage .cli-app .na-working-preview{max-width:100%;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.na-stage .cli-app .na-working-preview{width:100%;max-width:100%;min-width:0;line-height:1.7;overflow-wrap:anywhere}
+.na-stage .cli-app .na-working-preview>:first-child{margin-top:0}
+.na-stage .cli-app .na-working-preview>:last-child{margin-bottom:0}
 .na-stage .cli-app .na-working-indicator{display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;min-width:0;max-width:100%;padding:7px 5px 7px 2px;color:var(--na-muted);border:0;border-radius:7px;background:transparent;box-shadow:none;cursor:pointer;transition:background-color .14s ease}
 .na-stage .cli-app .na-working-indicator:disabled{cursor:default;opacity:1}
 .na-stage .cli-app .na-working-indicator:not(:disabled):is(:hover,:focus-visible){background:var(--na-hover);color:var(--na-ink)}

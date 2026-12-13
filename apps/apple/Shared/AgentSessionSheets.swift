@@ -466,8 +466,7 @@ struct AgentWorkingRow: View {
         VStack(alignment: .leading, spacing: 5) {
             if byline { AgentByline(engine: engine) }
             if let preview {
-                Text(verbatim: preview)
-                    .font(.system(size: 14)).lineSpacing(3).foregroundStyle(Theme.nexAgentInk)
+                MarkdownText(source: preview, fontSize: 14, pending: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             // Keep the animation in the same view when details become available.

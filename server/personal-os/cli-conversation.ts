@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  CLI_LIMITS, CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, SUMMARY_MAX,
+  CLI_LIMITS, CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, TURN_PREVIEW_MAX,
   isCliCommandRecord, isCliCompactNotice, isInterruptRecord, normalizeCliTaskItem, truncateUtf8,
   type CliItem, type CliTurnInfo,
 } from "../../shared/cli-agents.ts";
@@ -72,7 +72,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
       if (item.kind === "user" && (!item.queued || item.queuedByUser)) {
         if (progress) {
           const { id, ts, seq, text, replyPhase } = progress;
-          items.push({ kind: "assistant", id, ts, seq, turnId, text: replyPhase ? truncateUtf8(text.trim(), SUMMARY_MAX) : text });
+          items.push({ kind: "assistant", id, ts, seq, turnId, text: replyPhase ? truncateUtf8(text.trim(), TURN_PREVIEW_MAX) : text });
         }
         progress = undefined;
         preview = undefined;
@@ -95,7 +95,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
       }
       if (item.text.trim()) {
         progress = item;
-        if (active && !explicit) preview = truncateUtf8(item.text.trim(), SUMMARY_MAX);
+        if (active && !explicit) preview = truncateUtf8(item.text.trim(), TURN_PREVIEW_MAX);
       }
     }
     if (item.kind === "tool" && item.status === "ok" && (EDIT.test(item.name) || READ.test(item.name))) {

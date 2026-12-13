@@ -372,10 +372,17 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
 }) {
   const activeEngine = engine ?? "claude";
   const displayCommand = command?.trim() || label;
+  const openFile = useSessionFileOpener();
   return (
     <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
       {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
-      {preview && <div className="na-working-preview">{preview}</div>}
+      {preview && (
+        <div className="na-working-preview markdown">
+          <Suspense fallback={<p className="cli-plain">{preview}</p>}>
+            <RichText value={preview} pending onOpenFile={openFile} />
+          </Suspense>
+        </div>
+      )}
       <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
         title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
         {activeEngine === "claude" ? (
