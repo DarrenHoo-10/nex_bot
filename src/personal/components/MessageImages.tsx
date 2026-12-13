@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type C
 import { createPortal } from "react-dom";
 import { Copy, Download, Film, ImageOff, Loader2, Play } from "lucide-react";
 import { copyImageToClipboard, downloadMediaUrl } from "../image-clipboard";
-import { usePersistentPreview } from "../use-persistent-preview";
+import { usePreviewSource } from "../use-persistent-preview";
 import { imageCopyUrl, imageMenuPosition, type MessageImage } from "../message-media";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 
@@ -51,12 +51,12 @@ async function downloadImage(image: MessageImage): Promise<void> {
 /** Android WebView intercepts authenticated attachment previews, so every
  * client can use the same same-origin `?preview=1` URL. */
 function useMessageImage(image: MessageImage, tile: RefObject<HTMLButtonElement | null>) {
-  const source = usePersistentPreview(image.previewUrl, tile, image.localFile);
+  const { source, local } = usePreviewSource(image.previewUrl, tile, image.localFile);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => { setFailed(false); }, [source]);
 
-  return { source, failed, setFailed };
+  return { source, local, failed, setFailed };
 }
 
 function MessageImageTile({
@@ -69,10 +69,9 @@ function MessageImageTile({
   onOpen: (source: string) => void;
 }) {
   const tile = useRef<HTMLButtonElement>(null);
-  const { source, failed, setFailed } = useMessageImage(image, tile);
+  const { source, local, failed, setFailed } = useMessageImage(image, tile);
   const [dimensions, setDimensions] = useState<{ source: string; ratio: number }>();
   const ratio = !failed && dimensions?.source === source ? dimensions?.ratio : undefined;
-  const local = !!image.localFile || (!image.url && (source?.startsWith("blob:") || source?.startsWith("data:")));
   const loading = !local && !failed && (!source || (fitImage && ratio === undefined));
   const menuRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<{ timer: number; x: number; y: number } | undefined>(undefined);

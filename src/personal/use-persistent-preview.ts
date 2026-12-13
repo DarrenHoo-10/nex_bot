@@ -33,6 +33,12 @@ export function useLocalImageURL(bytes?: Blob) {
 }
 
 export function usePersistentPreview(path: string, target: RefObject<HTMLElement | null>, file?: File) {
+  return usePreviewSource(path, target, file).source;
+}
+
+// Sent images keep their local preview even after the server provides a download URL.
+// A remote thumbnail can also use a blob URL, so track where the bytes came from.
+export function usePreviewSource(path: string, target: RefObject<HTMLElement | null>, file?: File) {
   const cli = !!cliImageId(path);
   const url = cli ? path + "?preview=1" : path;
   const [preview, setPreview] = useState<{ url: string; source: string; scope: string | undefined }>();
@@ -70,8 +76,9 @@ export function usePersistentPreview(path: string, target: RefObject<HTMLElement
     else start();
     return () => { abort.abort(); observer?.disconnect(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [eligible, scope, target, url]);
-  if (local) return localURL;
-  if (!eligible) return url;
-  if (preview?.url === url && preview.scope === scope) return preview.source;
-  return directRenderedUrlRef.current === url ? url : undefined;
+  if (local) return { source: localURL, local: true };
+  if (!eligible) return { source: url, local: url.startsWith("blob:") || url.startsWith("data:") };
+  const source = preview?.url === url && preview.scope === scope
+    ? preview.source : directRenderedUrlRef.current === url ? url : undefined;
+  return { source, local: false };
 }

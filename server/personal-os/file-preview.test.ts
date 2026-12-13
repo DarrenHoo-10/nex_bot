@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { changeFileAnnotation, filePreview, sharedFileBytes } from "./file-preview.ts";
+import { changeFileAnnotation, filePreview, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { CoreStore } from "./store.ts";
 import { chatFileFormat, isChatFilePath } from "../../shared/chat-file-formats.ts";
 import { highlightFileSource } from "./file-syntax.ts";
@@ -54,6 +54,7 @@ it("separates original bytes from text previews and refuses paths outside the sh
     for (const name of ["../outside/hidden.txt", "link/hidden.txt", path.join(outside, "hidden.txt")]) {
       expect(filePreview(store, root, name, bot).exists).toBe(false);
       expect(() => sharedFileBytes(root, name)).toThrow();
+      expect(() => sharedFileMedia(root, name)).toThrow();
     }
     writeFileSync(path.join(root, "long.md"), "中".repeat(24_000));
     const old = filePreview(store, root, "long.md", bot);
@@ -66,9 +67,15 @@ it("separates original bytes from text previews and refuses paths outside the sh
     expect(current.annotations).toMatchObject([{ body: "旧注释" }]);
     expect(changeFileAnnotation(store, root, { ...note, revision: current.revision }, true).annotations).toEqual([]);
     expect(filePreview(store, root, "long.md", bot)).toMatchObject({ fileKind: "markdown", truncated: true, canDownload: true });
-    writeFileSync(path.join(root, "large.mp3"), Buffer.alloc(8 * 1024 * 1024 + 1));
-    expect(filePreview(store, root, "large.mp3", bot)).toMatchObject({ fileKind: "audio", canDownload: false });
+    // Media can stream from disk. The raw byte reader and ordinary files still have the 8 MB cap.
+    const large = Buffer.alloc(8 * 1024 * 1024 + 1);
+    writeFileSync(path.join(root, "large.mp3"), large);
+    expect(filePreview(store, root, "large.mp3", bot)).toMatchObject({ fileKind: "audio", canDownload: true });
+    expect(sharedFileMedia(root, "large.mp3")).toMatchObject({ kind: "audio", name: "large.mp3", size: large.length });
     expect(() => sharedFileBytes(root, "large.mp3")).toThrow("8 MB");
+    writeFileSync(path.join(root, "large.pdf"), large);
+    expect(filePreview(store, root, "large.pdf", bot)).toMatchObject({ fileKind: "pdf", canDownload: false });
+    expect(() => sharedFileBytes(root, "large.pdf")).toThrow("8 MB");
   } finally {
     store.close(); rmSync(dir, { recursive: true, force: true });
   }
