@@ -105,8 +105,43 @@ function splitPointStructure(pt: {
   return { cacheRead, cacheWrite, freshInput, output, reasoning };
 }
 
-interface AxisPoint extends CliStatsTrendPoint {
-  time: number;
+type AxisPoint = Pick<CliStatsTrendPoint,
+  "bucket" | "totalTokens" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens"
+> & { time: number };
+
+function beijingMonth(time: number): number {
+  const date = new Date(time + BEIJING_OFFSET_MS);
+  return date.getUTCFullYear() * 12 + date.getUTCMonth();
+}
+
+function monthStart(month: number): number {
+  return Date.UTC(Math.floor(month / 12), month % 12, 1) - BEIJING_OFFSET_MS;
+}
+
+// TokenDance returns only occupied buckets. Fill interior gaps for the usage
+// chart and its table, without inventing samples for speed or cache hit rate.
+function continuousUsage(observed: AxisPoint[], hourly: boolean, monthly: boolean): AxisPoint[] {
+  const points: AxisPoint[] = [];
+  const unit = hourly ? HOUR_MS : DAY_MS;
+  for (const point of observed) {
+    const previous = points.at(-1);
+    if (previous) {
+      const firstMonth = monthly ? beijingMonth(previous.time) : 0;
+      const distance = monthly ? beijingMonth(point.time) - firstMonth : (point.time - previous.time) / unit;
+      // Bound expansion if a malformed timestamp lies far outside the query.
+      if (Number.isInteger(distance) && distance <= 1200) {
+        for (let i = 1; i < distance; i++) {
+          const time = monthly ? monthStart(firstMonth + i) : previous.time + i * unit;
+          const iso = new Date(time + BEIJING_OFFSET_MS).toISOString();
+          const bucket = iso.slice(0, monthly ? 7 : hourly ? 16 : 10).replace("T", " ");
+          points.push({ time, bucket, totalTokens: 0, inputTokens: 0, outputTokens: 0,
+            cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 });
+        }
+      }
+    }
+    points.push(point);
+  }
+  return points;
 }
 
 interface AxisTick {
@@ -119,34 +154,31 @@ function buildTrendAxis(
   tickCount: number,
   granularity?: string,
 ): { points: AxisPoint[]; ticks: AxisTick[]; start: number; span: number; hourly: boolean; monthly: boolean } {
-  const points: AxisPoint[] = rawPoints
+  const observed: AxisPoint[] = rawPoints
     .map((pt) => ({ ...pt, time: parseBucketTime(pt.bucket) }))
     .filter((pt) => Number.isFinite(pt.time))
     .sort((a, b) => a.time - b.time);
 
-  // Only observed buckets belong in the plot and its detail table. A date-only
-  // range cannot describe the times of a single day's hourly observations.
-  if (!points.length) {
+  if (!observed.length) {
     return { points: [], ticks: [], start: 0, span: 0, hourly: false, monthly: false };
   }
 
-  const start = points[0]!.time;
-  const end = points[points.length - 1]!.time;
+  const start = observed[0]!.time;
+  const end = observed[observed.length - 1]!.time;
   const span = end - start;
-  const monthly = granularity === "month" || points.every((pt) => /^\d{4}-\d{2}$/.test(pt.bucket));
-  const hourly = !monthly && granularity !== "day" && (granularity === "hour" || points.some((pt) => /[ T]\d{2}:/.test(pt.bucket)));
+  const monthly = granularity === "month" || observed.every((pt) => /^\d{4}-\d{2}$/.test(pt.bucket));
+  const hourly = !monthly && granularity !== "day" && (granularity === "hour" || observed.some((pt) => /[ T]\d{2}:/.test(pt.bucket)));
+  const points = continuousUsage(observed, hourly, monthly);
   const unit = hourly ? HOUR_MS : DAY_MS;
   const step = Math.max(1, Math.ceil(span / Math.max(1, tickCount - 1) / unit)) * unit;
 
   const times: number[] = [start];
   if (monthly) {
-    const first = new Date(start + BEIJING_OFFSET_MS);
-    const last = new Date(end + BEIJING_OFFSET_MS);
-    const firstMonth = first.getUTCFullYear() * 12 + first.getUTCMonth();
-    const lastMonth = last.getUTCFullYear() * 12 + last.getUTCMonth();
+    const firstMonth = beijingMonth(start);
+    const lastMonth = beijingMonth(end);
     const mStep = Math.max(1, Math.ceil((lastMonth - firstMonth) / Math.max(1, tickCount - 1)));
     for (let m = firstMonth + mStep; m < lastMonth; m += mStep) {
-      times.push(Date.UTC(Math.floor(m / 12), m % 12, 1) - BEIJING_OFFSET_MS);
+      times.push(monthStart(m));
     }
     if (end > start) times.push(end);
   } else {
@@ -260,12 +292,7 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
   const valY = (v: number) => bottom - (Math.max(0, v) / maxVal) * plotH;
 
   const coords = axis.points.map((pt) => ({ x: timeX(pt.time), y: valY(pt.totalTokens) }));
-  const segments: (typeof coords)[] = [];
-  const bucketSpan = axis.monthly ? 31 * DAY_MS : axis.hourly ? HOUR_MS : DAY_MS;
-  coords.forEach((coord, i) => {
-    if (!i || axis.points[i].time - axis.points[i - 1].time > bucketSpan) segments.push([]);
-    segments[segments.length - 1].push(coord);
-  });
+  const linePath = chartMode === "total" && coords.length > 1 ? smoothSplinePath(coords) : "";
 
   const activeIdx =
     hoveredIdx !== null && axis.points.length > 0 ? Math.max(0, Math.min(hoveredIdx, axis.points.length - 1)) : -1;
@@ -350,16 +377,13 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
             ))}
 
             {chartMode === "total" ? (
-              segments.map((part, i) => {
-                const first = part[0];
-                if (part.length === 1) return <circle key={i} cx={first.x} cy={first.y} r="4" fill="var(--na-accent)" />;
-                const linePath = smoothSplinePath(part);
-                const areaPath = `${linePath} L ${part[part.length - 1].x} ${bottom} L ${first.x} ${bottom} Z`;
-                return <g key={i}>
-                  <path d={areaPath} fill={`url(#na-traj-fill-${uid})`} />
+              coords.length === 1 ? <circle cx={coords[0].x} cy={coords[0].y} r="4" fill="var(--na-accent)" /> : (
+                <g>
+                  <path d={`${linePath} L ${coords[coords.length - 1].x} ${bottom} L ${coords[0].x} ${bottom} Z`}
+                    fill={`url(#na-traj-fill-${uid})`} />
                   <path d={linePath} fill="none" stroke="var(--na-accent)" strokeWidth="2" strokeLinecap="round" />
-                </g>;
-              })
+                </g>
+              )
             ) : (
               axis.points.map((pt, idx) => {
                 const cx = coords[idx]!.x;
@@ -713,7 +737,7 @@ export type ModelsTrendView = "by_model" | "by_harness" | "tps" | "cache";
 type Readings = (number | null)[][];
 
 function TrendTable({ points, labels, values }: {
-  points: readonly CliStatsTrendPoint[];
+  points: readonly { bucket: string }[];
   labels: string[];
   values: Readings;
 }) {

@@ -33,6 +33,7 @@ import type {
 import type { CliStatsQuery } from "./api";
 import { useStatsCache, useStatsRequest, type ModelsSnapshot } from "./stats-cache";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { formatQuotaTime, quotaAlias, quotaAliasKey, QUOTA_STATUS_LABELS } from "./quota-display";
 import { AGENT_LABEL } from "./session-model";
 import { TokenActivityCalendar, useStatsToday } from "./TokenActivityCalendar";
 import {
@@ -176,31 +177,12 @@ function formatCost(costs?: readonly CliStatsEstimatedCost[], markPartial = true
   return parts.join(" + ") + (markPartial && hasPartialPricing(costs) ? "（部分计价）" : "");
 }
 
-function formatQuotaTime(ts?: number | null): string {
-  if (ts === undefined || ts === null || !Number.isFinite(ts) || ts <= 0) return "";
-  const ms = ts > 1e12 ? ts : ts * 1000;
-  const date = new Date(ms);
-  const now = new Date();
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
-}
-
 function formatWatermarkDate(iso?: string | null): string {
   if (!iso) return "";
   const match = iso.match(/(\d{4})-(\d{2})-(\d{2})/);
   return match ? `${match[2]}.${match[3]}` : "";
 }
 
-const QUOTA_STATUS_LABELS: Record<string, string> = {
-  ready: "正常", ok: "正常", stale: "历史读数", expired: "快照已过期",
-  unavailable: "未读取到配额", network_error: "读取失败", auth_required: "需要登录", no_quota: "无配额", unlimited: "不限额度",
-};
 const QUOTA_HARNESS_NAMES: Record<string, string> = {
   antigravity: AGENT_LABEL.agy, "claude-code": AGENT_LABEL.claude, codex: AGENT_LABEL.codex, zcode: AGENT_LABEL.zcode,
 };
@@ -851,10 +833,8 @@ function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: numbe
 
 function QuotaAccountName({ accountId }: { accountId: string }) {
   // The id is an owner-scoped digest; never associate a note with an unidentified device.
-  const key = `nexagent.quotaAlias.${accountId}`;
-  const [name, setName] = useState(() => {
-    try { return localStorage.getItem(key) ?? ""; } catch { return ""; }
-  });
+  const key = quotaAliasKey(accountId);
+  const [name, setName] = useState(() => quotaAlias(accountId));
   const [editing, setEditing] = useState(false);
   const [failed, setFailed] = useState(false);
   const shortId = accountId.slice(0, 8).toUpperCase();

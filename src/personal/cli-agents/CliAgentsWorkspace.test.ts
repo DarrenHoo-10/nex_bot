@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CliStatsQuotasResponse } from "../../../shared/cli-stats";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, rememberSentPreview } from "../local-content-cache";
 import { assistantItem, device, permissionRequest, questionRequest, session, toolItem, userItem } from "./fixtures";
@@ -655,6 +656,30 @@ describe("session pane", () => {
     expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model sonnet", "/effort high", "下一步"]);
   });
 
+  it("shows new weekly quota in the composer and open context panel after ten minutes without request cards", async () => {
+    const start = Date.parse("2026-12-02T06:00:00Z");
+    vi.useFakeTimers({ now: start, toFake: ["Date"] });
+    try {
+      let deliver!: (data: CliStatsQuotasResponse) => void;
+      fixture.fetchStatsQuotas.mockReturnValueOnce(new Promise<CliStatsQuotasResponse>(resolve => { deliver = resolve; }));
+      const row = session({ engine: "codex", context: { used: 5000, window: 100000 } });
+      await mount({ devices: [device()], sessions: [row] }, row.key);
+      await click(button("上下文用量"));
+      expect(container.querySelector(".na-ctx-quota-box")).toBeNull();
+      vi.setSystemTime(start + 10 * 60_000);
+      await act(async () => deliver({ configured: true, devices: [{
+        deviceId: row.deviceId, installationId: "local", osType: "windows",
+        agents: [{
+          harnessId: "codex", status: "ready", observedAt: new Date().toISOString(),
+          windows: [{ label: "weekly", windowMinutes: 10080, usedPercent: 37, pace: "ok" }],
+        }],
+      }] }));
+      expect(container.querySelector(".na-tel-quota")?.textContent).toContain("63%");
+      expect(container.querySelector(".na-ctx-qbar-label")?.textContent).toBe("周额度");
+      expect(container.querySelector(".na-ctx-qbar-val")?.textContent).toContain("剩余 63%");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("shows how full the context is as a ring, with the numbers when opened", async () => {
     await mount({ devices: [device()], sessions: [session({ context: { used: 776256, window: 1000000 } })] }, "dev1:claude:s1");
     const ring = container.querySelector<HTMLButtonElement>("button[aria-label=上下文用量]")!;
@@ -1136,6 +1161,55 @@ describe("session pane", () => {
     expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
     await act(async () => finish());
     expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+  });
+
+  it.each(["final", "native-end", "aborted", "failed"])("keeps one Codex animation through early reasoning and delayed session updates until %s", async end => {
+    const row = session({ engine: "codex" }), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    const startedAt = Date.now(), turnId = "current:started";
+    const previous = { ...userItem("prior", startedAt - 20000, "上一轮"), turnId: "previous", turnInfo: {
+      state: "ended", startedAt: startedAt - 20000, endedAt: startedAt - 10000, hasDetails: true, revision: "r0",
+    } };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [previous] });
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "核对一下");
+    await click(container.querySelector('button[type="submit"]'));
+    const indicator = () => transcript().querySelector('.na-working-dots[data-kind="codex-step"]');
+    const footers = () => transcript().querySelectorAll('.na-reply-actions button[aria-label="执行详情"]');
+    const original = indicator();
+    expect(original).not.toBeNull();
+    const continuous = () => {
+      expect(indicator()).toBe(original);
+      expect(original?.getAttribute("aria-label")).toBe("输出中");
+      expect(footers()).toHaveLength(1); // Only the previous turn has finished.
+    };
+    continuous();
+    const prompt = { ...userItem("u", startedAt, "核对一下"), turnId };
+    const info = { state: "ended", startedAt, endedAt: startedAt + 5000, hasDetails: true, revision: "r1" };
+    const push = (items: unknown[], removeIds?: string[]) => act(async () => {
+      socket.push({ type: "items", key, ...page, items, ...(removeIds && { removeIds }) });
+    });
+    // An older executor can first send an empty placeholder, then only the prompt and details.
+    await push([{ id: turnId, turnId, ts: startedAt, kind: "turn", phase: "ended", turnInfo: { ...info, hasDetails: false } }]);
+    continuous();
+    await push([{ ...prompt, turnInfo: info }], [turnId]);
+    continuous();
+    const live = { ...info, state: "running", endedAt: undefined, nativeComplete: false };
+    await push([{ ...prompt, turnInfo: live }]);
+    continuous();
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    continuous();
+    await push([{ ...prompt, turnInfo: { ...info, nativeComplete: false } }]);
+    continuous();
+    if (end === "final") {
+      await push([{ ...prompt, turnInfo: live }, { ...assistantItem("a", startedAt + 6000, "已核对"), turnId, replyPhase: "final" }]);
+      expect(transcript().textContent).toContain("已核对");
+    } else {
+      await push([{ ...prompt, turnInfo: { ...info, state: end === "native-end" ? "ended" : end, nativeComplete: end === "native-end" } }]);
+      expect(footers()).toHaveLength(2);
+    }
+    expect(indicator()).toBeNull();
   });
 
   it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {

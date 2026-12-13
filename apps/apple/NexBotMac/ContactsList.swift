@@ -42,8 +42,7 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                let navigation = collapsed ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 2))
-                navigation {
+                VStack(spacing: collapsed ? 0 : 2) {
                     WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
                                         summary: workspace.state?.todoSummary) { ui.page = .todos }
                     if !ui.agentsVisible {
@@ -333,7 +332,7 @@ private struct WorkspaceRailButton: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let count = summary?.total ?? 0
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 10) {
                 Image(systemName: symbol).font(.system(size: 16, weight: .medium)).frame(width: 20)
                     .overlay(alignment: .topTrailing) {
                         if collapsed, let summary, summary.attention {
@@ -348,7 +347,7 @@ private struct WorkspaceRailButton: View {
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-            .padding(.horizontal, collapsed ? 0 : 6)
+            .padding(.horizontal, collapsed ? 0 : WorkspaceDirectory.labelInset)
             .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {

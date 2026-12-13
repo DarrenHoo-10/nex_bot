@@ -183,6 +183,8 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
     return ()=>{document.removeEventListener("pointerdown",dismiss,true);document.removeEventListener("click",dismiss,true);document.removeEventListener("keydown",escape)};
   },[panel,review,draftRef]);
   const key = draft?.id ?? session.key;
+  const [quotaChoice, setQuotaChoice] = useState<{ key: string; id: string }>();
+  const selectedQuotaId = quotaChoice?.key === key ? quotaChoice.id : undefined;
   const [extra,setExtra]=useState(()=>getExtras(key));
   const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   const editVersion = useRef(0);
@@ -602,6 +604,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
       {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
         popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>
         <ContextTelemetryPopover usage={context} modelName={modelLabel || undefined} telemetry={telemetry}
+          selectedQuotaId={selectedQuotaId} onSelectQuota={id => setQuotaChoice({ key, id })}
           heading={onCompact && session.engine === "claude" ? "压缩窗口" : undefined}
           compactOutstanding={compactOutstanding} onCompact={onCompact && (() => { setPanel(null); void onCompact(); })}/>
       </div>}
@@ -736,7 +739,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
           <span className="na-grow"/>
           {draft || starter ? null : (
             <ComposerTelemetryPills
-              telemetry={telemetry}
+              telemetry={telemetry} selectedQuotaId={selectedQuotaId}
               panelOpen={panel === "context"}
               onTogglePanel={() => setPanel(panel === "context" ? null : "context")}
               onPulse={() => setLocalCelebrate((n) => n + 1)}

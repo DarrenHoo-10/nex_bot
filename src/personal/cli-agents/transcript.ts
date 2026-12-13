@@ -1,6 +1,6 @@
 // Pure helpers for the conversation view: merging item pages and pushes by id,
 // and grouping the flat item list into what the view renders.
-import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
+import { CLI_COMPACT_TEXT, isCliCommandRecord, isCliCompactNotice, isInterruptRecord, modelFailureReason, normalizeCliTaskItem, unwrapPastedContent, type CliEngine, type CliItem, type CliTurnInfo } from "../../../shared/cli-agents";
 import { privateCliImageLinks } from "../../../shared/cli-images";
 
 type ToolItem = Extract<CliItem, { kind: "tool" }>;
@@ -20,7 +20,8 @@ export function sameCliItem(a: CliItem, b: CliItem): boolean {
   if (a.kind !== b.kind || a.id !== b.id || a.ts !== b.ts || a.seq !== b.seq || a.turnId !== b.turnId) return false;
   const left = a.turnInfo, right = b.turnInfo;
   if (left !== right && (!left || !right || left.revision !== right.revision || left.state !== right.state ||
-    left.startedAt !== right.startedAt || left.endedAt !== right.endedAt || left.hasDetails !== right.hasDetails ||
+    left.startedAt !== right.startedAt || left.endedAt !== right.endedAt || left.nativeComplete !== right.nativeComplete ||
+    left.hasDetails !== right.hasDetails ||
     left.preview !== right.preview || left.activity !== right.activity || left.provisionalId !== right.provisionalId ||
     !sameStringList(left.pages, right.pages) || !sameStringList(left.files, right.files))) return false;
   switch (a.kind) {
@@ -654,12 +655,30 @@ export function isNewAgentItem(item: CliItem, known: ReadonlySet<string>): boole
   return item.kind !== "user" && item.kind !== "turn" && (item.kind !== "notice" || !!item.text) && !known.has(item.id);
 }
 
+/** A Codex turn may contain reasoning long before discovery marks it running.
+ * Projected 'ended' (even with details) alone cannot finish a local send. */
+function endsCodexWait(item: CliItem): boolean {
+  const info = item.turnInfo;
+  if (info?.nativeComplete || info?.state === "aborted" || info?.state === "failed") return true;
+  if (item.kind === "user" && isInterruptRecord(item.text)) return true;
+  if (item.kind === "notice" && item.level === "error") return true;
+  if (item.kind === "assistant" && (item.replyPhase === "final" || (!item.turnId && !item.replyPhase))) return true;
+  // A projected placeholder can itself be 'ended' before the prompt is recorded.
+  if (item.kind === "turn" && (item.phase === "aborted" || (!info && item.phase === "ended"))) return true;
+  // Older executors do not forward native boundaries. Hand off only to a live row.
+  return info?.nativeComplete === undefined && info?.state === "running";
+}
+
 /** Hand off the local wait to actual turn progress or a terminal event. A
  * prompt alone can be projected as ended before discovery sees the CLI run. */
-export function hasNewAgentItem(items: readonly CliItem[], known: ReadonlySet<string>): boolean {
+export function hasNewAgentItem(items: readonly CliItem[], known: ReadonlySet<string>, engine?: CliEngine): boolean {
   const start = lastKnownIndex(items, known) + 1;
   for (let i = start; i < items.length; i++) {
     const item = items[i];
+    if (engine === "codex") {
+      if (endsCodexWait(item)) return true;
+      continue;
+    }
     if (isNewAgentItem(item, known)) return true;
     if (item.kind === "turn" && item.phase !== "started") return true;
     if (item.kind === "user" && isInterruptRecord(item.text)) return true;

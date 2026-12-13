@@ -470,11 +470,13 @@ struct AgentWorkingRow: View {
                     .font(.system(size: 14)).lineSpacing(3).foregroundStyle(Theme.nexAgentInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let openDetails {
-                Button(action: openDetails) { indicator }
-                    .buttonStyle(.plain).help("执行详情")
-                    .accessibilityLabel(label + "，执行详情")
-            } else { indicator }
+            // Keep the animation in the same view when details become available.
+            Button { openDetails?() } label: { indicator }
+                .buttonStyle(.plain)
+                .allowsHitTesting(openDetails != nil)
+                .accessibilityRemoveTraits(openDetails == nil ? .isButton : [])
+                .accessibilityLabel(openDetails == nil ? label : label + "，执行详情")
+                .help(openDetails == nil ? label : "执行详情")
         }
     }
 

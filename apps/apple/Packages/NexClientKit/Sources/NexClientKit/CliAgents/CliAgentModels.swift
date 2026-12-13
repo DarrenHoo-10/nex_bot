@@ -239,6 +239,7 @@ public struct CliTurnInfo: Sendable, Hashable, Codable {
     public var state: State
     public var startedAt: Int
     public var endedAt: Int?
+    public var nativeComplete: Bool?
     public var hasDetails: Bool
     public var revision: String
     public var preview: String?

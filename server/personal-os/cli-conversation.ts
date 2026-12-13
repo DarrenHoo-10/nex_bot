@@ -118,8 +118,13 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     items.push({ kind: "turn", id: first.id, ts: first.ts, seq: first.seq, turnId, phase: active ? "started" : "ended" });
   }
   const tool = active && !explicit && !provisionalId ? details.findLast(item => item.kind === "tool" && item.status === "running") : undefined;
+  // Discovery can still say idle when the first prompt and reasoning have arrived.
+  // Keep that snapshot separate from the native start/end markers hidden by projection.
+  const closed = last.kind === "turn" && last.phase !== "started";
+  const marked = first.kind === "turn" && first.phase === "started";
   const info: CliTurnInfo = {
     state, startedAt: first.ts, ...(active ? {} : { endedAt: last.ts }),
+    ...(marked || closed ? { nativeComplete: closed } : {}),
     hasDetails: details.length > 0, revision: revision.digest("hex").slice(0, 24),
     ...(provisionalId ? { provisionalId } : preview ? { preview } : {}),
     ...(tool?.kind === "tool" ? { activity: activityLabel(tool) } : {}),

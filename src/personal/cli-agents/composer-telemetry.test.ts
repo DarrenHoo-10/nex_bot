@@ -2,13 +2,14 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import type { CliStatsQuotaAgent, CliStatsQuotaWindow } from "../../../shared/cli-stats";
-import { buildQuotaProviders, composeTelemetry, type ComposerTelemetryData } from "./composer-telemetry";
+import { buildQuotaAccounts, composeTelemetry, selectedQuota, type ComposerTelemetryData } from "./composer-telemetry";
 import { ContextTelemetryPopover } from "./ComposerTelemetry";
 
 it("shows the weekly quota once and rounds both context TPS readings to the same integer", () => {
   const weekly = { label: "周额度", windowMinutes: 10080, usedPercent: 23, remainingPercent: 77, resetsIn: "6d21h", pace: "idle" as const };
   const telemetry: ComposerTelemetryData = {
-    weekly, providers: [{ id: "codex", label: "Codex", harnessId: "codex", statusLabel: "充裕", statusTone: "ok", windows: [weekly] }],
+    accounts: [{ id: "codex", label: "Codex", harnessId: "codex", sources: "Desktop", onDevice: true, live: true,
+      sampledAt: 0, weekly, statusLabel: "充裕", statusTone: "ok", windows: [weekly] }],
     liveTps: null, ttftMs: null, cacheHitRate: null,
   };
   const render = (data: ComposerTelemetryData) => renderToStaticMarkup(createElement(ContextTelemetryPopover, { usage: undefined, telemetry: data }));
@@ -39,7 +40,7 @@ it("shows only the current stream's speed and clears it when output or the sessi
   expect(read({ ...running, online: false, telemetry })).toBeNull();
 });
 
-it("keeps Antigravity groups with Antigravity and hides stale quota from the composer", () => {
+it("keeps Antigravity groups together and shows older samples with the same quota summary", () => {
   const window: CliStatsQuotaWindow = { label: "five_hour", windowMinutes: 300, usedPercent: 60, pace: "idle" };
   const agent = (harnessId: string, status: string, provider: string, usedPercent: number): CliStatsQuotaAgent => ({
     harnessId, status, observedAt: "2026-12-01T02:00:00Z", windows: [{ ...window, provider, usedPercent }],
@@ -53,13 +54,15 @@ it("keeps Antigravity groups with Antigravity and hides stale quota from the com
         agent("codex", "stale", "OpenAI", 40)],
     }],
   };
-  const providers = buildQuotaProviders(data, "test", Date.parse("2026-12-01T02:00:00Z"));
-  expect(providers.find(row => row.id === "gemini")?.fiveHour?.usedPercent).toBe(60);
-  expect(providers.find(row => row.id === "claude")?.fiveHour?.usedPercent).toBe(30);
-  expect(providers.some(row => row.id === "codex")).toBe(false);
+  const accounts = buildQuotaAccounts(data, "test", Date.parse("2026-12-01T02:00:00Z"));
+  expect(accounts.find(row => row.harnessId === "antigravity")?.fiveHour?.usedPercent).toBe(60);
+  expect(accounts.find(row => row.harnessId === "claude-code")?.fiveHour?.usedPercent).toBe(30);
+  expect(accounts.find(row => row.harnessId === "codex")).toMatchObject({
+    live: false, fiveHour: { remainingPercent: 60 }, statusLabel: "充裕", windows: [{ remainingPercent: 60 }],
+  });
 });
 
-it("keeps both Antigravity model groups visible and only borrows quota from a verified source", () => {
+it("lists all accounts but only associates a device using a verified source", () => {
   const now = Date.parse("2026-12-01T02:00:00Z");
   const win = { label: "weekly", windowMinutes: 10080, usedPercent: 4, pace: "exhaust" as const };
   const agent = { harnessId: "codex", status: "ready", observedAt: new Date(now).toISOString(), windows: [win] };
@@ -72,12 +75,63 @@ it("keeps both Antigravity model groups visible and only borrows quota from a ve
       ] },
     ] },
   ] };
-  const local = buildQuotaProviders(quotas, "win", now);
-  expect(local.find(p => p.id === "codex")).toMatchObject({ statusTone: "ok", weekly: { remainingPercent: 96 } });
-  const agy = local.find(p => p.id === "gemini");
+  const local = buildQuotaAccounts(quotas, "win", now);
+  expect(local.find(p => p.harnessId === "codex")).toMatchObject({ statusTone: "ok", weekly: { remainingPercent: 96 } });
+  const agy = local.find(p => p.harnessId === "antigravity");
   expect(agy?.windows.map(w => w.label)).toEqual(["周额度 · Gemini Models", "周额度 · Claude and GPT models", "每日额度 · Gemini Models"]);
   expect(agy?.weekly).toBeUndefined();
-  expect(buildQuotaProviders(quotas, "mac", now).map(p => p.id)).toEqual(["codex"]);
-  expect(buildQuotaProviders(quotas, "unrelated", now)).toEqual([]);
-  expect(buildQuotaProviders(quotas, "win", now + 30 * 60_000)).toEqual([]);
+  const mac = buildQuotaAccounts(quotas, "mac", now);
+  expect(mac).toHaveLength(2);
+  expect(mac.filter(p => p.onDevice).map(p => p.harnessId)).toEqual(["codex"]);
+  const other = buildQuotaAccounts(quotas, "unrelated", now);
+  expect(other).toHaveLength(2);
+  expect(other.every(row => !row.onDevice)).toBe(true);
+  const older = buildQuotaAccounts(quotas, "win", now + 30 * 60_000);
+  expect(older.every(row => !row.live)).toBe(true);
+  expect(older.find(row => row.harnessId === "codex")?.weekly?.remainingPercent).toBe(96);
+});
+
+it("keeps two accounts for the same engine separate and selects the local one first", () => {
+  const devices = ["mac", "win"].map((id, i) => ({
+    installationId: id, deviceId: id, osType: id, agents: [{
+      accountId: id + "-account", harnessId: "codex", observedAt: new Date().toISOString(), status: "ready",
+      windows: [{ label: "weekly", windowMinutes: 10080, usedPercent: i ? 45 : 10, pace: "ok" as const }],
+    }],
+  }));
+  const workspace = { quotas: { configured: true, devices }, overview: null, refresh() {} };
+  const session = { engine: "codex", deviceId: "win", online: true, state: "idle" } as const;
+  const data = composeTelemetry(workspace, undefined, session)!;
+  expect(data.accounts).toHaveLength(2);
+  const mac = data.accounts.find(a => !a.onDevice)!;
+  expect(selectedQuota(data)?.weekly?.remainingPercent).toBe(55);
+  expect(selectedQuota(data, mac.id)?.weekly?.remainingPercent).toBe(90);
+  const failed = composeTelemetry({ ...workspace, quotaError: true }, undefined, session)!;
+  expect(failed.quotaMessage).toBe("刷新失败");
+  expect(selectedQuota(failed)?.live).toBe(false);
+  expect(selectedQuota(failed)?.weekly?.remainingPercent).toBe(55);
+  const denied = composeTelemetry({ ...workspace, quotaDenied: true, refreshQuotas() {} }, undefined, session)!;
+  expect(denied.accounts).toEqual([]);
+  expect(denied.quotaMessage).toBe("无权查看额度");
+  expect(denied.refreshQuotas).toBeUndefined();
+  const empty = { ...workspace, quotas: null };
+  expect(composeTelemetry({ ...empty, quotaLoading: true }, undefined, session)?.quotaMessage).toBeUndefined();
+  expect(composeTelemetry({ ...empty, quotaError: true }, undefined, session)?.quotaMessage).toContain("读取失败");
+  expect(composeTelemetry(empty, undefined, session)?.quotaMessage).toBeUndefined();
+  const unconfigured = { ...empty, quotas: { configured: false, devices: [] } };
+  expect(composeTelemetry(unconfigured, undefined, session)?.quotaMessage).toBeUndefined();
+});
+
+it("keeps unavailable and reset accounts selectable without reviving reset percentages", () => {
+  const now = Date.now();
+  const data = { configured: true, devices: [{
+    installationId: "one", osType: "windows", agents: [
+      { harnessId: "codex", observedAt: new Date(now).toISOString(), status: "ready",
+        windows: [{ label: "weekly", windowMinutes: 10080, usedPercent: 21, resetsAt: now - 1, pace: "ok" as const }] },
+      { harnessId: "claude-code", observedAt: new Date(now).toISOString(), status: "unavailable", windows: [] },
+      { harnessId: "zcode", accountId: "known", observedAt: new Date(now).toISOString(), status: "auth_required", windows: [] },
+    ],
+  }] };
+  const accounts = buildQuotaAccounts(data, "one", now);
+  expect(accounts.map(a => a.statusLabel)).toEqual(["快照已过期", "需要登录"]);
+  expect(accounts.every(a => !a.live && !a.windows.length)).toBe(true);
 });

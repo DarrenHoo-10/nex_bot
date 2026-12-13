@@ -95,14 +95,14 @@ it("shares the composer's in-flight today request and reopens on today after vie
   } finally { await dispose(); }
 });
 
-it("switches from touch inspection to keyboard navigation and clears pointer focus on blur", async () => {
+it("draws one continuous curve and lets touch and keyboard inspect all seven empty hours", async () => {
   const point = {
     inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, totalTokens: 100,
     cacheHitRate: { value: 0, coverage: "exact" as const }, outputTps: { value: 52, coverage: "exact" as const },
   };
-  vi.mocked(fetchStatsOverview).mockResolvedValueOnce({ ...complete, trendPoints: [
-    { ...point, bucket: "2026-12-12 10:00" }, { ...point, bucket: "2026-12-12 11:00" },
-  ] });
+  const points = [{ ...point, bucket: "2026-12-13 12:00" }, { ...point, bucket: "2026-12-13 04:00" }];
+  vi.mocked(fetchStatsOverview).mockResolvedValueOnce({ ...complete, trendGranularity: "hour", trendPoints: points,
+    summary: { ...overview.summary!, totalTokens: 200 } });
   const { host, dispose } = await mount();
   try {
     const chart = host.querySelector<SVGSVGElement>('.na-traj-svg[role="slider"]')!;
@@ -111,18 +111,56 @@ it("switches from touch inspection to keyboard navigation and clears pointer foc
       constructor(readonly x: number) {}
       matrixTransform() { return this; }
     });
-    const tap = () => act(async () => {
-      chart.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", clientX: 300 }));
+    expect(chart.getAttribute("aria-label")).toContain("200 Token");
+    expect(chart.getAttribute("aria-valuemax")).toBe("8");
+    expect(chart.querySelectorAll('path[fill="none"]')).toHaveLength(1);
+    const tap = (clientX: number) => act(async () => {
+      chart.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", clientX }));
     });
-    await tap();
+    await tap(182);
     expect(chart.hasAttribute("data-pointer-focus")).toBe(true);
-    expect(chart.getAttribute("aria-valuetext")).toContain("11:00");
-    await act(async () => { chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowLeft" })); });
+    expect(chart.getAttribute("aria-valuetext")).toBe("2026-12-13 08:00 · 0 Token");
+    await tap(300);
+    expect(chart.getAttribute("aria-valuetext")).toContain("12:00 · 100 Token");
+    for (let hour = 11; hour >= 4; hour--) {
+      await act(async () => { chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowLeft" })); });
+      expect(chart.getAttribute("aria-valuetext")).toContain(
+        String(hour).padStart(2, "0") + ":00 · " + (hour === 4 ? 100 : 0) + " Token");
+    }
     expect(chart.hasAttribute("data-pointer-focus")).toBe(false);
-    expect(chart.getAttribute("aria-valuetext")).toContain("10:00");
-    await tap();
+    await tap(300);
     await act(async () => chart.blur());
     expect(chart.hasAttribute("data-pointer-focus")).toBe(false);
+    const table = host.querySelector<HTMLDetailsElement>(".na-traj-card details")!;
+    await act(async () => { table.open = true; table.dispatchEvent(new Event("toggle")); });
+    const rows = table.querySelectorAll("tbody tr");
+    expect(rows).toHaveLength(9);
+    expect(rows[4].querySelector("th")?.textContent).toBe("2026-12-13 08:00");
+    expect([...rows[4].querySelectorAll("td")].map(cell => cell.textContent)).toEqual(Array(6).fill("0"));
+    expect(points).toHaveLength(2);
+  } finally { await dispose(); }
+});
+
+it.each([
+  ["hour", "2026-12-31 23:00", "2027-01-01 00:00", "2027-01-01 01:00"],
+  ["day", "2024-02-28", "2024-02-29", "2024-03-01"],
+  ["month", "2026-12", "2027-01", "2027-02"],
+])("keeps empty %s buckets aligned in the structure view across calendar boundaries", async (grain, from, missing, to) => {
+  const points = [from, to].map(bucket => ({
+    bucket, totalTokens: 100, inputTokens: 80, outputTokens: 20, cacheReadTokens: 0,
+    cacheHitRate: { value: null, coverage: "unavailable" as const }, outputTps: { value: null, coverage: "unavailable" as const },
+  }));
+  vi.mocked(fetchStatsOverview).mockResolvedValueOnce({ ...complete, trendGranularity: grain, trendPoints: points });
+  const { host, click, dispose } = await mount();
+  try {
+    await click(".na-traj-card .na-stats-seg button:last-child");
+    const chart = host.querySelector<SVGSVGElement>(".na-traj-svg")!;
+    expect(chart.getAttribute("aria-valuemax")).toBe("2");
+    for (const key of ["Home", "ArrowRight"]) {
+      await act(async () => { chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key })); });
+    }
+    expect(chart.getAttribute("aria-valuetext")).toBe(missing + " · 0 Token");
+    expect(host.querySelector(".na-traj-struct-pill")).toBeNull();
   } finally { await dispose(); }
 });
 

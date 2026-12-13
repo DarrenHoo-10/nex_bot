@@ -16,38 +16,116 @@ struct AgentQuotaWindowInfo: Identifiable, Sendable {
     let scope: String?
 }
 
-struct AgentQuotaProviderInfo: Identifiable, Sendable {
+func agentQuotaStatusLabel(_ status: String) -> String {
+    switch status {
+    case "ready", "ok": "正常"
+    case "stale": "历史读数"
+    case "expired": "快照已过期"
+    case "unavailable": "未读取到配额"
+    case "network_error": "读取失败"
+    case "no_quota": "无配额"
+    case "auth_required": "需要登录"
+    case "unlimited": "不限额度"
+    default: "暂不可用"
+    }
+}
+
+struct AgentQuotaAccountInfo: Identifiable, Sendable {
     let id: String
+    let harness: String
     let label: String
+    let accountID: String?
+    let sourceDetails: String
+    let sampledAt: Date?
+    let onDevice: Bool
+    let live: Bool
     let statusLabel: String
     let statusTone: String
     let fiveHour: AgentQuotaWindowInfo?
     let weekly: AgentQuotaWindowInfo?
     let windows: [AgentQuotaWindowInfo]
+
+    var engine: CliEngine? {
+        switch harness {
+        case "antigravity": .agy
+        case "claude-code": .claude
+        default: CliEngine(rawValue: harness)
+        }
+    }
+
+    private var alias: String {
+        guard let accountID else { return "" }
+        return UserDefaults.standard.string(forKey: "stats.quota.alias.\(accountID)")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var code: String { accountID?.prefix(8).uppercased() ?? "" }
+
+    var title: String {
+        guard !code.isEmpty else { return label }
+        return label + " · " + (alias.isEmpty ? "账号 " + code : alias)
+    }
+
+    var compactName: String {
+        if !alias.isEmpty { return alias }
+        if !code.isEmpty { return code }
+        return sourceDetails.isEmpty ? label : sourceDetails
+    }
+
+    var details: String {
+        [sourceDetails, alias.isEmpty ? "" : code].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var previewWindow: AgentQuotaWindowInfo? {
+        fiveHour ?? weekly ?? (windows.count == 1 ? windows.first : nil)
+    }
+
+    var preview: String {
+        guard let win = previewWindow else { return windows.isEmpty ? statusLabel : "\(windows.count) 个窗口" }
+        let period = switch win.windowMinutes {
+        case 300: "5h "
+        case 10080: "周 "
+        case 1440: "日 "
+        default: "剩余 "
+        }
+        return period + win.remainingText
+    }
 }
 
 struct AgentComposerTelemetrySnapshot: Sendable {
-    let fiveHour: AgentQuotaWindowInfo?
-    let weekly: AgentQuotaWindowInfo?
-    let providers: [AgentQuotaProviderInfo]
-    let preferredProviderId: String?
+    let accounts: [AgentQuotaAccountInfo]
+    let preferredAccountID: String?
+    let quotaMessage: String?
+    let canRefreshQuotas: Bool
     let displayTps: Double?
     let ttftMs: Double?
     let cacheHitRate: Double?
 
-    var hasInlinePills: Bool { fiveHour != nil || weekly != nil || displayTps != nil || cacheHitRate != nil }
+    var showsQuota: Bool { !accounts.isEmpty || quotaMessage != nil }
+
+    func selectedAccount(_ selection: String?) -> AgentQuotaAccountInfo? {
+        accounts.first { $0.id == selection } ?? accounts.first { $0.id == preferredAccountID }
+            ?? accounts.first(where: \.live) ?? accounts.first
+    }
 
     static func build(
         overview: CliStatsOverviewResponse?,
         quotas: CliStatsQuotasResponse?,
+        quotaReadFailed: Bool = false,
+        quotaDenied: Bool = false,
         isRunning: Bool,
         engine: CliEngine,
         deviceId: String,
         sessionTelemetry: CliSessionTelemetry? = nil
     ) -> AgentComposerTelemetrySnapshot {
-        let providers = buildProviders(quotas: quotas, deviceId: deviceId)
-        let preferredKey = engineProviderKey(engine)
-        let preferred = providers.first(where: { $0.id == preferredKey })
+        let failed = quotaReadFailed || quotas?.error?.isEmpty == false
+        let accounts = quotaDenied ? [] : buildAccounts(quotas: quotas, deviceId: deviceId, failed: failed)
+        let matching = accounts.filter { $0.harness == engineHarness(engine) }
+        let preferred = matching.first { $0.live && $0.onDevice } ?? matching.first(where: \.onDevice)
+            ?? matching.first(where: \.live) ?? matching.first
+        let message: String?
+        if quotaDenied { message = "无权查看额度" }
+        else if failed { message = accounts.isEmpty ? "额度读取失败" : "刷新失败" }
+        else { message = nil }
 
         let summary = (overview?.configured == true) ? overview?.summary : nil
         let cacheRate: Double? = summary?.cacheHitRate.value.flatMap { raw in
@@ -59,10 +137,10 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         let ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs)
 
         return AgentComposerTelemetrySnapshot(
-            fiveHour: preferred?.fiveHour,
-            weekly: preferred?.weekly,
-            providers: providers,
-            preferredProviderId: preferred?.id,
+            accounts: accounts,
+            preferredAccountID: preferred?.id,
+            quotaMessage: message,
+            canRefreshQuotas: !quotaDenied,
             displayTps: liveTps,
             ttftMs: ttftMs,
             cacheHitRate: cacheRate
@@ -79,32 +157,11 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         return raw.rounded()
     }
 
-    private static func engineProviderKey(_ engine: CliEngine) -> String {
+    private static func engineHarness(_ engine: CliEngine) -> String {
         switch engine {
-        case .agy: "gemini"
-        case .claude: "claude"
-        case .codex: "codex"
-        case .zcode: "zcode"
-        }
-    }
-
-    private static func normalizeProviderKey(harnessId: String, provider: String?) -> String {
-        if ["agy", "antigravity"].contains(harnessId.lowercased()) { return "gemini" }
-        let raw = (provider?.isEmpty == false ? provider! : harnessId).lowercased()
-        if raw.contains("gemini") || raw.contains("antigravity") || raw == "agy" { return "gemini" }
-        if raw.contains("claude") { return "claude" }
-        if raw.contains("codex") || raw.contains("openai") || raw.contains("gpt") { return "codex" }
-        if raw.contains("zcode") || raw.contains("glm") { return "zcode" }
-        return raw.isEmpty ? "agent" : raw
-    }
-
-    private static func providerDisplayName(_ id: String) -> String {
-        switch id {
-        case "gemini": "Gemini"
-        case "claude": "Claude"
-        case "codex": "Codex"
-        case "zcode": "ZCode"
-        default: id.prefix(1).uppercased() + id.dropFirst()
+        case .agy: "antigravity"
+        case .claude: "claude-code"
+        default: engine.rawValue
         }
     }
 
@@ -127,67 +184,53 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         return matching.first { $0.scope == nil } ?? (matching.count == 1 ? matching.first : nil)
     }
 
-    private static func buildProviders(quotas: CliStatsQuotasResponse?, deviceId: String) -> [AgentQuotaProviderInfo] {
-        guard let quotas, quotas.configured, !quotas.devices.isEmpty else { return [] }
+    private static func buildAccounts(quotas: CliStatsQuotasResponse?, deviceId: String, failed: Bool) -> [AgentQuotaAccountInfo] {
+        guard let quotas, quotas.configured else { return [] }
         let now = Date()
-        var order: [String] = []
-        var grouped: [String: [AgentQuotaWindowInfo]] = [:]
-        for device in quotas.devices {
-            for agent in device.agents {
-                let status = agent.displayStatus(at: now)
-                guard device.deviceId == deviceId || device.installationId == deviceId ||
-                        agent.sources?.contains(where: { $0.deviceId == deviceId || $0.installationId == deviceId }) == true,
-                      status == "ready" || status == "ok" else { continue }
-                for win in agent.windows {
-                    if let raw = win.resetsAt, (raw > 1e12 ? raw / 1000 : raw) <= now.timeIntervalSince1970 { continue }
-                    let key = normalizeProviderKey(harnessId: agent.harnessId, provider: win.provider)
-                    let used = min(100, max(0, win.usedPercent))
-                    let remaining = ((100 - used) * 100).rounded() / 100
-                    let windowLabel: String = switch win.windowMinutes {
+        var rows: [AgentQuotaAccountInfo] = []
+        for group in quotas.harnesses {
+            let label = group.id == "antigravity" ? "Gemini" : group.id == "claude-code" ? "Claude" : group.title
+            for account in group.accounts {
+                let agent = account.agent
+                let split = group.id == "antigravity" || Set(agent.windows.compactMap(\.provider)).count > 1
+                let windows: [AgentQuotaWindowInfo] = agent.windows.compactMap { win in
+                    guard win.usedPercent.isFinite else { return nil }
+                    if let raw = win.resetsAt, (raw > 1e12 ? raw / 1000 : raw) <= now.timeIntervalSince1970 { return nil }
+                    let remaining = ((100 - min(100, max(0, win.usedPercent))) * 100).rounded() / 100
+                    let period: String = switch win.windowMinutes {
                     case 300: "5h窗口"
                     case 10080: "周额度"
                     case 1440: "每日额度"
                     default: win.label
                     }
-                    let isAgy = ["agy", "antigravity"].contains(agent.harnessId.lowercased())
-                    let scope = isAgy && win.provider != "Google" ? win.provider : nil
-                    let label = [windowLabel, scope].compactMap { $0 }.joined(separator: " · ")
-                    let mapped = AgentQuotaWindowInfo(
-                        label: label,
-                        remainingPercent: remaining,
-                        windowMinutes: win.windowMinutes,
-                        resetsIn: formatCountdown(resetsAt: win.resetsAt),
-                        scope: scope
-                    )
-                    if grouped[key] == nil {
-                        order.append(key)
-                        grouped[key] = [mapped]
-                    } else if grouped[key]?.contains(where: { $0.label == label }) == false {
-                        grouped[key]?.append(mapped)
-                    }
+                    let scope = split && win.provider != "Google" ? win.provider : nil
+                    return AgentQuotaWindowInfo(label: [period, scope].compactMap { $0 }.joined(separator: " · "),
+                                                remainingPercent: remaining, windowMinutes: win.windowMinutes,
+                                                resetsIn: formatCountdown(resetsAt: win.resetsAt), scope: scope)
                 }
+                let status = agent.displayStatus(at: now)
+                let ready = status == "ready" || status == "ok"
+                let measured = ready || status == "stale"
+                let sampledAt = agent.sampledAt
+                let readable = measured && !windows.isEmpty && (sampledAt?.timeIntervalSince1970 ?? 0) > 0
+                let live = readable && ready && !failed
+                let unavailable = windows.isEmpty && !agent.windows.isEmpty ? "expired" : (measured ? "unavailable" : status)
+                let pace: (String, String)
+                if !readable { pace = (agentQuotaStatusLabel(unavailable), "idle") }
+                else if windows.contains(where: { $0.remainingPercent <= 5 }) { pace = ("紧张", "exhaust") }
+                else if windows.contains(where: { $0.remainingPercent <= 25 }) { pace = ("偏紧", "tight") }
+                else { pace = ("充裕", "ok") }
+                let names = account.sources.map(\.name).joined(separator: "、")
+                let unknown = agent.accountId == nil && !windows.isEmpty ? "待识别账号" : ""
+                let details = [agent.plan ?? "", names, unknown].filter { !$0.isEmpty }.joined(separator: " · ")
+                let local = account.sources.contains { $0.deviceId == deviceId || $0.installationId == deviceId }
+                rows.append(.init(id: group.id + ":" + account.id, harness: group.id, label: label, accountID: agent.accountId,
+                                  sourceDetails: details, sampledAt: sampledAt, onDevice: local, live: live, statusLabel: pace.0,
+                                  statusTone: pace.1, fiveHour: readable ? summaryWindow(windows, minutes: 300) : nil,
+                                  weekly: readable ? summaryWindow(windows, minutes: 10080) : nil, windows: readable ? windows : []))
             }
         }
-        return order.compactMap { key in
-            guard let windows = grouped[key], !windows.isEmpty else { return nil }
-            let fiveHour = summaryWindow(windows, minutes: 300)
-            let weekly = summaryWindow(windows, minutes: 10080)
-            let (statusLabel, statusTone): (String, String) = {
-                if windows.contains(where: { $0.remainingPercent <= 5 }) { return ("紧张", "exhaust") }
-                if windows.contains(where: { $0.remainingPercent <= 25 }) { return ("偏紧", "tight") }
-                if windows.contains(where: { $0.remainingPercent > 0 }) { return ("充裕", "ok") }
-                return ("空闲", "idle")
-            }()
-            return AgentQuotaProviderInfo(
-                id: key,
-                label: providerDisplayName(key),
-                statusLabel: statusLabel,
-                statusTone: statusTone,
-                fiveHour: fiveHour,
-                weekly: weekly,
-                windows: windows
-            )
-        }
+        return rows
     }
 
     static func formatTtft(_ ms: Double?) -> String {
@@ -337,12 +380,14 @@ struct AgentTelemetryControl: View {
     let modelName: String?
     let telemetry: AgentComposerTelemetrySnapshot?
     let onPulse: () -> Void
+    let refreshQuotas: @MainActor () async -> Void
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var open = false
+    @State private var selectedAccountID: String?
 
     private var ringColor: Color {
         switch CliContext.level(usage) {
@@ -356,12 +401,28 @@ struct AgentTelemetryControl: View {
         let _ = nexAgentSkinRaw
         HStack(spacing: 4) {
             #if os(macOS)
-            if let quota = telemetry?.fiveHour ?? telemetry?.weekly {
+            if let telemetry, telemetry.showsQuota {
+                let account = telemetry.selectedAccount(selectedAccountID)
+                let sameTool = telemetry.accounts.filter { $0.harness == account?.harness }
+                let localMatch = account?.onDevice == true && account?.id == telemetry.preferredAccountID && sameTool.filter(\.onDevice).count == 1
+                let chosen = account != nil && (account?.id == selectedAccountID || localMatch)
                 telemetryPill {
-                    Text(quota.windowMinutes == 300 ? "5h 剩余" : "周窗口剩余").foregroundStyle(Theme.nexAgentMuted)
-                    Text(quota.remainingText).fontWeight(.semibold).foregroundStyle(quotaColor(remaining: quota.remainingPercent))
+                    if let account, chosen {
+                        if sameTool.count > 1, let engine = account.engine {
+                            AgentEngineIcon(engine: engine, tone: .idle, size: 15, showStatusDot: false)
+                        }
+                        Text(sameTool.count > 1 ? account.compactName : account.label)
+                            .foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: sameTool.count > 1 ? 82 : nil)
+                        Text(account.preview).fontWeight(.semibold)
+                            .foregroundStyle(account.previewWindow.map { quotaColor(remaining: $0.remainingPercent) } ?? Theme.nexAgentMuted)
+                    } else {
+                        Text(telemetry.accounts.isEmpty ? telemetry.quotaMessage ?? "" : "额度 · \(telemetry.accounts.count) 个账号")
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    Image(systemName: "chevron.down").font(.caption2).foregroundStyle(Theme.nexAgentMuted)
                 }
-                .help("\(quota.label) · 剩余 \(quota.remainingText)\(quota.resetsIn.map { " · \($0) 后重置" } ?? "")")
+                .lineLimit(1)
+                .help(chosen ? [account?.title, account?.details].compactMap { $0 }.joined(separator: " · ") : "查看账号额度")
             }
             if let tps = telemetry?.displayTps {
                 telemetryPill {
@@ -391,6 +452,7 @@ struct AgentTelemetryControl: View {
         }
         .popover(isPresented: $open, arrowEdge: .top) {
             AgentTelemetryPopover(usage: usage, modelName: modelName, telemetry: telemetry,
+                                  selectedAccountID: $selectedAccountID, refreshQuotas: refreshQuotas,
                                   contextTitle: contextTitle, onCompact: onCompact, compactDisabled: compactDisabled)
                 #if os(iOS)
                 .presentationCompactAdaptation(.popover)
@@ -422,14 +484,17 @@ struct AgentTelemetryPopover: View {
     let usage: CliContextUsage?
     let modelName: String?
     let telemetry: AgentComposerTelemetrySnapshot?
+    @Binding var selectedAccountID: String?
+    let refreshQuotas: @MainActor () async -> Void
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
-    @State private var selectedProviderId = ""
     @State private var hoveredWindowId: String?
+    @State private var expandedWindows: Set<String> = []
+    @State private var refreshingQuotas = false
 
     private var share: Double? { CliContext.share(usage) }
     private var pct: Int { share.map { Int(($0 * 100).rounded()) } ?? 0 }
@@ -454,13 +519,6 @@ struct AgentTelemetryPopover: View {
         }
     }
 
-    private var activeProvider: AgentQuotaProviderInfo? {
-        guard let list = telemetry?.providers, !list.isEmpty else { return nil }
-        return list.first(where: { $0.id == selectedProviderId })
-            ?? list.first(where: { $0.id == telemetry?.preferredProviderId })
-            ?? list.first
-    }
-
     private var ticks: [(Double, String)] {
         if let window = usage?.window, window >= 8000 {
             return [
@@ -482,7 +540,6 @@ struct AgentTelemetryPopover: View {
 
     private var hasMetricRows: Bool {
         (modelName?.isEmpty == false)
-            || telemetry?.fiveHour != nil
             || telemetry?.displayTps != nil
             || telemetry?.ttftMs != nil
             || telemetry?.cacheHitRate != nil
@@ -504,22 +561,24 @@ struct AgentTelemetryPopover: View {
         }
         .frame(idealWidth: 448, maxWidth: 448)
         .background(Theme.nexAgentSurface)
-        .onAppear {
-            if selectedProviderId.isEmpty {
-                selectedProviderId = telemetry?.preferredProviderId ?? telemetry?.providers.first?.id ?? ""
-            }
-        }
     }
 
     private var popoverContent: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 14) {
                 liquidTubeColumn.frame(width: 108)
-                detailsColumn.frame(minWidth: 238, maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 8) {
+                    contextColumn
+                    quotaSection
+                }
+                .frame(minWidth: 238, maxWidth: .infinity)
             }
-            HStack(alignment: .top, spacing: 8) {
-                liquidTubeColumn.frame(width: 94)
-                detailsColumn
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    liquidTubeColumn.frame(width: 94)
+                    contextColumn
+                }
+                quotaSection
             }
         }
         .padding(14)
@@ -595,7 +654,7 @@ struct AgentTelemetryPopover: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
     }
 
-    private var detailsColumn: some View {
+    private var contextColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text(contextTitle)
@@ -653,9 +712,6 @@ struct AgentTelemetryPopover: View {
                     if let modelName, !modelName.isEmpty {
                         metricRow("当前模型", modelName)
                     }
-                    if let five = telemetry?.fiveHour {
-                        metricRow("5h 剩余" + (five.scope.map { " · " + $0 } ?? ""), "\(five.remainingText)\(five.resetsIn.map { " · \($0)" } ?? "")")
-                    }
                     if let tps = telemetry?.displayTps {
                         metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
                     }
@@ -667,63 +723,139 @@ struct AgentTelemetryPopover: View {
                     }
                 }
             }
+        }
+    }
 
-            if let activeProvider {
-                Divider().overlay(Theme.nexAgentBorder)
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Text(activeProvider.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                            Text(activeProvider.statusLabel)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(statusColor(activeProvider.statusTone))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(statusColor(activeProvider.statusTone).opacity(0.14), in: Capsule())
+    @ViewBuilder
+    private var quotaSection: some View {
+        if let telemetry, telemetry.showsQuota {
+            Divider().overlay(Theme.nexAgentBorder)
+            quotaDetails(telemetry)
+        }
+    }
+
+    private func quotaSampleTime(_ date: Date) -> some View {
+        let calendar = Calendar.current
+        let clock = String(format: "%02d:%02d", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
+        let day = calendar.isDateInToday(date) ? "" : "\(calendar.component(.month, from: date))/\(calendar.component(.day, from: date)) "
+        let stamp = day + clock
+        return ViewThatFits(in: .horizontal) {
+            Text("采样于 " + stamp).fixedSize()
+            Text(stamp).minimumScaleFactor(0.85)
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .foregroundStyle(Theme.nexAgentMuted)
+        .accessibilityLabel("采样于 " + stamp)
+    }
+
+    private func quotaDetails(_ telemetry: AgentComposerTelemetrySnapshot) -> some View {
+        let account = telemetry.selectedAccount(selectedAccountID)
+        let accounts = telemetry.accounts
+        let tone = telemetry.quotaMessage == nil ? account?.statusTone ?? "idle" : "tight"
+        let color = statusColor(refreshingQuotas ? "idle" : tone)
+        let status = refreshingQuotas ? "正在刷新" : (telemetry.quotaMessage ?? account?.statusLabel)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Text("账号额度").font(.system(size: 12, weight: .semibold)).fixedSize()
+                if let label = status {
+                    Text(label).font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(color.opacity(0.12), in: Capsule()).fixedSize()
+                }
+                Spacer(minLength: 0)
+                if let time = account?.sampledAt { quotaSampleTime(time) }
+                if telemetry.canRefreshQuotas {
+                    Button {
+                        refreshingQuotas = true
+                        Task { @MainActor in
+                            defer { refreshingQuotas = false }
+                            await refreshQuotas()
                         }
-                        Spacer()
-                        if let providers = telemetry?.providers, providers.count > 1 {
-                            HStack(spacing: 2) {
-                                ForEach(providers) { p in
-                                    Button {
-                                        hoveredWindowId = nil
-                                        selectedProviderId = p.id
-                                    } label: {
-                                        Text(p.label)
-                                            .font(.system(size: 10.5, weight: p.id == activeProvider.id ? .semibold : .regular))
-                                            .foregroundStyle(p.id == activeProvider.id ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                                            .padding(.horizontal, 7).padding(.vertical, 2)
-                                            .background(p.id == activeProvider.id ? Theme.nexAgentSurface : Color.clear, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(2)
-                            .background(Theme.nexAgentInset, in: Capsule())
+                    } label: {
+                        Group {
+                            if refreshingQuotas { ProgressView().controlSize(.small) }
+                            else { Image(systemName: "arrow.clockwise").font(.system(size: 12)) }
                         }
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(activeProvider.windows) { win in
-                            quotaWindowRow(win)
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
+                    .disabled(refreshingQuotas)
+                    .accessibilityLabel(refreshingQuotas ? "正在刷新额度" : "刷新额度")
+                    .padding(.vertical, -6)
+                }
+            }
+            .lineLimit(1)
+            if let account {
+                if accounts.count > 1 {
+                    Menu {
+                        ForEach(accounts) { item in
+                            Button {
+                                selectedAccountID = item.id
+                            } label: {
+                                if account.id == item.id {
+                                    Label(item.title + " · " + item.preview, systemImage: "checkmark")
+                                } else {
+                                    Text(item.title + " · " + item.preview)
+                                }
+                                if !item.details.isEmpty { Text(item.details) }
+                            }
                         }
+                    } label: {
+                        quotaLabel(account, selectable: true)
+                    }
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("选择额度账号，当前" + account.title)
+                } else {
+                    quotaLabel(account, selectable: false)
+                }
+                if !account.windows.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(account.windows) { win in quotaWindowRow(win) }
                     }
                 }
             }
         }
+        .onChange(of: account?.id) { _, _ in
+            hoveredWindowId = nil
+            expandedWindows.removeAll()
+        }
     }
 
+    private func quotaLabel(_ account: AgentQuotaAccountInfo, selectable: Bool) -> some View {
+        HStack(spacing: 7) {
+            if let engine = account.engine { AgentEngineIcon(engine: engine, tone: .idle, size: 20, showStatusDot: false) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(account.title).font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                if !account.details.isEmpty {
+                    Text(account.details).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 0)
+            if selectable { Image(systemName: "chevron.down").font(.caption2).foregroundStyle(Theme.nexAgentAccent) }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6).frame(minHeight: 46)
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
     private func quotaWindowRow(_ win: AgentQuotaWindowInfo) -> some View {
         let hasReset = win.resetsIn != nil
-        let showReset = hasReset && hoveredWindowId == win.id
+        let expanded = hasReset && expandedWindows.contains(win.id)
+        let showReset = hasReset && !expanded && hoveredWindowId == win.id
         let clamped = max(0, min(100, win.remainingPercent))
-        return VStack(alignment: .leading, spacing: 5) {
+        let row = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(win.label)
                     .font(.system(size: 11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                 Spacer(minLength: 8)
-                Text("剩余 \(win.remainingText)")
+                Text("剩余 " + win.remainingText)
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentInk)
                     .fixedSize()
@@ -737,11 +869,20 @@ struct AgentTelemetryPopover: View {
                 }
             }
             .frame(height: 6)
+            if expanded, let resetsIn = win.resetsIn {
+                Text("\(resetsIn) 后重置")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
+        #if os(iOS)
+        .frame(minHeight: hasReset ? 44 : nil)
+        #endif
         .background(
-            showReset ? Theme.nexAgentInset.opacity(0.75) : Color.clear,
+            (expanded || showReset) ? Theme.nexAgentInset.opacity(0.75) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .padding(.horizontal, -6)
@@ -764,21 +905,22 @@ struct AgentTelemetryPopover: View {
                     .allowsHitTesting(false)
             }
         }
-        .zIndex(showReset ? 10 : 0)
-        .onHover { hovering in
-            guard hasReset else { return }
-            if hovering {
-                hoveredWindowId = win.id
-            } else if hoveredWindowId == win.id {
+        if hasReset {
+            Button {
                 hoveredWindowId = nil
+                if expanded { expandedWindows.remove(win.id) }
+                else { expandedWindows.insert(win.id) }
+            } label: { row }
+            .buttonStyle(.plain)
+            .accessibilityHint(expanded ? "收起重置时间" : "展开重置时间")
+            .zIndex(showReset ? 10 : 0)
+            .onHover { hovering in
+                if hovering { hoveredWindowId = win.id }
+                else if hoveredWindowId == win.id { hoveredWindowId = nil }
             }
+        } else {
+            row
         }
-        #if os(iOS)
-        .onTapGesture {
-            guard hasReset else { return }
-            hoveredWindowId = (hoveredWindowId == win.id) ? nil : win.id
-        }
-        #endif
     }
 
     private func quotaBarGradient(remaining: Double) -> LinearGradient {

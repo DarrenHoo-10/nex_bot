@@ -76,12 +76,22 @@ struct AgentPendingSend: Identifiable, Equatable {
         }
     }
 
-    func awaitingAgent(in items: [CliItem]) -> Bool {
-        !waitCancelled && !tailSlice(in: items).contains { isFreshItem($0) && Self.endsLocalWait($0) }
+    func awaitingAgent(in items: [CliItem], engine: CliEngine) -> Bool {
+        !waitCancelled && !tailSlice(in: items).contains { isFreshItem($0) && Self.endsLocalWait($0, engine: engine) }
     }
 
-    // A user-only turn may read as ended until discovery reports the running CLI.
-    fileprivate static func endsLocalWait(_ item: CliItem) -> Bool {
+    // An idle discovery snapshot can label even a live Codex reasoning step as ended.
+    fileprivate static func endsLocalWait(_ item: CliItem, engine: CliEngine) -> Bool {
+        if engine == .codex {
+            let info = item.turnInfo
+            if info?.nativeComplete == true || info?.state == .aborted || info?.state == .failed { return true }
+            if item.kind == .user && CliTranscript.isInterruptRecord(item.text) { return true }
+            if item.kind == .notice && item.level == .error { return true }
+            if item.kind == .assistant && (item.replyPhase == "final" || (item.turnId == nil && item.replyPhase == nil)) { return true }
+            if item.kind == .turn && (item.phase == .aborted || (info == nil && item.phase == .ended)) { return true }
+            // Older executors only expose the projected state.
+            return info?.nativeComplete == nil && info?.state == .running
+        }
         if isAgentRecord(item) { return true }
         if item.kind == .turn && item.phase != .started { return true }
         if item.kind == .user && CliTranscript.isInterruptRecord(item.text) { return true }
@@ -226,6 +236,7 @@ struct AgentSessionDetail: View {
     @State private var forking = false
     @State private var statsOverview: CliStatsOverviewResponse?
     @State private var statsQuotas: CliStatsQuotasResponse?
+    @State private var quotaReadFailed = false
     @State private var celebrateNonce = 0
     @State private var prevSessionState: CliSessionState?
     @State private var forkItemId: String?
@@ -290,14 +301,14 @@ struct AgentSessionDetail: View {
         .onChange(of: workspace.client.statsCache.generation) { _, _ in
             statsOverview = nil
             statsQuotas = nil
+            quotaReadFailed = false
         }
         .task(id: "\(key)|\(scenePhase == .active)|\(workspace.client.statsCache.generation)") {
             guard scenePhase == .active, !workspace.client.statsCache.accessDenied else { return }
             await refreshTelemetry()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                let quotas = try? await workspace.client.cachedStatsQuotas()
-                if !Task.isCancelled { statsQuotas = quotas }
+                await refreshQuotas()
             }
         }
         .onChange(of: session?.state) { oldState, newState in
@@ -372,14 +383,27 @@ struct AgentSessionDetail: View {
         #endif
     }
 
+    private func refreshQuotas(force: Bool = false) async {
+        let client = workspace.client
+        let scope = client.statsCache.generation
+        let page = try? await client.readStats(CliStatsQuery(tab: .quotas), force: force)
+        guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
+        if case .quotas(let quotas)? = page, quotas.error?.isEmpty != false {
+            statsQuotas = quotas
+            quotaReadFailed = false
+        } else {
+            // Keep the current login's sample and its timestamp on a transient failure.
+            quotaReadFailed = true
+        }
+    }
+
     private func refreshTelemetry() async {
         let client = workspace.client
         let scope = client.statsCache.generation
         async let todayTask = try? client.cachedStatsOverview()
-        async let quotasTask = try? client.cachedStatsQuotas()
-        let (today, quotas) = await (todayTask, quotasTask)
+        await refreshQuotas()
+        let today = await todayTask
         guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
-        if let quotas { statsQuotas = quotas }
         let hasToday = today?.configured == true && (today?.summary?.cacheHitRate.value != nil || today?.summary?.outputTps.value != nil)
         if hasToday {
             statsOverview = today
@@ -519,11 +543,14 @@ struct AgentSessionDetail: View {
                 telemetry: AgentComposerTelemetrySnapshot.build(
                     overview: statsOverview,
                     quotas: statsQuotas,
+                    quotaReadFailed: quotaReadFailed,
+                    quotaDenied: workspace.client.statsCache.accessDenied,
                     isRunning: session.online && session.state == .running,
                     engine: session.engine,
                     deviceId: session.deviceId,
                     sessionTelemetry: model.telemetries[key] ?? session.telemetry
                 ),
+                refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
                 pending: $pending,
@@ -1593,7 +1620,7 @@ private struct AgentTranscript: View {
         return AgentTurnFooter(pages: pages, duration: duration, open: canOpen ? { openExecution(target) } : nil)
     }
 
-    private func presentation(_ t: CliAgentsModel.Transcript, direct: [AgentPendingSend]) -> Presentation {
+    private func presentation(_ t: CliAgentsModel.Transcript, direct: [AgentPendingSend], pendingCodexTurn: Bool) -> Presentation {
         let turns = CliTranscript.conversation(t.items, active: active)
         let target = AgentRevisionTarget(session: session, transcript: t, last: turns.last)
         var timeline: [CliItem] = []
@@ -1606,6 +1633,7 @@ private struct AgentTranscript: View {
             if let conclusion, !turn.showsProgress, conclusion.id != turn.info.provisionalId {
                 conclusions.insert(conclusion.id)
             }
+            if pendingCodexTurn && turn.id == turns.last?.id && conclusion == nil { continue }
             guard let footer = footer(for: turn, epoch: t.epoch) else { continue }
             let anchor = conclusion?.id ?? "footer:" + turn.id
             footers[anchor] = footer
@@ -1662,7 +1690,16 @@ private struct AgentTranscript: View {
             return recorded ? nil : launch
         }
         let uploading = sent.contains(where: \.uploading)
-        let display = presentation(t, direct: direct)
+        let waitID = direct.last?.id.uuidString ?? (model.echoes[key] == nil ? nil : key)
+        let suspended = suppressWaiting || !session.online || session.state == .waiting || !pendingRequests.isEmpty
+            || (session.state == .stopped && !sending && echo == nil)
+        let waitingForReply = direct.last?.awaitingAgent(in: t.items, engine: engine)
+            ?? (waitID != nil && !t.items.contains { AgentPendingSend.endsLocalWait($0, engine: engine) })
+        let settledID = suspended || !waitingForReply ? waitID : nil
+        let waiting = waitID != nil && waitID != settledWaitID && settledID == nil
+        // Leave the previous turn's footer intact until this send has its own records.
+        let newTail = t.items.last.map { direct.last?.known.contains($0.id) != true } ?? false
+        let display = presentation(t, direct: direct, pendingCodexTurn: engine == .codex && waiting && newTail)
         let chatEntries = queue?.entries.filter {
             !$0.isCompact && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
         } ?? []
@@ -1671,15 +1708,7 @@ private struct AgentTranscript: View {
         let revisable = sent.isEmpty && echo == nil ? availableTarget(display.target, for: session) : nil
         let timelineTurns = display.turns
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: running) : Set<String>()
-        // The message bubble settles before the first live projection. Remember
-        // the handoff even if a provisional reply later moves into the tool log.
-        let waitID = direct.last?.id.uuidString ?? (model.echoes[key] == nil ? nil : key)
-        let suspended = suppressWaiting || !session.online || session.state == .waiting || !pendingRequests.isEmpty
-            || (session.state == .stopped && !sending && echo == nil)
-        let waitingForReply = direct.last?.awaitingAgent(in: t.items)
-            ?? (waitID != nil && !t.items.contains(where: AgentPendingSend.endsLocalWait))
-        let settledID = suspended || !waitingForReply ? waitID : nil
-        let awaiting = waitID != nil && waitID != settledWaitID && settledID == nil && live == nil
+        let awaiting = waiting && live == nil
         let working: String? = {
             guard !suspended, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
             if awaiting { return engine == .codex ? "输出中" : "等待回复" }
@@ -1692,7 +1721,8 @@ private struct AgentTranscript: View {
                 }
                 return engine == .codex ? "输出中" : "正在思考"
             }
-            return display.last == nil ? self.working : nil
+            guard display.last == nil, let label = self.working else { return nil }
+            return engine == .codex ? "输出中" : label
         }()
         let liveTarget = live.map { CliAgentsModel.ExecutionTarget(key: key, turnId: $0.id, epoch: t.epoch) }
         let progress = working.map { label in
@@ -3695,6 +3725,7 @@ private struct AgentComposer: View {
     let model: CliAgentsModel
     let session: CliSession
     let telemetry: AgentComposerTelemetrySnapshot?
+    let refreshQuotas: @MainActor () async -> Void
     let celebrateNonce: Int
     var autoFocus: Bool = false
     @Binding var pending: [AgentPendingSend]
@@ -4084,10 +4115,12 @@ private struct AgentComposer: View {
                             modelName: chosenModel.isEmpty ? session.model : chosenModel,
                             telemetry: telemetry,
                             onPulse: { localCelebrate += 1 },
+                            refreshQuotas: refreshQuotas,
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
                             compactDisabled: compactDisabled
                         )
+                        .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
                                         onSend: { Task { await send() } }) { error = $0 }
                             .id(session.key)

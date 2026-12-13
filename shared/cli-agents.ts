@@ -278,6 +278,8 @@ export interface CliTurnInfo {
   state: "running" | "ended" | "aborted" | "failed";
   startedAt: number;
   endedAt?: number;
+  /** Native turn boundary, independent of the session's possibly delayed activity snapshot. */
+  nativeComplete?: boolean;
   hasDetails: boolean;
   revision: string;
   preview?: string;
@@ -1719,6 +1721,7 @@ function turnInfo(value: unknown): CliTurnInfo {
     state: oneOf(o.state, ["running", "ended", "aborted", "failed"] as const),
     startedAt: int(o.startedAt, 0, COUNTER_MAX),
     endedAt: optInt(o, "endedAt", 0, COUNTER_MAX),
+    nativeComplete: optBool(o, "nativeComplete"),
     hasDetails: bool(o.hasDetails),
     revision: str(o.revision, 128, 1),
     preview: optStr(o, "preview", SUMMARY_MAX),

@@ -7,6 +7,17 @@ const action = (i: number): CliItem => ({ kind: "tool", id: `t${i}`, name: "Bash
 const answer = (i: number): CliItem => ({ kind: "assistant", id: `a${i}`, text: `answer ${i}`, ts: i, seq: i });
 
 describe("conversation and execution are separate feeds", () => {
+  it("distinguishes a delayed idle snapshot from a native end even without a reply", () => {
+    const raw: CliItem[] = [{ kind: "turn", id: "start", phase: "started", ts: 1 }, user(2), action(3)];
+    const project = (active: boolean) => parseCliItems(projectConversation(raw, active)[0]!.items)?.[0]?.turnInfo;
+    expect(project(false)).toMatchObject({ state: "ended", nativeComplete: false, hasDetails: true });
+    expect(project(true)).toMatchObject({ state: "running", nativeComplete: false });
+    raw.push({ kind: "turn", id: "end", phase: "ended", ts: 3 });
+    expect(project(false)).toMatchObject({ state: "ended", nativeComplete: true, hasDetails: true });
+    expect(project(true)).toMatchObject({ state: "ended", nativeComplete: true });
+    expect(projectConversation([user(1)], false)[0]!.items[0]!.turnInfo?.nativeComplete).toBeUndefined();
+  });
+
   it("keeps a confirmed compaction beside the final response without the command or its instructions", () => {
     const turns = projectConversation([user(1), answer(2), { kind: "user", id: "cmd", text: "/compact 保留设计", ts: 3 },
       { kind: "notice", id: "n", level: "info", text: "上下文已压缩 · 527K → 38K", ts: 4 }], false);

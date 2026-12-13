@@ -29,7 +29,7 @@ extension CliStatsMetricDouble {
     }
 }
 
-/// Each series has one slot per bucket. A missing observation stays nil through drawing and inspection.
+/// Token totals include quiet periods as zero. Unmeasured rates stay nil.
 struct AgentStatsPlot: Sendable {
     enum Kind: Sendable { case total, structure, breakdown, speed, cache, hourly }
 
@@ -54,22 +54,58 @@ struct AgentStatsPlot: Sendable {
     var isBar: Bool { kind == .structure || kind == .breakdown || kind == .hourly }
     var unit: String { kind == .speed ? "tok/s" : kind == .cache ? "%" : "Tokens" }
 
-    static func usage(_ points: [CliStatsTrendPoint], structure: Bool) -> Self {
-        let buckets = points.map(\.bucket)
+    static func usage(_ points: [CliStatsTrendPoint], structure: Bool, granularity: String? = nil) -> Self {
+        let (buckets, samples) = usageTimeline(points, granularity: granularity)
+        let totals = samples.map { $0?.totalTokens ?? 0 }
         if !structure {
-            return Self(kind: .total, buckets: buckets, series: [Series("总 Tokens", 0, points.map { Double($0.totalTokens) })])
+            return Self(kind: .total, buckets: buckets, series: [Series("总 Tokens", 0, totals.map { Double($0) })])
         }
         let series = [
-            Series("缓存读取", 0, points.map { Double($0.cacheReadTokens) }),
-            Series("缓存写入", 1, points.map { Double($0.cacheWriteTokens ?? 0) }),
-            Series("新输入", 2, points.map { point in
+            Series("缓存读取", 0, samples.map { Double($0?.cacheReadTokens ?? 0) }),
+            Series("缓存写入", 1, samples.map { Double($0?.cacheWriteTokens ?? 0) }),
+            Series("新输入", 2, samples.map { point in
+                guard let point else { return 0 }
                 let input = point.inputTokens
                 return Double(input >= point.cacheReadTokens ? input - point.cacheReadTokens : input)
             }),
-            Series("输出", 3, points.map { Double($0.outputTokens) }),
-            Series("推理", 4, points.map { Double($0.reasoningTokens ?? 0) })
+            Series("输出", 3, samples.map { Double($0?.outputTokens ?? 0) }),
+            Series("推理", 4, samples.map { Double($0?.reasoningTokens ?? 0) })
         ]
-        return Self(kind: .structure, buckets: buckets, series: series, totals: points.map(\.totalTokens))
+        return Self(kind: .structure, buckets: buckets, series: series, totals: totals)
+    }
+
+    // A slot for each interval keeps the chart, touch targets and detail rows aligned.
+    private static func usageTimeline(_ points: [CliStatsTrendPoint], granularity: String?) -> ([String], [CliStatsTrendPoint?]) {
+        guard points.count > 1 else { return (points.map(\.bucket), points.map { Optional($0) }) }
+        let monthly = granularity == "month" || points.allSatisfy { $0.bucket.count == 7 }
+        let hourly = granularity == "hour" || (granularity != "day" && points.contains { $0.bucket.contains(":") })
+        let unit: Calendar.Component = monthly ? .month : (hourly ? .hour : .day)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.calendar = calendar
+        format.timeZone = calendar.timeZone
+        format.dateFormat = monthly ? "yyyy-MM" : (hourly ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd")
+        var buckets: [String] = []
+        var samples: [CliStatsTrendPoint?] = []
+        var previous: Date?
+        for point in points.sorted(by: { $0.bucket < $1.bucket }) {
+            let date = format.date(from: point.bucket.replacingOccurrences(of: "T", with: " "))
+            if let previous, let date,
+               let distance = calendar.dateComponents([unit], from: previous, to: date).value(for: unit),
+               (2...1200).contains(distance) {
+                for step in 1..<distance {
+                    guard let gap = calendar.date(byAdding: unit, value: step, to: previous) else { break }
+                    buckets.append(format.string(from: gap))
+                    samples.append(nil)
+                }
+            }
+            buckets.append(point.bucket)
+            samples.append(point)
+            previous = date
+        }
+        return (buckets, samples)
     }
 
     static func breakdown(_ data: CliStatsModelsResponse, previousSlots: [String: Int]) -> Self {

@@ -727,7 +727,8 @@ private struct StatsDashboard: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 100)
                 } else {
-                    AgentStatsChart(plot: .usage(data.trendPoints ?? [], structure: showStructure), palette: p)
+                    AgentStatsChart(plot: .usage(data.trendPoints ?? [], structure: showStructure,
+                                                 granularity: data.trendGranularity), palette: p)
                         .id(showStructure)
                 }
             }
@@ -1002,7 +1003,7 @@ private struct StatsDashboard: View {
             ForEach(groups) { group in
                 sectionCard(p, title: group.title, trailing: { harnessBadge(p, harnessId: group.id) }) {
                     if group.accounts.isEmpty {
-                        Text(quotaStatusLabel(group.unreadStatus ?? "unavailable")).font(.caption).foregroundStyle(p.muted)
+                        Text(agentQuotaStatusLabel(group.unreadStatus ?? "unavailable")).font(.caption).foregroundStyle(p.muted)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10, alignment: .top)], spacing: 10) {
                             ForEach(group.accounts) { account in quotaAccountCard(p, account: account) }
@@ -1029,7 +1030,7 @@ private struct StatsDashboard: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(spacing: 5) {
                         Circle().fill(fresh ? p.accent : p.muted).frame(width: 6, height: 6)
-                        Text(quotaStatusLabel(status))
+                        Text(agentQuotaStatusLabel(status))
                     }
                     if let plan = agent.plan, !plan.isEmpty { Text(plan).multilineTextAlignment(.trailing) }
                 }
@@ -1047,20 +1048,6 @@ private struct StatsDashboard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 6)
         .overlay(alignment: .top) { Divider() }
-    }
-
-    private func quotaStatusLabel(_ status: String) -> String {
-        switch status {
-        case "ready", "ok": "正常"
-        case "stale": "历史读数"
-        case "expired": "快照已过期"
-        case "unavailable": "未读取到配额"
-        case "network_error": "读取失败"
-        case "no_quota": "无配额"
-        case "auth_required": "需要登录"
-        case "unlimited": "不限额度"
-        default: status
-        }
     }
 
     private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool, fresh: Bool) -> some View {

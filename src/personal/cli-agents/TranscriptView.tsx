@@ -25,7 +25,7 @@ import { isLaunchKey } from "./launch-key";
 import { localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
@@ -434,7 +434,7 @@ export function EchoMessage({ text, images, messageKey }: MessageEcho & { messag
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -894,9 +894,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const latestTurn = turns.at(-1);
   const liveTurn = latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
-  // Recording the prompt removes its optimistic bubble before the device may
-  // report a live turn. Keep the same indicator mounted across that handoff.
-  const showWorking = working && !hasFinal && (working.awaiting || liveTurn || !latestTurn || preview !== null);
+  // SessionPane receives this render's transcript in an effect. Check the current
+  // frame too, so a final reply and the local indicator never overlap.
+  const known = working?.waitingSince;
+  const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
+  const tail = transcript.items.at(-1);
+  const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
+  const showWorking = working && (awaitingCodex || (!hasFinal && (
+    (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
+  )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
   const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
   function executionLink(turn: ConversationTurn) {
@@ -1127,7 +1133,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     // Tool-only or interrupted turns have no reply footer to host their files or detail link.
     if (!turn.conclusion && preview === null) {
       const pages = turn.info.pages;
-      const link = turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
+      const link = turn !== pendingTurn && turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
       if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
         {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
         {link && <div className="na-reply-actions">{link}</div>}

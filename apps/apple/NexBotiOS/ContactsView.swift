@@ -102,20 +102,25 @@ struct ContactsView: View {
                 searchField
                     .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
                     .disabled(workspace.state == nil)
-                HStack(spacing: 0) {
+                VStack(spacing: 0) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                        HStack(spacing: 6) {
+                        HStack {
                             Label("待办", systemImage: "checklist")
+                            Spacer(minLength: 8)
                             if let summary = workspace.state?.todoSummary {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
                             }
                         }
-                        .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight).contentShape(Rectangle())
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    Divider().frame(height: 20)
+                    Divider().padding(.horizontal, 12)
                     Button { nav.push(.library) } label: {
                         Label("知识库", systemImage: "books.vertical")
-                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight).contentShape(Rectangle())
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                 }
                 .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)

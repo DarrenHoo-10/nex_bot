@@ -166,9 +166,10 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     () => (effectiveTelemetry === session.telemetry ? session : { ...session, telemetry: effectiveTelemetry }),
     [session, effectiveTelemetry],
   );
+  // The request-card clock can stay fixed for hours. Quota samples refresh independently.
   const telemetry = useMemo(
-    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, telemetrySession, now)),
-    [compact, workspaceTelemetry, turnMetrics, telemetrySession, now],
+    () => (compact && !workspaceTelemetry ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, telemetrySession)),
+    [compact, workspaceTelemetry, turnMetrics, telemetrySession],
   );
   const [uploadPreview, setUploadPreview] = useState<(AttachmentPreview & { id: string }) | null>(null);
   const uploadId = useRef<string | undefined>(undefined);
@@ -359,7 +360,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     shown.state !== "waiting" &&
     (shown.state !== "stopped" || awaiting.resuming) &&
     shown.online &&
-    !hasNewAgentItem(items, awaiting.known),
+    !hasNewAgentItem(items, awaiting.known, session.engine),
   );
   useEffect(() => {
     if (awaiting && !awaitingActive) setAwaiting(null);
@@ -391,7 +392,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const projectedRunning = shown.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
   const progress = startFailure ? "" : shown.online && (shown.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
-  const working = useMemo(() => progressLabel ? { label: progressLabel, awaiting: awaitingActive } : undefined, [progressLabel, awaitingActive]);
+  const waitingSince = awaitingActive ? awaiting?.known : undefined;
+  const working = useMemo(() => progressLabel ? { label: progressLabel, waitingSince } : undefined, [progressLabel, waitingSince]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
