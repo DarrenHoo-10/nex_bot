@@ -1102,10 +1102,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const renderedRows: ReactNode[] = [];
   let placedEditor = false;
   let seenAssistant = false;
+  let pendingStart: number | undefined;
   for (const turn of turns) {
     seenAssistant = false;
+    pendingStart = undefined;
     for (const row of turn.blocks) {
       const queued = outbox.bubbles.get(row.id);
+      if (queued?.status === "pending") pendingStart ??= renderedRows.length;
+      else pendingStart = undefined;
       if (queued) {
         renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
           onEditingChange={open => outbox.setEditor(queued.id, open)} />);
@@ -1131,6 +1135,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }
   if (editRow && !placedEditor) renderedRows.push(editRow);
+  // Only the trailing queue belongs below the current stream. An explicit guide
+  // or a later reply ends that suffix. Keep one keyed indicator across handoffs.
+  const directEcho = echoShown || tailPending.some(entry => entry.known);
+  const streamEnd = liveTurn && !directEcho ? pendingStart ?? renderedRows.length : undefined;
+  if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} images={echo.images} messageKey="echo"/>);
+  for (const entry of tailPending) {
+    renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} images={entry.images} messageKey={`pending:${entry.id}`}/>);
+  }
+  if (showWorking) {
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={working.label} command={workingCommand}
+      preview={guidePreview(liveTurn, guides)}
+      onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
+      byline={directEcho || !seenAssistant}/>);
+  }
   const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   useEffect(() => { setImageGallery(null); }, [sessionKey]);
   const galleryRef = useRef({ turns, bubbles: outbox.bubbles, translations, echo: echoShown ? echo : undefined, tailPending });
@@ -1217,13 +1235,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           </button> : null}
           {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
           {renderedRows}
-          {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images} messageKey="echo"/> : null}
-          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images} messageKey={`pending:${entry.id}`}/>)}
           {queueNotice}
-          {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
-            preview={guidePreview(liveTurn, guides)}
-            onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
-            byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
           {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}

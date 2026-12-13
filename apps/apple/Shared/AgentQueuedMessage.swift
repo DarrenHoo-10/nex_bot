@@ -9,6 +9,7 @@ struct AgentQueuedMessage: Identifiable {
     let entry: CliQueuedEntry?
     var localImages: [CliImageUpload] = []
     var uploading = false
+    var isPending: Bool { entry == nil || entry?.status == "pending" }
 
     init(_ entry: CliQueuedEntry) {
         id = "outbox:" + (entry.clientMessageId ?? entry.id)

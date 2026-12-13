@@ -395,6 +395,14 @@ public struct CliConversationTurn: Identifiable, Sendable {
               let text = info.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
     }
+
+    /// A provisional reply can get a newer timestamp on each chunk. Its preview
+    /// follows the displayed records, including any captured guide.
+    public func pendingQueueStart<Row: Identifiable>(in rows: [Row]) -> Int where Row.ID == String {
+        guard showsProgress else { return 0 }
+        if let id = info.provisionalId, let index = rows.lastIndex(where: { $0.id == id }) { return index + 1 }
+        return preview == nil ? 0 : rows.count
+    }
 }
 
 public enum CliUserInlineSegment: Sendable, Hashable {

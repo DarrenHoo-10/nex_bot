@@ -229,6 +229,29 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertFalse(CliTranscript.shouldLoadEarlierTurns(page.items, pages: 0))
     }
 
+    func testPendingQueueFollowsTheStreamAsItMovesToAPreview() throws {
+        let page = try decode(CliItemsPage.self, [
+            "view": "conversation", "epoch": 1, "more": false,
+            "items": [
+                ["id": "u", "kind": "user", "ts": 1, "text": "检查账号", "turnId": "t",
+                 "turnInfo": ["state": "running", "startedAt": 1, "hasDetails": true, "revision": "r1", "provisionalId": "a"]],
+                ["id": "a", "kind": "assistant", "ts": 5, "text": "正在查看账号列表", "turnId": "t"]
+            ]
+        ])
+        let live = try XCTUnwrap(CliTranscript.conversation(page.items, active: true).last)
+        let guide = CliItem(id: "guide:1", ts: 6, kind: .user, text: "先看本机")
+        let displayed = page.items + [guide]
+        XCTAssertEqual(live.pendingQueueStart(in: displayed), 2)
+        var user = page.items[0]
+        user.turnInfo?.provisionalId = nil
+        user.turnInfo?.preview = page.items[1].text
+        let preview = try XCTUnwrap(CliTranscript.conversation([user], active: true).last)
+        XCTAssertEqual(preview.pendingQueueStart(in: [user]), 1)
+        XCTAssertEqual(preview.pendingQueueStart(in: displayed), 3)
+        user.turnInfo?.state = .ended
+        XCTAssertEqual(CliTranscript.conversation([user], active: false).last?.pendingQueueStart(in: displayed), 0)
+    }
+
     func testGuidedProgressStaysAboveTheAnnotationAndIsNotTheConclusion() throws {
         let page = try decode(CliItemsPage.self, [
             "view": "conversation", "epoch": 1, "more": false,

@@ -1438,6 +1438,12 @@ describe("session pane", () => {
   it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one transcript bubble (%s)", async (order) => {
     const row = session({ state: "running" });
     const snapshot = snapshotQueue();
+    // A tool-only turn can carry the preview on an invisible marker. Its device
+    // timestamp is ahead of the queue receipt even though the preview came first.
+    fixture.fetchItems.mockResolvedValue({ view: "conversation", epoch: 1, more: false, items: [{
+      kind: "turn", phase: "started", id: "t", turnId: "t", ts: 5,
+      turnInfo: { state: "running", startedAt: 5, hasDetails: true, revision: "r1", preview: "正在处理" },
+    }] });
     let acknowledge!: () => void;
     let resolveQueue!: (queue: CliQueue) => void;
     fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve) => {
@@ -1453,6 +1459,7 @@ describe("session pane", () => {
     expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "稍后", expect.objectContaining({ delivery: "queue" }));
     const expectSingleBubble = () => {
       expect(queueRows()).toHaveLength(1);
+      expect(transcript().textContent).toMatch(/正在处理[\s\S]*稍后[\s\S]*排队中/);
       expect(transcript().textContent?.split("稍后").length).toBe(2);
       expect(composer.querySelector(".na-queue-message")).toBeNull();
       return queueRows()[0];
@@ -1498,6 +1505,45 @@ describe("session pane", () => {
     expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
   });
 
+  it("keeps pending Codex prompts below the same stream through updates, a preview and withdrawal", async () => {
+    const row = session({ engine: "codex", state: "running" });
+    const key = row.key, turnId = "t";
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: true, revision: "r1", provisionalId: "a" };
+    const user = { ...userItem("u", 1, "检查账号"), turnId, turnInfo: info };
+    const reply = { ...assistantItem("a", 2, "正在查看"), turnId };
+    const first = queueEntry({ text: "先看本机", createdAt: 3 });
+    const second = queueEntry({ id: "q2", seq: 2, text: "再看其他设备", createdAt: 4 });
+    const queue = snapshotQueue({ sessionKey: key, entries: [first, second] });
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [user, reply] });
+    fixture.fetchQueue.mockResolvedValue(queue);
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const indicator = transcript().querySelector('.na-working-dots[data-kind="codex-step"]');
+    expect(indicator).not.toBeNull();
+    const expectOrder = (...progress: string[]) => {
+      const rows = [...transcript().querySelectorAll(".cli-msg")].map(node => node.textContent);
+      const expected = ["检查账号", ...progress, first.text, second.text];
+      expect(rows).toEqual(expected.map(text => expect.stringContaining(text)));
+      expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
+      expect(transcript().querySelectorAll(".na-byline")).toHaveLength(1);
+    };
+    expectOrder("正在查看", "输出中");
+    const preview = "正在查看账号列表";
+    await act(async () => socket.push({ type: "items", key, ...page, items: [{ ...reply, ts: 5, text: preview }] }));
+    expectOrder(preview, "输出中");
+    const anchor = { ...user, turnInfo: { ...info, revision: "r2", provisionalId: undefined, preview } };
+    await act(async () => socket.push({ type: "items", key, ...page, removeIds: [reply.id], items: [anchor] }));
+    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe(preview);
+    expectOrder(preview);
+    await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [second] } }));
+    expect(transcript().textContent).not.toContain(first.text);
+    expect(transcript().textContent).toMatch(/正在查看账号列表[\s\S]*再看其他设备/);
+    await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [] } }));
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
+  });
+
   it("renders annotations in the queue and keeps the guide between the streamed and resumed replies", async () => {
     const row = session({ state: "running" });
     const turnId = "t", key = row.key;
@@ -1506,17 +1552,22 @@ describe("session pane", () => {
     const page = { view: "conversation", epoch: 1, more: false };
     const info = { state: "running", startedAt: 1, hasDetails: true, revision: "1", preview: "正在核对" };
     const first = { ...userItem("u", 1, "检查版本"), turnId, turnInfo: info };
+    const later = queueEntry({ id: "q2", seq: 2, text: "稍后再查", createdAt: 3 });
     fixture.fetchItems.mockResolvedValue({ ...page, items: [first] });
-    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [entry] }));
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [entry, later] }));
     fixture.steerQueued.mockResolvedValue({ entry: { ...entry, status: "sent" } });
     await mount({ devices: [device()], sessions: [row] }, key);
     await act(async () => socket.open());
     const pill = () => transcript().querySelector(".na-sent-notes-pill");
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*排队中/);
     expect(queueRows()[0].textContent).not.toContain("引用「");
     await click(pill());
     expect(queueRows()[0].querySelector(".na-note-comment")?.textContent).toBe("请核对");
     await click(button("引导", queueRows()[0]));
-    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释/);
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*稍后再查/);
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
+    expect(queueRows()).toHaveLength(1);
+    await act(async () => socket.push({ type: "queue", queue: snapshotQueue({ entries: [] }) }));
     await act(async () => socket.push({ type: "items", key, ...page, reset: true, items: [
       { ...first, turnInfo: { ...info, revision: "2", preview: undefined, provisionalId: "b" } },
       { ...assistantItem("a", 3, "正在核对"), turnId },

@@ -1666,11 +1666,11 @@ private struct AgentTranscript: View {
         let chatEntries = queue?.entries.filter {
             !$0.isCompact && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
         } ?? []
-        let displayList = displayRows(display.rows, entries: chatEntries, epoch: t.epoch)
+        let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
+        let displayList = displayRows(display.rows, entries: chatEntries, epoch: t.epoch, live: live)
         let revisable = sent.isEmpty && echo == nil ? availableTarget(display.target, for: session) : nil
         let timelineTurns = display.turns
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: running) : Set<String>()
-        let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
         // The message bubble settles before the first live projection. Remember
         // the handoff even if a provisional reply later moves into the tool log.
         let waitID = direct.last?.id.uuidString ?? (model.echoes[key] == nil ? nil : key)
@@ -1695,6 +1695,13 @@ private struct AgentTranscript: View {
             return display.last == nil ? self.working : nil
         }()
         let liveTarget = live.map { CliAgentsModel.ExecutionTarget(key: key, turnId: $0.id, epoch: t.epoch) }
+        let progress = working.map { label in
+            AgentWorkingRow(engine: engine, label: label, byline: awaiting || !display.seenAssistant,
+                            preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
+                                { openExecution(target) }
+                            })
+        }
+        let progressBefore = live != nil && echo == nil && sent.isEmpty ? firstTrailingPendingID(displayList) : nil
         #if os(macOS)
         let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: displayList), query: findQuery) : []
         let findIndex: Int = {
@@ -1758,6 +1765,7 @@ private struct AgentTranscript: View {
                                     // Keep a single unconditional container so closing a live turn never
                                     // swaps view branches and destroys AgentReplyText translation state.
                                     VStack(alignment: .leading, spacing: 8) {
+                                        if entry.id == progressBefore { progress }
                                         if let message = entry.queuedMessage { queuedBubble(message) }
                                         if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                                         rendered(entry, conclusions: display.conclusions, translatable: translatable,
@@ -1801,12 +1809,7 @@ private struct AgentTranscript: View {
                                 }
                                 if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                if let working {
-                                    AgentWorkingRow(engine: engine, label: working, byline: awaiting || !display.seenAssistant,
-                                                    preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
-                                                        { openExecution(target) }
-                                                    })
-                                }
+                                if progressBefore == nil { progress }
                                 if let queue, queue.paused,
                                    queue.entries.contains(where: { !$0.isCompact && Self.isLive($0) }) || queue.compactEntry?.status == "pending",
                                    queue.compactEntry == nil || queue.compactEntry?.status != queue.pauseReason { pausedQueue(queue) }
@@ -2074,8 +2077,18 @@ private struct AgentTranscript: View {
         var edit: AgentRevision? = nil
     }
 
-    private func displayRows(_ rows: [DisplayRow], entries: [CliQueuedEntry], epoch: Int) -> [DisplayRow] {
-        var result = rowsWithQueue(rows, entries: entries)
+    // A guide or a new reply after a queued message starts a new stretch of output.
+    private func firstTrailingPendingID(_ rows: [DisplayRow]) -> String? {
+        var first: String?
+        for row in rows.reversed() {
+            guard row.queuedMessage?.isPending == true else { break }
+            first = row.id
+        }
+        return first
+    }
+
+    private func displayRows(_ rows: [DisplayRow], entries: [CliQueuedEntry], epoch: Int, live: CliConversationTurn?) -> [DisplayRow] {
+        var result = rowsWithQueue(rows, entries: entries, live: live)
         guard let revision, revision.target.key == key else { return result }
         let original = revision.original
         if epoch == revision.target.epoch, let index = result.firstIndex(where: { row in
@@ -2143,7 +2156,7 @@ private struct AgentTranscript: View {
     }
 
     /// Insert outgoing bubbles after grouping native turns. Enqueuing a message does not finish a reply.
-    private func rowsWithQueue(_ rows: [DisplayRow], entries: [CliQueuedEntry]) -> [DisplayRow] {
+    private func rowsWithQueue(_ rows: [DisplayRow], entries: [CliQueuedEntry], live: CliConversationTurn?) -> [DisplayRow] {
         let localQueue = pending.filter(\.queueSubmission)
         guard !localQueue.isEmpty || !guides.isEmpty || editing != nil || model.queueAnchors[key]?.isEmpty == false || entries.contains(where: Self.isLive) else { return rows }
         let guided = Set(guides.map(\.id))
@@ -2196,28 +2209,35 @@ private struct AgentTranscript: View {
             }
             messages.append(message)
         }
-        // AgentGuide already positioned each guide at the stream boundary. Only
-        // ordinary queued messages should use their original enqueue time.
+        // A pending message cannot precede the live stream. Keep the original
+        // enqueue times for delivered bubbles and for subsequent, distinct replies.
         messages += localQueue.filter { !matchedLocal.contains($0.id) }.map(AgentQueuedMessage.init)
         guard !messages.isEmpty else { return rows }
         messages.sort { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
         var result: [DisplayRow] = []
+        let streamEnd = live?.pendingQueueStart(in: rows) ?? 0
+        var deferred: [DisplayRow] = []
         var cursor = 0
-        func appendMessages(before ts: Int?) {
+        func appendMessages(before ts: Int?, at index: Int) {
             while cursor < messages.count, ts.map({ messages[cursor].at < $0 }) ?? true {
                 let message = messages[cursor]
                 let block = deliveredBlocks[message.id]
-                result.append(DisplayRow(id: message.id, byline: false, ts: message.at,
-                                         block: block, queuedMessage: block == nil ? message : nil))
+                let row = DisplayRow(id: message.id, byline: false, ts: message.at,
+                                     block: block, queuedMessage: block == nil ? message : nil)
+                if index < streamEnd && message.isPending { deferred.append(row) }
+                else { result.append(row) }
                 cursor += 1
             }
         }
         let noticeTimes = Dictionary(model.transcript(key).items.filter { $0.kind == .notice || $0.kind == .turn }.map { ($0.id, $0.ts) }, uniquingKeysWith: { _, last in last })
-        for row in rows where !replacedRows.contains(row.id) {
-            if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts) }
-            result.append(row)
+        for (index, row) in rows.enumerated() {
+            if !replacedRows.contains(row.id) {
+                if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts, at: index) }
+                result.append(row)
+            }
+            if index + 1 == streamEnd { result.append(contentsOf: deferred) }
         }
-        appendMessages(before: nil)
+        appendMessages(before: nil, at: rows.count)
         return result
     }
 

@@ -21,6 +21,22 @@ function advanceQueue(previous: readonly CliQueueEntry[], snapshot: readonly Cli
   return rows.sort((a, b) => a.seq - b.seq);
 }
 
+/** A provisional reply can get a newer timestamp on each chunk. Its preview
+ * is rendered after the projected records, including any captured guide. */
+function liveStreamEnd(items: readonly CliItem[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const info = items[i].turnInfo;
+    if (!info) continue;
+    if (info.state !== "running") return 0;
+    if (!info.provisionalId) return info.preview ? items.length : 0;
+    for (let j = items.length - 1; j > i; j--) {
+      if (items[j].id === info.provisionalId) return j + 1;
+    }
+    return i + 1;
+  }
+  return 0;
+}
+
 export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[] | undefined, items: readonly CliItem[], guided: ReadonlySet<string>) {
   const snapshot = entries ?? empty;
   const [editing, setEditing] = useState<ReadonlySet<string>>(() => new Set());
@@ -37,6 +53,7 @@ export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[
   const projection = useMemo(() => {
     const bubbles = new Map<string, CliQueueEntry>();
     const inserts = new Map<number, CliItem[]>();
+    const streamEnd = tracked.rows.some(entry => entry.status === "pending") ? liveStreamEnd(items) : 0;
     const matched = new Set<string>();
     const replaced = new Set<string>();
     let users: Array<{ item: Extract<CliItem, { kind: "user" }>; text: string }> | undefined;
@@ -59,8 +76,9 @@ export function useQueueTranscript(key: string, entries: readonly CliQueueEntry[
         }
       }
       if (!recorded) bubbles.set(id, entry);
-      const after = entry.createdAt ? items.findIndex(item => item.ts > entry.createdAt) : -1;
-      const index = after < 0 ? items.length : after;
+      const floor = entry.status === "pending" ? streamEnd : 0;
+      let index = entry.createdAt ? floor : items.length;
+      while (index < items.length && items[index].ts <= entry.createdAt) index++;
       const group = inserts.get(index) ?? [];
       // Keep placeholders out of command parsing and native turn calculations.
       group.push(recorded ?? { kind: "user", id, text: "", queued: true, ts: entry.createdAt });
