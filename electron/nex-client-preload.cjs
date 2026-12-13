@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld("nex", {
   openExternal: (url) => ipcRenderer.invoke("client:external", url),
   openPath: (target) => ipcRenderer.invoke("client:open-path", target),
   revealPath: (target) => ipcRenderer.invoke("client:reveal-path", target),
+  localMediaUrl: (target) => ipcRenderer.invoke("client:local-media-url", target),
   preferences: () => Promise.resolve({ openAtLogin: false, notifications: false }),
   quit: () => ipcRenderer.invoke("client:quit"),
   closeWindow: () => ipcRenderer.invoke("client:quit"),
@@ -38,6 +39,7 @@ contextBridge.exposeInMainWorld("nex", {
   checkUpdate: () => ipcRenderer.invoke("client:update-check"),
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
   copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
+  copyImage: (payload) => ipcRenderer.invoke("client:copy-image", payload),
   setContentProtection: (on) => ipcRenderer.invoke("client:content-protection", on),
   onUpdateState: (callback) => {
     if (typeof callback !== "function") return () => {};

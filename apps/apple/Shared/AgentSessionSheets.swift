@@ -628,6 +628,7 @@ struct NexBotThinkingRow: View {
 /// The user's message, as the transcript shows one.
 struct AgentEchoBubble: View {
     let text: String
+    var messageID: String? = nil
     var localImages: [CliImageUpload] = []
     let loadImage: (String) async throws -> Data
     var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -636,7 +637,7 @@ struct AgentEchoBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 40)
-            AgentImageMessage(text: text, localImages: localImages, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+            AgentImageMessage(text: text, messageID: messageID, localImages: localImages, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
         }
     }
 }

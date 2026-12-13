@@ -58,6 +58,7 @@ struct MessageRow: View {
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
     var hasJobReply = false
+    var onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)? = nil
     var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
     var onOpenStep: (ToolStep) -> Void = { _ in }
     var onOpenFile: ((String) -> Void)? = nil
@@ -107,7 +108,7 @@ struct MessageRow: View {
                         JobReportCard(message: message, workspace: workspace, open: { if let id = message.jobID { onOpenJob(id) } }, reply: onReplyJob, hasReply: hasJobReply) {
                             let pictures = AttachmentLink.embeddedImages(message.content)
                             if !pictures.isEmpty {
-                                AttachmentCards(links: pictures, workspace: workspace, conversation: workspace.conversation(for: message.botID), messageID: message.id)
+                                AttachmentCards(links: pictures, workspace: workspace, conversation: workspace.conversation(for: message.botID), messageID: message.id, onOpenImage: onOpenImage)
                             }
                         }
                         time.padding(.horizontal, 4)
@@ -180,7 +181,7 @@ struct MessageRow: View {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.caption).foregroundStyle(Theme.muted)
             }
             if !media.isEmpty {
-                AttachmentCards(links: media, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
+                AttachmentCards(links: media, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true, onOpenImage: onOpenImage)
             }
             if !split.body.isEmpty {
                 ChatMarkdown(source: split.body, hug: true)
@@ -212,7 +213,7 @@ struct MessageRow: View {
             let pictures = AttachmentLink.embeddedImages(message.content)
             let body = AttachmentLink.stripped(message.content)
             if !pictures.isEmpty {
-                AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id)
+                AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
             }
             if !body.isEmpty {
                 if quotable && !replied { reply(body).chatActionTrigger(message.id, active: $actionMessageID) }

@@ -232,6 +232,7 @@ private struct MessageList: View {
     @Binding var messageSelection: Set<String>?
     @State private var actionMessageID: String?
     let onOpenImage: (ChatImagePreview) -> Void
+    var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
     let onOpenVideo: (ChatVideoPreview) -> Void
     let onOpenTopic: (String) -> Void
     @Environment(UIState.self) private var ui
@@ -369,7 +370,12 @@ private struct MessageList: View {
                                     UnreadDivider()
                                 }
                                 MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
-                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
+                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply,
+                                           onOpenImage: onOpenImage,
+                                           onOpenGallery: { clickedLink, clickedImage, clickedData in
+                                               openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
+                                           },
+                                           onOpenVideo: onOpenVideo)
                                     .overlay {
                                         if message.id == focusedID {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
@@ -588,6 +594,63 @@ private struct MessageList: View {
         .chatFileLinks { AgentUI.shared.reader = (botID, $0) }
     }
 
+    private func openConversationGallery(messageID: String, link: AttachmentLink, image: NSImage, data: Data?) {
+        var galleryItems: [ChatImagePreviewItem] = []
+        var matchIndex = -1
+        for msg in conversation.messages {
+            if msg.isJobStart || msg.secretCard != nil || msg.role == "system" { continue }
+            if let dir = msg.a2aDirection, ["sent", "returned", "received", "replied"].contains(dir) { continue }
+            let links: [AttachmentLink] = msg.isFromUser
+                ? AttachmentLink.parse(msg.content).links.filter(\.isImage)
+                : AttachmentLink.embeddedImages(msg.content).filter(\.isImage)
+            for itemLink in links {
+                let isClicked = msg.id == messageID && itemLink.id == link.id
+                if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+                let itemName = itemLink.name.contains(".") ? itemLink.name : itemLink.name + ".png"
+                let conv = conversation
+                let msgID = msg.id
+                galleryItems.append(ChatImagePreviewItem(
+                    id: "\(msgID):\(itemLink.id)",
+                    initialImage: isClicked ? image : nil,
+                    initialAnimationData: isClicked ? data : nil,
+                    load: isClicked ? nil : {
+                        let bytes = try await conv.image(itemLink)
+                        guard let loaded = NSImage(data: bytes) else { throw ImageViewerError.unreadable }
+                        return (loaded, bytes)
+                    },
+                    copyData: {
+                        if let original = try? await conv.download(itemLink) { return original.data }
+                        return isClicked ? data : (try? await conv.image(itemLink))
+                    },
+                    save: {
+                        let original = try await conv.download(itemLink)
+                        let suggested = original.filename == "attachment" ? itemName : original.filename
+                        _ = try FilePanels.save(original.data, suggested: suggested)
+                    },
+                    delete: {
+                        try await conv.deleteImage(itemLink, messageID: msgID)
+                    }
+                ))
+            }
+        }
+        if galleryItems.isEmpty {
+            let itemName = link.name.contains(".") ? link.name : link.name + ".png"
+            let conv = conversation
+            onOpenImage(ChatImagePreview(image: image, animationData: data, copyData: {
+                if let original = try? await conv.download(link) { return original.data }
+                return data
+            }, save: {
+                let original = try await conv.download(link)
+                let suggested = original.filename == "attachment" ? itemName : original.filename
+                _ = try FilePanels.save(original.data, suggested: suggested)
+            }, delete: {
+                try await conv.deleteImage(link, messageID: messageID)
+            }))
+        } else {
+            onOpenImage(ChatImagePreview(items: galleryItems, initialIndex: max(0, matchIndex)))
+        }
+    }
+
     // MARK: Search
 
     private func searchEntries(from items: [ChatTimelineItem]) -> [TranscriptSearchEntry] {
@@ -719,6 +782,7 @@ private struct MessageRow: View {
     var groupEnd = true
     var hasJobReply = false
     let onOpenImage: (ChatImagePreview) -> Void
+    var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
     let onOpenVideo: (ChatVideoPreview) -> Void
     @Environment(UIState.self) private var ui
     @Environment(\.colorScheme) private var scheme
@@ -793,7 +857,7 @@ private struct MessageRow: View {
         if link.isVideo {
             VideoAttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenVideo)
         } else {
-            AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage)
+            AttachmentThumbnail(link: link, conversation: workspace.conversation(for: botID), messageID: message.id, onOpen: onOpenImage, onOpenGallery: onOpenGallery)
         }
     }
 

@@ -51,6 +51,14 @@ export function sharedFileBytes(root: string | undefined, target: string) {
   return { name: path.win32.basename(target), bytes: file.bytes };
 }
 
+/** Validates a local shared media file without reading it into memory, for Range streaming. */
+export function sharedFileMedia(root: string | undefined, target: string) {
+  const file = sharedFile(root, target, "metadata");
+  if (!file) throw new IdentityError(404, "共享目录中找不到该文件");
+  const name = path.win32.basename(target);
+  return { name, origin: file.origin, size: file.size, kind: fileKind(name) };
+}
+
 function snapshot(store: CoreStore, target: string, bot: string | null) {
   const calls = store.all(`SELECT arguments_json,result_json,target_id,created_at FROM tool_calls
     WHERE tool_name='device.read' AND status='succeeded' AND retention_stage=0 AND (? IS NULL OR bot_id=?)
@@ -105,7 +113,8 @@ export function filePreview(store: CoreStore, root: string | undefined, target: 
   const file = original ?? previous;
   if (!file) return { ...header, exists: false as const, content: "未在当前授权共享目录或最近读取记录中找到该文件。可在「设备网络」中配置后端允许读取的目录或让 Agent 调用 device.read 读取。" };
   const { size, updatedAt } = file;
-  const canDownload = !!original && size <= CLI_FILE_MAX_BYTES;
+  const streamableLocalMedia = typeof target === "string" && !!original && (kind === "video" || kind === "audio");
+  const canDownload = !!original && (size <= CLI_FILE_MAX_BYTES || streamableLocalMedia);
   if (previous && !textual(kind, name)) kind = "text";
   const truncated = previous?.truncated ?? size > CLI_FILE_VIEW_BYTES;
   const content = previous?.content ?? (original && textual(kind, name) ? decodeText(original.bytes.subarray(0, CLI_FILE_VIEW_BYTES), truncated) : "");

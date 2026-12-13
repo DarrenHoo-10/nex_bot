@@ -115,7 +115,7 @@ function QueueBubble({ entry, engine, steerLabel, onSteer, onEdit, onWithdraw, o
         <Action icon={Check} className="na-queue-save" type="submit" label="保存修改" disabled={busy || !!stale || !onEdit || !draft.text.trim()} />
       </div>
     </form> : <>
-      <UserMessageContent text={entry.text}/>
+      <UserMessageContent text={entry.text} messageKey={`queue:${entry.id}`}/>
       {!terminal && <div className="na-queue-tools" aria-busy={busy}>
         <output data-warning={entry.status === "uncertain" || entry.status === "failed" ? true : undefined}>{statusDetail ?? statusLabel}</output>
         {mutable && entry.status === "pending" && steerLabel && onSteer && <Action icon={CornerUpRight} label={steerLabel} disabled={busy}

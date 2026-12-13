@@ -67,6 +67,7 @@ struct AttachmentCards: View {
     let conversation: ConversationStore
     let messageID: String
     var trailing = false
+    var onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)? = nil
     @State private var loading: String?
     @State private var errorText: String?
     @Environment(Navigation.self) private var nav
@@ -89,11 +90,13 @@ struct AttachmentCards: View {
                     }, onFailure: { failedMedia.insert(link.id) })
                 } else if link.isImage {
                     ImageThumbnail(link: link, workspace: workspace, onOpen: { image, data in
-                        imagePreview = ImagePreview(image: image, animationData: data, prepareSave: {
-                            try await prepareShareURL(link)
-                        }, onDelete: {
-                            try await conversation.deleteImage(link, messageID: messageID)
-                        })
+                        if let onOpenImage {
+                            onOpenImage(messageID, link, image, data)
+                        } else {
+                            openLocalGallery(clickedLink: link, clickedImage: image, clickedData: data)
+                        }
+                    }, onCopy: { image, data in
+                        Task { await copyLink(link, fallbackImage: image, fallbackData: data) }
                     }, onSave: { Task { await save(link) } }, onFailure: { failedMedia.insert(link.id) })
                 }
                 else { card(link) }
@@ -106,6 +109,45 @@ struct AttachmentCards: View {
         .onDebugUI { cmd, arg in
             if cmd == "openattachment", let link = links.first(where: { arg.isEmpty || $0.name.contains(arg) }) { open(link) }
         }
+    }
+
+    private func copyLink(_ link: AttachmentLink, fallbackImage: UIImage?, fallbackData: Data?) async {
+        if let file = try? await workspace.downloadAttachment(id: link.id), ImageClipboard.copy(data: file.data) {
+            return
+        }
+        if let fallbackImage { _ = ImageClipboard.copy(image: fallbackImage, data: fallbackData) }
+    }
+
+    private func openLocalGallery(clickedLink: AttachmentLink, clickedImage: UIImage, clickedData: Data?) {
+        let imageLinks = links.filter { $0.isImage && !failedMedia.contains($0.id) }
+        let items: [ImagePreviewItem] = imageLinks.map { itemLink in
+            let isClicked = itemLink.id == clickedLink.id
+            return ImagePreviewItem(
+                id: "\(messageID):\(itemLink.id)",
+                initialImage: isClicked ? clickedImage : nil,
+                initialAnimationData: isClicked ? clickedData : nil,
+                load: isClicked ? nil : {
+                    let bytes = try await workspace.attachmentImage(id: itemLink.id)
+                    guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                    let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                    return (loaded, anim)
+                },
+                copyData: {
+                    if let file = try? await workspace.downloadAttachment(id: itemLink.id) { return file.data }
+                    return isClicked ? clickedData : (try? await workspace.attachmentImage(id: itemLink.id))
+                },
+                prepareSave: {
+                    try await prepareShareURL(itemLink)
+                },
+                onDelete: {
+                    try await conversation.deleteImage(itemLink, messageID: messageID)
+                }
+            )
+        }
+        let idx = imageLinks.firstIndex { $0.id == clickedLink.id } ?? 0
+        imagePreview = items.isEmpty
+            ? ImagePreview(image: clickedImage, animationData: clickedData, prepareSave: { try await prepareShareURL(clickedLink) }, onDelete: { try await conversation.deleteImage(clickedLink, messageID: messageID) })
+            : ImagePreview(items: items, initialIndex: idx)
     }
 
     private func card(_ link: AttachmentLink) -> some View {
@@ -220,6 +262,7 @@ struct ImageThumbnail: View {
     let link: AttachmentLink
     let workspace: WorkspaceStore
     let onOpen: (UIImage, Data?) -> Void
+    let onCopy: (UIImage?, Data?) -> Void
     let onSave: () -> Void
     let onFailure: () -> Void
     @State private var image: UIImage?
@@ -241,7 +284,10 @@ struct ImageThumbnail: View {
             }
         }
         .buttonStyle(.plain)
-        .contextMenu { Button { onSave() } label: { Label("存储图片", systemImage: "square.and.arrow.down") } }
+        .contextMenu {
+            Button { onCopy(image, animationData) } label: { Label("复制图片", systemImage: "doc.on.doc") }
+            Button { onSave() } label: { Label("下载图片", systemImage: "square.and.arrow.down") }
+        }
         .accessibilityLabel("图片 \(link.name)")
         .task(id: link.id) {
             do {
@@ -255,43 +301,117 @@ struct ImageThumbnail: View {
     }
 }
 
-/// What the picture viewer is showing. Closing the viewer and deleting the image are separate actions.
+struct ImagePreviewItem: Identifiable {
+    let id: String
+    var initialImage: UIImage? = nil
+    var initialAnimationData: Data? = nil
+    var load: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = nil
+    var copyData: (@MainActor () async throws -> Data?)? = nil
+    var prepareSave: (@MainActor () async throws -> URL)? = nil
+    var onDelete: (@MainActor () async throws -> Void)? = nil
+}
+
+/// What the picture viewer is showing. Supports single or multi-image previous/next browsing.
 struct ImagePreview: Identifiable {
     let id = UUID()
-    let image: UIImage
-    var animationData: Data? = nil
-    var prepareSave: (@MainActor () async throws -> URL)? = nil
-    let onDelete: @MainActor () async throws -> Void
+    let items: [ImagePreviewItem]
+    let initialIndex: Int
+
+    init(items: [ImagePreviewItem], initialIndex: Int = 0) {
+        self.items = items
+        self.initialIndex = items.isEmpty ? 0 : max(0, min(initialIndex, items.count - 1))
+    }
+
+    init(
+        image: UIImage,
+        animationData: Data? = nil,
+        copyData: (@MainActor () async throws -> Data?)? = nil,
+        prepareSave: (@MainActor () async throws -> URL)? = nil,
+        onDelete: (@MainActor () async throws -> Void)? = nil
+    ) {
+        self.items = [ImagePreviewItem(
+            id: UUID().uuidString,
+            initialImage: image,
+            initialAnimationData: animationData,
+            copyData: copyData,
+            prepareSave: prepareSave,
+            onDelete: onDelete
+        )]
+        self.initialIndex = 0
+    }
 }
 
 struct NativeImageViewer: View {
     let preview: ImagePreview
     @Environment(\.dismiss) private var dismiss
+    @State private var items: [ImagePreviewItem]
+    @State private var currentIndex: Int
+    @State private var loadedImages: [String: (image: UIImage, data: Data?)] = [:]
+    @State private var failedIDs: Set<String> = []
     @State private var deleting = false
     @State private var saving = false
+    @State private var copying = false
+    @State private var copied = false
     @State private var shareFile: SharedFile?
+    @State private var noticeText = ""
     @State private var errorText = ""
+
+    init(preview: ImagePreview) {
+        self.preview = preview
+        _items = State(initialValue: preview.items)
+        _currentIndex = State(initialValue: preview.initialIndex)
+    }
+
+    private var safeIndex: Int { items.isEmpty ? 0 : max(0, min(currentIndex, items.count - 1)) }
+    private var current: ImagePreviewItem? { items.isEmpty ? nil : items[safeIndex] }
+    private var hasMultiple: Bool { items.count > 1 }
+    private var hasPrev: Bool { hasMultiple && safeIndex > 0 }
+    private var hasNext: Bool { hasMultiple && safeIndex < items.count - 1 }
+
+    private func media(for item: ImagePreviewItem) -> (image: UIImage, data: Data?)? {
+        if let loaded = loadedImages[item.id] { return loaded }
+        if let image = item.initialImage { return (image, item.initialAnimationData) }
+        return nil
+    }
 
     var body: some View {
         ZStack {
             Theme.background.opacity(0.82).background(.ultraThinMaterial).ignoresSafeArea()
                 .onTapGesture { dismiss() }
-            ChatAnimatedImage(still: Image(uiImage: preview.image), data: preview.animationData, contentMode: .fit, maxPixels: 1280)
-                .padding(16)
-                .overlay(alignment: .topTrailing) {
+            if hasMultiple {
+                TabView(selection: $currentIndex) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        pageContent(item)
+                            .tag(idx)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .ignoresSafeArea(edges: .bottom)
+            } else if let current {
+                pageContent(current)
+            }
+
+            VStack {
+                HStack {
+                    Spacer()
                     HStack(spacing: 8) {
-                        if let prepareSave = preview.prepareSave {
-                            Button {
-                                guard !saving else { return }
-                                saving = true; errorText = ""
-                                Task { @MainActor in
-                                    defer { saving = false }
-                                    do { shareFile = SharedFile(url: try await prepareSave()) }
-                                    catch { errorText = coreMessage(error) }
-                                }
-                            } label: {
+                        Button { copyCurrent() } label: {
+                            Group {
+                                if copying { ProgressView().tint(.white) }
+                                else { Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 13, weight: .semibold)) }
+                            }
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.55), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(copying || deleting || current.flatMap(media(for:)) == nil)
+                        .accessibilityLabel("复制图片")
+
+                        if let prepareSave = current?.prepareSave {
+                            Button { save(prepareSave) } label: {
                                 Group {
-                                    if saving { ProgressView() }
+                                    if saving { ProgressView().tint(.white) }
                                     else { Image(systemName: "square.and.arrow.down").font(.system(size: 13, weight: .semibold)) }
                                 }
                                 .frame(width: 34, height: 34)
@@ -299,21 +419,23 @@ struct NativeImageViewer: View {
                                 .background(.black.opacity(0.55), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(saving)
-                            .accessibilityLabel("存储图片")
+                            .disabled(saving || deleting)
+                            .accessibilityLabel("下载图片")
                         }
-                        Button { remove() } label: {
-                            Group {
-                                if deleting { ProgressView() }
-                                else { Image(systemName: "trash").font(.system(size: 13, weight: .semibold)) }
+                        if current?.onDelete != nil {
+                            Button { remove() } label: {
+                                Group {
+                                    if deleting { ProgressView().tint(.white) }
+                                    else { Image(systemName: "trash").font(.system(size: 13, weight: .semibold)) }
+                                }
+                                .frame(width: 34, height: 34)
+                                .foregroundStyle(.white)
+                                .background(.black.opacity(0.55), in: Circle())
                             }
-                            .frame(width: 34, height: 34)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.55), in: Circle())
+                            .buttonStyle(.plain)
+                            .disabled(deleting)
+                            .accessibilityLabel("删除图片")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(deleting)
-                        .accessibilityLabel("删除图片")
                         Button { dismiss() } label: {
                             Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
                                 .frame(width: 34, height: 34)
@@ -323,26 +445,163 @@ struct NativeImageViewer: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("关闭图片预览")
                     }
-                    .offset(x: 6, y: -6)
+                    .padding(.top, 14).padding(.trailing, 16)
                 }
+                Spacer()
+            }
+
+            if hasMultiple {
+                HStack {
+                    Button { step(-1) } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
+                            .frame(width: 38, height: 38)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(hasPrev ? 0.52 : 0.2), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasPrev || deleting)
+                    .accessibilityLabel("上一张")
+                    Spacer()
+                    Button { step(1) } label: {
+                        Image(systemName: "chevron.right").font(.system(size: 15, weight: .semibold))
+                            .frame(width: 38, height: 38)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(hasNext ? 0.52 : 0.2), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasNext || deleting)
+                    .accessibilityLabel("下一张")
+                }
+                .padding(.horizontal, 12)
+
+                Text("\(safeIndex + 1) / \(items.count)")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 5)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 18)
+            }
+
             if !errorText.isEmpty {
                 Text(errorText).font(.caption).foregroundStyle(Theme.danger)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Theme.card, in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 28)
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 56 : 28)
+            } else if !noticeText.isEmpty {
+                Text(noticeText).font(.caption).foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 56 : 28)
             }
         }
         .statusBarHidden()
         .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
+        .onChange(of: currentIndex) { _, _ in
+            copied = false
+            errorText = ""
+        }
+    }
+
+    @ViewBuilder
+    private func pageContent(_ item: ImagePreviewItem) -> some View {
+        Group {
+            if let media = media(for: item) {
+                ChatAnimatedImage(still: Image(uiImage: media.image), data: media.data, contentMode: .fit, maxPixels: 1280)
+                    .padding(16)
+                    .contextMenu {
+                        Button { copyItem(item) } label: { Label("复制图片", systemImage: "doc.on.doc") }
+                        if let prepareSave = item.prepareSave {
+                            Button { save(prepareSave) } label: { Label("下载图片", systemImage: "square.and.arrow.down") }
+                        }
+                    }
+            } else if failedIDs.contains(item.id) {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo").font(.title2).foregroundStyle(Theme.muted)
+                    Text("无法加载图片").font(.footnote).foregroundStyle(Theme.muted)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: item.id) {
+            await loadIfNeeded(item)
+        }
+    }
+
+    private func step(_ delta: Int) {
+        guard !deleting, !items.isEmpty else { return }
+        let next = max(0, min(safeIndex + delta, items.count - 1))
+        guard next != safeIndex else { return }
+        withAnimation(.easeInOut(duration: 0.2)) { currentIndex = next }
+    }
+
+    @MainActor
+    private func loadIfNeeded(_ item: ImagePreviewItem) async {
+        guard item.initialImage == nil, loadedImages[item.id] == nil, let load = item.load else { return }
+        do {
+            let loaded = try await load()
+            guard !Task.isCancelled else { return }
+            loadedImages[item.id] = loaded
+            failedIDs.remove(item.id)
+        } catch {
+            if !Task.isCancelled { failedIDs.insert(item.id) }
+        }
+    }
+
+    private func copyCurrent() {
+        guard let current else { return }
+        copyItem(current)
+    }
+
+    private func copyItem(_ item: ImagePreviewItem) {
+        guard !copying, !deleting else { return }
+        copying = true; errorText = ""
+        Task { @MainActor in
+            defer { copying = false }
+            var copiedOK = false
+            if let copyData = item.copyData, let raw = try? await copyData() {
+                copiedOK = ImageClipboard.copy(data: raw)
+            }
+            if !copiedOK, let media = media(for: item) {
+                copiedOK = ImageClipboard.copy(image: media.image, data: media.data)
+            }
+            if copiedOK {
+                copied = true
+                noticeText = "已复制图片"
+                try? await Task.sleep(for: .seconds(1.8))
+                copied = false
+                if noticeText == "已复制图片" { noticeText = "" }
+            } else {
+                errorText = "复制图片失败"
+            }
+        }
+    }
+
+    private func save(_ prepareSave: @escaping @MainActor () async throws -> URL) {
+        guard !saving, !deleting else { return }
+        saving = true; errorText = ""
+        Task { @MainActor in
+            defer { saving = false }
+            do { shareFile = SharedFile(url: try await prepareSave()) }
+            catch { errorText = coreMessage(error) }
+        }
     }
 
     private func remove() {
-        guard !deleting else { return }
+        guard !deleting, let onDelete = current?.onDelete else { return }
+        let removingIndex = safeIndex
         deleting = true; errorText = ""
         Task { @MainActor in
             do {
-                try await preview.onDelete()
-                dismiss()
+                try await onDelete()
+                if items.count <= 1 {
+                    dismiss()
+                    return
+                }
+                items.remove(at: removingIndex)
+                currentIndex = max(0, min(removingIndex, items.count - 1))
+                deleting = false
             } catch {
                 errorText = coreMessage(error)
                 deleting = false

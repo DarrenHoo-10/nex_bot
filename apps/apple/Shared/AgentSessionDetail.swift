@@ -1561,6 +1561,7 @@ private struct AgentTranscript: View {
     @State private var activeTurnID: String?
     @State private var flashTurnID: String?
     @State private var flashTask: Task<Void, Never>?
+    @State private var imageGallery: AgentImageGallerySelection?
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var findOpen = false
@@ -1798,8 +1799,8 @@ private struct AgentTranscript: View {
                                         }
                                     }
                                 }
-                                if let echo { AgentEchoBubble(text: echo.text, localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                ForEach(sent) { AgentEchoBubble(text: $0.text, localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                                if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+                                ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
                                 if let working {
                                     AgentWorkingRow(engine: engine, label: working, byline: awaiting || !display.seenAssistant,
                                                     preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
@@ -1861,6 +1862,20 @@ private struct AgentTranscript: View {
                         }
                         .onChange(of: t.items.last(where: { $0.kind == .assistant })) { _, item in trackGuideStream(item) }
                         .onChange(of: t.items.last?.text.count) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .environment(\.openAgentImageGallery, AgentOpenImageGalleryAction { msgID, clickedPath, clickedData, clickedThumb in
+                            openSessionImageGallery(
+                                displayList: displayList,
+                                echo: echo,
+                                sent: sent,
+                                clickedMessageID: msgID,
+                                clickedPath: clickedPath,
+                                clickedData: clickedData,
+                                clickedThumbnail: clickedThumb
+                            )
+                        })
+                        .sheet(item: $imageGallery) { selection in
+                            AgentImageViewer(items: selection.items, initialIndex: selection.initialIndex)
+                        }
                         #if os(macOS)
                         .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
                             guard findOpen, let hit = activeFindMatch else { return }
@@ -2250,6 +2265,94 @@ private struct AgentTranscript: View {
         .font(.caption).frame(maxWidth: .infinity, alignment: .trailing)
     }
 
+    private func openSessionImageGallery(
+        displayList: [DisplayRow],
+        echo: AgentPendingSend?,
+        sent: [AgentPendingSend],
+        clickedMessageID: String?,
+        clickedPath: String,
+        clickedData: Data,
+        clickedThumbnail: CGImage
+    ) {
+        var galleryItems: [AgentGalleryImage] = []
+        var matchIndex = -1
+        let load = model.downloadImage
+        let loadOriginal = model.downloadOriginalImage
+
+        func appendImages(messageID: String, text: String, localImages: [CliImageUpload] = []) {
+            for local in localImages where !local.isVideo {
+                let localPath = local.id.uuidString
+                let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && localPath == clickedPath
+                if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+                let bytes = local.data
+                galleryItems.append(AgentGalleryImage(
+                    id: "\(messageID):local:\(localPath)",
+                    name: local.name,
+                    path: localPath,
+                    initialData: bytes,
+                    initialThumbnail: isClicked ? clickedThumbnail : nil,
+                    load: { _ in bytes }
+                ))
+            }
+            let (_, images) = AgentImageMessage.contents(of: text)
+            for item in images where !ChatAttachment.isVideoFileName(item.name) {
+                let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && item.path == clickedPath
+                if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+                galleryItems.append(AgentGalleryImage(
+                    id: "\(messageID):\(item.path)",
+                    name: item.name,
+                    path: item.path,
+                    initialData: isClicked ? clickedData : nil,
+                    initialThumbnail: isClicked ? clickedThumbnail : nil,
+                    load: load,
+                    loadOriginal: loadOriginal
+                ))
+            }
+        }
+
+        for row in displayList {
+            if let queued = row.queuedMessage {
+                appendImages(messageID: "queue:\(queued.id)", text: queued.text, localImages: queued.localImages)
+            }
+            if let block = row.block {
+                switch block {
+                case .user(let item):
+                    if CliTeamCard.parse(item.text) == nil {
+                        appendImages(messageID: item.id, text: item.userMessageText)
+                    }
+                case .assistant(let item):
+                    if CliTeamCard.parse(item.text) == nil {
+                        appendImages(messageID: item.id, text: item.text)
+                    }
+                case .activity, .notice:
+                    break
+                }
+            }
+        }
+        if let echo {
+            appendImages(messageID: "echo", text: echo.text, localImages: echo.localImages)
+        }
+        for pendingItem in sent {
+            appendImages(messageID: "sent:\(pendingItem.id.uuidString)", text: pendingItem.text, localImages: pendingItem.localImages)
+        }
+
+        if galleryItems.isEmpty {
+            galleryItems.append(AgentGalleryImage(
+                id: "\(clickedMessageID ?? ""):\(clickedPath)",
+                name: "图片",
+                path: clickedPath,
+                initialData: clickedData,
+                initialThumbnail: clickedThumbnail,
+                load: load,
+                loadOriginal: loadOriginal
+            ))
+            matchIndex = 0
+        } else if matchIndex < 0 {
+            matchIndex = galleryItems.firstIndex { $0.path == clickedPath } ?? 0
+        }
+        imageGallery = AgentImageGallerySelection(items: galleryItems, initialIndex: matchIndex)
+    }
+
     #if os(macOS)
     private func searchEntries(from displayList: [DisplayRow]) -> [TranscriptSearchEntry] {
         displayList.compactMap { row in
@@ -2516,7 +2619,7 @@ private struct AgentBlockView: View {
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
                 let text = item.userMessageText
-                let bubble = AgentImageMessage(text: text, linkSentFiles: sent, load: loadImage,
+                let bubble = AgentImageMessage(text: text, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                 HStack {
                     Spacer(minLength: 40)
@@ -2685,7 +2788,7 @@ private struct AgentReplyText: View {
     var body: some View {
         let showTranslation = translation != nil || currentStatus != .idle || (translate != nil && resolvedOfferManual)
         VStack(alignment: .leading, spacing: 4) {
-            AgentImageMessage(text: displayedText, markdown: true, load: load, loadOriginal: loadOriginal, loadVideo: loadVideo)
+            AgentImageMessage(text: displayedText, markdown: true, messageID: item.id, load: load, loadOriginal: loadOriginal, loadVideo: loadVideo)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let pages = footer?.pages, !pages.isEmpty { AgentPageCards(paths: pages) }
             if actions || showTranslation || footer?.open != nil || footer?.duration != nil {

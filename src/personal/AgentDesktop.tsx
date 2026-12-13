@@ -60,8 +60,8 @@ import { DictationButton } from "./dictation/DictationButton";
 import { ComposerControls } from "./components/ComposerControls";
 import { DocumentCard } from "./components/DocumentCard";
 import { replyLayout } from "./long-reply";
-import { MessageImages } from "./components/MessageImages";
-import { ImageLightbox } from "./components/ImageLightbox";
+import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "./components/MessageImages";
+import { ImageLightbox, type LightboxImageItem } from "./components/ImageLightbox";
 import { closeTopLayer } from "./android-back";
 import { isImageFileName, isVideoFileName, parseMessageMedia, type MessageFile, type MessageImage } from "./message-media";
 import { useModelChoice } from "./components/use-model-choice";
@@ -1574,8 +1574,9 @@ export function AgentDesktop() {
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
   const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
+  const [chatGallery, setChatGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(draftKey, !!messageSelection || !showingChat);
-  useEffect(() => setMessageSelection(null), [draftKey, showingChat]);
+  useEffect(() => { setMessageSelection(null); setChatGallery(null); }, [draftKey, showingChat]);
   const toggleSelected = useCallback((id: string) => setMessageSelection(current => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id); else next.add(id);
@@ -1685,6 +1686,51 @@ export function AgentDesktop() {
   }, [showingChat, chatFindOpen, chatFindQuery, chatFindMatches, chatFindMatchedIds, activeChatFindMatch, chatFindNavNonce, setFollowing]);
 
   const handleSecretChanged = useCallback(() => { void reload(); }, [reload]);
+  const galleryDataRef = useRef({ messages, optimisticMediaById, deleteMessageImage });
+  galleryDataRef.current = { messages, optimisticMediaById, deleteMessageImage };
+  const chatGalleryController = useMemo<ImageGalleryController>(() => ({
+    openImage({ messageKey, image, source }) {
+      const { messages: currentMessages, optimisticMediaById: optMap, deleteMessageImage: del } = galleryDataRef.current;
+      const items: LightboxImageItem[] = [];
+      let matchIndex = -1;
+      for (const m of currentMessages) {
+        if (m.kind === "finance-topic" || (m as { secret?: unknown }).secret) continue;
+        const msgId = str(m.id);
+        const jobId = str(m.job_id);
+        if (jobId && str(m.source_key).startsWith("job-start:")) continue;
+        const direction = str(m.a2a_direction);
+        if (direction === "sent" || direction === "returned" || direction === "received" || (direction === "replied" && m.role === "assistant")) continue;
+        const isJobReport = !!(jobId && m.job_state);
+        const parsed = isJobReport
+          ? parseMessageMedia(str(m.content).replace(/^后台任务「[^\n]*」\n?/, ""))
+          : parseMessageMedia(str(m.content), false, m.role === "user");
+        const opt = isJobReport ? undefined : optMap.get(msgId);
+        const rowImages = opt?.length ? [...opt, ...parsed.images] : parsed.images;
+        for (const item of rowImages) {
+          if (item.kind === "video") continue;
+          const itemKey = `${msgId}:${item.id}`;
+          const isClicked = (messageKey ? msgId === messageKey : true) && item.id === image.id;
+          if (isClicked && matchIndex < 0) matchIndex = items.length;
+          items.push(toLightboxImageItem(item, {
+            key: itemKey,
+            src: isClicked ? source : undefined,
+            onDelete: msgId.startsWith("optimistic:") ? undefined : () => del(msgId, item),
+          }));
+        }
+      }
+      if (!items.length) {
+        items.push(toLightboxImageItem(image, {
+          key: `${messageKey ?? ""}:${image.id}`,
+          src: source,
+          onDelete: messageKey && !messageKey.startsWith("optimistic:") ? () => del(messageKey, image) : undefined,
+        }));
+        matchIndex = 0;
+      } else if (matchIndex < 0) {
+        matchIndex = Math.max(0, items.findIndex((item) => item.key?.endsWith(`:${image.id}`)));
+      }
+      setChatGallery({ items, index: matchIndex });
+    },
+  }), []);
   const handleQuoteMessage = useCallback((message: RecordRow) => {
     const currentBots = botsRef.current;
     const currentBot = currentBots.find((entry) => entry.id === selected.current);
@@ -1909,6 +1955,7 @@ export function AgentDesktop() {
             }}
           />
         ) : null}
+        <ImageGalleryContext.Provider value={chatGalleryController}>
         <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
@@ -1935,6 +1982,7 @@ export function AgentDesktop() {
           {processing ? <NexBotProcessingRow name={str(bot?.name) || "Agent"} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
           </div>
         </div>
+        </ImageGalleryContext.Provider>
         </div>
 
         <div className="composer-dock">
@@ -2087,7 +2135,26 @@ export function AgentDesktop() {
     </aside> : null}
 
     {dialogOverlay}
-    {draftPreview ? <ImageLightbox kind={draftPreview.kind} src={draftPreview.src} alt={draftPreview.label} deleteLabel={draftPreview.kind === "video" ? "移除视频" : "移除图片"} onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
+    {chatGallery ? <ImageLightbox items={chatGallery.items} initialIndex={chatGallery.index} onClose={() => setChatGallery(null)}/> : null}
+    {draftPreview ? (draftPreview.kind === "video"
+      ? <ImageLightbox kind="video" src={draftPreview.src} alt={draftPreview.label} deleteLabel="移除视频" onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/>
+      : (() => {
+          const draftItems: LightboxImageItem[] = attachments
+            .filter((file): file is Attachment & { previewUrl: string } => Boolean(file.previewUrl && file.mediaKind !== "video"))
+            .map((file) => ({
+              key: file.id,
+              src: file.previewUrl,
+              name: file.name,
+              alt: file.name,
+              deleteLabel: "移除图片",
+              onDelete: () => removeDraftImage(file.previewUrl),
+            }));
+          const draftIndex = draftItems.findIndex((item) => item.src === draftPreview.src);
+          return draftItems.length
+            ? <ImageLightbox items={draftItems} initialIndex={Math.max(0, draftIndex)} onClose={() => setDraftPreview(undefined)}/>
+            : <ImageLightbox src={draftPreview.src} alt={draftPreview.label} deleteLabel="移除图片" onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/>;
+        })())
+      : null}
     </WorkspaceFrame>
   </div>;
   return <StatsCacheContext.Provider value={statsCache}>
@@ -2150,7 +2217,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
         {m.stream_progress ? <RichText value={str(m.stream_progress)} onPreviewFile={onPreviewFile}/> : null}
         {steps.length > 0 ? <div className="step-list">{steps.map((step) => <div className="step-item" key={step.id}><button type="button" className="step-row" aria-expanded={stepDetail?.id === step.id ? "true" : undefined} onClick={() => toggleStep(step)} title={stepDetail?.id === step.id ? "点击收起" : "点击展开详情"}><span className={`step-dot ${step.status}`}/><strong>{toolLabel(step.tool_name)}</strong>{step.summary ? <code>{step.summary}</code> : null}<small>{statuses[step.status] ?? step.status}</small></button>{stepDetail?.id === step.id ? <div className="step-detail"><ToolStepDetail tool={step.tool_name} item={stepDetail.item} loading={stepDetail.loading}/></div> : null}</div>)}</div> : null}
       </>}</MoreContent> : null}
-      <MessageImages images={images} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
+      <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
       {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
         {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
         {!!files?.length && <div className="message-files">

@@ -98,7 +98,7 @@ struct AgentQueuedBubble: View {
                         }
                     }
                 } else {
-                    AgentImageMessage(text: message.text, localImages: message.localImages, load: model.downloadImage,
+                    AgentImageMessage(text: message.text, messageID: "queue:\(message.id)", localImages: message.localImages, load: model.downloadImage,
                                       loadOriginal: model.downloadOriginalImage, loadVideo: model.downloadVideo)
                     if !caption.isEmpty {
                         HStack(spacing: 0) {

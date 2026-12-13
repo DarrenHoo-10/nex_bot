@@ -406,6 +406,12 @@ struct AgentFileViewer: View {
             case .image, .video, .audio, .pdf, .binary:
                 if let lines, mode == .source || original == nil {
                     AgentFileSource(lines: lines, line: ref.line, endLine: ref.endLine)
+                } else if let localURL = localMediaURL(for: view) {
+                    NativeFilePreview(
+                        kind: view.kind,
+                        original: original ?? FileOriginal(name: view.name) { try Data(contentsOf: localURL) },
+                        localMediaURL: localURL
+                    ).id(localURL)
                 } else if let original {
                     NativeFilePreview(kind: view.kind, original: original).id(original.id)
                 } else {
@@ -495,6 +501,19 @@ struct AgentFileViewer: View {
         UIPasteboard.general.string = absolutePath
         #endif
         notice = "已复制路径"
+    }
+
+    private func localMediaURL(for view: CliFileView) -> URL? {
+        #if os(macOS)
+        guard local, view.kind == .video || view.kind == .audio else { return nil }
+        let expanded = (view.path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: expanded)
+        #else
+        return nil
+        #endif
     }
 
     #if os(macOS)
@@ -597,6 +616,7 @@ struct FileSaveButton: View {
 struct NativeFilePreview: View {
     let kind: CliFileKind
     let original: FileOriginal
+    var localMediaURL: URL? = nil
     @State private var image: CGImage?
     @State private var vector: Image?
     @State private var player: AVPlayer?
@@ -634,6 +654,15 @@ struct NativeFilePreview: View {
     private func load() async {
         error = ""
         guard kind != .binary || CliFileRefs.isOfficeFile(original.name) else { error = "无法预览这种文件"; return }
+        if (kind == .video || kind == .audio), let localMediaURL {
+            guard CliFileRefs.kindByName(original.name) == kind else { error = "无法播放此文件"; return }
+            let asset = AVURLAsset(url: localMediaURL, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            guard !Task.isCancelled else { return }
+            guard playable else { error = "无法播放此文件"; return }
+            player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            return
+        }
         do {
             let data = try await original.read()
             try Task.checkCancellation()

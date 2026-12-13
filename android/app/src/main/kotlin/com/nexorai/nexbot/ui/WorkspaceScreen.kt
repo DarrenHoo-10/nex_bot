@@ -35,6 +35,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
@@ -74,6 +75,7 @@ import java.io.File
 import java.io.OutputStream
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 @OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -480,6 +482,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         finally { preparingDownload = false }
                         return@launch
                     }
+                    "copyImage" -> {
+                        val data = JSONObject(value)
+                        copyImageToClipboard(
+                            url = data.optString("url"),
+                            base64 = data.optString("base64"),
+                            mime = data.optString("mime"),
+                            name = data.optString("name").ifBlank { "图片" },
+                        )
+                    }
                     else -> error("不支持的操作")
                 }
                 reply(id, JSONObject().put("value", true))
@@ -529,6 +540,60 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
         }.invokeOnCompletion { current.discard() }
     }
+    private suspend fun copyImageToClipboard(url: String, base64: String, mime: String, name: String) {
+        val (bytes, resolvedMime) = withContext(Dispatchers.IO) {
+            if (url.isNotBlank()) {
+                val route = url.substringBefore('?')
+                require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "图片地址无效" }
+                val response = transport.streamMedia(url)
+                response.stream.use { input ->
+                    check(response.status == 200) { "读取图片失败" }
+                    val buffer = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val count = input.read(chunk)
+                        if (count < 0) break
+                        total += count
+                        check(total <= 25 * 1024 * 1024) { "图片超过 25 MB" }
+                        buffer.write(chunk, 0, count)
+                    }
+                    val raw = buffer.toByteArray()
+                    check(raw.isNotEmpty()) { "图片内容为空" }
+                    raw to response.contentType.substringBefore(';').trim()
+                }
+            } else {
+                require(base64.isNotBlank() && base64.length <= 36 * 1024 * 1024) { "图片内容无效" }
+                val raw = Base64.decode(base64, Base64.DEFAULT)
+                check(raw.isNotEmpty() && raw.size <= 25 * 1024 * 1024) { "图片超过 25 MB" }
+                raw to mime.substringBefore(';').trim()
+            }
+        }
+        val ext = when (resolvedMime.lowercase()) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/png" -> "png"
+            else -> when (name.substringAfterLast('.', "").lowercase()) {
+                "jpg", "jpeg" -> "jpg"
+                "webp" -> "webp"
+                "gif" -> "gif"
+                else -> "png"
+            }
+        }
+        val target = withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "clipboard")
+            dir.mkdirs()
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+            val file = File(dir, "nexbot-${UUID.randomUUID()}.$ext")
+            file.writeBytes(bytes)
+            file
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", target)
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        manager.setPrimaryClip(ClipData.newUri(context.contentResolver, "NexBot", uri))
+    }
+
     private fun copySensitive(value: String) {
         SensitiveClipboardCleaner.copyAndScheduleClear(context.applicationContext, value)
     }

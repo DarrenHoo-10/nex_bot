@@ -139,6 +139,7 @@ type Bridge = {
   saveFile?(name: string, content: string): Promise<unknown>;
   saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;
+  copyImage?(payload: { url?: string; base64?: string; mime?: string; name?: string }): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;
   ensureMicrophone?(): Promise<string>;
@@ -168,6 +169,7 @@ type Bridge = {
   /** NexAgent, on the computer that runs the session: open a file with its default app, or show it in its folder. */
   openPath?(path: string): Promise<{ ok: boolean; error?: string }>;
   revealPath?(path: string): Promise<{ ok: boolean; error?: string }>;
+  localMediaUrl?(path: string): Promise<{ ok: boolean; url?: string; error?: string }>;
 };
 export const desktop = typeof window === "undefined" ? undefined : (window as unknown as { nex?: Bridge }).nex;
 /** NexAgent runs in plain browsers, the Windows client (its UI keeps the Core origin and session, so the stream connects directly) and the Android app (native socket relay). */

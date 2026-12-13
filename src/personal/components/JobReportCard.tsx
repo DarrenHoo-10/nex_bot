@@ -37,7 +37,7 @@ export function JobReportCard({ message, job, hasReply, busy, renderContent, act
   return <>
     <article className={`job-card ${str(message.job_state)}`} data-job-id={jobId} data-tone={tone} data-message-id={str(message.id)}>
       <header><button type="button" className="job-card-title" onClick={() => actions.open(jobId)}>{title}</button>{stage ? <span className={`job-stage ${stage}`}>{jobStageLabels[stage] ?? stage}</span> : null}</header>
-      <MessageImages images={images} onDelete={onDeleteImage}/>
+      <MessageImages images={images} messageKey={str(message.id)} onDelete={onDeleteImage}/>
       {failure ? <div className="job-card-body"><p>{failure.lead}</p>{failure.rest ? <details className="job-card-detail"><summary>详细信息</summary><p>{failure.rest}</p></details> : null}</div>
         : text ? <div className="job-card-body">{renderContent(text)}</div> : null}
       {activeReport && job && (stage === "failed" || (stage === "review" && job.todoId)) ? <div className="actions">

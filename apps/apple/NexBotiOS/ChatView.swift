@@ -24,6 +24,7 @@ struct ChatView: View {
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
     @State private var actionMessageID: String?
+    @State private var imagePreview: ImagePreview?
     private let bottomID = "bottom"
 
     /// The search hit being viewed; the window around it replaces the latest messages.
@@ -57,6 +58,7 @@ struct ChatView: View {
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
             .sheet(item: $jobSheet) { JobDetailView(workspace: workspace, jobID: $0.id) }
+            .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
             .onAppear {
                 workspace.select(botID)
                 conv.isActive = isMainChatActive
@@ -230,6 +232,62 @@ struct ChatView: View {
         .overlay(alignment: .bottomTrailing) { jumpToBottomButton(conv, proxy: proxy) }
     }
 
+    private func openConversationGallery(conv: ConversationStore, messageID: String, link: AttachmentLink, image: UIImage, data: Data?) {
+        var galleryItems: [ImagePreviewItem] = []
+        var matchIndex = -1
+        for msg in conv.messages {
+            if msg.isJobStart || msg.secretCard != nil || msg.role == "system" { continue }
+            if let dir = msg.a2aDirection, ["sent", "returned", "received", "replied"].contains(dir) { continue }
+            let links: [AttachmentLink] = msg.isFromUser
+                ? AttachmentLink.parse(msg.content).links.filter(\.isImage)
+                : AttachmentLink.embeddedImages(msg.content).filter(\.isImage)
+            for itemLink in links {
+                let isClicked = msg.id == messageID && itemLink.id == link.id
+                if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+                let msgID = msg.id
+                let ws = workspace
+                galleryItems.append(ImagePreviewItem(
+                    id: "\(msgID):\(itemLink.id)",
+                    initialImage: isClicked ? image : nil,
+                    initialAnimationData: isClicked ? data : nil,
+                    load: isClicked ? nil : {
+                        let bytes = try await ws.attachmentImage(id: itemLink.id)
+                        guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                        let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                        return (loaded, anim)
+                    },
+                    copyData: {
+                        if let file = try? await ws.downloadAttachment(id: itemLink.id) { return file.data }
+                        return isClicked ? data : (try? await ws.attachmentImage(id: itemLink.id))
+                    },
+                    prepareSave: {
+                        let file = try await ws.downloadAttachment(id: itemLink.id)
+                        let name = file.filename == "attachment" ? (itemLink.picture ? itemLink.name + ".png" : itemLink.name) : file.filename
+                        return try TempFiles.write(file.data, name: name)
+                    },
+                    onDelete: {
+                        try await conv.deleteImage(itemLink, messageID: msgID)
+                    }
+                ))
+            }
+        }
+        if galleryItems.isEmpty {
+            let ws = workspace
+            imagePreview = ImagePreview(image: image, animationData: data, copyData: {
+                if let file = try? await ws.downloadAttachment(id: link.id) { return file.data }
+                return data
+            }, prepareSave: {
+                let file = try await ws.downloadAttachment(id: link.id)
+                let name = file.filename == "attachment" ? (link.picture ? link.name + ".png" : link.name) : file.filename
+                return try TempFiles.write(file.data, name: name)
+            }, onDelete: {
+                try await conv.deleteImage(link, messageID: messageID)
+            })
+        } else {
+            imagePreview = ImagePreview(items: galleryItems, initialIndex: max(0, matchIndex))
+        }
+    }
+
     @ViewBuilder
     private func transcriptHeader(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
         if focusedID != nil {
@@ -287,6 +345,9 @@ struct ChatView: View {
                 MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
+                           onOpenImage: { msgID, link, image, data in
+                               openConversationGallery(conv: conv, messageID: msgID, link: link, image: image, data: data)
+                           },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
                            onOpenFile: { path in openFile(path) },

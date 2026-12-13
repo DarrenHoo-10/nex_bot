@@ -61,6 +61,7 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
   const [reload, setReload] = useState(0);
   const [mode, setMode] = useState<FileMode>(target.ref.line ? "source" : "view");
   const [page, setPage] = useState<{ url: string; error?: string }>();
+  const [localMedia, setLocalMedia] = useState<{ path: string; url: string }>();
   // the open file takes over the conversation area in place: the iframe is not moved, so the page keeps its state
   const [full, setFull] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
@@ -99,6 +100,19 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
     return () => clearTimeout(timer);
   }, [notice]);
 
+  useEffect(() => {
+    if (!local || !desktop?.localMediaUrl || !view || (view.kind !== "video" && view.kind !== "audio")) {
+      setLocalMedia(undefined);
+      return;
+    }
+    let live = true;
+    const targetPath = view.path;
+    void desktop.localMediaUrl(targetPath)
+      .then((res) => { if (live) setLocalMedia(res.ok && res.url ? { path: targetPath, url: res.url } : undefined); })
+      .catch(() => { if (live) setLocalMedia(undefined); });
+    return () => { live = false; };
+  }, [local, view, reload]);
+
   const name = view?.name ?? (requested.split(/[\\/]/).filter(Boolean).pop() || requested);
   const meta = useMemo(() => view?.kind === "html" && view.content ? pageMeta(view.content) : undefined, [view]);
   useEffect(() => {
@@ -114,6 +128,8 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
   const switchable = view?.content !== undefined && hasRenderedSource(view.kind, view.name);
   const canOpenLocally = local && !!desktop?.openPath;
   const canFetchBytes = !!view && view.size <= CLI_FILE_MAX_BYTES;
+  const directLocalMediaUrl = view && localMedia?.path === view.path ? localMedia.url : undefined;
+  const canStreamMedia = !!view && (view.kind === "video" || view.kind === "audio") && (!!directLocalMediaUrl || !!view.streamable);
 
   async function localAction(action: "open" | "reveal") {
     setMenu(undefined);
@@ -145,13 +161,14 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
     const html = page?.error ? <div className="na-file-state" role="alert"><b>{page.error}</b></div>
       : page?.url ? <iframe key={page.url + reload} className="na-file-page" src={page.url} title={name} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer"/>
       : <div className="na-file-state" role="status">正在打开页面…</div>;
-    const fallback = <div className="na-file-state"><b>{canFetchBytes ? "无法预览此文件" : "文件超过 8 MB，请在电脑上打开"}</b><span>{size(view.size)}</span>
+    const fallback = <div className="na-file-state"><b>{canFetchBytes || canStreamMedia ? "无法预览此文件" : "文件超过 8 MB，请在电脑上打开"}</b><span>{size(view.size)}</span>
       <span className="na-file-state-actions">
         {canOpenLocally ? <button type="button" onClick={() => void localAction("open")}>用默认应用打开</button>
           : canFetchBytes && <FileDownload url={fileRawUrl(target.key, view.path, true)} name={name}/>}
       </span>
     </div>;
-    body = <FileContent key={`${view.path}:${reload}`} file={view} mode={mode} rawUrl={canFetchBytes ? fileRawUrl(target.key, view.path) : undefined}
+    const mediaRawUrl = directLocalMediaUrl ?? (canFetchBytes || canStreamMedia ? fileRawUrl(target.key, view.path) : undefined);
+    body = <FileContent key={`${view.path}:${reload}`} file={view} mode={mode} rawUrl={mediaRawUrl}
       line={target.ref.line} endLine={target.ref.endLine} page={html} onOpenFile={open} fallback={fallback}/>;
   }
 

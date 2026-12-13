@@ -7,7 +7,8 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
-import { MessageImages } from "../components/MessageImages";
+import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
+import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
@@ -79,8 +80,8 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
 
 export { CORE_STREAM_STABLE_MS } from "./use-core-reply";
 
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
-  source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
+export function ReplyText({ source, supplied, messageKey, local = true, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
+  source: string; supplied?: string; messageKey?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
   execution?: ReactNode;
   wrapContent?(body: ReactNode): ReactNode;
   /** shown under the text, above copy and branch (the turn's page cards) */
@@ -99,7 +100,7 @@ export function ReplyText({ source, supplied, local = true, core, actions, onBra
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
   const openFile = useSessionFileOpener();
   const body = <>
-    <MessageImages images={media.images} fitImage/>
+    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
   </>;
   const translationAction = translation || status !== "idle" || offerManual ? (
@@ -235,7 +236,7 @@ const BlockView = memo(function BlockView({
             // Image-only prompts have no text bubble. Keep preview as the primary action.
             if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
           }}>
-          <UserMessageContent text={fullUserText} toggle={toggle} expanded={!!selected}/>
+          <UserMessageContent text={fullUserText} messageKey={block.id} toggle={toggle} expanded={!!selected}/>
           {selected && <SentMessageActions text={fullUserText} onEdit={editableEpoch === undefined ? undefined : () =>
             selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } })}/>}
           {guideStatus && <small>{guideStatus}</small>}
@@ -247,6 +248,7 @@ const BlockView = memo(function BlockView({
       const reply = (
         <ReplyText
           wrapContent={wrapAnnotated}
+          messageKey={block.id}
           actions={actions}
           execution={execution}
           onBranch={handleBranch}
@@ -421,13 +423,13 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
 }
 
 /** A message the user sent that the session's records do not hold yet. */
-export function EchoMessage({ text, images }: MessageEcho) {
+export function EchoMessage({ text, images, messageKey }: MessageEcho & { messageKey?: string }) {
   const local = images?.map((file, index) => ({
     id: `local-${index}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
   }));
   return (
     <div className="cli-msg is-user" data-testid="cli-user-echo">
-      <UserMessageContent text={text} localImages={local}/>
+      <UserMessageContent text={text} localImages={local} messageKey={messageKey}/>
     </div>
   );
 }
@@ -1129,8 +1131,67 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }
   if (editRow && !placedEditor) renderedRows.push(editRow);
+  const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
+  useEffect(() => { setImageGallery(null); }, [sessionKey]);
+  const galleryRef = useRef({ turns, bubbles: outbox.bubbles, translations, echo: echoShown ? echo : undefined, tailPending });
+  galleryRef.current = { turns, bubbles: outbox.bubbles, translations, echo: echoShown ? echo : undefined, tailPending };
+  const galleryController = useMemo<ImageGalleryController>(() => ({
+    openImage({ messageKey, image, source }) {
+      const { turns: currentTurns, bubbles, translations: trans, echo: activeEcho, tailPending: pendingList } = galleryRef.current;
+      const galleryItems: LightboxImageItem[] = [];
+      let matchIndex = -1;
+      const pushImages = (key: string, list: readonly import("../message-media").MessageImage[]) => {
+        for (const item of list) {
+          if (item.kind === "video") continue;
+          const isClicked = (messageKey ? key === messageKey : true) && item.id === image.id;
+          if (isClicked && matchIndex < 0) matchIndex = galleryItems.length;
+          galleryItems.push(toLightboxImageItem(item, {
+            key: `${key}:${item.id}`,
+            src: isClicked ? source : undefined,
+          }));
+        }
+      };
+      for (const turn of currentTurns) {
+        for (const row of turn.blocks) {
+          const queued = bubbles.get(row.id);
+          if (queued) {
+            pushImages(`queue:${queued.id}`, parseMessageMedia(unwrapPastedContent(queued.text), true).images);
+            continue;
+          }
+          if (row.kind === "user") {
+            if (isInterruptRecord(row.item.text) || parseTeamCard(row.item.text)) continue;
+            const fullUserText = [row.item.text, ...(row.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !row.item.text.includes(path))].filter(Boolean).join("\n");
+            pushImages(row.id, parseMessageMedia(unwrapPastedContent(fullUserText), true).images);
+          } else if (row.kind === "assistant") {
+            if (parseTeamCard(row.item.text)) continue;
+            const shown = (trans && Object.hasOwn(trans, row.item.text) ? trans[row.item.text] : undefined) || row.item.text;
+            pushImages(row.id, parseMessageMedia(shown, true).images);
+          }
+        }
+      }
+      const pushEcho = (key: string, entry: MessageEcho) => {
+        const local = (entry.images ?? []).map((file, idx) => ({
+          id: `local-${idx}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
+        }));
+        const parsed = parseMessageMedia(unwrapPastedContent(entry.text), true).images;
+        pushImages(key, local.length ? [...local, ...parsed] : parsed);
+      };
+      if (activeEcho) pushEcho("echo", activeEcho);
+      for (const entry of pendingList) pushEcho(`pending:${entry.id}`, entry);
+
+      if (!galleryItems.length) {
+        galleryItems.push(toLightboxImageItem(image, { key: `${messageKey ?? ""}:${image.id}`, src: source }));
+        matchIndex = 0;
+      } else if (matchIndex < 0) {
+        matchIndex = Math.max(0, galleryItems.findIndex((item) => item.key?.endsWith(`:${image.id}`)));
+      }
+      setImageGallery({ items: galleryItems, index: matchIndex });
+    },
+  }), []);
+
   return (
     <SessionFileContext.Provider value={openFile}>
+      <ImageGalleryContext.Provider value={galleryController}>
       {dock?.host && selectedDetail && createPortal(selectedTurn ? (
         <ExecutionDetails key={JSON.stringify([sessionKey, transcript.epoch, selectedTurn.id, transcript.view])}
           stream={stream} target={selectedDetail} turn={selectedTurn} back={dock.back}/>
@@ -1156,8 +1217,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           </button> : null}
           {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
           {renderedRows}
-          {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
-          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
+          {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images} messageKey="echo"/> : null}
+          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images} messageKey={`pending:${entry.id}`}/>)}
           {queueNotice}
           {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
             preview={guidePreview(liveTurn, guides)}
@@ -1169,6 +1230,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         </div>
       </div>
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
+      {imageGallery ? <ImageLightbox items={imageGallery.items} initialIndex={imageGallery.index} onClose={() => setImageGallery(null)}/> : null}
+      </ImageGalleryContext.Provider>
     </SessionFileContext.Provider>
   );
 });

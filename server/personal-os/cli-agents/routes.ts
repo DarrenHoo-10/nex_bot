@@ -112,6 +112,8 @@ export interface CliRouteExtras {
   tokendance?: TokenDanceClient;
   /** Core device inventory mapper for deviceId <-> installationId enrichment */
   devices?: () => CoreDeviceEntry[];
+  /** Device ID of the computer hosting Core itself, when paired locally. */
+  hostDeviceId?: () => string | undefined;
 }
 
 export class CliAgentRoutes {
@@ -127,7 +129,7 @@ export class CliAgentRoutes {
   ) {
     this.translation = new CliTranslation(store);
     this.worktreeAliases = new CliWorktreeAliasStore(store);
-    this.files = new CliFiles(hub, store);
+    this.files = new CliFiles(hub, store, Date.now, extras.hostDeviceId);
   }
 
   /** Null when the path is not an Agent mode route. */

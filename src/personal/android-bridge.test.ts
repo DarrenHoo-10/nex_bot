@@ -120,6 +120,11 @@ it("delegates export and clipboard without exposing a session token", async () =
   const [id, action, value] = native.action.mock.calls[0];
   expect(action).toBe("save"); expect(JSON.parse(value)).toEqual({ name: "对话.md", content: "# 对话" });
   host.__nexReply(id, { value: true }); await result;
+  const copyImg = host.nex.copyImage({ url: "/api/attachments/img-1", name: "截图.png" });
+  const [copyId, copyAction, copyValue] = native.action.mock.calls[1];
+  expect(copyAction).toBe("copyImage");
+  expect(JSON.parse(copyValue)).toEqual({ url: "/api/attachments/img-1", name: "截图.png" });
+  host.__nexReply(copyId, { value: true }); await copyImg;
   expect(host.nex.token).toBeUndefined();
   expect(await host.nex.deviceState()).toEqual({ available: false });
 });

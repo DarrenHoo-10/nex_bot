@@ -10,7 +10,7 @@ import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-per
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
-import { localFileTarget } from "./nex-client-files.mjs";
+import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
 import { createClientFloat } from "./nex-client-float.mjs";
@@ -26,6 +26,8 @@ const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexo
 let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
 let floating, floatEpoch;
+const LOCAL_MEDIA_PREFIX = "/__nex-local-media/";
+const localMediaTokens = new Map();
 const floatOrigin = () => !quitting && saved && floatEpoch === loginEpoch ? origin : undefined;
 function resetFloat() {
   floatEpoch = undefined;
@@ -270,7 +272,21 @@ else {
       powerMonitor.on("resume", () => checkBackground(true));
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
-    installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin);
+    const handleLocalMedia = (req) => {
+      if ((req.method !== "GET" && req.method !== "HEAD") || !origin) return null;
+      let parsed;
+      try { parsed = new URL(req.url); } catch { return null; }
+      if (parsed.origin !== origin || !parsed.pathname.startsWith(LOCAL_MEDIA_PREFIX)) return null;
+      const entry = localMediaTokens.get(parsed.pathname.slice(LOCAL_MEDIA_PREFIX.length));
+      if (!entry) return new Response("Not found", { status: 404 });
+      return localMediaResponse(req, entry);
+    };
+    const installedLocalUi = installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin, handleLocalMedia);
+    if (!installedLocalUi) {
+      const protocolHandler = (req) => handleLocalMedia(req) ?? window.webContents.session.fetch(req, { bypassCustomProtocolHandlers: true });
+      window.webContents.session.protocol.handle("https", protocolHandler);
+      window.webContents.session.protocol.handle("http", protocolHandler);
+    }
     installClipboardImagePaste(window.webContents, clipboard, () => origin);
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
@@ -344,12 +360,12 @@ else {
     ipcMain.handle("client:forget-login", async (event) => {
       // Returning to the login screen (e.g. session expiry) stops the local executor without
       // revoking the device record on Core; explicit logout already calls client:device-stop.
-      validate(event); loginEpoch++; resetFloat(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
+      validate(event); loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
       saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
-      loginEpoch++; resetFloat(); await device?.stop({ revoke: true });
+      loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop({ revoke: true });
       if (saved) await request(saved.origin, "/api/auth/logout", {}, saved.token).catch(() => {});
       saved = undefined; origin = undefined; tray?.refresh();
       if (existsSync(credentials)) unlinkSync(credentials);
@@ -370,6 +386,19 @@ else {
       shell.showItemInFolder(file.path);
       return { ok: true };
     });
+    ipcMain.handle("client:local-media-url", async (event, value) => {
+      validate(event);
+      if (!origin) return { ok: false, error: "请先连接服务" };
+      const file = await localMediaTarget(value);
+      if (file.error) return { ok: false, error: file.error };
+      const token = randomBytes(24).toString("base64url");
+      localMediaTokens.set(token, file);
+      while (localMediaTokens.size > 24) {
+        const oldest = localMediaTokens.keys().next().value;
+        if (oldest !== undefined) localMediaTokens.delete(oldest);
+      }
+      return { ok: true, url: `${origin}${LOCAL_MEDIA_PREFIX}${token}` };
+    });
     ipcMain.handle("client:copy-sensitive", (event, value) => {
       if (!floating?.accepts(event)) validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");
@@ -378,6 +407,17 @@ else {
       if (sensitiveClipboardTimer) clearTimeout(sensitiveClipboardTimer);
       sensitiveClipboardTimer = setTimeout(() => { clearSensitiveClipboard(); }, 30_000);
       sensitiveClipboardTimer.unref?.();
+    });
+    ipcMain.handle("client:copy-image", (event, payload) => {
+      if (!floating?.accepts(event)) validate(event);
+      const base64 = typeof payload?.base64 === "string" ? payload.base64 : "";
+      if (!base64 || base64.length > 28 * 1024 * 1024) throw new Error("图片无效或过大");
+      const bytes = Buffer.from(base64, "base64");
+      if (!bytes.length || bytes.length > 20 * 1024 * 1024) throw new Error("图片无效或过大");
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) throw new Error("无法解析图片内容");
+      clipboard.writeImage(image);
+      return true;
     });
     ipcMain.handle("client:content-protection", (event, on) => {
       if (!floating?.accepts(event)) validate(event);

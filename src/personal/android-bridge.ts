@@ -156,6 +156,7 @@ export function installAndroidBridge() {
     saveFile: (name: string, content: string) => action("save", JSON.stringify({ name, content })),
     saveTranscriptPdf: (content: string) => action("saveTranscriptPdf", content),
     downloadAttachment: (url: string, name: string) => action("download", JSON.stringify({ url, name })),
+    copyImage: (payload: { url?: string; base64?: string; mime?: string; name?: string }) => action("copyImage", JSON.stringify(payload)),
     minimize: () => action("background"),
     workspaceReady: () => action("ready"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,

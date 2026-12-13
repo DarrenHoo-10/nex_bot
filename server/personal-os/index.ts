@@ -6,10 +6,10 @@ import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-sh
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
-import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes } from "./file-preview.ts";
+import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
@@ -426,7 +426,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) return null;
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -650,6 +650,29 @@ export async function createPersonalApp(options: AppOptions) {
       }
       response.writeHead(200, { ...headers, "Content-Length": bytes.length });
       response.end(request.method === "HEAD" ? undefined : bytes);
+    }
+    function streamLocalMediaFile(filePath: string, total: number, headers: Record<string, string | number>) {
+      const parsed = parseByteRange(typeof request.headers.range === "string" ? request.headers.range : undefined, total);
+      if (parsed.kind === "invalid") {
+        response.writeHead(416, { "Content-Range": `bytes */${total}`, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+        response.end();
+        return;
+      }
+      const start = parsed.kind === "range" ? parsed.start : 0;
+      const end = parsed.kind === "range" ? parsed.end : Math.max(0, total - 1);
+      const length = total === 0 ? 0 : end - start + 1;
+      const status = parsed.kind === "range" ? 206 : 200;
+      response.writeHead(status, {
+        ...headers,
+        "Accept-Ranges": "bytes",
+        "Content-Length": length,
+        ...(parsed.kind === "range" ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}),
+      });
+      if (request.method === "HEAD" || length === 0) { response.end(); return; }
+      const stream = createReadStream(filePath, { start, end });
+      stream.on("error", () => { if (!response.destroyed) response.destroy(); });
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
     }
     async function serveCliImage(fileId: string, authorized: () => Promise<boolean>, ownerSession?: string) {
       response.setHeader("Cache-Control", "private, no-store");
@@ -946,7 +969,21 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有使用 Agent 会话的权限" }); return; }
         const key = fileSessionKey(url.searchParams.get("key")), path = url.searchParams.get("path") ?? "";
         if (!key || !path || path.length > 4096) { json(response, 400, { error: "参数不合法", code: "invalid" }); return; }
-        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, url.searchParams.get("download") === "1")); return;
+        const download = url.searchParams.get("download") === "1";
+        if (!download) {
+          const localMedia = await cliRoutes.files.localMedia(String(session.id), key, path).catch(() => null);
+          if (localMedia) {
+            streamLocalMediaFile(localMedia.origin, localMedia.size, {
+              "Content-Type": localMedia.mime,
+              "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(localMedia.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; media-src 'self'; style-src 'unsafe-inline'",
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
+        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, download)); return;
       }
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
@@ -1185,11 +1222,25 @@ export async function createPersonalApp(options: AppOptions) {
       };
       if (isReadMethod && url.pathname === "/api/preview/raw") {
         if (!targetBot || !store.get("SELECT 1 FROM bots WHERE id=? AND status!='deleted'", targetBot)) throw new IdentityError(404, "助手不存在");
+        const download = url.searchParams.get("download") === "1";
+        if (!url.searchParams.has("attachmentId")) {
+          const media = sharedFileMedia(node.config?.root, text(url.searchParams.get("path"), 1024));
+          if (media.kind === "video" || media.kind === "audio") {
+            const inline = !download;
+            streamLocalMediaFile(media.origin, media.size, {
+              "Content-Type": inline ? fileMime(media.name) : "application/octet-stream",
+              "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(media.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
         const { name, bytes } = url.searchParams.has("attachmentId")
           ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), true)
           : sharedFileBytes(node.config?.root, text(url.searchParams.get("path"), 1024));
         const kind = fileKind(name);
-        const inline = url.searchParams.get("download") !== "1" && (kind === "image" || kind === "audio" || kind === "video");
+        const inline = !download && (kind === "image" || kind === "audio" || kind === "video");
         writeMediaBytes(bytes, {
           "Content-Type": inline ? fileMime(name) : "application/octet-stream",
           "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,

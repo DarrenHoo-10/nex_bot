@@ -27,6 +27,8 @@ export interface CliFileView {
   content?: string;
   format?: string;
   highlights?: FileSyntaxSpan[];
+  /** True when Core runs on the same computer and can stream media directly without the 8 MB RPC cap. */
+  streamable?: boolean;
 }
 
 /** The most of a text file the viewer shows. */

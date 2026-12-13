@@ -15,7 +15,7 @@ import { useAnchoredPopover } from "../components/anchored-popover";
 import { CliModelMenu, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { formatCompactTokens } from "../../lib/token-count";
-import { ImageLightbox } from "../components/ImageLightbox";
+import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
@@ -493,6 +493,29 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
     }
   }, [text]);
 
+  const [draftGalleryKey, setDraftGalleryKey] = useState<string | null>(null);
+  const draftImageItems: LightboxImageItem[] = [
+    ...extra.restored.flatMap((entry) =>
+      entry.kind === "image" && entry.previewUrl
+        ? [{
+            key: `restored:${entry.id}`,
+            src: entry.previewUrl,
+            name: entry.name,
+            alt: entry.name,
+          }]
+        : [],
+    ),
+    ...extra.files
+      .filter((entry) => isPickedImage(entry.file))
+      .map((entry) => ({
+        key: `file:${entry.id}`,
+        localFile: entry.file,
+        name: entry.file.name,
+        alt: entry.file.name,
+      })),
+  ];
+  const draftGalleryIndex = draftGalleryKey ? draftImageItems.findIndex((item) => item.key === draftGalleryKey) : -1;
+
   return (
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && companionsEnabled !== false ? (
@@ -504,16 +527,17 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
       {(extra.files.length > 0 || extra.restored.length > 0) && <div className="na-file-list">{extra.restored.map(entry=>{
         const remove=()=>changeExtra({...extra,restored:extra.restored.filter(item=>item.id!==entry.id)});
         if (entry.kind === "image" && entry.previewUrl) {
-          return <RestoredImageDraft key={entry.id} name={entry.name} src={entry.previewUrl} busy={busy} onRemove={remove}/>;
+          return <RestoredImageDraft key={entry.id} name={entry.name} src={entry.previewUrl} busy={busy} onOpen={()=>setDraftGalleryKey(`restored:${entry.id}`)} onRemove={remove}/>;
         }
         return <span key={entry.id} className="na-file-chip">{entry.kind === "video" ? <Film size={14}/> : <Paperclip size={14}/>}<span title={entry.name}>{entry.name}</span><button type="button" disabled={busy} aria-label={"移除 "+entry.name} onClick={remove}><X size={12}/></button></span>;
       })}{extra.files.map(entry=>{
         const remove=()=>changeExtra({...extra,files:extra.files.filter(f=>f.id!==entry.id)});
         // images and videos show only their thumbnail, which opens the lightbox; other files keep their name
         return isPickedVideo(entry.file)?<VideoDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
-          :isPickedImage(entry.file)?<ImageDraft key={entry.id} file={entry.file} busy={busy} onRemove={remove}/>
+          :isPickedImage(entry.file)?<ImageDraft key={entry.id} file={entry.file} busy={busy} onOpen={()=>setDraftGalleryKey(`file:${entry.id}`)} onRemove={remove}/>
           :<span key={entry.id} className="na-file-chip"><Paperclip size={14}/><span title={entry.file.name}>{entry.file.name}</span><button type="button" disabled={busy} aria-label={"移除 "+entry.file.name} onClick={remove}><X size={12}/></button></span>;
       })}</div>}
+      {draftGalleryIndex >= 0 ? <ImageLightbox items={draftImageItems} initialIndex={draftGalleryIndex} onClose={() => setDraftGalleryKey(null)}/> : null}
       {extra.goal!==null && <div className="na-goal-field"><Target size={15}/><label>目标<input autoFocus ref={goalField} aria-label="会话目标" placeholder="想持续完成什么？" value={extra.goal} disabled={busy} onChange={e=>changeExtra({...extra,goal:e.target.value})}/></label><button type="button" disabled={busy} aria-label="退出目标模式" onClick={()=>changeExtra({...extra,goal:null})}><X size={13}/></button></div>}
       {draft?.quote && <details className="na-selected-fragment"><summary><MessageSquareText size={14}/>1 个已选文本片段</summary><blockquote>{draft.quote}</blockquote></details>}
       {canTakeover && mode.kind === "blocked" ? (
@@ -768,22 +792,18 @@ function ContextRing({ usage }: { usage: CliContextUsage | undefined }) {
   </svg>;
 }
 
-function RestoredImageDraft({name,src,busy,onRemove}:{name:string;src:string;busy:boolean;onRemove():void}) {
-  const [open,setOpen]=useState(false);
+function RestoredImageDraft({name,src,busy,onOpen,onRemove}:{name:string;src:string;busy:boolean;onOpen():void;onRemove():void}) {
   return <span className="na-file-chip" data-image>
-    <button type="button" className="na-file-view" aria-label={"查看图片 "+name} title={name} onClick={()=>setOpen(true)}><img className="na-file-thumb" src={src} alt=""/></button>
+    <button type="button" className="na-file-view" aria-label={"查看图片 "+name} title={name} onClick={onOpen}><img className="na-file-thumb" src={src} alt=""/></button>
     <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+name} onClick={onRemove}><X size={11}/></button>
-    {open?<ImageLightbox src={src} alt={name} onClose={()=>setOpen(false)}/>:null}
   </span>;
 }
 
-function ImageDraft({file,busy,onRemove}:{file:File;busy:boolean;onRemove():void}) {
+function ImageDraft({file,busy,onOpen,onRemove}:{file:File;busy:boolean;onOpen():void;onRemove():void}) {
   const url = useLocalImageURL(file);
-  const [open,setOpen]=useState(false);
   return <span className="na-file-chip" data-image>
-    <button type="button" className="na-file-view" disabled={!url} aria-label={"查看图片 "+file.name} title={file.name} onClick={()=>setOpen(true)}>{url?<img className="na-file-thumb" src={url} alt=""/>:<ImagePlus size={16}/>}</button>
+    <button type="button" className="na-file-view" disabled={!url} aria-label={"查看图片 "+file.name} title={file.name} onClick={onOpen}>{url?<img className="na-file-thumb" src={url} alt=""/>:<ImagePlus size={16}/>}</button>
     <button type="button" className="na-file-remove" disabled={busy} aria-label={"移除 "+file.name} onClick={onRemove}><X size={11}/></button>
-    {open&&url?<ImageLightbox src={url} alt={file.name} onClose={()=>setOpen(false)}/>:null}
   </span>;
 }
 

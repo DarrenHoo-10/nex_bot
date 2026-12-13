@@ -122,8 +122,8 @@ function userAttachmentLinks(text: string): ReactNode {
   return nodes.length ? [...nodes, text.slice(start)] : text;
 }
 
-export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, toggle, expanded }: {
-  text: string; localImages?: readonly MessageImage[]; toggle?(): void; expanded?: boolean;
+export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, messageKey, toggle, expanded }: {
+  text: string; localImages?: readonly MessageImage[]; messageKey?: string; toggle?(): void; expanded?: boolean;
 }) {
   const openFile = useSessionFileOpener();
   const text = unwrapPastedContent(raw);
@@ -138,7 +138,7 @@ export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, t
   // without words they stand on their own
   const plain = parts.length === 0 || isPlainUserMessageParts(parts);
   return <>
-    {hasMedia ? <MessageImages images={images} fitImage/> : null}
+    {hasMedia ? <MessageImages images={images} fitImage messageKey={messageKey}/> : null}
     {bodyText ? (
       <div className="cli-bubble" data-media={hasMedia ? true : undefined} data-selectable={toggle ? "" : undefined}
         tabIndex={toggle ? 0 : undefined} role={toggle ? "button" : undefined} aria-expanded={toggle && expanded}

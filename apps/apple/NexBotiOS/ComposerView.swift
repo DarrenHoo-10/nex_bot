@@ -414,7 +414,23 @@ struct ComposerView: View {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
-                        draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
+                        let imageDrafts = conversation.attachments.filter { !$0.isVideo && $0.preview != nil }
+                        let items: [ImagePreviewItem] = imageDrafts.compactMap { draft in
+                            guard let bytes = draft.preview, let uiImage = UIImage(data: bytes) else { return nil }
+                            return ImagePreviewItem(
+                                id: draft.id,
+                                initialImage: uiImage,
+                                initialAnimationData: bytes,
+                                copyData: { bytes },
+                                onDelete: { conversation.removeAttachment(draft) }
+                            )
+                        }
+                        let idx = items.firstIndex { $0.id == file.id } ?? 0
+                        if !items.isEmpty {
+                            draftImage = ImagePreview(items: items, initialIndex: idx)
+                        } else {
+                            draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
+                        }
                     }
                 } label: {
                     ChatAnimatedImage(still: Image(uiImage: image), data: preview, contentMode: .fit, maxPixels: 192)
