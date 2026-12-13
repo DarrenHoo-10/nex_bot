@@ -747,7 +747,6 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
           floating={!!onFloatSent} holdField={!onFloatSent}
           disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
           canSend={!failedDraft && (!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>
-        {onFloatSent && <span className="float-send-hint">{sending ? "发送中…" : stopOnly ? "运行中" : queuesWhileBusy ? "排队发送" : "Enter 发送"}</span>}
         {/* one button: Stop while a turn runs and the box is empty, Send once there is something to send */}
         {stopOnly ? <button type="button" className="na-stop" aria-label={review?"中断":"停止"} title={review?"中断":"停止当前运行并暂停队列"} disabled={busy} onClick={() => void run(onInterrupt)}><Square size={12} fill="currentColor" strokeWidth={0}/></button> : null}
         {stopOnly ? null : <button type="submit" className="primary" aria-busy={sending || !!draft?.busy} title={sending?"正在处理…":queuesWhileBusy ? "排队发送" : "发送"} aria-label="发送" disabled={dictating || sending || !!failedDraft || !!draft?.busy || busy || !canSubmit || tooLarge} onMouseDown={(event) => event.preventDefault()}>{draft?.busy || (sending && !onUploadPreview) ? <LoaderCircle className="na-busy-icon" size={17}/> : <ArrowUp size={19}/>}</button>}

@@ -210,15 +210,12 @@ body.moving,body.moving *{user-select:none!important;cursor:grabbing!important}
 .fileInText{display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0;color:var(--sub)}
 .composeTools{display:flex;gap:4px;align-items:center;padding:2px 8px 8px}
 .composeTools .tool{width:31px;height:31px;color:var(--sub)}
-#mic{padding:0 8px;height:31px;gap:5px;border-radius:9px;font-size:13px;color:var(--sub);touch-action:none;-webkit-touch-callout:none}
-#mic .ico{width:16px;height:16px}
+#mic{margin-left:auto;touch-action:none;-webkit-touch-callout:none}
 #mic:hover{color:var(--accent);background:var(--soft)}
-#send,#voiceSend{margin-left:auto;border-radius:10px;width:32px;height:32px;background:var(--blue);color:var(--on-blue)}
+#send,#voiceSend{border-radius:10px;width:32px;height:32px;background:var(--blue);color:var(--on-blue)}
 #send:disabled{background:var(--inset);color:var(--muted)}
 #send:hover:not(:disabled),#voiceSend:hover{filter:brightness(.93)}
 #send .ico,#voiceSend .ico{width:19px;height:19px;stroke-width:2.4}
-#sendHint{font-size:11.5px;color:var(--muted);margin-left:auto;padding-right:5px}
-#sendHint:not([hidden])+#send{margin-left:0}
 #voice{padding:10px 11px 8px;color:var(--sub)}
 .voiceHead{display:flex;align-items:center;gap:7px;color:var(--accent);font-size:12px;font-weight:500}
 #voiceClock{color:var(--muted);font-variant-numeric:tabular-nums}
@@ -230,7 +227,6 @@ body.moving,body.moving *{user-select:none!important;cursor:grabbing!important}
 #voice .composeTools{padding:0;gap:8px}
 #toDraft{margin-left:auto;font-size:13px;background:var(--inset);color:var(--sub);border-radius:9px;height:32px;padding:0 12px}
 #toDraft:hover{background:var(--soft);color:var(--accent)}
-#voiceSend{margin-left:0}
 #resize{position:absolute;bottom:1px;right:1px;width:18px;height:18px;cursor:nwse-resize;touch-action:none}
 #resize:after{content:'';position:absolute;bottom:6px;right:3px;transform:rotate(-45deg);height:2px;width:9px;background:var(--line);border-radius:2px}
 #resize:hover:after{background:var(--muted)}
@@ -336,8 +332,7 @@ body.moving,body.moving *{user-select:none!important;cursor:grabbing!important}
             <textarea id="draft" rows="1" placeholder="回复消息…" aria-label="回复消息" spellcheck="false"></textarea>
             <div class="composeTools">
               <button class="tool" id="add" aria-label="添加附件" title="添加附件，也可以粘贴或拖入"><i data-icon="Plus"></i></button>
-              <button id="mic" title="点击或按住，体验模拟听写" aria-label="语音输入（模拟）"><i data-icon="Mic"></i>语音</button>
-              <span id="sendHint" hidden>Enter 发送</span>
+              <button class="tool" id="mic" title="点击或按住，体验模拟听写" aria-label="语音输入（模拟）"><i data-icon="Mic"></i></button>
               <button id="send" disabled aria-label="发送" title="发送 (Enter)"><i data-icon="ArrowUp"></i></button>
             </div>
           </div>
@@ -630,7 +625,6 @@ function paintThread(jump=true){
 function syncDraft(){
   const filled=Boolean(active.draft.trim()||active.files.length||active.choice!==-1);
   $('send').disabled=!filled||active.busy;
-  $('sendHint').hidden=!filled; $('sendHint').textContent=active.busy?'发送中…':'Enter 发送';
   field.placeholder=active.choice!==-1?'补充要求（可选）':'回复消息…';
   field.style.height='auto'; field.style.height=Math.max(33,field.scrollHeight+1)+'px';
   field.readOnly=active.busy;

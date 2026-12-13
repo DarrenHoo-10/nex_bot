@@ -687,7 +687,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         if (event.detail !== 0) return;
         if (hold.current) release("draft");
         else begin("accessible");
-      }}><Mic size={17}/>语音</button>
+      }}><Mic size={17} aria-hidden="true"/></button>
     {active && <span className="float-recording" role="group" aria-label="语音输入">
       <span className="float-voice-status"><Mic size={15}/>{finishing ? "识别中…" : "听写中"}
         <time>{String(Math.floor(elapsed / 60)).padStart(2, "0")}:{String(elapsed % 60).padStart(2, "0")}</time>{waveBars}</span>

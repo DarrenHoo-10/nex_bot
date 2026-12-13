@@ -130,8 +130,7 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
 .float-conversation .na-message-box textarea { flex-basis: 100%; min-height: 29px; max-height: min(25vh, 130px); line-height: 1.55; padding: 2px 4px; font-size: 14px; }
 .float-conversation .cli-composer-actions { display: flex; align-items: center; justify-content: start; width: 100%; gap: 3px; }
 .float-conversation .cli-composer-actions button { height: 31px; min-height: 31px; padding: 5px; border-radius: 8px; color: var(--float-sub); }
-.float-conversation .dictation-control .dictation-key { display: flex; width: auto; gap: 5px; padding: 4px 6px; font-size: 13px; }
-.float-conversation .float-send-hint { margin-left: auto; margin-right: 4px; color: var(--float-muted); font-size: 11px; white-space: nowrap; }
+.float-conversation .dictation-control { margin-left: auto; }
 .float-conversation .cli-composer-actions .primary { width: 32px; height: 32px; padding: 0; border-radius: 10px; background: #3264df; color: #fff; }
 .float-conversation .cli-composer-actions .primary:hover:enabled { background: #2352ca; }
 .float-conversation .cli-composer-actions .primary:disabled { background: var(--float-inset); color: var(--float-muted); }
