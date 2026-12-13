@@ -26,6 +26,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -136,6 +137,13 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().windowInsetsPadding(steadyInsets))
 }
 
+/** Keep the workspace at its layout scale. Content viewers handle their own zoom. */
+internal fun WebSettings.lockWorkspaceZoom() {
+    setSupportZoom(false)
+    builtInZoomControls = false
+    displayZoomControls = false
+}
+
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
 @SuppressLint("SetJavaScriptEnabled")
 internal class AndroidWorkspace(private val context: Context, private val repository: Repository, private val origin: String, coreOrigin: String) {
@@ -176,11 +184,12 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
 
     val web = WebView(context).apply {
+        settings.lockWorkspaceZoom()
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = true // Android's user-selected document handles.
-        settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.mediaPlaybackRequiresUserGesture = false
         settings.setSupportMultipleWindows(false)
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true)
