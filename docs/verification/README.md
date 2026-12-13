@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 消息修订、命令选择与 Hooks 审核 · 0.9.91 四端发布（2026-12-13）](nexagent-message-hooks-0991-release-20261213.md)
 - [今日用量统计、异步缓存与知识库 · 0.9.90 四端发布（2026-12-13）](stats-cache-0990-release-20261213.md)
 - [官网左上角 NexBot 矢量字样 · Core / Web 部署（2026-12-13）](homepage-wordmark-20261213.md)
 - [官网标语改为 Vibe Coding Anywhere · Core / Web 部署（2026-12-13）](homepage-tagline-anywhere-20261213.md)
