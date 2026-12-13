@@ -52,7 +52,7 @@ export function SkillPicker({ load, select, externalQuery, commands }: {
   const matches = matchingSkills([...rows.values()], search);
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-skill-result]:enabled"));
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-skill-result]:not(:disabled)"));
     if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
       event.preventDefault();
       buttons[0]?.click();

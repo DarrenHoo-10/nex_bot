@@ -388,7 +388,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
     if (text.trim() === "/") return;
     if (panel === "skill" && slashSearch) {
       if (formRef.current?.querySelector('.skill-picker[aria-busy="true"]')) return;
-      const first = formRef.current?.querySelector<HTMLButtonElement>("[data-skill-result]:enabled");
+      const first = formRef.current?.querySelector<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
       const query = text.slice(1).toLowerCase();
       // A fully typed command is ready to send. A skill may need a different
       // invocation prefix even when its full name was typed.
@@ -565,7 +565,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;
           if ((event.key === "ArrowDown" || event.key === "ArrowUp") && panel === "skill" && slashSearch) {
-            const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("[data-skill-result]:enabled");
+            const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
             const target = rows?.[event.key === "ArrowDown" ? 0 : rows.length - 1];
             if (target) { event.preventDefault(); target.focus(); }
           }

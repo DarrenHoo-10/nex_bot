@@ -89,6 +89,12 @@ it("lists only discovered rows, ranks commands like skills and never submits a s
   await type("/");
   expect([...container.querySelectorAll("[data-skill-result] strong")].map(row => row.textContent)).toEqual(["agent", "compare"]);
   expect(container.textContent).not.toContain("终端");
+  const down = () => new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+  await act(async () => { area().dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="agent"]'));
+  await act(async () => { document.activeElement!.dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="compare"]'));
+  await act(async () => { area().focus(); });
   await type("/com");
   await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
   expect(area().value).toBe("/compare ");
