@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, rememberSentPreview } from "../local-content-cache";
-import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
+import { assistantItem, device, permissionRequest, questionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
@@ -21,6 +21,7 @@ const fixture = vi.hoisted(() => ({
   startSession: vi.fn(),
   continueSession: vi.fn(),
   sendMessage: vi.fn(),
+  answerRequest: vi.fn(),
   stopSession: vi.fn(),
   resumeQueue: vi.fn(),
   editQueued: vi.fn(),
@@ -126,6 +127,7 @@ beforeEach(() => {
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
   for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "uploadAttachment", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  fixture.answerRequest.mockReset().mockResolvedValue({ outcome: "ok" });
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchTurnDetails.mockReset().mockResolvedValue({ items: [], more: false });
@@ -860,7 +862,7 @@ describe("session pane", () => {
   it("offers the design's composer controls outside the review fixture", async () => {
     await mount({ devices: [device()], sessions: [session({ state: "running", model: "claude-opus" })] }, "dev1:claude:s1");
     const box = container.querySelector("[data-testid=cli-composer]")!;
-    expect(box.querySelector("textarea")?.getAttribute("placeholder")).toBe("发消息，或输入 / 使用技能");
+    expect(box.querySelector("textarea")?.getAttribute("placeholder")).toBe("发消息，或输入 / 选择命令和技能");
     expect(box.querySelector('button[aria-label="添加"]')).not.toBeNull();
     expect(box.querySelector('button[aria-label="上下文用量"]')).not.toBeNull();
     expect(box.querySelector('button[aria-label="模型设置"]')?.querySelector('span')?.textContent).toBe("claude-opus");
@@ -969,35 +971,66 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")).toBeNull();
   });
 
-  it("offers edit-and-resend only for a fresh message nothing answered", async () => {
+  const regenerationDevice = () => device({ cliAgents: { ...device().cliAgents!, features: ["conversation", "regenerate"] } });
+  it("only exposes actions on the selected prompt and permits regeneration during partial output", async () => {
     const now = Date.now();
     fixture.fetchItems.mockResolvedValue({ more: false, items: [
-      { kind: "user", id: "u2", ts: now - 60_000, text: "太久了" },
-      { kind: "user", id: "u1", ts: now - 5_000, text: "已经答过" },
-      { kind: "assistant", id: "a1", ts: now - 4_000, text: "好的" },
-      { kind: "user", id: "u3", ts: now - 2_000, text: "刚发的" },
+      userItem("u1", now - 90_000, "已经答过"), assistantItem("a1", now - 89_000),
+      userItem("u2", now - 80_000, "还在回复"), assistantItem("a2", now, "部分输出"),
     ] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
     await flush();
     const users = [...container.querySelectorAll("[data-testid=cli-user]")];
-    expect(users.map((user) => [user.querySelector(".cli-bubble")?.textContent, !!user.querySelector(".na-edit-resend")]))
-      .toEqual([["太久了", false], ["已经答过", false], ["刚发的", true]]);
-    // no "你 · time" line over the user's own messages
-    expect(container.querySelector(".na-byline.is-user")).toBeNull();
+    expect(container.querySelector(".na-sent-actions")).toBeNull();
+    await click(users[0].querySelector(".cli-bubble")!);
+    expect(users[0].querySelectorAll(".na-sent-actions button")).toHaveLength(1);
+    await click(users[1].querySelector(".cli-bubble")!);
+    expect(users[0].querySelector(".na-sent-actions")).toBeNull();
+    expect(users[1].querySelectorAll(".na-sent-actions button")).toHaveLength(2);
+    await click(container.querySelector(".cli-transcript")!);
+    expect(container.querySelector(".na-sent-actions")).toBeNull();
   });
 
-  it("edit-and-resend takes the message out of the conversation and back into the box", async () => {
-    const now = Date.now();
-    fixture.fetchItems.mockResolvedValue({ more: false, items: [{ kind: "user", id: "u1", ts: now - 2_000, text: "做个贪吃蛇" }] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+  it("only submits on confirmation and leaves the composer draft intact", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [userItem("u1", Date.now(), "原来的问题")] });
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
     await flush();
-    await click(container.querySelector(".na-edit-resend")!);
-    expect(container.querySelector("[data-testid=cli-user]")).toBeNull();
-    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("做个贪吃蛇");
-    expect(container.querySelector(".na-revising")).toBeNull();
-    // clearing the box drops the edit: the message is back in place
-    await typeText(container.querySelector("textarea")!, "");
-    expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe("做个贪吃蛇");
+    const draft = container.querySelector("textarea")!;
+    await typeText(draft, "下一条消息");
+    const edit = async () => {
+      await click(container.querySelector("[data-testid=cli-user] .cli-bubble")!);
+      await click(container.querySelector('[aria-label="编辑并重新生成"]')!);
+    };
+    await edit();
+    expect(container.querySelector<HTMLTextAreaElement>(".na-regenerate textarea")?.value).toBe("原来的问题");
+    await click(container.querySelector('.na-regenerate button[type="button"]')!);
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    expect(fixture.interruptSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe("原来的问题");
+    await edit();
+    await typeText(container.querySelector(".na-regenerate textarea")!, "修改后的问题");
+    await click(container.querySelector('.na-regenerate button[type="submit"]')!);
+    expect(fixture.sendMessage).toHaveBeenCalledExactlyOnceWith("dev1:claude:s1", "修改后的问题", expect.objectContaining({ revisesMessageId: "u1", delivery: "send" }));
+    expect(fixture.interruptSession).not.toHaveBeenCalled();
+    expect(draft.value).toBe("下一条消息");
+  });
+
+  it("keeps the draft and reuses the request id when delivery is held", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [userItem("u1", Date.now(), "原问题")] });
+    fixture.sendMessage.mockResolvedValue({ status: "sent", delivery: "unconfirmed", held: true });
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+    await flush();
+    await click(container.querySelector("[data-testid=cli-user] .cli-bubble")!);
+    await click(container.querySelector('[aria-label="编辑并重新生成"]')!);
+    await typeText(container.querySelector(".na-regenerate textarea")!, "保留修改");
+    const confirm = () => click(container.querySelector('.na-regenerate button[type="submit"]')!);
+    await confirm();
+    expect(container.querySelector(".na-regenerate [role=status]")?.textContent).toContain("尚未收下");
+    expect(container.querySelector<HTMLTextAreaElement>(".na-regenerate textarea")?.value).toBe("保留修改");
+    expect(container.querySelector('[aria-label="复制草稿"]')).toBeTruthy();
+    await confirm();
+    expect(fixture.sendMessage.mock.calls[1]?.[2].requestId).toBe(fixture.sendMessage.mock.calls[0][2].requestId);
   });
 
   it("keeps model call errors in the conversation without opening a dialog", async () => {
@@ -1030,6 +1063,59 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")?.textContent).not.toContain("已送达");
   });
 
+  it.each(["session-first", "projection-first"])("keeps the same Claude animation from send through projected progress (%s)", async order => {
+    const row = session(), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [] });
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "查一下");
+    await click(container.querySelector('button[type="submit"]'));
+    const indicator = () => transcript().querySelector('.na-working-dots[data-kind="claude-ember"]');
+    const original = indicator();
+    expect(original).not.toBeNull();
+    const turnId = "u1", startedAt = Date.now();
+    const prompt = { ...userItem(turnId, startedAt, "查一下"), turnId };
+    const info = { startedAt, hasDetails: false, revision: "r1" };
+    const push = (state: string, ...extra: unknown[]) => act(async () => socket.push({ type: "items", key, ...page,
+      items: [{ ...prompt, turnInfo: { ...info, state } }, ...extra] }));
+    await push("ended"); // The transcript already contains the prompt, but discovery still says idle.
+    expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
+    expect(indicator()).toBe(original);
+    const running = () => act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    const live = () => push("running");
+    for (const update of order === "session-first" ? [running, live] : [live, running]) {
+      await update();
+      expect(indicator()).toBe(original);
+    }
+    const reply = { ...assistantItem("a1", startedAt + 1, "我先看看"), turnId };
+    await push("running", reply);
+    expect(indicator()).toBe(original);
+    await push("ended", { ...reply, replyPhase: "final" });
+    expect(indicator()).toBeNull();
+  });
+
+  it.each(["ended", "aborted", "failed"])("does not restart the indicator on a late send receipt after a turn %s", async state => {
+    const row = session(), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [] });
+    let finish!: () => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: "sent" }); }));
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "继续");
+    await click(container.querySelector('button[type="submit"]'));
+    const startedAt = Date.now();
+    const push = (phase: string) => act(async () => socket.push({ type: "items", key, ...page, items: [{
+      ...userItem("u1", startedAt, "继续"), turnId: "u1", turnInfo: { state: phase, startedAt, hasDetails: false, revision: "r1" },
+    }] }));
+    if (state === "ended") await push("running");
+    await push(state);
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+    await act(async () => finish());
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+  });
+
   it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {
     const row = surface === "terminal" ? session({ engine: "codex" })
       : session({ engine: "codex", liveIn: "desktop", terminal: undefined, sendVia: "daemon" });
@@ -1053,6 +1139,34 @@ describe("session pane", () => {
     expect(dots()).not.toBeNull();
     await act(async () => socket.push({ type: "items", key: row.key, items: [assistantItem("reply", Date.now(), "done")] }));
     expect(dots()).toBeNull();
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces Codex output dots with an unselected startup choice and submits only on confirmation", async () => {
+    const row = session({ engine: "codex" });
+    fixture.sendMessage.mockResolvedValueOnce({ status: "sent", delivery: "unconfirmed", nativeQueued: true });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "hello");
+    await click(container.querySelector('button[type="submit"]'));
+    expect(transcript().querySelector("[data-testid=cli-working]")).not.toBeNull();
+    const question = "Hooks need review\n5 hooks are new or changed.\nHooks can run outside the sandbox after you trust them.";
+    const labels = ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"];
+    const request = questionRequest({ key: row.key, tool: "TerminalPrompt", summary: "Hooks need review",
+      questions: [{ header: "Codex", question, options: labels.map(label => ({ label })), multiSelect: false, allowOther: false }],
+    });
+    await act(async () => socket.push({ type: "requests", key: row.key, requests: [request] }));
+    const card = container.querySelector("section.cli-pane .cli-request")!;
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+    expect(card.textContent).toContain("outside the sandbox");
+    const inputs = card.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    expect(inputs).toHaveLength(3);
+    expect(card.querySelector("input:checked")).toBeNull();
+    expect(button("提交", card)?.disabled).toBe(true);
+    await click(inputs[2]!);
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
+    await click(button("提交", card));
+    expect(fixture.answerRequest).toHaveBeenCalledWith(request.id, "allow", { [question]: labels[2] }, undefined);
     expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
   });
 
@@ -1362,6 +1476,40 @@ describe("session pane", () => {
     expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
   });
 
+  it("renders annotations in the queue and keeps the guide between the streamed and resumed replies", async () => {
+    const row = session({ state: "running" });
+    const turnId = "t", key = row.key;
+    const text = "引用「原文片段」\n注释：请核对";
+    const entry = queueEntry({ text, createdAt: 2 });
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: true, revision: "1", preview: "正在核对" };
+    const first = { ...userItem("u", 1, "检查版本"), turnId, turnInfo: info };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [first] });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [entry] }));
+    fixture.steerQueued.mockResolvedValue({ entry: { ...entry, status: "sent" } });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const pill = () => transcript().querySelector(".na-sent-notes-pill");
+    expect(queueRows()[0].textContent).not.toContain("引用「");
+    await click(pill());
+    expect(queueRows()[0].querySelector(".na-note-comment")?.textContent).toBe("请核对");
+    await click(button("引导", queueRows()[0]));
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释/);
+    await act(async () => socket.push({ type: "items", key, ...page, reset: true, items: [
+      { ...first, turnInfo: { ...info, revision: "2", preview: undefined, provisionalId: "b" } },
+      { ...assistantItem("a", 3, "正在核对"), turnId },
+      { ...userItem("echo", 4, text.replace("\n", "\r\n")), turnId },
+      { ...assistantItem("b", 5, "核对结果"), turnId },
+    ] }));
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().querySelectorAll(".na-sent-notes-pill")).toHaveLength(1);
+    expect(transcript().querySelectorAll("[data-testid=cli-assistant]")).toHaveLength(2);
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*核对结果/);
+    await click(pill());
+    expect(transcript().querySelector(".na-note-quote")?.textContent).toBe("原文片段");
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("请核对");
+  });
+
   it("renders a guide before acknowledgement and keeps one bubble through echo and split reset", async () => {
     const key = session().key;
     const reply = { kind: "assistant", id: "reply", text: "正在查", ts: 5 };
@@ -1391,6 +1539,43 @@ describe("session pane", () => {
     expect(messages()).toEqual(expected);
     await act(async () => socket.push({ type: "items", key, items: [guide] }));
     expect(messages()).toEqual(expected);
+  });
+
+  it("returns focus after saving a note and sends an annotation-only message on the next Enter", async () => {
+    const row = session({ state: "running" });
+    fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1), assistantItem("a", 2, "原文片段")], more: false });
+    fixture.createNote.mockImplementation(async (_key, note) => ({ ...note, version: 1 }));
+    fixture.sendMessage.mockResolvedValue({ messageId: "q1", queued: true, status: "pending" });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    const paragraph = transcript().querySelector('[data-testid="cli-assistant"] p')!;
+    const selection = window.getSelection()!;
+    await act(async () => {
+      const range = document.createRange();
+      range.selectNodeContents(paragraph);
+      range.getBoundingClientRect = () => new DOMRect(10, 20, 30, 10);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    await click(button("添加注释", document));
+    const note = document.querySelector<HTMLInputElement>('[aria-label="注释内容"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(note, "请核对");
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const enter = (options: KeyboardEventInit = {}) => act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }));
+    });
+    await enter({ isComposing: true });
+    expect(fixture.createNote).not.toHaveBeenCalled();
+    await enter();
+    expect(document.activeElement).toBe(container.querySelector('[data-testid=cli-composer] textarea'));
+    await enter({ repeat: true });
+    await enter({ shiftKey: true });
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    await enter();
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "引用「原文片段」\n注释：请核对", expect.objectContaining({ delivery: "queue" }));
   });
 
   it("closes sent annotations on blank space but keeps the detail and trigger interactive", async () => {

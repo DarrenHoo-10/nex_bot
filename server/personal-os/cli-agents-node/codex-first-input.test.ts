@@ -32,6 +32,7 @@ describe("Codex empty input box", () => {
     ["dialog", ["› 1. Yes", "  2. No", prompt, status, hints]],
     ["dialog", [prompt, status, "  1. Trust and continue", hints]],
     ["dialog", [prompt, status, hints, "Enter to confirm · Esc to cancel"]],
+    ["dialog", ["  enter confirm · esc skip", prompt, status, hints]],
     ["selection", ["Text selection · Enter to copy · Esc to cancel", prompt, status, hints]],
     ["working", ["Working · esc to interrupt", prompt, status, hints]],
     ["draft", ["› unsent words", status, hints]],

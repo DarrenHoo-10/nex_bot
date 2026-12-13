@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type SVGProps, type PointerEvent } from "react";
 import { ArrowDownRight, ArrowUpRight, CheckCircle2, CircleAlert, ChevronRight, Monitor, RefreshCw, Sparkles } from "lucide-react";
 import type {
   CliStatsBreakdownItem,
@@ -36,11 +36,31 @@ function plotX(e: PointerEvent<SVGSVGElement>) {
   return new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse()).x;
 }
 
-function moveCursor(event: KeyboardEvent, index: number, count: number, select: (idx: number) => void) {
-  const next: Record<string, number> = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: count - 1 };
-  if (!Object.hasOwn(next, event.key)) return;
-  event.preventDefault();
-  select(Math.max(0, Math.min(count - 1, next[event.key])));
+function plotInteractions(index: number, count: number, select: (idx: number | null) => void,
+  inspect: (event: PointerEvent<SVGSVGElement>) => void): SVGProps<SVGSVGElement> {
+  return {
+    onPointerDown(event) {
+      // Some WebViews match :focus-visible even on a tapped SVG. Keep focus for
+      // arrow keys and blur dismissal, but let the point itself mark a tap.
+      event.currentTarget.dataset.pointerFocus = "";
+      event.currentTarget.focus({ preventScroll: true });
+      inspect(event);
+    },
+    onPointerMove: inspect,
+    onPointerLeave(event) { if (event.pointerType === "mouse") select(null); },
+    onPointerCancel() { select(null); },
+    onBlur(event) {
+      delete event.currentTarget.dataset.pointerFocus;
+      select(null);
+    },
+    onKeyDown(event) {
+      delete event.currentTarget.dataset.pointerFocus;
+      const next: Record<string, number> = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: count - 1 };
+      if (!Object.hasOwn(next, event.key)) return;
+      event.preventDefault();
+      select(Math.max(0, Math.min(count - 1, next[event.key])));
+    },
+  };
 }
 
 const STRUCTURE_SEGMENTS = [
@@ -310,12 +330,8 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
             aria-label={`Token 用量趋势，共 ${compactTokens(headlineTotal)} Token`}
             aria-valuemin={0} aria-valuemax={axis.points.length - 1} aria-valuenow={Math.max(0, activeIdx)}
             aria-valuetext={activePoint ? `${activePoint.bucket} · ${compactTokens(activePoint.totalTokens)} Token` : undefined}
-            onKeyDown={(e) => moveCursor(e, activeIdx, axis.points.length, setHoveredIdx)}
-            onFocus={() => setHoveredIdx((current) => current ?? 0)} onBlur={() => setHoveredIdx(null)}
-            onPointerMove={handlePointer}
-            onPointerDown={handlePointer}
-            onPointerLeave={(e) => { if (e.pointerType === "mouse") setHoveredIdx(null); }}
-            onPointerCancel={() => setHoveredIdx(null)}
+            {...plotInteractions(activeIdx, axis.points.length, setHoveredIdx, handlePointer)}
+            onFocus={() => setHoveredIdx((current) => current ?? 0)}
           >
             <defs>
               <linearGradient id={`na-traj-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -327,7 +343,7 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
             {(maxVal > 1 ? [0, 0.5, 1] : [0, 1]).map((ratio) => (
               <g key={ratio}>
                 <line x1={left - 10} x2={svgWidth - 2} y1={valY(maxVal * ratio)} y2={valY(maxVal * ratio)} stroke="var(--na-line)" />
-                <text x={left - 14} y={valY(maxVal * ratio) + 4} textAnchor="end" fill="var(--na-muted)" fontSize="11.5">
+                <text x={left - 14} y={valY(maxVal * ratio) + 4} textAnchor="end" fill="var(--na-muted)" fontSize="var(--stats-caption)">
                   {compactTokens(maxVal * ratio)}
                 </text>
               </g>
@@ -400,10 +416,10 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
                   aria-hidden="true"
                 >
                   <rect x="-48" width="96" height="42" rx="8" fill="var(--na-paper)" stroke="var(--na-line)" />
-                  <text y="17" textAnchor="middle" fill="var(--na-ink)" fontSize="12.5" fontWeight="700">
+                  <text y="17" textAnchor="middle" fill="var(--na-ink)" fontSize="var(--stats-body)" fontWeight="600">
                     {compactTokens(activePoint.totalTokens)}
                   </text>
-                  <text y="33" textAnchor="middle" fill="var(--na-muted)" fontSize="11.5">
+                  <text y="33" textAnchor="middle" fill="var(--na-muted)" fontSize="var(--stats-caption)">
                     {pointTooltipTime(activePoint.bucket, activePoint.time)}
                   </text>
                 </g>
@@ -417,7 +433,7 @@ export function TokenTrajectoryCard({ points, summary, granularity, unavailable,
                 y={height - 6}
                 textAnchor={axis.ticks.length === 1 ? "middle" : idx === 0 ? "start" : idx === axis.ticks.length - 1 ? "end" : "middle"}
                 fill="var(--na-muted)"
-                fontSize="11.5"
+                fontSize="var(--stats-caption)"
               >
                 {tick.label}
               </text>
@@ -794,9 +810,7 @@ export function InteractiveModelsTrendChart({ points, breakdown, view }: {
         <svg className="na-trend-chart" viewBox={`0 0 ${width} ${height}`} height={height}
           role="slider" tabIndex={0} aria-readonly="true" aria-label={`${title}趋势`} aria-valuemin={0}
           aria-valuemax={last} aria-valuenow={index} aria-valuetext={`${point.bucket} · ${activeValue}`}
-          onKeyDown={(e) => moveCursor(e, index, points.length, setCursor)} onBlur={() => setCursor(null)}
-          onPointerMove={inspect} onPointerDown={inspect} onPointerCancel={() => setCursor(null)}
-          onPointerLeave={(e) => { if (e.pointerType === "mouse") setCursor(null); }}>
+          {...plotInteractions(index, points.length, setCursor, inspect)}>
           {(max > 1 ? [0, 0.5, 1] : [0, 1]).map((ratio) => (
             <g key={ratio}>
               <line x1={left} x2={width - 10} y1={y(max * ratio)} y2={y(max * ratio)} stroke="var(--na-line)" />

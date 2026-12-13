@@ -7,7 +7,7 @@ import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, uploadAttachment, type SendResult } from "./api";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
-import {attachmentPreview,attachmentReferences,extractRestoredAttachments,getExtras,isPickedImage,isPickedMedia,isPickedVideo,recallSent,rememberSent,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
+import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,isPickedMedia,isPickedVideo,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
 import { useLocalImageURL } from "../use-persistent-preview";
 import { composerMode } from "./session-model";
 import { SkillPicker } from "../components/SkillPicker";
@@ -20,9 +20,7 @@ import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 
-// Keep the command chip with its focus text across session switches: the focus
-// must never come back as an ordinary message draft.
-const drafts = new Map<string, { text: string; compact?: boolean }>();
+const drafts = new Map<string, { text: string }>();
 
 // A send can finish while the popup is collapsed or looking at a different chat.
 // Keep its outcome in this renderer until its own composer can consume it.
@@ -80,6 +78,7 @@ export const ATTACH_MAX = 8 * 1024 * 1024;
 
 export interface ComposerProps {
   draft?: SideDraftOptions;
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
   /** a new session: same box, sending starts it */
   starter?: ComposerStarter;
   /** what the session's computer supports (Core's device view); absent for older executors */
@@ -100,9 +99,6 @@ export interface ComposerProps {
   onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
-  /** an edit-and-resend the transcript asked for; null closes it */
-  revision?: { messageId: string; text: string } | null;
-  onCancelRevision?(): void;
   steerQuestionId?: string;
   interruptWaiting?: boolean;
   /** an open session's permission modes (its CLI's own), chosen from the + menu; `pending` until the CLI took the choice */
@@ -117,7 +113,7 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, revision=null, onCancelRevision, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -133,13 +129,14 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
   const [slashSearch, setSlashSearch] = useState(false);
   const skillKey = starter ? undefined : session.key;
   const previewSkills = review?.skills;
-  const canListSkills = !!previewSkills || features?.includes("skills");
+  const canListSkills = !!previewSkills || (features?.includes("skills") && (session.engine !== "agy" || session.sendVia === "acp"));
+  const commands = starter || draft || review ? undefined : session.commands;
   const loadSkills = useCallback(async (signal: AbortSignal) => {
     if (previewSkills) return previewSkills.map(name => ({ name: name.replace(/^[/\u0024]/, ""), description: "" }));
     if (!canListSkills && slashSearch) return [];
     if (!canListSkills) throw new Error("请更新会话所在电脑的客户端后使用技能");
     const rows = await fetchSkills(session.deviceId, session.engine, session.cwd, skillKey, signal);
-    return session.engine === "claude" ? rows.filter(row => row.name.toLowerCase() !== "compact") : rows;
+    return slashSearch ? rows : rows.filter(row => !("kind" in row));
   }, [previewSkills, canListSkills, slashSearch, session.deviceId, session.engine, session.cwd, skillKey]);
   const [skill,setSkill]=useState("");
   const [editingNote,setEditingNote]=useState<{id:string;body:string}|null>(null);
@@ -151,7 +148,8 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
   const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const [dictating, setDictating] = useState(false);
-  const draftRef=useRef<HTMLTextAreaElement>(null);
+  const localInput = useRef<HTMLTextAreaElement>(null);
+  const draftRef = inputRef ?? localInput;
   const formRef=useRef<HTMLFormElement>(null);
   const contextPanel = useRef<HTMLDivElement>(null);
   useAnchoredPopover(
@@ -183,7 +181,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
     document.addEventListener("click",dismiss,true);
     document.addEventListener("keydown",escape);
     return ()=>{document.removeEventListener("pointerdown",dismiss,true);document.removeEventListener("click",dismiss,true);document.removeEventListener("keydown",escape)};
-  },[panel,review]);
+  },[panel,review,draftRef]);
   const key = draft?.id ?? session.key;
   const [extra,setExtra]=useState(()=>getExtras(key));
   const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
@@ -201,11 +199,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
     if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
   }
-  // edit-and-resend: the message's words (and its files, when this page sent it) come back
-  // into the box like any draft; emptying the box drops the edit
-  const revisionId = revision?.messageId ?? null;
-  const [text, setText] = useState(() => revision?.text ?? drafts.get(key)?.text ?? "");
-  const [compactSelected, setCompactSelected] = useState(() => !revision && !!drafts.get(key)?.compact);
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
   const floating = !!onFloatSent;
   const [sending,setSending]=useState(() => floating && floatPending.has(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();
@@ -264,26 +258,10 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
     });
   }, []);
 
-  useEffect(() => {
-    if (!revisionId || !revision) return;
-    const recalled = recallSent(key, revision.text);
-    const extracted = recalled ? null : extractRestoredAttachments(revision.text);
-    const words = recalled ? recalled.body : extracted!.body;
-    const files = recalled ? recalled.files : [];
-    const restored = recalled ? recalled.restored : extracted!.attachments;
-    setCompactSelected(false);
-    if (words) drafts.set(key, { text: words }); else drafts.delete(key);
-    saveExtras(key, { ...getExtras(key), files, restored });
-    setText(words); setExtra(getExtras(key)); setError(""); setNote("");
-    draftRef.current?.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revisionId, key]);
-
   // another session: its own draft, no stale error
   useEffect(() => {
-    if (revisionId) return;
     const saved = drafts.get(key);
-    setText(saved?.text ?? "");setCompactSelected(!!saved?.compact);setExtra(getExtras(key));
+    setText(saved?.text ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -318,17 +296,13 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
     return () => { floatListeners.delete(key); };
   }, [key, floating]);
 
-  const change = (value: string, asCompact = compactSelected) => {
+  const change = (value: string) => {
     editVersion.current++;
     setText(value);
-    setCompactSelected(asCompact);
-    if (value || asCompact) drafts.set(key, { text: value, compact: asCompact });
+    if (value) drafts.set(key, { text: value });
     else drafts.delete(key);
     if (error) setError("");
     if (note) setNote("");
-    // an edit whose words and attachments were all deleted is dropped: the message goes back in place
-    const currentExtras = getExtras(key);
-    if (!value && revisionId && !currentExtras.files.length && !currentExtras.restored.length) onCancelRevision?.();
   };
 
   const run = async (action: () => Promise<unknown>) => {
@@ -348,17 +322,20 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
   const goal=extra.goal?.trim();
   const invocation = skill && mode.kind === "send" && mode.outside && session.sendVia === "inbox" ? `请调用 Skill 工具使用「${skill.slice(1)}」技能。` : skill;
   const body=[invocation,goal?"当前目标："+goal:"",text.trim(),...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
-  const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.trim());
-  const compactCommand = compactSelected || !!compactMatch;
+  // Only these transports already have a guarded native compaction operation.
+  // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
+  const compactMatch = session.engine === "claude" || session.engine === "codex"
+    ? /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.trim()) : null;
+  const compactCommand = !!compactMatch;
   const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
   const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
-  const mixedCommand = !!revision || !!skill || !!notes.length || hasAttachments || extra.goal !== null;
+  const mixedCommand = !!skill || !!notes.length || hasAttachments || extra.goal !== null;
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && !revision && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding);
+  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding);
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
@@ -383,7 +360,6 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
         const references = [...kept.restored.map((entry) => entry.reference), ...uploadedRefs];
         const value = [body, ...references].filter(Boolean).join("\n\n");
         if (utf8ByteLength(value) > MAX_SEND_TEXT) throw Error("消息和附件内容超过可发送长度");
-        rememberSent(nextKey, body, kept.files, kept.restored);
         drafts.delete(key);
         saveExtras(key, { files: [], restored: [], goal: kept.goal });
         if (kept.notes.length) onNotes?.([]);
@@ -400,7 +376,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
   };
   useEffect(() => {
     if (autoFocus) draftRef.current?.focus({ preventScroll: true });
-  }, [autoFocus]);
+  }, [autoFocus, draftRef]);
 
   const submit = async () => {
     if (dictating || (floating && (floatPending.has(key) || failedDraft))) return;
@@ -409,10 +385,19 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
       return;
     }
     if(!canSubmit || submitting.current || busy || draft?.busy || tooLarge)return;
-    // Selecting a partial command is the same from the touch send button and Enter.
-    if (!compactCommand && panel === "skill" && slashSearch) {
-      const command = formRef.current?.querySelector<HTMLButtonElement>(".skill-command");
-      if (command) { command.click(); return; }
+    if (text.trim() === "/") return;
+    if (panel === "skill" && slashSearch) {
+      if (formRef.current?.querySelector('.skill-picker[aria-busy="true"]')) return;
+      const first = formRef.current?.querySelector<HTMLButtonElement>("[data-skill-result]:enabled");
+      const query = text.slice(1).toLowerCase();
+      // A fully typed command is ready to send. A skill may need a different
+      // invocation prefix even when its full name was typed.
+      const name = first?.dataset.skillResult;
+      if (first && !(first.dataset.kind === "command" && name === text.slice(1))) {
+        if (name?.toLowerCase().startsWith(query)) first.click();
+        else setPanel(null);
+        return;
+      }
     }
     const keepFocus = document.activeElement === draftRef.current || Boolean(formRef.current?.contains(document.activeElement));
     // Session commands never become ordinary messages, including on an unsupported device.
@@ -420,7 +405,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
       setPanel(null);
       if (!onCompact) { setError("当前会话不支持压缩上下文"); return; }
       if (mixedCommand) { setError("压缩命令需单独发送"); return; }
-      const instructions = (compactMatch ? compactMatch[1] : text.trim())?.replace(/\s+/g, " ") || undefined;
+      const instructions = compactMatch[1]?.replace(/\s+/g, " ") || undefined;
       if (instructions && session.engine === "codex") { setError("Codex 压缩不接受参数"); return; }
       if (instructions && instructions.length > 4096) { setError("压缩指令不能超过 4096 个字符"); return; }
       setError("");
@@ -428,11 +413,10 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
       const submitted = drafts.get(key);
       if (await onCompact(instructions) && drafts.get(key) === submitted) {
         drafts.delete(key);
-        if (mounted.current) { setText(""); setCompactSelected(false); }
+        if (mounted.current) setText("");
       }
       return;
     }
-    if (revision && compactOutstanding) { setError("请在压缩结束后重新发送"); return; }
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
       drafts.delete(key);saveExtras(key,{files:[],goal:null});
@@ -460,9 +444,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
       const references = [...kept.restored.map(entry => entry.reference), ...uploadedRefs];
       const value=[body,...references].filter(Boolean).join("\n\n");
       if(utf8ByteLength(value)>MAX_SEND_TEXT)throw Error("消息和附件内容超过可发送长度");
-      rememberSent(session.key, body, kept.files, kept.restored);
-      // a resend replaces the message the agent is on: it goes now, never into the queue
-      result = active&&review&&!revision ? await review.run("queue",session.key,{text:value})
+      result = active&&review ? await review.run("queue",session.key,{text:value})
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
       if (floating) {
@@ -543,10 +525,8 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
           </button>
         </div>
       ) : null}
-      {(compactSelected || skill || notes.length > 0) && (
+      {(skill || notes.length > 0) && (
         <div className="na-composer-chips">
-          {compactSelected && <button className="na-skill-chip" type="button" aria-label="移除压缩上下文"
-            onClick={() => { change(text, false); draftRef.current?.focus(); }}>压缩上下文 ×</button>}
           {skill ? <button className="na-skill-chip" type="button" onClick={()=>setSkill("")}>{skill} ×</button> : null}
           {notes.length > 0 ? (
             <span className="na-notes-chip" data-open={panel === "notes" ? "1" : undefined}>
@@ -565,13 +545,12 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
       )}
       <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={!!draft && (busy || draft.busy)}
         aria-label="发送给 Agent 的消息"
-        placeholder={compactSelected ? (session.engine === "claude" ? "希望保留什么？（选填）" : "")
-          : onFloatSent ? "发消息…" : starter?"要做什么？":review?"发消息，或输入 / 选择技能":draft?"发消息":"发消息，或输入 / 使用技能"}
+        placeholder={onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
         rows={1}
         value={text}
         onChange={(event) => {
           change(event.target.value);
-          const slash = !compactSelected && !!(canListSkills || onCompact) && /^\/\S*$/.test(event.target.value);
+          const slash = !!(canListSkills || commands?.length) && /^\/\S{0,128}$/u.test(event.target.value);
           setSlashSearch(slash);
           setPanel(slash ? "skill" : null);
         }}
@@ -585,13 +564,14 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;
-          if (event.key === "ArrowDown" && panel === "skill" && slashSearch) {
-            const first = formRef.current?.querySelector<HTMLButtonElement>("[data-skill-result]:enabled");
-            if (first) { event.preventDefault(); first.focus(); }
+          if ((event.key === "ArrowDown" || event.key === "ArrowUp") && panel === "skill" && slashSearch) {
+            const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("[data-skill-result]:enabled");
+            const target = rows?.[event.key === "ArrowDown" ? 0 : rows.length - 1];
+            if (target) { event.preventDefault(); target.focus(); }
           }
-          if (event.key === "Enter" && !event.shiftKey) {
+          if (event.key === "Enter" && !event.shiftKey && event.nativeEvent.keyCode !== 229) {
             event.preventDefault();
-            void submit();
+            if (!event.repeat) void submit();
           }
         }}
       />
@@ -615,19 +595,15 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
           {permissions.modes.map(mode=><button key={mode} type="button" role="radio" aria-checked={permissions.value===mode} onClick={()=>{permissions.onChange(mode);setPanel(null)}}><span>{cliPermissionLabel(session.engine, mode)}</span>{permissions.value===mode ? <Check size={14}/> : null}</button>)}
           {permissions.pending ? <small className="na-permission-note">{permissions.pending}</small> : null}
         </div> : null}
-        {panel === "skill" && <SkillPicker load={loadSkills} externalQuery={slashSearch ? text : undefined}
-          pinned={slashSearch && onCompact ? {
-            name: "compact", description: "压缩上下文", disabled: compactOutstanding,
-            select: () => {
-              setPanel(null);
-              if (mixedCommand) setError("压缩命令需单独发送");
-              else change("", true);
-              draftRef.current?.focus();
-            },
-          } : undefined}
+        {panel === "skill" && <SkillPicker load={loadSkills} commands={commands} externalQuery={slashSearch ? text : undefined}
           select={row => {
-            setSkill((session.engine === "codex" ? "$" : "/") + row.name);
-            if (slashSearch) change("");
+            if (row.kind === "command") {
+              change(`/${row.name} `);
+              setSkill("");
+            } else {
+              setSkill((session.engine === "codex" ? "$" : "/") + row.name);
+              if (slashSearch) change("");
+            }
             setPanel(null); draftRef.current?.focus();
           }}/>}
         {panel==="model"&&review?<><label>模型<select aria-label="模型" value={model} onChange={e=>configure(e.target.value,effort)}>{(review.models[session.engine]??[]).map(m=><option key={m}>{m}</option>)}</select></label><label>推理强度<select aria-label="推理强度" value={effort} onChange={e=>configure(model!,e.target.value)}><option>标准</option><option>高</option></select></label></>:null}
@@ -641,6 +617,8 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
                 if (!trimmed) return;
                 onNotes?.(notes.map((v) => (v.id === n.id ? { ...v, body: trimmed } : v)));
                 setEditingNote(null);
+                setPanel(null);
+                draftRef.current?.focus({ preventScroll: true });
               };
               const removeNote = () => {
                 const next = notes.filter((v) => v.id !== n.id);
@@ -743,7 +721,7 @@ export function Composer({ session, onSend, onFloatSent, onCompact, compactOutst
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}
           </>}
         </>
-        <DictationButton key={JSON.stringify([key, revisionId])} field={draftRef} change={change} error={setError}
+        <DictationButton key={key} field={draftRef} change={change} error={setError}
           floating={!!onFloatSent} holdField={!onFloatSent}
           disabled={busy || sending || !!draft?.busy} activeChange={setDictating}
           canSend={!failedDraft && (!starter || starter.ready) && (extra.goal === null || Boolean(goal)) && !tooLarge}/>

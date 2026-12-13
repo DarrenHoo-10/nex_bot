@@ -246,6 +246,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/start",
             "/api/cli-agents/continue",
             "/api/cli-agents/send",
+            "/api/cli-agents/regenerate",
             "/api/cli-agents/steer-waiting",
             "/api/cli-agents/queue/steer",
             "/api/cli-agents/translate",

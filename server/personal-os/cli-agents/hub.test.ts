@@ -1565,6 +1565,21 @@ describe("search, launch options and attachments", () => {
     expect((await f.call(`cli-agents/search?q=${"x".repeat(201)}`)).status).toBe(400);
   });
 
+  it("advertises supported session commands without opening a terminal or waiting for skill discovery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "commands", { cap: { ...FULL, features: [...FULL.features, "compact", "models", "skills"] } });
+    const terminal = { liveIn: "nexbot", sendVia: "terminal" };
+    device.sessions([wire("managed", { ...terminal, terminal: "t1" }), wire("external", { liveIn: "terminal", sendVia: "inbox" }),
+      wire("stopped", { ...terminal, terminal: "t2", state: "stopped" })], { full: true });
+    await until(() => !!f.app.cliHub.session(keyOf(device, "managed")), "listed");
+    const managed = f.app.cliHub.session(keyOf(device, "managed"));
+    expect(managed?.commands?.map(row => row.name).sort()).toEqual(["compact", "effort", "model"]);
+    expect(f.app.cliHub.session(keyOf(device, "external"))?.commands).toBeUndefined();
+    expect(f.app.cliHub.session(keyOf(device, "stopped"))?.commands).toBeUndefined();
+    expect(device.ops("skills")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
   it("lists a computer's CLI models, and refuses an executor that cannot", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "models", { cap: { ...FULL, features: [...FULL.features, "models"] } });

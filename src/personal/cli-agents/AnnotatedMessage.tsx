@@ -323,9 +323,9 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                     e.preventDefault();
-                    save();
+                    if (!e.repeat) save();
                   }
                 }}
               />

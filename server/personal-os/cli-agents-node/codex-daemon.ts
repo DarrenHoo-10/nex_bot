@@ -13,10 +13,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
 import { CLI_LIMITS, SKILL_LIMIT, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
+import { revisedUserText } from "./regeneration.ts";
+import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { parseCodexAsyncQuestions, type CodexQuestionEntry } from "./codex-questions.ts";
 
 const CONTROL_DIR = "app-server-control";
@@ -155,7 +158,11 @@ class Rpc {
     this.waiting.delete(id);
     clearTimeout(entry.timer);
     const failure = rec(message.error);
-    if (!failure) { entry.resolve(message.result ?? {}); return; }
+    if (!failure) {
+      if (entry.method === "turn/interrupt" && !rec(message.result)) entry.reject(new DaemonError("unknown", "未收到 Codex 中断回执"));
+      else entry.resolve(message.result ?? {});
+      return;
+    }
     const detail = str(failure.message) ?? "request failed";
     // Only an explicit rejection is safe to convert to a second submission.
     const ended = entry.method === "turn/steer" && /^no active turn to steer\b/i.test(detail);
@@ -407,6 +414,12 @@ export interface CodexDaemonOptions {
   onLost?: (home: string) => void;
 }
 
+interface Submission {
+  /** Only this completion is expected while waiting for an interrupt. */
+  interrupting?: string;
+  changed: boolean;
+}
+
 interface Home {
   rpc: Rpc | null;
   connecting: Promise<Rpc | null> | null;
@@ -416,6 +429,17 @@ interface Home {
   joined: Set<string>;
   /** the turn in progress per thread */
   active: Map<string, string>;
+  submissions: Map<string, Submission>;
+}
+
+/** Do not discard guidance, attachments or a partial/summary view of the input. */
+function matchesPrompt(turn: Rec, expected: string): boolean {
+  if (turn.itemsView !== undefined && turn.itemsView !== "full") return false;
+  if (!Array.isArray(turn.items) || !turn.items.every(item => str(rec(item)?.type))) return false;
+  const messages = turn.items.filter(item => item.type === "userMessage");
+  const content = messages.length === 1 ? messages[0].content : undefined;
+  const part = Array.isArray(content) && content.length === 1 ? rec(content[0]) : null;
+  return part?.type === "text" && typeof part.text === "string" && stripLocalCliMediaHints(revisedUserText(part.text)) === expected;
 }
 
 type ApprovalKind = "shell" | "apply_patch" | "permissions";
@@ -465,7 +489,7 @@ export class CodexDaemons {
   private home(home: string): Home {
     let state = this.homes.get(home);
     if (!state) {
-      state = { rpc: null, connecting: null, threads: undefined, listedAt: Number.NEGATIVE_INFINITY, retryAt: 0, joined: new Set(), active: new Map() };
+      state = { rpc: null, connecting: null, threads: undefined, listedAt: Number.NEGATIVE_INFINITY, retryAt: 0, joined: new Set(), active: new Map(), submissions: new Map() };
       this.homes.set(home, state);
     }
     return state;
@@ -484,6 +508,21 @@ export class CodexDaemons {
     state.joined.delete(threadId);
     state.active.delete(threadId);
     state.threads?.delete(threadId);
+    const submission = state.submissions.get(threadId);
+    if (submission) submission.changed = true;
+  }
+
+  private async listLoaded(rpc: Rpc, wanted?: string): Promise<Set<string>> {
+    const found = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page: Rec = await rpc.request("thread/loaded/list", { limit: LIST_PAGE, ...(cursor ? { cursor } : {}) }, this.options.rpcTimeoutMs);
+      const data = Array.isArray(page.data) ? page.data : [];
+      for (const id of data) if (isCliNativeId(id)) found.add(id);
+      if (wanted && found.has(wanted)) break;
+      cursor = str(page.nextCursor) ?? null;
+    } while (cursor && found.size < LIST_MAX);
+    return found;
   }
 
   /** Looks at the daemon again (at most every `listEveryMs`). Never throws and never starts a daemon. */
@@ -499,14 +538,8 @@ export class CodexDaemons {
     if (!rpc) return;
     if (this.now() - state.listedAt < (this.options.listEveryMs ?? LIST_EVERY_MS)) return;
     try {
-      const found = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const page: Rec = await rpc.request("thread/loaded/list", { limit: LIST_PAGE, ...(cursor ? { cursor } : {}) }, this.options.rpcTimeoutMs);
-        const data = Array.isArray(page.data) ? page.data : [];
-        for (const id of data) if (isCliNativeId(id)) found.add(id);
-        cursor = str(page.nextCursor) ?? null;
-      } while (cursor && found.size < LIST_MAX);
+      const found = await this.listLoaded(rpc);
+      if (state.rpc !== rpc || !rpc.open) return;
       state.threads = found;
       state.listedAt = this.now();
     } catch (error) {
@@ -604,8 +637,95 @@ export class CodexDaemons {
     }
   }
 
+  private async submit<T>(state: Home, threadId: string, run: (submission: Submission) => Promise<T>): Promise<T> {
+    if (state.submissions.has(threadId)) throw new DaemonError("busy", "本轮正在处理其他消息");
+    const submission: Submission = { changed: false };
+    state.submissions.set(threadId, submission);
+    try {
+      return await run(submission);
+    } finally {
+      state.submissions.delete(threadId);
+    }
+  }
+
+  /** Interrupt the verified active turn, then submit the prepared guidance once
+   * on the same connection. Never resume, fork or rewrite history. */
+  async regenerate(
+    home: string | undefined,
+    threadId: string,
+    guidance: string,
+    expectedText: string,
+    expectedTurnId?: string,
+    canProceed?: () => boolean,
+    verifyOwner?: () => Promise<void>,
+  ): Promise<void> {
+    const state = home ? this.homes.get(home) : undefined;
+    const rpc = state?.rpc;
+    if (!state || !rpc?.open || !state.threads?.has(threadId)) throw new DaemonError("read_only", "Codex 未连接到这个运行中的会话");
+    if (!guidance.trim() || !expectedText.trim()) throw new DaemonError("invalid", "无法确认要重新生成的消息");
+    return this.submit(state, threadId, async submission => {
+      const timeout = this.options.rpcTimeoutMs;
+      const changed = () => new DaemonError("turn_changed", "Codex 轮次或原消息已变化，未重新发送");
+      const check = () => {
+        if (!rpc.open || state.rpc !== rpc || !state.threads?.has(threadId)) throw new DaemonError("stopped", "Codex 会话已断开，未重新发送");
+        if (submission.changed || (canProceed && !canProceed())) throw changed();
+        if (this.hasPendingFor(threadId)) throw new DaemonError("busy", "请先处理 Codex 的待确认请求");
+      };
+      const latest = async (expectedId?: string) => {
+        check();
+        const [loaded, queue] = await Promise.all([
+          this.listLoaded(rpc, threadId),
+          rpc.request("thread/queue/list", { threadId, limit: 1 }, timeout),
+        ]);
+        if (!loaded.has(threadId)) throw changed();
+        if (!Array.isArray(queue.data) || queue.data.length || queue.nextCursor != null) throw new DaemonError("busy", "无法确认 Codex 消息队列为空，未重新发送");
+        check();
+        const page = await rpc.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "full" }, timeout);
+        check();
+        const turn = Array.isArray(page.data) && page.data.length === 1 ? rec(page.data[0]) : null;
+        const id = turn?.id;
+        if (!turn || !isCliNativeId(id) || (expectedId !== undefined && id !== expectedId) || !matchesPrompt(turn, expectedText)) throw changed();
+        return { id, status: turn.status };
+      };
+
+      await verifyOwner?.();
+      const target = await latest(expectedTurnId);
+      check();
+      const active = state.active.get(threadId);
+      if (target.status !== "inProgress" || (active && active !== target.id)) throw changed();
+      submission.interrupting = target.id;
+      const reply = await rpc.request("turn/interrupt", { threadId, turnId: target.id }, timeout);
+      if (Object.keys(reply).length && reply.status !== "applied") throw changed();
+
+      // An interrupt acknowledgement is not evidence of how the turn ended.
+      // Wait briefly for history to catch up, but never reissue the interrupt.
+      for (let attempt = 0; ; attempt++) {
+        const turn = await latest(target.id);
+        check();
+        if (turn.status === "interrupted") break;
+        if (turn.status !== "inProgress") throw changed();
+        if (attempt >= 10) throw new DaemonError("unknown", "未确认 Codex 已中断本轮，未重新发送");
+        await delay(100);
+      }
+      if (state.active.get(threadId) === target.id) state.active.delete(threadId);
+      await verifyOwner?.();
+      check();
+      const input = [{ type: "text", text: guidance, text_elements: [] }];
+      const started = await rpc.request("turn/start", { threadId, input }, timeout);
+      const turn = rec(started.turn);
+      if (!isCliNativeId(turn?.id) || turn.id === target.id || (turn.status !== "inProgress" && turn.status !== "completed")) {
+        throw new DaemonError("unknown", "Codex 重新生成的投递结果待确认");
+      }
+      if (state.joined.has(threadId) && !submission.changed && turn.status === "inProgress") state.active.set(threadId, turn.id);
+    });
+  }
+
   /** Puts a message into the thread: steers the running turn, or starts a new one. */
   async send(home: string, threadId: string, text: string): Promise<{ steered: boolean }> {
+    return this.submit(this.home(home), threadId, () => this.sendUnlocked(home, threadId, text));
+  }
+
+  private async sendUnlocked(home: string, threadId: string, text: string): Promise<{ steered: boolean }> {
     await this.join(home, threadId);
     const { state, rpc } = await this.ready(home);
     const input = [{ type: "text", text, text_elements: [] }];
@@ -634,6 +754,16 @@ export class CodexDaemons {
     const state = this.homes.get(home);
     if (!state) return;
     const threadId = str(params.threadId);
+    const submission = threadId && state.submissions.get(threadId);
+    if (submission) {
+      const turn = rec(params.turn);
+      const interrupted = submission.interrupting && turn?.id === submission.interrupting && turn.status === "interrupted";
+      if (method === "turn/started" || (method === "turn/completed" && !interrupted) ||
+          method === "thread/queue/changed" || method === "thread/reverted" ||
+          ((method === "item/started" || method === "item/completed") && rec(params.item)?.type === "userMessage")) {
+        submission.changed = true;
+      }
+    }
     if (method === "turn/started" && threadId) {
       const id = str(rec(params.turn)?.id);
       if (id) state.active.set(threadId, id);
@@ -646,9 +776,7 @@ export class CodexDaemons {
         if (tracked.home === home && tracked.rpcId === rpcId) this.resolve(tracked, "terminal");
       }
     } else if (method === "thread/closed" && threadId) {
-      state.joined.delete(threadId);
-      state.active.delete(threadId);
-      state.threads?.delete(threadId);
+      this.forgetThread(home, threadId);
     }
   }
 

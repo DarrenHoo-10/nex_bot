@@ -13,6 +13,12 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 describe("send result", () => {
   const key = "dev:claude:abc";
 
+  it("never falls back to a plain send when Core does not support regeneration", async () => {
+    reply(404, { code: "not_found" });
+    await expect(sendMessage(key, "编辑后的消息", { delivery: "send", clientMessageId: "c", requestId: "r", revisesMessageId: "u" })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/cli-agents/regenerate", expect.objectContaining({ method: "POST" }));
+  });
+
   it("carries delivery and waiting from a session outside nex_bot's terminals", async () => {
     reply(200, { turn: 0, started: false, delivery: "unconfirmed", waiting: true });
     expect(await sendMessage(key, "hi")).toEqual({ turn: 0, started: false, delivery: "unconfirmed", waiting: true });

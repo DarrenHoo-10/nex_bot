@@ -858,9 +858,15 @@ function QuotaAccountName({ accountId }: { accountId: string }) {
   const [editing, setEditing] = useState(false);
   const [failed, setFailed] = useState(false);
   const shortId = accountId.slice(0, 8).toUpperCase();
+  const label = name || `账号 ${shortId}`;
   if (!editing) return (
-    <button className="na-quota-name" type="button" title="编辑本机备注" onClick={() => { setFailed(false); setEditing(true); }}>
-      <strong>{name || `账号 ${shortId}`}</strong>{name && <small>{shortId}</small>}<Pencil size={13} aria-label="编辑本机备注" />
+    <button className="na-quota-name" type="button" title="编辑本机备注"
+      aria-label={`${label}${name ? ` ${shortId}` : ""}，编辑本机备注`} onClick={() => { setFailed(false); setEditing(true); }}>
+      <span className="na-quota-identity">
+        <strong>{label}</strong>
+        <Pencil size={14} aria-hidden="true" />
+      </span>
+      {name && <small>{shortId}</small>}
     </button>
   );
   return (
@@ -895,10 +901,12 @@ function QuotaAccountCard({ account }: { account: CliStatsQuotaAccount }) {
   const showProvider = agent.harnessId === "antigravity" || new Set(agent.windows.map(w => w.provider)).size > 1;
   return (
     <article className="na-quota-card" data-fresh={fresh}>
-      <div className="na-harness-card-head">
+      <div className="na-quota-head">
         {agent.accountId ? <QuotaAccountName accountId={agent.accountId} /> : <strong>待识别账号</strong>}
-        {agent.plan && <span className="na-quota-plan">{agent.plan}</span>}
-        <span className="na-stats-badge">{QUOTA_STATUS_LABELS[status] ?? status}</span>
+        <div className="na-quota-status">
+          <span>{QUOTA_STATUS_LABELS[status] ?? status}</span>
+          {agent.plan && <span>{agent.plan}</span>}
+        </div>
       </div>
       {agent.windows.map((win) => {
         const used = Math.max(0, Math.min(100, win.usedPercent));
@@ -913,7 +921,7 @@ function QuotaAccountCard({ account }: { account: CliStatsQuotaAccount }) {
           <div key={`${win.provider ?? ""}:${win.label}:${win.windowMinutes}`} className="na-quota-window" data-pace={tone}>
             <div className="na-quota-window-head" aria-hidden="true">
               <span>{label}</span>
-              <strong>{remainingText}</strong>
+              <span className="na-quota-remaining">剩余 <strong>{percent}%</strong></span>
             </div>
             <div className="na-quota-track" role="meter" aria-label={label} aria-valuetext={remainingText}
               aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining} title={`${label} · ${remainingText}`}>

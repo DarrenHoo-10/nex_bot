@@ -36,7 +36,7 @@ describe("conversation and execution are separate feeds", () => {
     expect(conversationPage(turns, { view: "detail", turnId: "missing" }).items).toEqual([]);
   });
 
-  it("keeps steering and the real final answer visible, with one temporary process conclusion", () => {
+  it("retains the last visible progress before steering, without repeating it below the guide", () => {
     const raw: CliItem[] = [
       { kind: "turn", id: "first", phase: "started", ts: 1 }, user(2),
       { kind: "assistant", id: "old", ts: 3, text: "checking", replyPhase: "commentary" },
@@ -45,17 +45,31 @@ describe("conversation and execution are separate feeds", () => {
       { kind: "tool", id: "op", name: "Bash", input: "not public", status: "running", ts: 7 },
     ];
     const [open] = projectConversation(raw, true);
-    expect(open.items.map(i => i.id)).toEqual(["u2", "u5"]);
-    expect(open.items[0].turnInfo).toMatchObject({ state: "running", preview: "found the cause", activity: "正在执行命令", hasDetails: true });
+    expect(open.items.map(i => i.id)).toEqual(["u2", "new", "u5"]);
+    expect(open.items[1]).toMatchObject({ kind: "assistant", text: "found the cause" });
+    expect(open.items[1]).not.toHaveProperty("replyPhase");
+    expect(open.items[0].turnInfo).toMatchObject({ state: "running", activity: "正在执行命令", hasDetails: true });
+    expect(open.items[0].turnInfo?.preview).toBeUndefined();
     expect(JSON.stringify(open.items)).not.toMatch(/not public|internal text|checking/);
     const final: CliItem = { kind: "assistant", id: "final", text: "ready", ts: 8, replyPhase: "final" };
     const [streaming] = projectConversation([...raw, final], true);
     expect(streaming.items.at(-1)).toEqual({ ...final, turnId: "first" });
     expect(streaming.items[0].turnInfo?.preview).toBeUndefined();
     const [closed] = projectConversation([...raw, final, { kind: "turn", id: "end", phase: "ended", ts: 9 }], false);
-    expect(closed.items.map(i => i.id)).toEqual(["u2", "u5", "final"]);
+    expect(closed.items.map(i => i.id)).toEqual(["u2", "new", "u5", "final"]);
     expect(closed.items[0].turnInfo).toMatchObject({ state: "ended", startedAt: 1, endedAt: 9 });
     expect(closed.details.map(i => i.id)).toEqual(["old", "new", "thought", "op"]);
+  });
+
+  it("keeps each streamed segment before its queued user prompt on replay", () => {
+    const guide = { kind: "user" as const, id: "guide", text: "引用「一段」\n注释：调整", ts: 2, queued: true, queuedByUser: true };
+    const raw = [user(1), answer(3), guide, answer(4)];
+    for (const active of [true, false]) {
+      const [turn] = projectConversation(raw, active);
+      expect(turn.items.map(item => item.id)).toEqual(["u1", "a3", "guide", "a4"]);
+      expect(turn.items[0].turnInfo?.preview).toBeUndefined();
+      expect(parseCliItems(turn.items)).toEqual(turn.items);
+    }
   });
 
   it("promotes the same tentative ID, or demotes it when another step follows", () => {

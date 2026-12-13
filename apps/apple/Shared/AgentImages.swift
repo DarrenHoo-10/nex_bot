@@ -429,7 +429,8 @@ struct AgentImageMessage: View {
         }
     }
 
-    var body: some View {
+    /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
+    static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
             (name: String($0.output.1), path: String($0.output.2), start: $0.range.lowerBound)
@@ -439,6 +440,11 @@ struct AgentImageMessage: View {
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
         let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (caption, images.map { ($0.name, $0.path) })
+    }
+
+    var body: some View {
+        let (caption, images) = Self.contents(of: text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
         if markdown {
             VStack(alignment: .leading, spacing: 8) {

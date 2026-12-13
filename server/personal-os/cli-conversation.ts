@@ -62,15 +62,27 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   const failed = tail?.kind === "notice" && tail.level === "error";
   const state = interrupted ? "aborted" : failed && !active ? "failed" : active ? "running" : "ended";
   let preview: string | undefined, provisionalId: string | undefined;
+  let progress: Extract<CliItem, { kind: "assistant" }> | undefined;
   const revision = createHash("sha256");
   for (const item of raw) {
     if (item.kind === "turn" || (item.kind === "user" && isInterruptRecord(item.text))) continue;
     if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && (item.level === "error" || isCliCompactNotice(item.text))) {
+      // Steering is a boundary inside the same native turn. Preserve the last
+      // visible reply here so reopening the session keeps it above the prompt.
+      if (item.kind === "user" && (!item.queued || item.queuedByUser)) {
+        if (progress) {
+          const { id, ts, seq, text, replyPhase } = progress;
+          items.push({ kind: "assistant", id, ts, seq, turnId, text: replyPhase ? truncateUtf8(text.trim(), SUMMARY_MAX) : text });
+        }
+        progress = undefined;
+        preview = undefined;
+      }
       items.push({ ...item, turnId });
       continue;
     }
     if (item.kind === "assistant") {
       if (item.replyPhase === "artifact" || item.replyPhase === "final") {
+        progress = undefined;
         items.push({ ...item, turnId });
         continue;
       }
@@ -81,7 +93,10 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
         items.push({ ...item, turnId, ...(!active ? { replyPhase: "final" as const } : {}) });
         continue;
       }
-      if (active && !explicit && item.text.trim()) preview = truncateUtf8(item.text.trim(), SUMMARY_MAX);
+      if (item.text.trim()) {
+        progress = item;
+        if (active && !explicit) preview = truncateUtf8(item.text.trim(), SUMMARY_MAX);
+      }
     }
     if (item.kind === "tool" && item.status === "ok" && (EDIT.test(item.name) || READ.test(item.name))) {
       for (const line of item.input.split("\n")) {

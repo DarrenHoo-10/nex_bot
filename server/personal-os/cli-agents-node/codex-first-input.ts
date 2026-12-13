@@ -10,7 +10,7 @@ const SHORTCUTS = /^(?:← for agents\s*·\s*)?\? for shortcuts$/i;
 const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
 // A numbered list in the last answer is not a picker. A focused option,
 // explicit modal action or an overlay is still a veto even above a stale box.
-const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
+const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter confirm\s*·\s*esc skip|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
 const SELECTION = /^\s*(?:text selection|selection mode|selecting text)\b|esc to (?:exit|clear) selection|(?:ctrl\+c|enter) to copy\b/im;
 
 function idleStatus(rows: string[], cols: number): boolean {

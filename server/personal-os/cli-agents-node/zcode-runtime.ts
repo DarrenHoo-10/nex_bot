@@ -50,6 +50,7 @@ import {
   type TranscriptImage,
 } from "./items.ts";
 import type { ReaderPage } from "./reader.ts";
+import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 import {
   ZcodeAppServer,
@@ -153,6 +154,7 @@ interface Turn {
   endedAt?: number;
   stopping: boolean;
   cancelTimer?: NodeJS.Timeout;
+  cancelled?: boolean;
   completed: boolean;
   error?: string;
   version: number;
@@ -1160,12 +1162,13 @@ export class ZcodeRuntime {
     return refs;
   }
 
-  async send(id: string, text: string, steer = false): Promise<{ turn: number; started: boolean; accepted?: boolean }> {
+  async send(id: string, text: string, steer = false, replacement?: ReplacementControl): Promise<{ turn: number; started: boolean; accepted?: boolean }> {
     const session = this.sessions.get(id);
     if (!session) throw new ZcodeError("stopped", "请先继续此 ZCode 会话");
     let turn = session.active;
     if (steer && (!turn || turn.stopping)) throw new ZcodeError("turn_changed", "目标轮次已经结束");
-    if (!steer && turn) throw new ZcodeError("busy", "当前轮次还在运行");
+    if (replacement && (steer || !turn || turn.stopping || !session.subscribed || !this.server || this.server.isClosed)) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+    if (!steer && !replacement && turn) throw new ZcodeError("busy", "当前轮次还在运行");
 
     const server = await this.ensureServer();
     if (!session.subscribed) {
@@ -1174,6 +1177,14 @@ export class ZcodeRuntime {
 
     const meta = session.model ? this.modelMeta.get(session.model) : undefined;
     const content = await promptAttachments(text, this.options.origin(), meta?.supportsImage !== false);
+    if (replacement) {
+      const bound = () => this.sessions.get(id) === session && session.subscribed && this.server === server && !server.isClosed && replacement.current();
+      if (!bound() || !turn || session.active !== turn || turn.stopping) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+      await replacement.interrupt();
+      // A local cancel timer alone is not a server acknowledgement.
+      if (!bound() || !turn.cancelled || turn.error || session.active) throw new ZcodeError("turn_changed", "目标轮次已经结束");
+      turn = undefined;
+    }
     if (steer && session.active !== turn) throw new ZcodeError("turn_changed", "目标轮次已经结束");
 
     const v4Attachments =
@@ -1194,7 +1205,7 @@ export class ZcodeRuntime {
     const active = turn;
     const turnNumber = session.count;
     const ts = Date.now();
-    session.title ||= clipUnits(content.text.trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
+    session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0] ?? "", CLI_LIMITS.title);
     session.at = ts;
     active.lastText = undefined;
     const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
@@ -1479,8 +1490,9 @@ export class ZcodeRuntime {
     if (type === "turn.failed") {
       const errObj = asZcodeRecord(payload.error);
       const message = asZcodeString(errObj.message) || asZcodeString(payload.message);
+      turn.cancelled = /abort|cancel|interrupt/i.test(message) || errObj.type === "AbortError";
       if (!turn.stopping) {
-        if (/abort|cancel|interrupt/i.test(message)) turn.stopping = true;
+        if (turn.cancelled) turn.stopping = true;
         else turn.error = safeError(message || "ZCode 执行失败");
       }
       this.endTurn(session, turn);

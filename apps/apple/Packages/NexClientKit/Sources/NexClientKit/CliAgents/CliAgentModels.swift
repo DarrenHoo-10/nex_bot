@@ -101,6 +101,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public var sideOf: String?
     /// Last permission mode Core started or continued this session with, when known.
     public var permissions: CliPermissionMode?
+    public var commands: [ChatSkill] = []
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -133,7 +134,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions
+        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
     }
 
     public init(from decoder: Decoder) throws {
@@ -165,6 +166,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         forkOf = try? c.decodeIfPresent(String.self, forKey: .forkOf)
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
+        commands = (try c.decodeIfPresent([ChatSkill].self, forKey: .commands) ?? []).map { $0.asCommand() }
     }
 }
 

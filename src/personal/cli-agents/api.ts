@@ -373,7 +373,7 @@ export async function fetchSkills(deviceId: string, engine: CliEngine, cwd: stri
   if (key) query.set("key", key);
   const catalog = parseSkillCatalog(await call<unknown>(`/skills?${query}`, undefined, "GET", signal));
   if (!catalog) throw new CliApiError("技能列表格式不对");
-  return catalog.skills;
+  return [...catalog.skills, ...(catalog.commands ?? []).map(row => ({ ...row, kind: "command" as const }))];
 }
 
 /** A computer's model lists, read again after this long (the CLI's settings may change). */
@@ -474,7 +474,7 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
   const withContract = options.clientMessageId !== undefined || options.requestId !== undefined || options.delivery !== undefined;
   const waiting = options.delivery === "steer" && (options.questionId || options.interruptWaiting);
   const data = await call<Record<string, unknown>>(
-    waiting ? "/steer-waiting" : "/send",
+    options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
     withContract
       ? { key, text, ...options, delivery: options.delivery ?? "send" }
       : { key, text },

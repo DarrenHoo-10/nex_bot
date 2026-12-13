@@ -95,6 +95,63 @@ it("shares the composer's in-flight today request and reopens on today after vie
   } finally { await dispose(); }
 });
 
+it("switches from touch inspection to keyboard navigation and clears pointer focus on blur", async () => {
+  const point = {
+    inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, totalTokens: 100,
+    cacheHitRate: { value: 0, coverage: "exact" as const }, outputTps: { value: 52, coverage: "exact" as const },
+  };
+  vi.mocked(fetchStatsOverview).mockResolvedValueOnce({ ...complete, trendPoints: [
+    { ...point, bucket: "2026-12-12 10:00" }, { ...point, bucket: "2026-12-12 11:00" },
+  ] });
+  const { host, dispose } = await mount();
+  try {
+    const chart = host.querySelector<SVGSVGElement>('.na-traj-svg[role="slider"]')!;
+    Object.defineProperty(chart, "getScreenCTM", { value: () => ({ a: 1, inverse: () => ({}) }) });
+    vi.stubGlobal("DOMPoint", class {
+      constructor(readonly x: number) {}
+      matrixTransform() { return this; }
+    });
+    const tap = () => act(async () => {
+      chart.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", clientX: 300 }));
+    });
+    await tap();
+    expect(chart.hasAttribute("data-pointer-focus")).toBe(true);
+    expect(chart.getAttribute("aria-valuetext")).toContain("11:00");
+    await act(async () => { chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowLeft" })); });
+    expect(chart.hasAttribute("data-pointer-focus")).toBe(false);
+    expect(chart.getAttribute("aria-valuetext")).toContain("10:00");
+    await tap();
+    await act(async () => chart.blur());
+    expect(chart.hasAttribute("data-pointer-focus")).toBe(false);
+  } finally { await dispose(); }
+});
+
+it("keeps the quota alias editable locally and separates the status from the account button", async () => {
+  const accountId = "abcd1234example";
+  const key = `nexagent.quotaAlias.${accountId}`;
+  vi.mocked(fetchStatsOverview).mockResolvedValueOnce(complete);
+  vi.mocked(fetchStatsQuotas).mockResolvedValueOnce({ configured: true, devices: [{
+    installationId: "test", osType: "test", agents: [{
+      accountId, harnessId: "agy", status: "ready", observedAt: new Date().toISOString(), plan: "Pro",
+      windows: [{ label: "5h", windowMinutes: 300, usedPercent: 25, pace: "ok" }],
+    }],
+  }] });
+  const { host, click, dispose } = await mount();
+  try {
+    await click('[role="tab"][aria-label="配额监控"]');
+    expect(host.querySelector(".na-quota-name")?.textContent).toBe("账号 ABCD1234");
+    expect(host.querySelector(".na-quota-status")?.textContent).toContain("正常");
+    expect(host.querySelector('[role="meter"]')?.getAttribute("aria-valuetext")).toBe("剩余 75%");
+    await click(".na-quota-name");
+    host.querySelector<HTMLInputElement>('input[name="alias"]')!.value = "工作账号";
+    await click('[aria-label="保存备注"]');
+    expect(localStorage.getItem(key)).toBe("工作账号");
+    expect(host.querySelector(".na-quota-identity")?.textContent).toBe("工作账号");
+    expect(host.querySelector(".na-quota-name small")?.textContent).toBe("ABCD1234");
+    expect(fetchStatsQuotas).toHaveBeenCalledTimes(1);
+  } finally { localStorage.removeItem(key); await dispose(); }
+});
+
 it("refreshes a stale snapshot in place, backs off on error and allows an immediate manual retry", async () => {
   vi.useFakeTimers({ now: Date.parse("2026-12-02T06:00:00Z") });
   vi.mocked(fetchStatsOverview).mockResolvedValueOnce(complete);

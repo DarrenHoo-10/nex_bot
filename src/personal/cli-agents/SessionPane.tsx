@@ -12,7 +12,7 @@ import { CliApiError, cliErrorText, compactSession, continueSession, editQueued,
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
-import { Composer, type LaunchChoice } from "./Composer";
+import { Composer, deliveryNote, type LaunchChoice } from "./Composer";
 import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState } from "./composer-telemetry";
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
@@ -120,6 +120,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   },[teamOpen]);
   // Core keeps the notes; the isolated review fixture keeps them in the tab
   const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  // Only a local annotation action should move focus. Loading saved notes must not.
+  const changeTranscriptNotes = useCallback((next: typeof notes) => {
+    updateNotes(next);
+    composerInput.current?.focus({ preventScroll: true });
+  }, [updateNotes]);
   const [branching, setBranching] = useState(false);
   const [branchError, setBranchError] = useState("");
   useEffect(() => { setBranching(false); setBranchError(""); }, [session.key]);
@@ -279,7 +285,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     const entry = queue?.entries.find(row => row.id === id);
     if (!entry) return;
     const at = Date.now();
-    const guide = { id, text: entry.text, at, after: items.at(-1)?.id, known: new Set(items.map(item => item.id)),
+    const guide = { id, text: entry.text, at, known: new Set(items.map(item => item.id)),
       tail: guideTail(items, id, at, guides) };
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
@@ -299,34 +305,16 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       setQueueError(cliErrorText(error));
     }
   }
-  const [revision, setRevision] = useState<{ messageId: string; text: string } | null>(null);
-  // A message being edited leaves the conversation; its resend takes its place.
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => readHidden(session.key));
-  const hide = useCallback((id: string, on: boolean) => setHidden((current) => {
-    const next = new Set(current);
-    if (on) next.add(id); else next.delete(id);
-    saveHidden(session.key, next);
-    return next;
-  }), [session.key]);
-  const edit = useCallback((messageId: string, text: string) => {
-    if (revision && revision.messageId !== messageId) hide(revision.messageId, false);
-    hide(messageId, true);
-    setRevision({ messageId, text });
-    if (!review && (session.state === "running" || session.state === "waiting")) {
-      void interruptSession(replacementKey.current ?? session.key).catch(() => { /* best-effort immediate stop */ });
-    }
-  }, [hide, review, revision, session.key, session.state]);
-  const cancelEdit = useCallback(() => { if (revision) hide(revision.messageId, false); setRevision(null); }, [hide, revision]);
+  const dismissMessage = useRef<(() => boolean) | null>(null);
   useEffect(() => {
     if (!back) return;
     back.current = () => {
       if (teamOpen) { setTeamOpen(false); return true; }
       if (workspaceOpen) { setWorkspaceOpen(false); return true; }
-      if (revision) { cancelEdit(); return true; }
-      return false;
+      return dismissMessage.current?.() ?? false;
     };
     return () => { back.current = null; };
-  }, [back, teamOpen, workspaceOpen, revision, cancelEdit]);
+  }, [back, teamOpen, workspaceOpen]);
   const [launch, setLaunch] = useState<LaunchChoice>(() => getLaunch(session.key));
   /** what the running CLI was started with or last told, so a send only switches when the choice changed.
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
@@ -368,13 +356,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const awaitingActive = Boolean(
     awaiting &&
     !startFailure &&
-    session.state !== "waiting" &&
-    session.online &&
+    shown.state !== "waiting" &&
+    (shown.state !== "stopped" || awaiting.resuming) &&
+    shown.online &&
     !hasNewAgentItem(items, awaiting.known),
   );
   useEffect(() => {
     if (awaiting && !awaitingActive) setAwaiting(null);
-  }, [awaiting, awaitingActive]);
+    else if (awaiting?.resuming && shown.state !== "stopped") setAwaiting({ ...awaiting, resuming: false });
+  }, [awaiting, awaitingActive, shown.state]);
   const [scrollPinNonce, setScrollPinNonce] = useState(0);
   // Messages sent from this page show at once, before the session's records hold them.
   const [echoes, setEchoes] = useState<PendingSend[]>([]);
@@ -398,8 +388,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     setScrollPinNonce(n => n + 1);
   }, []);
   const tailTurn = items.at(-1)?.turnId;
-  const projectedRunning = session.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
-  const progress = startFailure ? "" : session.online && (session.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
+  const projectedRunning = shown.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
+  const progress = startFailure ? "" : shown.online && (shown.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
   const working = useMemo(() => progressLabel ? { label: progressLabel, awaiting: awaitingActive } : undefined, [progressLabel, awaitingActive]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
@@ -455,7 +445,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     if (!compact || onFloatSent || localId) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     try { return await deliver(text, known, delivery, echoId); }
-    catch (cause) { dropPending(echoId); setAwaiting(null); throw cause; }
+    catch (cause) { dropPending(echoId); setAwaiting(current => current?.known === known ? null : current); throw cause; }
   }
 
   async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, optimisticQueueId?:string) {
@@ -487,22 +477,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       }
       markApplied(key, launch);
     }
-    // an edited message replaces the one the agent is still on: that turn stops first
-    if(revision && !direct && !review && session.state==="running"){
-      try { await interruptSession(key); } catch { /* the resend still goes */ }
-    }
     let result: unknown;
     if(review&&details?.quote&&!details.quoteSent){
       result=await review.run("quoted-send",key,{text});
     } else {
-      // the workbench contract: ids make a double click one message, a revision
-      // keeps the link to the original, and the delivery follows the selector
       result=await sendMessage(key, text, direct ? undefined : {
         delivery: delivery ?? "send",
         clientMessageId: echoId,
         requestId: crypto.randomUUID(),
         ...(delivery === "steer" ? waitingSteer : {}),
-        ...(revision ? { revisesMessageId: revision.messageId } : {}),
       });
       // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
@@ -515,24 +498,51 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           setEchoes((list) => list.map((entry) => entry.id === echoId ? { ...entry, queueId: messageId } : entry));
         }
         void refreshQueue();
-        if (!optimisticQueueId) setAwaiting(null);
-      }
-      else {
-        if (optimisticQueueId) {
-          setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
-          setEchoes(list => settlePending([...list, { id: echoId, text, at: Date.now(), known }], items));
-        }
+        if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
+      } else if (optimisticQueueId) {
+        // Only a send originally expected to queue needs to start waiting here.
+        // A late direct-send receipt must not restart an already finished wait.
+        setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
+        setEchoes(list => settlePending([...list, { id: echoId, text, at: Date.now(), known }], items));
         setAwaiting({ known, resuming: false });
+      } else if (outcome.held) {
+        setAwaiting(current => current?.known === known ? null : current);
       }
     }
-    if(revision)setRevision(null);
     if(key!==session.key){transferGoal(session.key,key);onKeyChange(key)}
     return result;
   }
 
   /** Stopping pauses this session's queue in Core before the interrupt leaves. */
-  const stop = () => stopSession(session.key, crypto.randomUUID());
+  async function stop() {
+    const result = await stopSession(session.key, crypto.randomUUID());
+    setAwaiting(current => current === awaiting ? null : current);
+    return result;
+  }
   const managedTerminal = shown.liveIn === "nexbot" && !!shown.terminal;
+  // The inline editor already owns a pending revision. Keep queue pause controls
+  // available, without showing a second bubble for the same uncertain send.
+  const chatEntries = useMemo(() => effectiveQueue?.entries.filter(entry =>
+    !entry.revisesMessageId || entry.status === "pending" || entry.status === "failed"), [effectiveQueue]);
+  const canRegenerate = !compact && !review && !compactOutstanding && !effectiveQueue?.paused && shown.online &&
+    features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
+      (shown.engine === "claude" && shown.sendVia === "inbox"));
+  async function regenerate(messageId: string, text: string, requestId: string) {
+    if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
+      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
+    const known = new Set(items.map(item => item.id));
+    const result = await sendMessage(session.key, text, {
+      delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
+    });
+    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || result.delivery === "unconfirmed") {
+      void refreshQueue();
+      if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
+      throw new CliApiError(deliveryNote(result) || "发送结果待确认");
+    }
+    noteTurnSend();
+    setScrollPinNonce(n => n + 1);
+    setAwaiting({ known, resuming: false });
+  }
   const canSteer = shown.online && !compactOutstanding && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
@@ -636,7 +646,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={review ? fixtureEntries : effectiveQueue?.entries}
+        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={review ? fixtureEntries : chatEntries}
           queueActions={{ steerLabel, onSteer: review ? undefined : guideEntry,
             onEdit: review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } },
             onWithdraw: review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } },
@@ -647,7 +657,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
             </div>}
             {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact || compactClaimed ? undefined : edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -713,7 +723,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         </button>}
       </div>}
       <Composer
-        session={shown} notes={notes} onNotes={updateNotes}
+        session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
         onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
         compactOutstanding={compactOutstanding}
         features={features} launch={launch} onLaunch={chooseLaunch}
@@ -721,8 +731,6 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
-        revision={revision}
-        onCancelRevision={cancelEdit}
         steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
         telemetry={telemetry}
         companionsEnabled={companionsEnabled}
@@ -737,14 +745,4 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 function narrowScreen(): boolean {
   try { return typeof window !== "undefined" && window.matchMedia("(max-width: 720px)").matches; }
   catch { return false; }
-}
-
-const hiddenKey = (key: string) => "nexagent.hidden." + key;
-function readHidden(key: string): ReadonlySet<string> {
-  try { const value = JSON.parse(sessionStorage.getItem(hiddenKey(key)) || "[]"); return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []); }
-  catch { return new Set(); }
-}
-function saveHidden(key: string, ids: ReadonlySet<string>) {
-  try { if (ids.size) sessionStorage.setItem(hiddenKey(key), JSON.stringify([...ids].slice(-200))); else sessionStorage.removeItem(hiddenKey(key)); }
-  catch { /* lasts for the page */ }
 }

@@ -1064,6 +1064,21 @@ describe("send and interrupt", () => {
     expect(await t.call("send", { ref, text: "x".repeat(70_000) })).toMatchObject({ ok: false, error: { code: "invalid" } });
   });
 
+  it("interrupts and resubmits only for the device's current live prompt", async () => {
+    const { t, address, ref } = await running();
+    const terminal = hc.terminals.get(address)!;
+    claudeLive(terminal.pid!, CID(1), "busy");
+    await until(() => t.sessions().some(row => row.nativeId === CID(1) && row.state === "running"));
+    const args = { ref, text: "replacement", regenerateFrom: "u-0001" };
+    const stale = await t.call("send", { ...args, regenerateFrom: "stale-id" }, "stale", 70_000);
+    expect(stale).toMatchObject({ ok: false, error: { code: "turn_changed" } });
+    expect(terminal.interrupts).toBe(0);
+    expect(terminal.sent).toEqual([]);
+    expect(await t.call("send", args, "replace", 70_000)).toMatchObject({ ok: true, result: { started: true } });
+    expect(terminal.interrupts).toBe(1);
+    expect(terminal.sent).toMatchObject([{ text: expect.stringMatching(/^\[NexAgent revision v1\].*\n---\nreplacement$/) }]);
+  });
+
   it("interrupts the terminal", async () => {
     const { t, address, ref } = await running();
     expect(await t.call("interrupt", { ref })).toMatchObject({ ok: true, result: { outcome: "interrupted" } });
@@ -1091,6 +1106,17 @@ describe("native context compaction", () => {
     const append = (row: object) => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...row }) + "\n");
     return { ...t, term, append, args: { ref, requestedAt: Date.now() } };
   }
+
+  it("discovers Claude commands without sending the Markdown body or typing into the terminal", async () => {
+    const { call, term, args: { ref } } = await idle("claude");
+    const dir = path.join(workDir, ".claude", "commands", "project");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "compare.md"), "---\ndescription: Compare changes\n---\nprivate command body");
+    writeFileSync(path.join(dir, "internal.md"), "---\nuser-invocable: false\n---\nprivate");
+    const result = await call("skills", { engine: "claude", cwd: workDir, ref });
+    expect(result).toMatchObject({ ok: true, result: { commands: [{ name: "compare", description: "Compare changes" }] } });
+    expect(term.pressed).toEqual([]);
+  });
 
   it("uses Claude's native command once, waits for its boundary and skips an already satisfied request", async () => {
     const { call, term, args, append } = await idle("claude");
@@ -1188,6 +1214,14 @@ describe("terminal streams", () => {
     t.bridge.handle({ type: "cli.term.open", sid, ref, cols: 100, rows: 30, observe });
     return until(() => t.messages.some((m) => (m.type === "cli.term.opened" || m.type === "cli.term.error") && m.sid === sid));
   };
+
+  it("refuses to interrupt a terminal with an interactive writer", async () => {
+    const { t, address, ref } = await running();
+    await open(t, ref, 1, false);
+    const result = await t.call("send", { ref, text: "changed", regenerateFrom: "u-0001" }, "replacement", 70_000);
+    expect(result).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(hc.terminals.get(address)?.interrupts).toBe(0);
+  });
 
   it("opens a stream, relays output and input and credit", async () => {
     const { t, address, ref } = await running();
@@ -1547,7 +1581,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -1905,6 +1939,42 @@ describe("media localization and startup prompts", () => {
     await t.start();
     const started = await t.call("start", { engine: "claude", cwd: workDir });
     expect(started).toMatchObject({ ok: false, error: { code: "stopped" } });
+  });
+
+  it.each(["idle", "done", "guarded input"])("surfaces Codex hooks before the first turn and submits the original input only once (%s)", async scenario => {
+    let queued = 0;
+    const guarded = scenario === "guarded input";
+    const t = setup({
+      screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 3000, codexReceiptMs: 100,
+      cliVersion: async () => guarded ? "codex-cli 0.171.0" : "codex-cli 0.172.0",
+      managedCodexQueue: async (_input, check) => { await check(); queued++; return true; },
+    });
+    await t.start();
+    const started = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    const fake = hc.terminals.get(terminal)!;
+    fake.status = { state: guarded ? "idle" : scenario, app: "codex" };
+    fake.screen = [
+      "  Hooks need review", "  5 hooks are new or changed.", "  Hooks can run outside the sandbox after you trust them.", "",
+      "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)", "",
+      "  enter confirm · esc skip",
+    ].join("\n");
+    const send = t.call("send", { ref, text: "first message" });
+    if (!guarded) expect(await send).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const request = () => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref);
+    await until(() => !!request());
+    const card = request()!;
+    expect(card).toMatchObject({ kind: "question", tool: "TerminalPrompt" });
+    expect(fake.pressed).toEqual([]);
+    expect(fake.sent).toEqual([]);
+    hc.onKeys = term => { term.screen = guarded ? "› Ask Codex to do anything\n  ? for shortcuts" : "Working · esc to interrupt"; };
+    const question = card.questions![0]!;
+    const reply = await t.call("answer", { id: card.id, decision: "allow", answers: { [question.question]: question.options[2]!.label } });
+    expect(reply).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    expect(fake.pressed).toEqual(["down", "down", "enter"]);
+    expect((await send).ok).toBe(true);
+    expect(fake.sent.map(message => message.text)).toEqual(guarded ? ["first message"] : []);
+    expect(queued).toBe(guarded ? 0 : 1);
   });
 
   it("surfaces a Claude workspace-trust startup prompt even before discovery finds a transcript", async () => {

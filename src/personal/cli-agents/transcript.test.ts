@@ -118,7 +118,7 @@ describe("guideTimeline", () => {
     const user = { ...userItem("u", 1), turnId, turnInfo: info };
     const text = "正在查。\n第一行\n第二行\n第三行\n最后一行";
     const reply = { ...assistantItem("a", 2, text), turnId };
-    const guide = { id: "1", text: "查日志", at: 10, known: new Set(["u", "a"]), after: "a", tail: guideTail([user, reply], "1", 10, []) };
+    const guide = { id: "1", text: "查日志", at: 10, known: new Set(["u", "a"]), tail: guideTail([user, reply], "1", 10, []) };
     const echo = { ...userItem("echo", 11, guide.text), turnId };
     const working = { ...user, turnInfo: { ...info, hasDetails: true, provisionalId: undefined, preview: text.slice(0, 6) } };
     const live = conversationTurns(guideTimeline([working, echo], [guide]), true)[0];
@@ -137,6 +137,19 @@ describe("guideTimeline", () => {
     expect(done.blocks.map(block => block.id)).toEqual(["u", "a", "echo", "final"]);
     expect(done.conclusion).toBe("final");
     expect(ids(guideTimeline([ended, echo, { ...final, text }], [guide]))).toEqual(["u", "echo", "final"]);
+  });
+
+  it("uses the click boundary across clock skew, normalized echoes and older pages", () => {
+    const text = "引用「原句」\n注释：检查";
+    const user = userItem("u", 7);
+    const reply = assistantItem("a", 8, "先检查");
+    const guide = { id: "q", text, at: 100, known: new Set(["u", "a"]), tail: guideTail([user, reply], "q", 100, []) };
+    const echo = userItem("echo", 6, `<pasted_content id="ab12">\r\n${text.replace("\n", "\r\n")}\r\n</pasted_content>`);
+    const older = userItem("old", 1, text);
+    const next = assistantItem("next", 9, "继续处理");
+    expect(ids(guideTimeline([older, user, echo, reply, next], [guide]))).toEqual(["old", "u", "a", "echo", "next"]);
+    const tracked = trackGuideStream([guide], [user, assistantItem("a", 8, "先检查再处理"), echo]);
+    expect(ids(guideTimeline([user, echo], tracked))).toEqual(["u", "a", "echo", "after-guide:q"]);
   });
 
   it("splits a removed reply at successive guides without repeating its prefix", () => {
@@ -159,6 +172,18 @@ describe("guideTimeline", () => {
     expect(guideTail(items, "2", 5, [guide])).toBeUndefined();
     const commentary: CliItem = { kind: "assistant", id: "a", ts: 4, text: "过程", replyPhase: "commentary" };
     expect(guideTail([userItem("u", 3), commentary], "1", 5, [])).toBeUndefined();
+  });
+
+  it("preserves the earlier segment when a resumed stream replaces text under the same ID", () => {
+    const user = userItem("u", 1, "检查");
+    const tail = { kind: "assistant" as const, id: "a", ts: 2, text: "最初的回答" };
+    const guide = { id: "1", at: 30, known: new Set(["u", "a"]), text: "换个方向", tail };
+    const live = [user, { ...tail, text: "调整后的回答" }];
+    const tracked = trackGuideStream([guide], live);
+    for (const items of [live, [user]]) {
+      const rows = guideTimeline(items, tracked);
+      expect(rows.map(item => "text" in item && item.text)).toEqual(["检查", "最初的回答", "换个方向", "调整后的回答"]);
+    }
   });
 
   it("keeps the text already shown above the click and subsequent streamed text below it", () => {

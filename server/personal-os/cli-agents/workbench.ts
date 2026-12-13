@@ -46,6 +46,8 @@ export interface WorkbenchSubmitInput extends WaitingSteer {
   requestId: string;
   /** the transcript message this entry revises (edit-and-resend) */
   revisesMessageId?: string;
+  /** Never fall back to queueing an expired turn as an ordinary send. */
+  regenerate?: boolean;
   /** attachment references recorded with the entry; delivery stays text-only */
   attachments?: string[];
 }
@@ -133,8 +135,8 @@ const isManagedProtocol = (session: CliSessionView): boolean =>
 const isOutsideChannel = (session: CliSessionView): boolean =>
   OUTSIDE_VIA.has(session.sendVia ?? "") || (session.sendVia === "host" && session.liveIn !== "background");
 
-const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "revisesMessageId" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
-  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
+const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
+  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 
@@ -142,7 +144,7 @@ export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
   private readonly pumping = new Set<string>();
   private readonly repump = new Set<string>();
-  private readonly interruptingForSteer = new Set<string>();
+  private readonly replacingTurn = new Set<string>();
   private readonly stopping = new Set<string>();
   /** The last dispatch's device answer: did this message begin a turn? */
   /** Queues whose dispatched message started a turn: the next entry waits for
@@ -167,7 +169,7 @@ export class CliAgentWorkbench {
       now(),
     );
     // The terminal may already have received the command when Core stopped.
-    for (const row of store.all("SELECT id,workbench_id FROM cli_agent_outbox WHERE seq=? AND status='claimed'", COMPACT_SEQ)) {
+    for (const row of store.all("SELECT id,workbench_id FROM cli_agent_outbox WHERE (seq=? OR revises_message_id IS NOT NULL) AND status='claimed'", COMPACT_SEQ)) {
       store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=?", now(), row.id);
       this.pause(String(row.workbench_id), "uncertain");
       this.reconcileUncertain(String(row.workbench_id));
@@ -479,7 +481,13 @@ export class CliAgentWorkbench {
       "SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND client_message_id=? AND status!='withdrawn'",
       workbenchId, input.clientMessageId,
     );
-    if (duplicate) return this.submitResult(duplicate, null);
+    if (duplicate) {
+      if (input.regenerate) {
+        const body = this.entryBody(duplicate);
+        if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
+      }
+      return this.submitResult(duplicate, null);
+    }
     const pendingCount = Number(this.store.get(
       "SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId,
     )?.n ?? 0);
@@ -496,8 +504,23 @@ export class CliAgentWorkbench {
       if (queueState.paused && queueState.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
       if (!endedGuide) this.requireSteering(session, input, input.text);
     }
-    if (input.delivery === "send" && !outside && !afterCompact) {
-      if (this.interruptingForSteer.has(key)) throw new CliOpError("busy");
+    if (input.regenerate) {
+      if (!input.revisesMessageId || input.delivery !== "send" || input.questionId || input.interruptWaiting) throw new CliOpError("invalid");
+      if (!session.online) throw new CliOpError("device_offline");
+      this.hub.requireFeature(session.deviceId, "regenerate");
+      if (session.state !== "running" && session.state !== "waiting") throw new CliOpError("turn_changed");
+      if (afterCompact || queueState.paused || this.stopping.has(workbenchId) || this.replacingTurn.has(key)) throw new CliOpError("busy");
+      // Two clients can still see the same prompt before the new transcript arrives.
+      const previous = this.store.get(
+        `SELECT status,body FROM cli_agent_outbox WHERE workbench_id=? AND revises_message_id=?
+         AND status IN ('claimed','uncertain','sent','confirmed') ORDER BY seq DESC LIMIT 1`,
+        workbenchId, input.revisesMessageId,
+      );
+      if (previous && this.entryBody(previous).regenerate === true) {
+        throw new CliOpError(previous.status === "claimed" || previous.status === "uncertain" ? "busy" : "turn_changed");
+      }
+    } else if (input.delivery === "send" && !outside && !afterCompact) {
+      if (this.replacingTurn.has(key)) throw new CliOpError("busy");
       if (session.state === "stopped") throw new CliOpError("stopped");
       if (session.state === "running" || session.state === "waiting") throw new CliOpError("busy", "当前轮次还在运行");
     }
@@ -505,7 +528,7 @@ export class CliAgentWorkbench {
     // two leaves a pending row instead of a message nobody can account for.
     const entryId = this.store.transaction(() => {
       this.images?.publish(input.text, session.deviceId);
-      return this.insertEntry(workbenchId, key, input, { status: "pending" });
+      return this.insertEntry(workbenchId, key, input, { status: input.regenerate ? "claimed" : "pending" });
     });
     if (input.delivery === "queue" || endedGuide || (input.delivery === "send" && afterCompact)) {
       this.pushQueue(workbenchId);
@@ -513,7 +536,7 @@ export class CliAgentWorkbench {
       return this.submitResult(this.entryRow(entryId), null);
     }
     const op = input.delivery === "steer" ? ("steer" as const) : ("send" as const);
-    if (input.delivery === "steer" || !outside) {
+    if (!input.regenerate && (input.delivery === "steer" || !outside)) {
       const claimed = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status='claimed',version=version+1,updated_at=? WHERE id=? AND status='pending'",
         now(), entryId,
@@ -522,11 +545,20 @@ export class CliAgentWorkbench {
     }
     const outcome: DispatchOutcome = {};
     const failure = await this.dispatch(actor, key, session.deviceId, op, entryId, outcome, input);
-    if (!failure) return { ...this.submitResult(this.entryRow(entryId), this.entryOpId(entryId)), ...outcome };
+    if (!failure) {
+      if (input.regenerate) this.pump(workbenchId);
+      return { ...this.submitResult(this.entryRow(entryId), this.entryOpId(entryId)), ...outcome };
+    }
     if (failure.code === "unknown") {
       this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=?", failure.opId, now(), entryId);
       this.pause(workbenchId, "uncertain");
       this.pushQueue(workbenchId);
+    } else if (input.regenerate) {
+      // A rejected revision is not a queued message. Never retry it on another turn.
+      this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',error_code=?,op_id=?,version=version+1,updated_at=? WHERE id=?", failure.code, failure.opId, now(), entryId);
+      this.pushQueue(workbenchId);
+      this.pump(workbenchId);
+      throw new CliOpError(failure.code);
     } else if (!input.questionId && !input.interruptWaiting && (failure.code === "device_offline" || failure.code === "busy")) {
       // nothing left Core: back to pending, the consumer decides when it may go
       this.store.run("UPDATE cli_agent_outbox SET status='pending',version=version+1,updated_at=? WHERE id=?", now(), entryId);
@@ -545,7 +577,7 @@ export class CliAgentWorkbench {
   }
 
   private requireSteering(session: CliSessionView, { questionId, interruptWaiting }: WaitingSteer, text: string): void {
-    if (this.interruptingForSteer.has(session.key)) throw new CliOpError("busy");
+    if (this.replacingTurn.has(session.key)) throw new CliOpError("busy");
     const pending = this.pendingRequests(session.key);
     const managed = session.liveIn === "nexbot" && session.terminal;
     if (questionId !== undefined) {
@@ -568,14 +600,26 @@ export class CliAgentWorkbench {
     throw new CliOpError("turn_changed");
   }
 
+  /** The operation table stores success/failure only. Keep incomplete delivery
+   * receipts with the encrypted prompt so an HTTP retry cannot upgrade them. */
+  private receiptBody(body: Record<string, unknown>, result: DispatchOutcome) {
+    if (typeof body.text !== "string" || (!result.nativeQueued && result.delivery !== "unconfirmed" && !result.held)) return null;
+    return this.store.encrypt(JSON.stringify({ ...body, delivery: "unconfirmed",
+      ...(result.nativeQueued ? { nativeQueued: true } : {}), ...(result.held ? { held: true } : {}),
+    }));
+  }
+
   private submitResult(entry: Row, operationId: string | null): WorkbenchSubmitResult {
+    const receipt = entry.status === "sent" ? this.entryBody(entry) : undefined;
     return {
       messageId: String(entry.id),
       operationId,
       status: String(entry.status) as CliQueueStatus,
       version: Number(entry.version),
       queued: !["sent", "confirmed"].includes(String(entry.status)),
-      ...(entry.status === "sent" && this.entryBody(entry).nativeQueued === true ? { nativeQueued: true, delivery: "unconfirmed" as const } : {}),
+      ...(receipt?.delivery === "unconfirmed" || receipt?.nativeQueued === true ? { delivery: "unconfirmed" as const } : {}),
+      ...(receipt?.nativeQueued === true ? { nativeQueued: true } : {}),
+      ...(receipt?.held === true ? { held: true } : {}),
     };
   }
 
@@ -583,9 +627,9 @@ export class CliAgentWorkbench {
    * success, otherwise the failure code (with the op id when the device
    * actually got the command). Records in the caller’s outcome the device’s
    * "this began a turn" answer, which the consumer uses to wait or advance. */
-  private async dispatch(actor: string, key: string, deviceId: string, op: "send" | "steer", entryId: string, outcome?: DispatchOutcome, { questionId, interruptWaiting }: WaitingSteer = {}): Promise<DispatchFailure | null> {
+  private async dispatch(actor: string, key: string, deviceId: string, op: "send" | "steer", entryId: string, outcome?: DispatchOutcome, { questionId, interruptWaiting, regenerate, revisesMessageId }: WaitingSteer & Pick<WorkbenchSubmitInput, "regenerate" | "revisesMessageId"> = {}): Promise<DispatchFailure | null> {
     const ref = parseCliKey(key)?.ref ?? "";
-    if (interruptWaiting) this.interruptingForSteer.add(key);
+    if (interruptWaiting || regenerate) this.replacingTurn.add(key);
     try {
       const entry = this.entryRow(entryId);
       const body = this.entryBody(entry);
@@ -615,19 +659,27 @@ export class CliAgentWorkbench {
           throw new CliOpError("turn_changed");
         }
       }
-      const { result, opId } = await this.hub.opTracked(actor, deviceId, key, interruptWaiting ? "send" : op, { ref, text });
+      const before = regenerate ? this.hub.lastTurn(key) : undefined;
+      const { result, opId } = regenerate
+        ? await this.hub.opTracked(actor, deviceId, key, "send", { ref, text, regenerateFrom: revisesMessageId },
+            id => this.store.run("UPDATE cli_agent_outbox SET op_id=? WHERE id=?", id, entryId))
+        : await this.hub.opTracked(actor, deviceId, key, interruptWaiting ? "send" : op, { ref, text });
       const { started, turn } = result as { started?: boolean; turn?: number };
       if (outcome) {
         outcome.started = started === true;
         outcome.turn = turn;
       }
-      if (interruptWaiting && started) this.awaitingTurnEnd.set(String(entry.workbench_id), null);
-      const { delivery, waiting, nativeQueued, held } = result as DispatchOutcome;
-      // A repeated HTTP request returns the same native receipt without dispatching the entry again.
-      const acknowledgedBody = op === "send" && nativeQueued === true ? this.store.encrypt(JSON.stringify({ ...body, nativeQueued: true })) : null;
-      if (outcome && (delivery === "confirmed" || delivery === "unconfirmed")) outcome.delivery = delivery;
-      if (outcome && waiting === true) outcome.waiting = true;
-      if (outcome && held === true && delivery === "unconfirmed") outcome.held = true;
+      if ((interruptWaiting || regenerate) && started) {
+        const session = regenerate && this.hub.session(key);
+        const expected = session && isManagedProtocol(session) ? turn ?? null : null;
+        const ended = regenerate && this.hub.lastTurn(key);
+        if (!ended || ended === before || expected === null || ended.turn !== expected) this.awaitingTurnEnd.set(String(entry.workbench_id), expected);
+      }
+      const receipt = result as DispatchOutcome;
+      const acknowledgedBody = op === "send" ? this.receiptBody(body, receipt) : null;
+      const delivery = acknowledgedBody ? "unconfirmed" : receipt.delivery;
+      if (outcome && delivery) outcome.delivery = delivery;
+      if (outcome && receipt.waiting === true) outcome.waiting = true;
       this.store.run(
         "UPDATE cli_agent_outbox SET status=?,op_id=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=?",
         delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,
@@ -641,7 +693,7 @@ export class CliAgentWorkbench {
       if (error instanceof CliOpError) return new DispatchFailure(null, error.code);
       return new DispatchFailure(null, "unknown");
     } finally {
-      if (interruptWaiting) this.interruptingForSteer.delete(key);
+      if (interruptWaiting || regenerate) this.replacingTurn.delete(key);
     }
   }
 
@@ -669,7 +721,7 @@ export class CliAgentWorkbench {
       this.store.insert("cli_agent_outbox", {
         id: entryId, workbench_id: workbenchId, session_key: key, seq,
         client_message_id: input.clientMessageId, request_id: input.requestId,
-        body: this.store.encrypt(JSON.stringify({ text: input.text, ...(input.attachments?.length ? { attachments: input.attachments } : {}) })),
+        body: this.store.encrypt(JSON.stringify({ text: input.text, ...(input.regenerate ? { regenerate: true } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) })),
         revises_message_id: input.revisesMessageId ?? null,
         delivery: input.delivery, status: extra.status, error_code: null,
         op_id: null, version: 1, created_at: at, updated_at: at,
@@ -732,13 +784,13 @@ export class CliAgentWorkbench {
       if (existing) this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=?", now(), existing.id);
       this.insertEntry(workbenchId, key, { requestId, text, clientMessageId: id(), delivery: "queue" }, { status: "pending", compactFingerprint: fingerprint });
     });
-    if (retry) this.clearCompactPause(workbenchId);
+    if (retry) this.clearResolvedPause(workbenchId);
     this.pushQueue(workbenchId);
     this.pump(workbenchId);
     return this.queueForWorkbench(workbenchId);
   }
 
-  private clearCompactPause(workbenchId: string): void {
+  private clearResolvedPause(workbenchId: string): void {
     this.store.run(`UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=?
       WHERE workbench_id=? AND pause_reason IN ('failed','uncertain')
       AND NOT EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status IN ('uncertain','failed'))`, now(), workbenchId, workbenchId);
@@ -773,7 +825,7 @@ export class CliAgentWorkbench {
     if (!changes) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
     this.clearStaleStoppedPause(workbenchId);
-    if (isCompact(row) && row.status !== "pending") this.clearCompactPause(workbenchId);
+    if (isCompact(row) && row.status !== "pending") this.clearResolvedPause(workbenchId);
     this.pushQueue(workbenchId);
     if (isCompact(row)) this.pump(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
@@ -1027,7 +1079,7 @@ export class CliAgentWorkbench {
       this.pushQueue(workbenchId);
       return;
     }
-    if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.interruptingForSteer.has(key)) return;
+    if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.replacingTurn.has(key)) return;
     if (isCompact(head) && this.pendingRequests(key).length) return;
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_outbox SET status='claimed',version=version+1,updated_at=? WHERE id=? AND status='pending'",
@@ -1144,16 +1196,23 @@ export class CliAgentWorkbench {
       // unknown. It is not a definite failure and must not become editable.
       if (!op || (op.status !== "succeeded" && (op.status !== "failed" || !op.error_code || op.error_code === "unknown"))) continue;
       const result = event?.ok && event.opId === row.op_id && event.op === "send" ? event.result as DispatchOutcome : undefined;
-      const settled = op.status === "succeeded" ? (isCompact(row) ? "confirmed" : "sent") : "failed";
-      const body = result?.nativeQueued === true ? this.entryBody(row) : null;
-      const acknowledged = body && typeof body.text === "string" ? this.store.encrypt(JSON.stringify({ ...body, nativeQueued: true })) : null;
+      const body = this.entryBody(row);
+      const revision = body.regenerate === true;
+      // A late rejection must not become an editable queue entry. After a restart
+      // the success bit alone cannot tell whether a replacement was held.
+      const settled = op.status === "succeeded" ? (isCompact(row) ? "confirmed" : "sent") : revision ? "withdrawn" : "failed";
+      const acknowledged = this.receiptBody(body, result ?? (revision ? { delivery: "unconfirmed" } : {}));
       const updated = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status=?,error_code=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
-        settled, settled === "failed" ? op.error_code : null, acknowledged, now(), row.id,
+        settled, op.status === "failed" ? op.error_code : null, op.status === "succeeded" ? acknowledged : null, now(), row.id,
       ).changes);
       if (updated) changed = true;
       if (settled === "failed") this.pause(workbenchId, "failed");
-      else if (updated && isCompact(row)) this.clearCompactPause(workbenchId);
+      // With no pending queue there is no Resume control. Do not leave a
+      // resolved revision blocking the next turn indefinitely.
+      else if (updated && (isCompact(row) || (revision && (settled === "withdrawn" || !this.headEntry(workbenchId))))) {
+        this.clearResolvedPause(workbenchId);
+      }
     }
     return changed;
   }

@@ -164,6 +164,7 @@ interface Pending {
   deviceId: string;
   op: CliOp;
   sessionKey: string | null;
+  lock?: Set<string>;
   permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
@@ -287,6 +288,8 @@ export class CliAgentHub {
   private readonly heldTodoCalls = new Map<string, Array<{ message: TodoCallMessage; timer: NodeJS.Timeout }>>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
+  /** A guarded Codex send can be waiting for the user to answer a startup menu. */
+  private readonly codexInputKeys = new Set<string>();
   private readonly compactingKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
     fingerprint: string;
@@ -1252,15 +1255,18 @@ export class CliAgentHub {
     try {
       const result = core
         ? await coreHandler!(view, decision, chosen, actor)
-        : await this.op(actor, parsed.deviceId, key, "answer", {
+        : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}),
-        });
+        }, undefined, view).promise;
       this.emitRequestResolved(asKey(key), requestId, "nexbot");
       this.refreshSummary();
       return result;
     } catch (error) {
       if (error instanceof CliOpError && error.code !== "unknown") {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
+        // A screen change can resolve the card while it is claimed above. Its
+        // old id cannot answer the replacement dialog, even after a retry.
+        if (view.tool === "TerminalPrompt" && error.code === "not_found") this.closeRequest(requestId, key, "resolved", "terminal");
       } else {
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
@@ -1400,7 +1406,7 @@ export class CliAgentHub {
   /** Whether a mutating operation is in flight for the session; the queue
    * consumer waits for it instead of racing a dispatch the user just made. */
   busy(key: string): boolean {
-    return this.busyKeys.has(key) || this.compactingKeys.has(key);
+    return this.busyKeys.has(key) || this.codexInputKeys.has(key) || this.compactingKeys.has(key);
   }
 
   /** The workbench pushes one session's queue to its watchers and to listeners. */
@@ -1540,9 +1546,7 @@ export class CliAgentHub {
 
   private release(pending: Pending) {
     this.pending.delete(pending.opId);
-    if (pending.sessionKey && CLI_OP_MUTATING.has(pending.op)) {
-      (pending.op === "compact" ? this.compactingKeys : this.busyKeys).delete(pending.sessionKey);
-    }
+    if (pending.sessionKey) pending.lock?.delete(pending.sessionKey);
   }
 
   private settleUnknown(pending: Pending, code: CliErrorCode, message?: string) {
@@ -1583,14 +1587,24 @@ export class CliAgentHub {
     op: K,
     args: unknown,
     onOpId?: (opId: string) => void,
+    answering?: CliRequestView,
   ): { opId: string; promise: Promise<CliOpResult[K]> } {
     const mutating = CLI_OP_MUTATING.has(op);
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;
     if (!parsed) return { opId: "", promise: Promise.reject(new CliOpError("invalid")) };
-    // Compaction can take minutes. Stop must still reach the terminal while we await its receipt.
-    if (mutating && sessionKey && (this.busyKeys.has(sessionKey) || (op !== "interrupt" && this.compactingKeys.has(sessionKey)))) {
-      return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+    let lock: Set<string> | undefined;
+    if (mutating && sessionKey) {
+      // Only a claimed terminal choice may unblock a guarded Codex input. Keep
+      // both locks until their own replies, regardless of which finishes first.
+      const terminalChoice = op === "answer" && answering?.kind === "question" && answering.tool === "TerminalPrompt";
+      if (this.busyKeys.has(sessionKey) || (!terminalChoice && this.codexInputKeys.has(sessionKey)) ||
+          (op !== "interrupt" && this.compactingKeys.has(sessionKey))) {
+        return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+      }
+      const send = op === "send" ? parsed as CliOpArgs["send"] : undefined;
+      lock = op === "compact" ? this.compactingKeys
+        : send?.ref.startsWith("codex:") && !send.regenerateFrom ? this.codexInputKeys : this.busyKeys;
     }
     const opId = id();
     const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
@@ -1611,12 +1625,12 @@ export class CliAgentHub {
     const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
-        opId, deviceId, op, sessionKey, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
+        opId, deviceId, op, sessionKey, lock, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
         timer: setTimeout(() => this.settleUnknown(pending, "unknown", "device did not answer"), timeout + this.tuning.graceMs),
       };
       pending.timer.unref?.();
       this.pending.set(opId, pending);
-      if (mutating && sessionKey) (op === "compact" ? this.compactingKeys : this.busyKeys).add(sessionKey);
+      if (sessionKey) lock?.add(sessionKey);
       try {
         this.link.sendCli(deviceId, { type: "cli.op", opId, op, args: parsed, deadlineMs: timeout } as CoreCliMessage);
       } catch {
@@ -2087,6 +2101,16 @@ export class CliAgentHub {
     if (telemetry) view.telemetry = { ...telemetry };
     const permissions = this.sessionPermissions.get(key);
     if (permissions) view.permissions = permissions;
+    // Advertise only operations this live transport implements. Directory skills and
+    // protocol-provided commands are fetched separately and may take several seconds.
+    if (view.online && !view.hidden && !view.archived && view.state !== "stopped" && view.liveIn === "nexbot" && view.terminal) {
+      const commands = [];
+      if (this.canCompact(view)) commands.push({ name: "compact", description: "压缩上下文" });
+      if (view.engine === "claude" && view.sendVia === "terminal" && this.hasFeature(deviceId, "models")) {
+        commands.push({ name: "model", description: "切换模型" }, { name: "effort", description: "调整推理强度" });
+      }
+      if (commands.length) view.commands = commands;
+    }
     return view;
   }
 

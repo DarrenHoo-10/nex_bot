@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   cliPermissionLabel,
+  cliRegenerationTarget,
   cliPermissionModes,
   isInterruptRecord,
   CLI_ATTACH_MAX_BYTES,
@@ -367,6 +368,9 @@ describe("parseCliSessionWire", () => {
 describe("parseCliSessionView", () => {
   it("accepts a view whose key matches", () => {
     expect(parseCliSessionView(view())).toEqual(view());
+    const commands = [{ name: "compact", description: "压缩上下文" }];
+    expect(parseCliSessionView(view({ commands }))?.commands).toEqual(commands);
+    expect(parseCliSessionView(view({ commands: [{ name: "bad\nname", description: "" }] }))).toBeNull();
   });
   it("rejects a mismatched or missing key, bad device id and bad flags", () => {
     expect(parseCliSessionView(view({ key: `dev-2:claude:${UUID}` }))).toBeNull();
@@ -503,6 +507,15 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("keeps commands optional and validates command metadata like skills", () => {
+    const row = { name: "plugin:review", description: "Review changes" };
+    expect(parseCliOpResult("skills", { skills: [row] })).toEqual({ skills: [row] });
+    expect(parseCliOpResult("skills", { skills: [], commands: [{ ...row, body: "private" }] })).toEqual({ skills: [], commands: [row] });
+    for (const name of ["/review", "bad\nname", "cmd arg", "x".repeat(129)]) {
+      expect(parseCliOpResult("skills", { skills: [], commands: [{ ...row, name }] })).toBeNull();
+    }
+  });
+
   it("allows a single compact command, with bounded instructions only on Claude", () => {
     const args = { ref: `claude:${UUID}`, requestedAt: 12345, instructions: "保留设计决定" };
     expect(parseCliOpArgs("compact", args)).toEqual(args);
@@ -1219,5 +1232,23 @@ describe("parseSentAnnotations", () => {
       annotations: [{ quote: "第一行\n第二行", body: "改成简洁文案" }],
     });
     expect(summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar")).toBe("请按注释修改 · 1 条注释");
+  });
+});
+
+describe("regeneration target", () => {
+  const prompt = { kind: "user", id: "u", text: "问题", turnId: "t", ts: 1,
+    turnInfo: { state: "running", startedAt: 1, revision: "v1", hasDetails: true } } as const;
+  const reply = { kind: "assistant", id: "a", turnId: "t", ts: 2, text: "部分回复" } as const;
+  it("allows partial output, but never an idle session, a final answer or a superseded prompt", () => {
+    expect(cliRegenerationTarget([prompt, reply], true)).toBe(prompt);
+    expect(cliRegenerationTarget([prompt], false)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...reply, replyPhase: "final" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...reply, turnId: "next" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "new" }], true)?.id).toBe("new");
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "queued", queued: true }], true)).toBe(prompt);
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "stop", text: "[Request interrupted by user]" }], true)).toBeUndefined();
+  });
+  it.each(["ended", "aborted", "failed"] as const)("honors %s before the session status catches up", state => {
+    expect(cliRegenerationTarget([{ ...prompt, turnInfo: { ...prompt.turnInfo, state } }, reply], true)).toBeUndefined();
   });
 });

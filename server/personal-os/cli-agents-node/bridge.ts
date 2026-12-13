@@ -19,6 +19,7 @@ import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ERROR_TEXT,
   CLI_FEATURES,
+  cliRegenerationTarget,
   CLI_LIMITS,
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
@@ -79,6 +80,7 @@ import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
+import { replacementGuidance } from "./regeneration.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
@@ -250,8 +252,13 @@ class OpFailure extends Error {
   }
 }
 
+function terminalInstance(terminal: HcTerminal): string {
+  return `${terminal.created_ms}:${terminal.pid}`;
+}
+
 interface TerminalInfo {
   address: string;
+  instance: string;
   engine: CliEngine;
   /** null while a new Codex session has not been matched to its file */
   nativeId: string | null;
@@ -341,6 +348,8 @@ const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
 export class CliAgentBridge {
   private readonly platform: NodeJS.Platform;
   private readonly store: CliLocalStore;
+  private readonly regenerating = new Set<CliSessionRef>();
+  private readonly regenerationStops = new Map<CliSessionRef, (reason: string) => void>();
   private readonly agy: AgyRuntime;
   private readonly zcode: ZcodeRuntime;
   private ledger?: TurnLedger;
@@ -443,6 +452,7 @@ export class CliAgentBridge {
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
       ended: (id, turn, reason, error) => {
+        this.regenerationStops.get(cliRef("agy", id))?.(reason);
         this.streamObserver.finishExternalStream(cliRef("agy", id), { persistToDisk: true });
         this.sendJson({
           type: "cli.turn", ref: cliRef("agy", id), turn, reason, endedAt: Date.now(),
@@ -473,6 +483,7 @@ export class CliAgentBridge {
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
       ended: (id, turn, reason, error) => {
+        this.regenerationStops.get(cliRef("zcode", id))?.(reason);
         this.streamObserver.finishExternalStream(cliRef("zcode", id), { persistToDisk: false });
         this.sendJson({
           type: "cli.turn", ref: cliRef("zcode", id), turn, reason, endedAt: Date.now(),
@@ -506,10 +517,11 @@ export class CliAgentBridge {
         this.codexQuestions.hasPendingFor(ref) ||
         (ref.startsWith("codex:") && this.codexDaemons.hasPendingFor(ref.slice(ref.indexOf(":") + 1))),
       maybeWaiting: (terminal) => this.maybeWaiting(terminal),
-      read: async (address) => (await this.requireHc()).read(address, { lines: 60 }).then((result) => result.text),
+      read: (terminal) => this.readPromptScreen(terminal),
       press: async (address, keys) => {
-        const hc = await this.requireHc();
-        if (!hc.keys) throw new OpFailure("not_found");
+        // Never wait for a reconnect between checking a menu and pressing Enter.
+        const hc = this.hc;
+        if (!hc?.keys || hc.state().status !== "ready") throw new OpFailure("hc_unavailable");
         await hc.keys(address, keys);
       },
       emit: (message) => this.sendJson(message),
@@ -1220,34 +1232,35 @@ export class CliAgentBridge {
 
   private screenTerminals(): ScreenTerminal[] {
     const out: ScreenTerminal[] = [];
-    for (const info of this.terminals.values()) {
-      if (!info.nativeId || !harnessFor(info.engine)?.features.screenPrompts) continue;
-      try {
-        out.push({ ref: cliRef(info.engine, info.nativeId), engine: info.engine, address: info.address });
-      } catch {
-        // not a session we can show
+    for (const [ref, address] of this.nexbotTerminals()) {
+      const info = this.terminals.get(address);
+      if (info && harnessFor(info.engine)?.features.screenPrompts) {
+        out.push({ ref: ref as CliSessionRef, engine: info.engine, address, instance: info.instance });
       }
     }
     return out;
   }
 
-  /** The CLI says it waits (Claude's status file), has not finished booting into discovery yet
-   * (so it may sit on a workspace-trust or bypass-permissions prompt), or herdr-core sees it blocked. */
   private async maybeWaiting(terminal: ScreenTerminal): Promise<boolean> {
+    // A live Codex terminal can be at a startup menu even when the last turn
+    // is idle or done. Only Claude has a separate waiting signal we can use.
     const row = this.discovery.get(terminal.ref);
-    if (!row || row.state === "waiting") return true;
-    const hc = this.hc;
-    if (!hc) return false;
-    try {
-      const status = (await hc.get(terminal.address)).status;
-      const state = status && typeof status === "object" && "state" in status ? (status as { state?: unknown }).state : status;
-      if (state === "blocked") return true;
-      // Codex startup dialogs (e.g. directory trust) often appear while herdr reports `idle`
-      // before any rollout turn starts; parsePromptScreen strictly rejects normal empty composers.
-      return terminal.engine === "codex" && state !== "done" && state !== "finished";
-    } catch {
-      return false;
-    }
+    if (terminal.engine === "codex" || !row || row.state === "waiting") return true;
+    const status = (await this.hc?.get(terminal.address))?.status;
+    return (status && typeof status === "object" && "state" in status ? status.state : status) === "blocked";
+  }
+
+  private async readPromptScreen({ ref, engine, address, instance }: ScreenTerminal): Promise<string> {
+    const hc = this.hc, link = this.link_;
+    const connection = hc?.state();
+    if (!hc || connection?.status !== "ready") throw new OpFailure("hc_unavailable");
+    const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+    const native = term.labels["nexbot.native"];
+    if (this.hc !== hc || hc.state().since !== connection.since || this.link_ !== link ||
+        term.state !== "live" || term.address !== address || terminalInstance(term) !== instance ||
+        term.labels.nexbot !== "1" || term.labels["nexbot.engine"] !== engine ||
+        (native !== PENDING_NATIVE_ID && native !== parseCliRef(ref)?.nativeId)) return "";
+    return screen.text;
   }
 
   // -- internals: Claude hooks ------------------------------------------------------------------
@@ -1476,7 +1489,7 @@ export class CliAgentBridge {
         const stored = this.store.terminal(terminal.address)?.nativeId;
         nativeId = known?.nativeId ?? (stored && stored !== PENDING_NATIVE_ID ? stored : null);
       }
-      const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true,
+      const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true,
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: known?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
         ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
@@ -1885,7 +1898,19 @@ export class CliAgentBridge {
       case "continue":
         return this.exclusive((args as CliOpArgs["continue"]).ref, () => this.opContinue(args as CliOpArgs["continue"], budget));
       case "send":
-        return this.exclusive((args as CliOpArgs["send"]).ref, () => this.opSend(args as CliOpArgs["send"], Date.now() + budget));
+        return this.exclusive(message.args.ref, async () => {
+          const { ref, regenerateFrom } = message.args;
+          if (!regenerateFrom) return this.opSend(message.args, Date.now() + budget);
+          // Raw terminal input bypasses the per-ref operation lock.
+          const address = this.addressFor(ref);
+          if (address && this.streams.hasWriter(address)) throw new OpFailure("busy");
+          this.regenerating.add(ref);
+          try {
+            return await this.opRegenerate(message.args, regenerateFrom, Date.now() + budget);
+          } finally {
+            this.regenerating.delete(ref);
+          }
+        });
       case "steer":
         return this.exclusive((args as CliOpArgs["steer"]).ref, () => this.opSteer(args as CliOpArgs["steer"], Date.now() + budget));
       case "compact":
@@ -2567,7 +2592,7 @@ export class CliAgentBridge {
 
   private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string): TerminalInfo {
     const now = Date.now();
-    const info: TerminalInfo = { address: terminal.address, engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now,
+    const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now,
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
       ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
       ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
@@ -3192,7 +3217,7 @@ export class CliAgentBridge {
     // An interrupted TUI can acknowledge external queue writes indefinitely without starting a turn.
     // Choose a single delivery route *before* writing. Never use a paste to replay an accepted entry.
     const stoppedAt = this.terminals.get(address)?.codexStoppedAt ?? 0;
-    const interrupted = Date.now() - stoppedAt < 5000 || await lastCodexTurnAborted(this.discovery.transcriptFor(args.ref));
+    const interrupted = !!args.regenerateFrom || Date.now() - stoppedAt < 5000 || await lastCodexTurnAborted(this.discovery.transcriptFor(args.ref));
     const onFallback = (reason: string) => this.log("debug", `Codex queue unavailable: ${reason}`);
     if (!version || !canConsumeCodexQueue(version) || !file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file))) {
       onFallback(!canConsumeCodexQueue(version) ? "consumer" : "executable");
@@ -3284,14 +3309,100 @@ export class CliAgentBridge {
     return localizeCliImageReferences(text, (id) => downloaded.get(id));
   }
 
+  /** Validate against a fresh, device-local turn under the same per-session lock
+   * as the interrupt and replacement. Never edit a native transcript on disk. */
+  private async opRegenerate({ ref, text }: CliOpArgs["send"], expected: string, deadline: number): Promise<CliOpResult["send"]> {
+    const link = this.link_;
+    if (!text.trim() || /^\s*(?:\/[\w-]+(?:\s|$)|<!--\s*nexagent-team:)/.test(text)) throw new OpFailure("invalid");
+    if (utf8ByteLength(text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    // A slow or failed media download must never interrupt the current reply.
+    // Read the live turn only after the downloads have finished.
+    if (ref.startsWith("claude:") || ref.startsWith("codex:")) text = await this.localizeCliMedia(ref, text);
+    if (utf8ByteLength(text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    const page = await this.opRead({ ref, view: "conversation", limit: 1 });
+    const row = this.session(ref);
+    const prompt = cliRegenerationTarget(page.items, isActive(row));
+    if (!prompt || prompt.id !== expected || !prompt.turnId || link !== this.link_ || Date.now() + 10000 >= deadline) {
+      throw new OpFailure("turn_changed");
+    }
+    const { engine, nativeId, configDir } = row;
+    const address = this.addressFor(ref);
+    const hc = this.hc;
+    const gate = address ? this.terminals.get(address)?.firstCodexInput : undefined;
+    const current = () => {
+      const live = this.discovery.get(ref);
+      if (!link || this.detached || link !== this.link_ || Date.now() + 5000 >= deadline || !live || live.archived ||
+          live.configDir !== configDir || live.nativeId !== nativeId || live.sendVia !== row.sendVia || this.addressFor(ref) !== address) return false;
+      if (!address) return true;
+      const owner = this.terminals.get(address);
+      return !!hc && this.hc === hc && live.terminal === address && live.liveIn === "nexbot" && owner?.nativeId === nativeId &&
+        owner.firstCodexInput === gate && !this.modelPathStale(owner);
+    };
+    const guidance = replacementGuidance(text);
+    if (utf8ByteLength(guidance) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    if (!current() || page.items.some(item => item.kind === "user" && item.queued)) throw new OpFailure("turn_changed");
+    let pid: number | undefined;
+    const verifyOwner = address && hc && engine === "codex" && this.codexDaemons.threads(configDir)?.has(nativeId) ? async () => {
+      // A daemon connection by itself says nothing about who owns the TUI.
+      const term = await hc.get(address);
+      const home = term.labels["nexbot.codex-home"];
+      if (!current() || term.address !== address || term.state !== "live" || !term.pid || (pid && pid !== term.pid) ||
+          term.labels.nexbot !== "1" || term.labels["nexbot.native"] !== nativeId || term.labels["nexbot.engine"] !== engine ||
+          !home || normalizeDir(home, this.platform) !== normalizeDir(configDir, this.platform) || term.argv.includes("--no-daemon") ||
+          this.terminals.get(address)?.teamRun || this.codexQuestions.hasPendingFor(ref) ||
+          [...this.terminals.values()].some(t => t.address !== address && t.engine === engine && t.nativeId === nativeId)) {
+        throw new OpFailure("turn_changed");
+      }
+      pid = term.pid;
+    } : undefined;
+    // Protocol runtimes prepare attachments before invoking this callback. Their
+    // cancel RPCs acknowledge the request before the original turn actually ends.
+    const interrupt = async () => {
+      if (!current() || this.watchEpoch(ref) !== page.epoch) throw new OpFailure("turn_changed");
+      const stopped = new Promise<string>(resolve => this.regenerationStops.set(ref, resolve));
+      try {
+        await this.opInterrupt({ ref });
+        if (await withDeadline(stopped, Math.max(1, Math.min(10000, deadline - Date.now() - 5000))) !== "interrupted") throw new OpFailure("turn_changed");
+      } finally {
+        this.regenerationStops.delete(ref);
+      }
+    };
+    const handled = await this.driver(engine)?.regenerate?.({ ref, row, address, prompt, guidance, current, interrupt, verifyOwner });
+    if (handled) return handled;
+    if (!address) throw new OpFailure("read_only");
+    if (!current() || this.watchEpoch(ref) !== page.epoch) throw new OpFailure("turn_changed");
+    if (engine === "codex") {
+      if (!plainCodexInput(guidance)) throw new OpFailure("invalid");
+      // The TUI may consume a pending native queue entry as soon as it stops.
+      // Check before interrupting and again in sendManagedCodex before pasting.
+      const term = await hc!.get(address);
+      const file = term.argv[0];
+      const paths = this.platform === "win32" ? path.win32 : path.posix;
+      if (!file || !paths.isAbsolute(file) || !/^codex(?:\.exe)?$/i.test(paths.basename(file)) ||
+          !canConsumeCodexQueue(term.labels["nexbot.codex-version"] ?? row.cliVersion)) throw new OpFailure("read_only");
+      const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)(
+        { codexPath: async () => file, platform: this.platform, env: this.options.env }, configDir, term.cwd, nativeId,
+      ).catch(() => null);
+      if (empty !== true) throw new OpFailure(empty === false ? "busy" : "read_only");
+      const latest = await this.opRead({ ref, view: "conversation", limit: 1 });
+      const target = cliRegenerationTarget(latest.items, isActive(this.session(ref)));
+      if (!current() || latest.epoch !== page.epoch || target?.id !== expected || target.turnId !== prompt.turnId ||
+          target.text !== prompt.text || this.codexDaemons.threads(configDir)?.has(nativeId)) throw new OpFailure("turn_changed");
+    }
+    const { outcome } = await this.opInterrupt({ ref });
+    if (outcome !== "interrupted" || !current()) throw new OpFailure("turn_changed");
+    return this.opSend({ ref, text: guidance, regenerateFrom: expected }, deadline);
+  }
+
   private async opSend(args: CliOpArgs["send"], deadline: number, steer = false): Promise<CliOpResult["send"]> {
     const link = this.link_;
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
-    if (!steer) await this.healStale(args.ref, deadline - Date.now() - 5000);
+    // A replacement belongs to the already validated live session. Never restart it.
+    if (!steer && !args.regenerateFrom) await this.healStale(args.ref, deadline - Date.now() - 5000);
     const managedAddress = this.addressFor(args.ref);
     const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
-    if ((args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
+    if (!args.regenerateFrom && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
       const localized = await this.localizeCliMedia(args.ref, args.text);
       if (localized !== args.text) args = { ...args, text: localized };
     }
@@ -3452,7 +3563,7 @@ export class CliAgentBridge {
     if (this.codexQuestions.owns(args.id)) return this.answerCodexQuestion(args, Date.now() + budget);
     if (this.screens.owns(args.id)) {
       try {
-        return { outcome: await this.screens.answer(args) };
+        return { outcome: await this.screens.answer(args, Date.now() + budget) };
       } catch (error) {
         if (error instanceof ScreenPromptError) throw new OpFailure(error.code, error.code === "not_found" ? "request is closed" : undefined);
         throw error;
@@ -3511,6 +3622,10 @@ export class CliAgentBridge {
     const address = this.addressFor(message.ref);
     if (!address && !this.discovery.get(message.ref)) {
       this.sendJson({ type: "cli.term.error", sid: message.sid, code: "not_found" });
+      return;
+    }
+    if (!message.observe && this.regenerating.has(message.ref)) {
+      this.sendJson({ type: "cli.term.error", sid: message.sid, code: "busy" });
       return;
     }
     if (!message.observe) this.touch(message.ref);
