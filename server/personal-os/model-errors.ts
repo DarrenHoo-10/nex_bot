@@ -1,5 +1,19 @@
 export const MODEL_CONNECTION_FAILURE = "模型连接异常";
 
+/** Only surface known causes. The combined error can include model IDs, URLs and untrusted response text. */
+export function compactionFailureReason(error: unknown): string {
+  const detail = error instanceof Error ? error.message : '';
+  const statuses = new Set(Array.from(detail.matchAll(/模型服务返回 ([45]\d{2})\b/g), match => match[1]));
+  if (statuses.size) return `模型服务返回 HTTP ${[...statuses].join('、')}`;
+  if (/模型整理未完整结束|压缩输出被截断/.test(detail)) return '模型未返回完整摘要';
+  if (detail.includes('待整理内容超出模型窗口')) return '待整理内容超出压缩模型窗口';
+  if (detail.includes('摘要未缩小')) return '摘要未能缩短原文';
+  if (detail.includes('段落档案无效')) return '模型返回的段落档案无效';
+  if (/timeout|timed out/i.test(detail)) return '模型服务超时';
+  if (detail.includes('fetch failed')) return MODEL_CONNECTION_FAILURE;
+  return '';
+}
+
 /** Old workers persisted the SDK's status and response body as the error text. */
 export function publicModelFailure(detail: string): string {
   return /^5\d{2}\s*:?\s*\{\s*(?:"type"\s*:\s*"error"\s*,\s*)?"error"\s*:/u.test(detail.trimStart())

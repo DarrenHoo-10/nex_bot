@@ -6,12 +6,7 @@ import { AboutSettings } from "./AboutSettings";
 import { api, type State } from "./api";
 import { Devices } from "./DevicesPanel";
 import { ConnectorsPage } from "./ConnectorsPage";
-import { ProviderSettings } from "./ProviderSettings";
-import { MemoryDashboard } from './MemoryDashboard';
-import { ImageModelSettings } from './ImageModelSettings';
-import { SummarySettings } from './SummarySettings';
-import { TranslationSettings } from './TranslationSettings';
-import { RetrievalSettings } from './RetrievalSettings';
+import { ModelSettingsPanels } from "./ModelSettings";
 import { SecretsSettings } from './SecretsSettings';
 import { TeamSettings } from './cli-agents/TeamSettings';
 import { StatsDashboard } from './cli-agents/StatsDashboard';
@@ -79,17 +74,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           </section>}
           <ClientSessions cursor={state.sync.cursor} run={run} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
-        <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
-          <div className="preferences-panel-heading"><h2>模型</h2></div>
-          <ProviderSettings state={state} refresh={refresh} active={category === "model"}/>
-          <ImageModelSettings state={state} refresh={refresh} active={category === "model"}/>
-          {category === "model" && <><TranslationSettings connections={state.connections ?? []}/><SummarySettings connections={state.connections ?? []}/></>}
-          <RetrievalSettings active={category === "model"}/>
-        </section>
-        <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">
-          <div className="preferences-panel-heading"><h2>长期记忆</h2></div>
-          <MemoryDashboard state={state} active={category==='memory'}/>
-        </section>
+        <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category} openModels={() => onCategory("model")}/>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
           <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>

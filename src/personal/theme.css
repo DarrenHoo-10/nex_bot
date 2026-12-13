@@ -19,6 +19,7 @@
 @import "./connectors.css" layer(legacy);
 @import "./connector-catalog.css" layer(components);
 @import "./provider-settings.css" layer(legacy);
+@import "./model-settings.css" layer(components);
 @import "./components/model-picker.css" layer(legacy);
 @import "./components/model-menu.css" layer(legacy);
 @import "./components/html-preview.css" layer(legacy);
@@ -1600,27 +1601,6 @@
     border-color: var(--border-hover);
   }
 
-  /* Translation Settings Row Card */
-  .rk-workspace .preferences-section[aria-label="翻译服务"] > .actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 14px 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--background);
-  }
-  .rk-workspace .preferences-section[aria-label="翻译服务"] .model-menu-trigger {
-    min-height: 36px;
-    padding: 6px 12px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    background: var(--card);
-    color: var(--foreground);
-    font-size: 13px;
-  }
-
   /* Retrieval Settings: Independent Cards for Embedding & Rerank */
   .rk-workspace .retrieval-model {
     padding: 20px;
@@ -1671,47 +1651,6 @@
     margin: 0;
     padding-bottom: 16px;
     border-bottom: 1px solid var(--border);
-  }
-  .rk-workspace .memory-overview-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 186px;
-    gap: 16px;
-    align-items: end;
-  }
-  .rk-workspace .memory-overview-grid > .field,
-  .rk-workspace .memory-model-fields > .field {
-    margin: 0;
-  }
-  .rk-workspace .memory-model-fields {
-    display: grid;
-    gap: 12px;
-    min-width: 0;
-  }
-  .rk-workspace .memory-overview-grid .memory-stats {
-    display: grid;
-    grid-template-columns: 1fr;
-    margin: 0;
-  }
-  .rk-workspace .memory-overview-grid .memory-stats article {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    padding: 10px 16px;
-    gap: 2px;
-    min-height: 66px;
-    justify-content: center;
-  }
-  .rk-workspace .memory-overview-grid .memory-stats strong {
-    font-size: 20px;
-    font-weight: 680;
-    letter-spacing: -0.02em;
-    color: var(--foreground);
-    line-height: 1.25;
-  }
-  @media (max-width: 560px) {
-    .rk-workspace .memory-overview-grid {
-      grid-template-columns: 1fr;
-    }
   }
   .rk-workspace .core-memory > .preferences-section-heading .preferences-status {
     background: var(--brand-soft);

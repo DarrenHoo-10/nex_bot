@@ -15,7 +15,7 @@ const errorText = (error: unknown) => userErrorText(error, "操作失败");
  */
 export function ProviderSettings({ state, refresh, active }: { state: State; refresh: () => Promise<void>; active: boolean }) {
   const connections = state.connections ?? [];
-  const [selected, setSelected] = useState<string>(connections[0]?.id ?? "new");
+  const [selected, setSelected] = useState<string>(() => connections.find(item => item.isDefault)?.id ?? connections[0]?.id ?? "new");
   const connection = connections.find((item) => item.id === selected);
   useEffect(() => { if (selected !== "new" && !connection) setSelected(connections[0]?.id ?? "new"); }, [selected, connection, connections]);
   return <section className="preferences-section provider-settings" data-provider-settings>
@@ -193,7 +193,7 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
           {editing === model ? <ModelEditor connection={connection} model={model} refresh={refresh} close={() => setEditing("")}/> : null}
         </li>;
       })}
-      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
+      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : terms.length ? "没有匹配的模型" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
     </ul>
   </div>;
 }
