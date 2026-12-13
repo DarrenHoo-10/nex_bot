@@ -128,45 +128,55 @@ h4{font-size:14px;font-weight:600}
   outline-offset: 2px;
 }
 .rk-workspace .model-default {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 14px;
   width: 100%;
-  padding: 16px 18px;
+  min-width: 0;
+  padding: 14px 16px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--card);
-  text-align: left;
-  color: var(--foreground);
 }
-.rk-workspace .model-default:hover { border-color: var(--border-hover); background: var(--wash); }
-.model-default > svg {
-  width: 40px;
-  height: 40px;
-  padding: 9px;
-  border-radius: var(--radius-md);
-  background: var(--brand-soft);
-  color: var(--brand-ink);
+.model-default .model-picker-trigger, .provider-default .model-picker-trigger {
+  width: 100%;
+  min-height: 42px;
 }
-.model-default > span:first-of-type,
+.provider-default {
+  display: grid;
+  gap: 6px;
+  padding: 10px 0 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.provider-default-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 550;
+}
+.rk-workspace .provider-default-heading button:disabled { color: var(--muted-foreground); opacity: .65; }
 .memory-overview-footer > div {
   display: grid;
   gap: 3px;
   min-width: 0;
 }
-.model-default small, .memory-overview-footer small, .memory-models [role="status"] {
+.memory-overview-footer small, .memory-models [role="status"] {
   color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 500;
 }
-.model-default strong, .model-default small, .memory-models [role="status"] {
+.memory-models [role="status"] {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.model-default strong { font-size: 15px; font-weight: 630; }
-.model-default > span:last-child, .rk-workspace .memory-overview-footer button {
+.rk-workspace .model-default .preferences-section-heading button,
+.rk-workspace .provider-default-heading button,
+.rk-workspace .memory-overview-footer button {
+  min-height: 36px;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -261,14 +271,15 @@ h4{font-size:14px;font-weight:600}
   .memory-model-fields { gap: 14px; }
   .model-settings-tabs { margin-bottom: 16px; }
   .rk-workspace .model-settings-tabs button { min-height: 40px; gap: 5px; }
-  .rk-workspace .model-default { padding: 13px; gap: 10px; }
+  .rk-workspace .model-default { padding: 12px; }
+  .rk-workspace .model-default .preferences-section-heading button,
+  .rk-workspace .provider-default-heading button, .rk-workspace .model-service-actions .model-clear { min-height: 44px; }
   .rk-workspace .model-settings .model-picker-trigger { min-height: 44px; }
   .rk-workspace .model-settings .retrieval-model { padding: 14px; }
   .rk-workspace .model-settings .provider-model-tools button { width: 38px; height: 40px; }
 }
 @container model-settings (max-width: 390px) {
-  .model-settings-tabs svg, .model-default > svg { display: none; }
-  .rk-workspace .model-default { grid-template-columns: minmax(0, 1fr) auto; }
+  .model-settings-tabs svg { display: none; }
   .model-settings .provider-model-limits { grid-template-columns: minmax(0, 1fr); }
 }
 /* Provider, retrieval and memory panes */
@@ -533,7 +544,7 @@ const initial = () => ({
       model("gpt-image-1.5","GPT Image 1.5"),model("gpt-image-1-mini","GPT Image 1 mini")
     ],images:["gpt-image-1.5","gpt-image-1-mini"]},
     {id:"c",name:"本地服务",kind:"openai",url:"https://local.example/v1",on:false,main:"qwen3-32b",models:[model("qwen3-32b","Qwen3 32B",32768,8192,false)],images:[]}
-  ], primary:"a",memory:"claude-haiku-4-5",backup:"",translation:["b","gpt-4.1-mini"],summary:["a","claude-haiku-4-5"],
+  ], primary:"a",memory:["a","claude-haiku-4-5"],backup:null,translation:["b","gpt-4.1-mini"],summary:["a","claude-haiku-4-5"],
   enabled:true, bot:"daily", notes:{daily:["偏好简洁的中文回复，时间用北京时间。","工作安排 — 工作日早上汇总当日待办"], work:["需要列出关键决策和待确认事项。","协作 — 每周五整理项目进展"],shared:["日期使用年、月、日格式。",""]},
   retrieval:{embed:{source:"默认",model:"text-embedding-3-small",url:"",extra:"1536",enabled:true},rerank:{source:"默认",model:"rerank-v3.5",url:"",extra:"cohere",enabled:true}}
 });
@@ -574,19 +585,28 @@ function service(key,name,symbol){
     <div class="model-service-actions">${picker(key,label,key==="translation"?"选择翻译模型":"选择会话摘要模型")}
     ${value?button("clear",icon("X"),"model-clear",key,key==="translation"?"关闭翻译":"不使用"):""}</div></section>`;
 }
+function memoryField(key,name,empty){
+  const value=data[key],provider=value&&byId(value[0]);
+  const unavailable=value&&(!provider?.on||!findModel(provider,value[1])?.on);
+  const label=value?describe(provider,value[1])+" · "+(provider?.name||"供应商已删除"):empty;
+  const reset=key==="memory"?"恢复默认记忆模型":"不使用备用模型";
+  const clear=value?button("clear",icon(key==="memory"?"RotateCcw":"X",16),"model-clear",key,reset):"";
+  return field(name,'<div class="model-service-actions">'+picker(key,label,"选择"+name)+clear+'</div>'+
+    (unavailable?'<small class="danger">所选模型不可用，请重新选择</small>':""));
+}
 function general(){
   const p=primary(),ip=imageSource(),options=imgProviders();
   const total=options.reduce((n,a)=>n+a.images.length,0);
   const current=describe(p,p.main);
-  return `<button class="model-default" data-do="tab" data-id="providers">
-      ${icon("Cpu",20)}<span><small>默认模型 · ${esc(p.name)}</small><strong>${esc(current)}</strong></span>
-      <span>管理供应商${icon("ChevronRight")}</span>
-    </button>
-    <section class="preferences-section memory-models">
-      ${titleBar("记忆与压缩","Brain",`<span role="status">${esc(p.name)}</span>`)}
-      <div class="memory-model-fields">
-      ${field("记忆模型",picker("memory",data.memory?describe(p,data.memory):"默认模型 · "+current,"选择记忆模型"))}
-      ${field("备用模型",picker("backup",data.backup?describe(p,data.backup):"不使用","选择备用模型"))}
+  return `<section class="model-default">
+    ${titleBar("默认供应商与模型","Cpu",button("tab","管理供应商"+icon("ChevronRight",16),"","providers"))}
+    ${picker("defaultPair",current+" · "+p.name,"选择默认供应商与模型")}
+  </section>
+  <section class="preferences-section memory-models">
+    ${titleBar("记忆与压缩","Brain")}
+    <div class="memory-model-fields">
+      ${memoryField("memory","记忆模型","默认模型 · "+current)}
+      ${memoryField("backup","备用模型","不使用")}
       </div>
     </section>
     <div class="model-service-grid">${service("translation","翻译服务","Languages")}${service("summary","会话摘要模型","NotebookText")}</div>
@@ -614,6 +634,9 @@ function providers(){
    <div class="provider-detail stack">
     <div class="row">${icon("Box",19)}<h3 class="ellipsis">${esc(p?p.name:"添加供应商")}</h3>
       ${p?toggle("provider",p.id,p.on,"启用供应商",isDefault)+button("more",icon("Ellipsis",20),"icon-btn","","更多操作"):""}</div>
+    ${p?`<div class="provider-default"><div class="provider-default-heading"><span>默认模型</span>
+      ${isDefault?'<small class="tag default">默认供应商</small>':button("make-primary","设为默认供应商","","","",!p.on||!p.main)}</div>
+      ${picker("providerModel",p.main?describe(p,p.main):"请选择默认模型","选择此供应商的默认模型",!p.on)}</div>`:""}
     <form class="stack" data-form="provider" data-draft="provider:${selected}" autocomplete="off">
       ${input("name","名称",v.name,"例如：团队 API",'required maxlength="60"')}
       ${input("url","Base URL",v.url,"https://api.example/v1",'type="url" required')}
@@ -729,11 +752,12 @@ function show(el,detail,html,label){
   el?.setAttribute("aria-expanded","true");
   (compact()?popup:$("input",popup)||popup).focus({preventScroll:true});
 }
-const labels={memory:"记忆模型",backup:"备用模型",translation:"翻译服务",summary:"会话摘要模型",images:"生图模型"};
+const labels={defaultPair:"默认供应商与模型",providerModel:"默认模型",memory:"记忆模型",backup:"备用模型",translation:"翻译服务",summary:"会话摘要模型",images:"生图模型"};
 function openPicker(el,key,source){
-  const service=key==="translation"||key==="summary";
-  const p=service?(byId(source)||byId(data[key]?.[0])||primary()):key==="images"?imageSource():primary();
-  const providerButton=service?button("sources",esc(p.name)+icon("ChevronRight",15),"choose-provider"):"";
+  const service=key!=="images"&&key!=="providerModel";
+  const saved=byId(data[key]?.[0]);
+  const p=key==="providerModel"?byId(selected):key==="images"?imageSource():byId(source)||(saved?.on?saved:primary());
+  const providerButton=service?button("sources",esc(p.name)+" · 切换供应商"+icon("ChevronRight",15),"choose-provider"):"";
   show(el,{type:"pick",key,p,cursor:-1},
     `<div class="row"><h4>${labels[key]}</h4>${button("close",icon("X"),"icon-btn","","关闭")}</div>${providerButton}
     <label class="search">${icon("Search")}<input type="search" id="query" autocomplete="off" placeholder="搜索模型名称或 ID" aria-label="搜索模型"></label>
@@ -743,17 +767,12 @@ function openPicker(el,key,source){
 }
 function choices(){
   const {p,key}=open,query=$("#query").value.trim(),terms=query.toLowerCase().split(/\s+/);
-  const multiple=key==="images",limited=["memory","backup"].includes(key);
+  const multiple=key==="images";
   const models=p.models.filter(m=>multiple||m.on);
-  if(limited){
-    if(data[key]&&!models.some(m=>m.id===data[key]))models.unshift(model(data[key],data[key]));
-    models.unshift(model("",key==="memory"?"默认模型 · "+describe(p,p.main):"不使用"));
-  }
   const rows=models.filter(m=>terms.every(t=>(m.id+" "+m.name).toLowerCase().includes(t)));
-  if(limited&&query&&query.length<=200&&!rows.some(m=>m.id===query||m.name===query))rows.push(model(query,"使用「"+query+"」"));
   $("#count").textContent=multiple?"已选 "+p.images.length+" 个":"可用模型";
   $("#choices").innerHTML=rows.map(m=>{
-    const checked=multiple?p.images.includes(m.id):limited?data[key]===m.id:data[key]?.[0]===p.id&&data[key]?.[1]===m.id;
+    const checked=multiple?p.images.includes(m.id):key==="providerModel"?p.main===m.id:key==="defaultPair"?p===primary()&&p.main===m.id:data[key]?.[0]===p.id&&data[key]?.[1]===m.id;
     return `<button class="option" data-do="choose" data-id="${esc(m.id)}" role="option" aria-selected="${checked}">
        ${multiple?icon(checked?"SquareCheck":"Square",17):""}<span>${esc(m.name)}${m.id&&m.id!==m.name?`<small>${esc(m.id)}</small>`:""}</span>${checked&&!multiple?icon("Check",17):""}</button>`;
   }).join("") || '<p class="empty">没有匹配的模型</p>';
@@ -765,7 +784,9 @@ function choose(id){
     p.images=p.images.includes(id)?p.images.filter(i=>i!==id):[...p.images,id];
     choices();render();anchor=$('[data-do="pick"][data-id="images"]');return;
   }
-  data[key]=["memory","backup"].includes(key)?id:[p.id,id];
+  if(key==="defaultPair"){p.main=id;data.primary=p.id}
+  else if(key==="providerModel")p.main=id;
+  else data[key]=[p.id,id];
   hide();render();
   $('[data-do="pick"][data-id="'+key+'"]')?.focus({preventScroll:true});
   notify(labels[key]+"已保存");
@@ -811,7 +832,7 @@ document.addEventListener("submit",e=>{
   }else if(f.dataset.form==="new-model"){
     const id=v.id.trim();
     if(!id||findModel(p,id))return notify(id?"该模型已存在":"请填写模型 ID");
-    p.models.push(model(id,id));if(!p.main)p.main=id;
+    p.models.push(model(id,id));
     updated("模型已添加");$(".model-row:last-child")?.scrollIntoView({block:"nearest"});
   }else if(f.dataset.form==="limits"){
     Object.assign(findModel(p,editing),{window:Number(v.window),output:Number(v.output),vision:!!v.vision});
@@ -845,9 +866,9 @@ document.addEventListener("click",e=>{
     case "images-done":updated("生图模型已保存");break;
     case "drop-image":{const ip=imageSource();ip.images=ip.images.filter(n=>n!==id);updated("生图模型已更新");break}
     case "close":hide(true);break;
-    case "clear":data[id]=null;updated(labels[id]+"已关闭");break;
+    case "clear":data[id]=null;updated(id==="memory"?"已恢复默认记忆模型":labels[id]+"已关闭");break;
     case "provider":selected=id;editing="";render(true);break;
-    case "more":show(b,{type:"more"},button("make-primary",p===primary()?"已是默认供应商":"设为默认供应商","option mini","","",p===primary()||!p.on)+button("remove","删除供应商","option mini danger","","",p===primary()),"供应商操作");break;
+    case "more":show(b,{type:"more"},button("remove","删除供应商","option mini danger","","",p===primary()),"供应商操作");break;
     case "make-primary":data.primary=p.id;updated("默认供应商已更新");break;
     case "remove":show(b,{type:"delete"},`<div class="stack"><h3>删除供应商「${esc(p.name)}」？</h3><p>此操作仅影响当前交互稿。</p><div class="inline">${button("close","取消")+button("confirm-remove","删除供应商","primary danger")}</div></div>`,"确认删除");break;
     case "confirm-remove":

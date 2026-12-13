@@ -621,8 +621,8 @@ extension WorkspaceStore {
     }
     /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model) and
     /// the backup model (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
-    public func saveMemorySettings(enabled: Bool, model: String? = nil, fallbackModel: String? = nil, version: Int) async throws -> MemorySummary {
-        do { return try await client.saveMemorySettings(enabled: enabled, model: model, fallbackModel: fallbackModel, version: version) } catch { throw report(error) }
+    public func saveMemorySettings(enabled: Bool, model: String? = nil, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
+        do { return try await client.saveMemorySettings(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version) } catch { throw report(error) }
     }
 }
 
@@ -638,7 +638,9 @@ extension WorkspaceStore {
     public func updateConnection(_ connection: ModelConnection, enabled: Bool? = nil, defaultModel: String? = nil) async throws {
         try await saveConnection(id: connection.id, version: connection.version, name: connection.name, provider: connection.provider, endpoint: connection.endpoint, enabled: enabled ?? connection.enabled, defaultModel: defaultModel)
     }
-    public func setDefaultConnection(id: String) async throws { try await act { try await client.setDefaultConnection(id: id) } }
+    public func setDefaultConnection(id: String, model: String? = nil, version: Int? = nil) async throws {
+        try await act { try await client.setDefaultConnection(id: id, model: model, version: version) }
+    }
     public func removeConnection(_ connection: ModelConnection) async throws { try await act { try await client.removeConnection(id: connection.id, version: connection.version) } }
     public func saveModelOptions(connectionID: String, model: String, version: Int, imageInput: Bool, reasoning: [ReasoningLevel], contextWindow: Int?, maxOutputTokens: Int?) async throws {
         try await act { try await client.saveModelOptions(connectionID: connectionID, model: model, version: version, imageInput: imageInput, reasoning: reasoning, contextWindow: contextWindow, maxOutputTokens: maxOutputTokens) }

@@ -909,6 +909,18 @@ CREATE TABLE personal_connector_deliveries (
       }
     }
     this.db.exec("PRAGMA secure_delete=ON;");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=95")) this.transaction(() => {
+      // Older explicit choices were made against the then-default connection. Empty means follow automatically.
+      const schema = `ALTER TABLE workspace_memory_settings ADD COLUMN model_connection_id TEXT;
+        ALTER TABLE workspace_memory_settings ADD COLUMN fallback_connection_id TEXT;`;
+      const backfill = `UPDATE workspace_memory_settings SET
+          model_connection_id=CASE WHEN model<>'' THEN ? END,
+          fallback_connection_id=CASE WHEN fallback_model<>'' THEN ? END WHERE id=1;`;
+      const connection = this.defaultConnection()?.id ?? null;
+      this.db.exec(schema);
+      this.run(backfill, connection, connection);
+      this.insert("schema_migrations", { version: 95, checksum: hash(schema + backfill), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -1065,10 +1077,14 @@ CREATE TABLE personal_connector_deliveries (
     const row = this.connection(text(value.id, 100));
     if (!row) throw new Error("供应商不存在或已删除");
     if (!row.enabled) throw new Error("请先启用这个供应商");
-    if (!String(row.default_model)) throw new Error("请先为这个供应商选择默认模型");
+    if (value.version !== undefined && value.version !== Number(row.version)) throw new Error("供应商已在其他设备修改，请刷新后再试");
+    const model = value.model === undefined ? String(row.default_model) : text(value.model, 200);
+    if (!model) throw new Error("请先为这个供应商选择默认模型");
+    if (value.model !== undefined && this.modelVisibility(String(row.id)).models?.includes(model) === false) throw new Error("所选模型未启用");
     this.transaction(() => {
-      this.run("UPDATE model_connections SET is_default=CASE WHEN id=? THEN 1 ELSE 0 END,version=version+1 WHERE is_default=1 OR id=?", row.id, row.id);
-      this.audit("model.connection.default", "connection", String(row.id), {});
+      this.run("UPDATE model_connections SET is_default=0,version=version+1 WHERE is_default=1 AND id<>?", row.id);
+      this.run("UPDATE model_connections SET is_default=1,default_model=?,version=version+1 WHERE id=?", model, row.id);
+      this.audit("model.connection.default", "connection", String(row.id), { model });
     });
   }
   /** Removes a provider: its key is erased and assistants using it go back to the default provider. */
