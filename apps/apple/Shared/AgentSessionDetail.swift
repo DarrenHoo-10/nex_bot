@@ -1760,14 +1760,15 @@ private struct AgentTranscript: View {
         let timelineTurns = display.turns
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: running) : Set<String>()
         let awaiting = waiting && live == nil
-        let working: String? = {
+        let working: String? = { () -> String? in
             guard !suspended, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
             if awaiting { return engine == .codex ? "输出中" : "等待回复" }
             guard session.state != .stopped else { return nil }
             if let live {
                 if let activity = live.info.activity, !activity.isEmpty { return activity }
                 // Never use the raw command, tool arguments, stdout or thinking as a status label.
-                if let tool = live.localDetails?.last(where: { $0.kind == .tool && $0.status == .running }) {
+                if let details = live.localDetails,
+                   let tool = details.last(where: { (item: CliItem) in item.kind == .tool && item.status == .running }) {
                     return AgentToolKind.classify(tool.name).liveLabel
                 }
                 return engine == .codex ? "输出中" : "正在思考"

@@ -74,15 +74,17 @@ try {
     // NexAgent: the bundled UI offers the switch, and the session stream reaches Core with the client's session
     // the brand switches straight to the other mode
     const pickMode = async (label) => {
-      await first.evaluate("document.querySelector('.mode-switcher-button').click();true");
-      await until(() => first.evaluate(`document.querySelector('.mode-switcher-button strong')?.textContent===${JSON.stringify(label)}`));
+      const tab = label === "NexAgent" ? "agent" : "bot";
+      await first.evaluate(`document.querySelector('.workspace-tabs-rail [data-tab="${tab}"]').click();true`);
+      await until(() => first.evaluate(`document.querySelector('.workspace-brand-title strong, .workspace-home-link strong')?.textContent===${JSON.stringify(label)}`));
     };
     await pickMode("NexAgent");
     await until(() => first.evaluate("[...document.querySelectorAll('.cli-device header strong')].some(el=>el.textContent==='示例电脑')&&!document.querySelector('.cli-link-state')"));
     await pickMode("NexBot");
     cases.push("nexagent-switch-and-session-stream");
-    await first.evaluate("document.querySelector('.workspace-account-name').click();true");
-    await first.evaluate("[...document.querySelectorAll('.account-menu button')].find(el=>el.textContent==='设置').click();true");
+    await first.evaluate("document.querySelector('.workspace-tabs-rail [data-tab=\"me\"]').click();true");
+    await until(() => first.evaluate("[...document.querySelectorAll('.me-menu-row')].some(el=>el.textContent.includes('设置'))"));
+    await first.evaluate("[...document.querySelectorAll('.me-menu-row')].find(el=>el.textContent.includes('设置')).click();true");
     await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='关于').click();true");
     await until(() => first.evaluate("window.nex.updateState().then(s=>!!s.current&&document.querySelector('section[aria-label=关于]')?.textContent.includes(s.current))"));
     if (!await first.evaluate("typeof window.nex.checkUpdate==='function'")) throw new Error("Manual update bridge is missing");
@@ -138,9 +140,9 @@ try {
   if ((await second.evaluate("window.nex.deviceState()")).deviceId !== firstDeviceId) throw new Error("Restart created duplicate device");
   cases.push("device-identity-survives-restart");
   cases.push("encrypted-login-storage", "shell-restart-restores-login", "client-exit-keeps-backend");
-  await second.evaluate("document.querySelector('.workspace-account-name').click();true");
-  await until(() => second.evaluate("!!document.querySelector('.account-menu')"));
-  await second.evaluate("[...document.querySelectorAll('.account-menu button')].find(button=>button.textContent.includes('设置')).click();true");
+  await second.evaluate("document.querySelector('.workspace-tabs-rail [data-tab=\"me\"]').click();true");
+  await until(() => second.evaluate("[...document.querySelectorAll('.me-menu-row')].some(el=>el.textContent.includes('设置'))"));
+  await second.evaluate("[...document.querySelectorAll('.me-menu-row')].find(el=>el.textContent.includes('设置')).click();true");
   await until(() => second.evaluate("!!document.querySelector('[data-memory-dashboard]')"));
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='设备').click();true");
   await until(() => second.evaluate("[...document.querySelectorAll('.nb-dev-card')].some(c=>c.textContent.includes('本机')&&c.textContent.includes('在线'))"));
@@ -175,7 +177,7 @@ try {
   await second.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent==='退出登录').click();true");
   await until(() => second.evaluate("!!document.querySelector('.account-logout-modal[open]')"));
   await second.evaluate("[...document.querySelectorAll('.account-logout-modal button')].find(button=>button.textContent==='取消').click();true");
-  if (!await second.evaluate("!!document.querySelector('.workspace-brand')&&!document.querySelector('.account-logout-modal')")) throw new Error("Logout cancellation changed session");
+  if (!await second.evaluate("!!document.querySelector('.preferences-page')&&!document.querySelector('.account-logout-modal')")) throw new Error("Logout cancellation changed session");
   await second.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent==='退出登录').click();true");
   await until(() => second.evaluate("!!document.querySelector('.account-logout-modal[open]')"));
   await second.evaluate("document.querySelector('.account-logout-modal .primary').click();true");
@@ -216,9 +218,9 @@ try {
     await fifth.quit();
     const sixth = await launch();
     await until(() => sixth.evaluate("document.querySelector('.contact-groups')?.textContent.includes('第二账号私有联系人')"));
-    await sixth.evaluate("document.querySelector('.workspace-account-name').click();true");
-    await until(() => sixth.evaluate("!!document.querySelector('.account-menu')"));
-    await sixth.evaluate("[...document.querySelectorAll('.account-menu button')].find(button=>button.textContent.includes('设置')).click();true");
+    await sixth.evaluate("document.querySelector('.workspace-tabs-rail [data-tab=\"me\"]').click();true");
+    await until(() => sixth.evaluate("[...document.querySelectorAll('.me-menu-row')].some(el=>el.textContent.includes('设置'))"));
+    await sixth.evaluate("[...document.querySelectorAll('.me-menu-row')].find(el=>el.textContent.includes('设置')).click();true");
     await until(() => sixth.evaluate("[...document.querySelectorAll('button')].some(button=>button.textContent==='退出登录')"));
     await sixth.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent==='退出登录').click();true");
     await until(() => sixth.evaluate("!!document.querySelector('.account-logout-modal[open]')"));

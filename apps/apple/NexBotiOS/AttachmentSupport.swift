@@ -122,19 +122,21 @@ struct AttachmentCards: View {
         let imageLinks = links.filter { $0.isImage && !failedMedia.contains($0.id) }
         let items: [ImagePreviewItem] = imageLinks.map { itemLink in
             let isClicked = itemLink.id == clickedLink.id
+            let loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = isClicked ? nil : {
+                let bytes = try await workspace.attachmentImage(id: itemLink.id)
+                guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                return (image: loaded, animationData: anim)
+            }
             return ImagePreviewItem(
                 id: "\(messageID):\(itemLink.id)",
                 initialImage: isClicked ? clickedImage : nil,
                 initialAnimationData: isClicked ? clickedData : nil,
-                load: isClicked ? nil : {
-                    let bytes = try await workspace.attachmentImage(id: itemLink.id)
-                    guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
-                    let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
-                    return (loaded, anim)
-                },
+                load: loadAction,
                 copyData: {
                     if let file = try? await workspace.downloadAttachment(id: itemLink.id) { return file.data }
-                    return isClicked ? clickedData : (try? await workspace.attachmentImage(id: itemLink.id))
+                    if isClicked { return clickedData }
+                    return try? await workspace.attachmentImage(id: itemLink.id)
                 },
                 prepareSave: {
                     try await prepareShareURL(itemLink)
@@ -542,7 +544,7 @@ struct NativeImageViewer: View {
         do {
             let loaded = try await load()
             guard !Task.isCancelled else { return }
-            loadedImages[item.id] = loaded
+            loadedImages[item.id] = (image: loaded.image, data: loaded.animationData)
             failedIDs.remove(item.id)
         } catch {
             if !Task.isCancelled { failedIDs.insert(item.id) }

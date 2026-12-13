@@ -120,7 +120,7 @@ struct AttachmentChips: View {
                         if !items.isEmpty {
                             onOpenImage(ChatImagePreview(items: items, initialIndex: idx))
                         } else {
-                            onOpenImage(ChatImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) })
+                            onOpenImage(ChatImagePreview(image: image, animationData: preview, delete: { conversation.removeAttachment(file) }))
                         }
                     }
                 } label: {
@@ -705,7 +705,7 @@ struct ChatImageViewer: View {
         do {
             let loaded = try await load()
             guard !Task.isCancelled else { return }
-            loadedImages[item.id] = loaded
+            loadedImages[item.id] = (image: loaded.image, data: loaded.animationData)
             failedIDs.remove(item.id)
         } catch {
             if !Task.isCancelled { failedIDs.insert(item.id) }

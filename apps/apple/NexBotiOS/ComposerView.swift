@@ -429,7 +429,7 @@ struct ComposerView: View {
                         if !items.isEmpty {
                             draftImage = ImagePreview(items: items, initialIndex: idx)
                         } else {
-                            draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
+                            draftImage = ImagePreview(image: image, animationData: preview, onDelete: { conversation.removeAttachment(file) })
                         }
                     }
                 } label: {

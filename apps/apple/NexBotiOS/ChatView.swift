@@ -246,19 +246,21 @@ struct ChatView: View {
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
                 let msgID = msg.id
                 let ws = workspace
+                let loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = isClicked ? nil : {
+                    let bytes = try await ws.attachmentImage(id: itemLink.id)
+                    guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                    let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                    return (image: loaded, animationData: anim)
+                }
                 galleryItems.append(ImagePreviewItem(
                     id: "\(msgID):\(itemLink.id)",
                     initialImage: isClicked ? image : nil,
                     initialAnimationData: isClicked ? data : nil,
-                    load: isClicked ? nil : {
-                        let bytes = try await ws.attachmentImage(id: itemLink.id)
-                        guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
-                        let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
-                        return (loaded, anim)
-                    },
+                    load: loadAction,
                     copyData: {
                         if let file = try? await ws.downloadAttachment(id: itemLink.id) { return file.data }
-                        return isClicked ? data : (try? await ws.attachmentImage(id: itemLink.id))
+                        if isClicked { return data }
+                        return try? await ws.attachmentImage(id: itemLink.id)
                     },
                     prepareSave: {
                         let file = try await ws.downloadAttachment(id: itemLink.id)
