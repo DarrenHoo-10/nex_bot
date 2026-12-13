@@ -197,7 +197,7 @@ struct RoleAvatarOptions: View {
         return false
     }
 
-    private static func prepareUploadData(_ raw: Data) throws -> Data {
+    static func prepareUploadData(_ raw: Data) throws -> Data {
         guard !raw.isEmpty else { throw CoreError(kind: .http, message: "图片内容为空", status: 400) }
         if isSupportedWebImage(raw) {
             guard raw.count <= CoreClient.botAvatarMaxBytes else {

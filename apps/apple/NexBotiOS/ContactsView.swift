@@ -10,6 +10,8 @@ struct ContactsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
     @State private var showCreate = false
+    @State private var showCreateHub = false
+    @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
 
@@ -49,6 +51,20 @@ struct ContactsView: View {
             nav.isSplit = split
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                workspace.select(id)
+                preferences.selectedAgentID = id
+                if isSplit { nav.path = [] } else { nav.openChat(id) }
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
         .sheet(isPresented: $showCreate) {
             AgentEditorSheet(workspace: workspace) { id in
                 workspace.select(id)
@@ -235,15 +251,12 @@ struct ContactsView: View {
             modeSwitcher
             Spacer(minLength: 4)
             if !nav.agentMode {
-                Menu {
-                    Button("创建助手") { showCreate = true }
-                    Button("新建群组") { groupTarget = .create }
-                } label: {
+                Button { showCreateHub = true } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                         .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("添加联系人")
+                .accessibilityLabel("新建")
                 Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace)) }
                     .buttonStyle(.plain)
                     .accessibilityLabel("账号菜单")

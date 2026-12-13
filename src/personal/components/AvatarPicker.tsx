@@ -25,7 +25,7 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-async function uploadCustomAvatar(file: File): Promise<string> {
+export async function uploadCustomAvatar(file: File): Promise<string> {
   if (!file.size) throw new Error("图片内容为空");
   if (file.size > CUSTOM_AVATAR_MAX_BYTES) throw new Error("图片不能超过 10 MB");
   const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());

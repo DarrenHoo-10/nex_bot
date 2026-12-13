@@ -12,6 +12,8 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var groupTarget: NativeGroupTarget?
+    @State private var showCreateHub = false
+    @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
@@ -103,6 +105,20 @@ struct ContactsList: View {
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                ui.page = .conversation
+                preferences.selectedAgentID = id
+                workspace.select(id)
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
         .task(id: ui.railOpen) {
             guard ui.railOpen, focusSearchOnOpen else { return }
             focusSearchOnOpen = false
@@ -260,17 +276,14 @@ struct ContactsList: View {
     }
 
     private var addMenu: some View {
-        Menu {
-            Button("创建助手") { AgentUI.shared.createAgent() }
-            Button("新建群组") { groupTarget = .create }
-        } label: {
+        Button { showCreateHub = true } label: {
             Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
                 .frame(width: 40, height: 40)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("添加联系人").accessibilityLabel("添加联系人")
+        .buttonStyle(.plain)
+        .help("新建").accessibilityLabel("新建")
     }
 
     private var dockAdd: some View {
