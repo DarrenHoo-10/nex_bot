@@ -43,8 +43,9 @@ import { PixelCompanions } from "./components/PixelCompanions";
 import { readCompanionsEnabled } from "./cli-agents/composer-telemetry";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
 import { MemoryLibrary } from "./MemoryLibrary";
-import { WorkspaceAccount } from "./components/WorkspaceAccount";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
+import { MePage } from "./components/MePage";
+import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import type { ConversationMatch } from "./components/ConversationSearch";
 import { MoreContent } from "./components/MoreContent";
@@ -326,14 +327,14 @@ export function AgentDesktop() {
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
-  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library">("agent");
+  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library" | "me">("agent");
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
-      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" ? "me" : page === "todo" || page === "library" ? page : "agent");
     }
     if (category) {
       setSettingsCategory(category);
@@ -387,10 +388,12 @@ export function AgentDesktop() {
   const topic = topics.find(item => item.conversationId === conversation);
   const [pinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("nexbot.pinnedAgents") || "[]") as string[]; } catch { return []; } });
   const [dark, setDark] = useState(() => localStorage.getItem("nexbot.dark") === "1");
-  const [sidebarOpen, setSidebarOpen] = useState(desktop?.platform === "android" && window.innerWidth <= 720);
+  const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
+  const [navRailOpen, setNavRailOpen] = useState(() => localStorage.getItem("nexbot.navRail") !== "0");
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
+  const toggleNavRail = () => setNavRailOpen((open) => { localStorage.setItem("nexbot.navRail", open ? "0" : "1"); return !open; });
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
@@ -635,6 +638,7 @@ export function AgentDesktop() {
       if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
+      if (page === "me") { void desktop?.minimize?.(); return; }
       if (page !== "agent") {
         if (!wide && sidebarOpen) {
           if (desktop?.platform === "android") {
@@ -1846,14 +1850,36 @@ export function AgentDesktop() {
       startTransition(() => { setPage("cli"); setSidebarOpen(false); });
       return;
     }
+    if (target === "me") {
+      setPage("me");
+      setSidebarOpen(false);
+      if (!wide) setDetail(false);
+      return;
+    }
     if (target === "todo") setTodoTarget(undefined);
     if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
-  const accountFooter = <WorkspaceAccount userName={userDisplayName} connected={connected} dark={dark} settingsSelected={page === "settings"}
-    onSettings={() => navigate("settings")} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>;
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={showingAgentWorkspace && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
+  const agentWaiting = state.cliAgents?.waiting ?? 0;
+  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
+    ? "me"
+    : showingAgentWorkspace
+      ? "agent"
+      : "bot";
+  const selectTab = (tab: WorkspaceTab) => {
+    if (tab === "bot") navigate("agent");
+    else if (tab === "agent") navigate("cli");
+    else navigate("me");
+  };
+  const railTabs = wide
+    ? <WorkspaceTabs active={activeTab} layout="rail" showAgent={agentSection} botUnread={botUnread} agentWaiting={agentWaiting} userName={userDisplayName} connected={connected} collapsed={!navRailOpen} onToggleCollapse={toggleNavRail} onSelect={selectTab}/>
+    : null;
+  const bottomTabs = !wide
+    ? <WorkspaceTabs active={activeTab} layout="bottom" showAgent={agentSection} botUnread={botUnread} agentWaiting={agentWaiting} userName={userDisplayName} connected={connected} onSelect={selectTab}/>
+    : null;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -1866,7 +1892,8 @@ export function AgentDesktop() {
     openGroup(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库" }[settingsReturnPage];
+  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
+  const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
   const settingsMain = page === "settings" ? <>
     <header>
       <div className="header-side">{!wide && settingsDetailOpen && !settingsDirectOpen
@@ -1888,7 +1915,7 @@ export function AgentDesktop() {
 
   const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
     key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)}
-    sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")}
+    sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
@@ -1898,13 +1925,24 @@ export function AgentDesktop() {
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}
-      sidebar={page !== "library" && sidebarNode} collapsed={railClosed} resizable={wide && page !== "library"}
+      data-sidebar-hidden={hideSidebar ? "1" : undefined}
+      sidebar={!hideSidebar && sidebarNode} collapsed={railClosed} resizable={wide && !hideSidebar}
       data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
 
     <main inert={!!preview && !wide}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} userName={userDisplayName}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("memory")}/>
-        : page === "settings" ? settingsMain : <>
+        : page === "settings" ? settingsMain
+        : page === "me" ? <>
+          <header>
+            <div className="header-side"/>
+            <div className="contact-heading who"><strong>我的</strong></div>
+            <div className="header-actions"/>
+          </header>
+          {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
+          <MePage userName={userDisplayName} connected={connected} dark={dark} onSettings={() => openSettings()} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>
+          {bottomTabs}
+        </> : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
         {page === "agent" && bot
@@ -2161,9 +2199,16 @@ export function AgentDesktop() {
       : null}
     </WorkspaceFrame>
   </div>;
-  return <StatsCacheContext.Provider value={statsCache}>
-    <Suspense fallback={<div className="boot" role="status">正在加载 NexAgent…</div>}>{cliWorkspace}{main}</Suspense>
-  </StatsCacheContext.Provider>;
+  return (
+    <StatsCacheContext.Provider value={statsCache}>
+      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
+        {railTabs}
+        <div className="nex-app-body">
+          <Suspense fallback={<div className="boot" role="status">正在加载 NexAgent…</div>}>{cliWorkspace}{main}</Suspense>
+        </div>
+      </div>
+    </StatsCacheContext.Provider>
+  );
 }
 
 function A2AMarker({ direction, peer, bots, timestamp, select }: { direction: string; peer?: RecordRow; bots: RecordRow[]; timestamp: RecordRow[string]; select: (id: string) => void }) {

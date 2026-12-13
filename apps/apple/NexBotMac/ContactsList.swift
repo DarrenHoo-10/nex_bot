@@ -25,9 +25,6 @@ struct ContactsList: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            if collapsed {
-                modeToggleCollapsed
-            }
             if ui.agentsVisible && !collapsed {
                 let _ = nexAgentSkinRaw
                 let canViewTimeline = workspace.state?.workspaceAdmin == true
@@ -98,7 +95,6 @@ struct ContactsList: View {
                 }
             }
             Spacer(minLength: 0)
-            accountCard
         }
         .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
@@ -135,7 +131,7 @@ struct ContactsList: View {
     private var topBar: some View {
         HStack(spacing: 6) {
             if !collapsed {
-                modeSwitcher
+                brandTitle
                 Spacer(minLength: 0)
                 if !ui.agentsVisible {
                     addMenu.disabled(workspace.state == nil)
@@ -148,64 +144,16 @@ struct ContactsList: View {
         .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
-    /// Single-brand one-click mode switcher aligned with Windows/Web (`ModeSwitcher.tsx`).
-    private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
-    }
-
-    private var modeSwitcher: some View {
+    private var brandTitle: some View {
         let isAgent = ui.agentsVisible
-        let waiting = isAgent ? 0 : agentWaitingCount
-        let nextLabel = isAgent ? "NexBot" : "NexAgent"
-        return Button { ui.toggleMode() } label: {
-            HStack(spacing: 8) {
-                BrandMark(size: 28, agent: isAgent)
-                    .overlay(alignment: .topTrailing) {
-                        if waiting > 0 {
-                            Text(waiting > 99 ? "99+" : "\(waiting)")
-                                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-                                .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
-                                .background(Theme.brand, in: Capsule())
-                                .fixedSize().offset(x: 5, y: -6)
-                        }
-                    }
-                Text(isAgent ? "NexAgent" : "NexBot")
-                    .font(.system(size: 15.5, weight: .bold))
-                    .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                    .lineLimit(1).minimumScaleFactor(0.85)
-            }
-            .padding(.horizontal, 6).padding(.vertical, 4)
-            .contentShape(Rectangle())
+        return HStack(spacing: 8) {
+            BrandMark(size: 26, agent: isAgent)
+            Text(isAgent ? "NexAgent" : "NexBot")
+                .font(.system(size: 15.5, weight: .bold))
+                .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
+                .lineLimit(1)
         }
-        .plainActionFeedback()
-        .help("切换到 \(nextLabel)")
-        .accessibilityLabel("切换到 \(nextLabel)")
-        .disabled(workspace.state == nil)
-    }
-
-    private var modeToggleCollapsed: some View {
-        let waiting = ui.agentsVisible ? 0 : agentWaitingCount
-        return Button { ui.toggleMode() } label: {
-            ZStack(alignment: .topTrailing) {
-                BrandMark(size: 22, agent: !ui.agentsVisible)
-                    .frame(width: 40, height: 36)
-                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                if waiting > 0 {
-                    Text(waiting > 99 ? "99+" : "\(waiting)")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(Theme.brand, in: Capsule())
-                        .offset(x: 4, y: -4)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(ui.agentsVisible ? "切换到 NexBot" : "切换到 NexAgent")
-        .accessibilityLabel(ui.agentsVisible ? "切换到 NexBot" : "切换到 NexAgent")
-        .disabled(workspace.state == nil)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 6).padding(.vertical, 4)
     }
 
     private func roundButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -289,33 +237,6 @@ struct ContactsList: View {
         addMenu.disabled(workspace.state == nil)
         .padding(.top, 4).padding(.bottom, 6)
     }
-
-    private var accountCard: some View {
-        Button { ui.accountMenuOpen.toggle() } label: {
-            HStack(spacing: 10) {
-                PersonAvatar(initial: workspace.account?.initial ?? "N", size: 30, agentMode: ui.agentsVisible)
-                if !collapsed {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(accountName).font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ui.agentsVisible ? Theme.nexAgentInk : Theme.foreground)
-                            .lineLimit(1)
-                        if workspace.connection != .connected { Text("正在重新连接…").font(.system(size: 10)).foregroundStyle(Theme.muted) }
-                    }
-                    Spacer()
-                    Image(systemName: ui.accountMenuOpen ? "chevron.down" : "chevron.up").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-            .padding(.horizontal, collapsed ? 0 : 8).frame(height: 46)
-            .background(ui.accountMenuOpen ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 4)
-        .accessibilityLabel("账号菜单")
-    }
-
-    private var accountName: String { workspace.account?.displayName ?? "NexorAI 账号" }
 }
 
 private struct WorkspaceRailButton: View {

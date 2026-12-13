@@ -54,7 +54,10 @@ export function WorkspaceFrame({ sidebar, collapsed, resizable, className = "", 
         event.preventDefault();
       }}
       onPointerMove={event => {
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) setPreferred(clamp(event.clientX));
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          const left = event.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+          setPreferred(clamp(event.clientX - left));
+        }
       }}
       onLostPointerCapture={() => save(preferred)}
       onKeyDown={event => {

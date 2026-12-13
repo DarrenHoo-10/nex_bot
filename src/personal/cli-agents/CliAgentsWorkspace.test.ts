@@ -282,17 +282,14 @@ describe("session list", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
-    const onSwitchMode = vi.fn();
-    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
+  it("shows static mobile directory brand with bottom footer and reopens the directory from the new-session title without losing the draft", async () => {
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, directoryFooter: "底部导航" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
-    const brand = () => container.querySelector(".na-workspace-status .mode-switcher-button");
-    expect(brand()?.getAttribute("aria-label")).toBe("切换到 NexBot");
+    const brand = () => container.querySelector(".na-workspace-status .na-directory-brand");
     expect(brand()?.textContent).toBe("NexAgent");
-    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
-    await click(brand());
-    expect(onSwitchMode).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".na-workspace-status button")).toBeNull();
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("底部导航");
 
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
@@ -306,9 +303,8 @@ describe("session list", () => {
     });
     await click(header.querySelector('button[aria-label="打开会话目录"]'));
     expect(app.getAttribute("data-mobile")).toBe("list");
-    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("底部导航");
     expect(brand()?.textContent).toBe("NexAgent");
-    expect(onSwitchMode).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cli-side .na-new-session")?.textContent).toBe("新建会话");
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");

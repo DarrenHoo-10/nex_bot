@@ -266,6 +266,7 @@ struct AgentSessionDetail: View {
     @State private var focusAfterInspector = false
     #endif
     @State private var teamPanelOpen = false
+    @State private var minimizedRequestID: String?
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -446,7 +447,17 @@ struct AgentSessionDetail: View {
         #if os(iOS)
         let hideComposer = horizontalSizeClass == .compact && (editingQueue != nil || revision != nil)
         #endif
-        let conversationColumn = VStack(spacing: 0) {
+        let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
+            ? cards
+            : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
+        let activeModalCard: CliRequestRecord? = visibleCards.first { record in
+            model.cardState(record) == .pending && record.view.kind != .secretFill && record.view.kind != .secretReveal
+        }
+        let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
+        let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
+
+        let conversationColumn = ZStack {
+        VStack(spacing: 0) {
             #if os(macOS)
             macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
             #endif
@@ -501,13 +512,10 @@ struct AgentSessionDetail: View {
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
             }
 
-            if !cards.isEmpty {
-                let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
-                    ? cards
-                    : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
+            if !inlineCards.isEmpty {
                 ScrollView {
                     VStack(spacing: 8) {
-                        ForEach(visibleCards) { record in
+                        ForEach(inlineCards) { record in
                             AgentRequestCard(
                                 model: model,
                                 record: record,
@@ -519,7 +527,19 @@ struct AgentSessionDetail: View {
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 14).padding(.vertical, 6)
                 }
-                .frame(maxHeight: 300)
+                .frame(maxHeight: 220)
+            }
+
+            if let activeModalCard, modalMinimized {
+                AgentRequestMinimizedBar(
+                    record: activeModalCard,
+                    queueCount: pendingCards.count
+                ) {
+                    minimizedRequestID = nil
+                }
+                .frame(maxWidth: 740)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 14).padding(.vertical, 6)
             }
 
             if let launch, let launchFailure {
@@ -570,6 +590,37 @@ struct AgentSessionDetail: View {
             #endif
         }
         .background(Theme.nexAgentCanvas)
+
+        if let activeModalCard, !modalMinimized {
+            #if os(iOS)
+            let modalAlignment: Alignment = .bottom
+            #else
+            let modalAlignment: Alignment = .center
+            #endif
+            ZStack(alignment: modalAlignment) {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture { minimizedRequestID = activeModalCard.view.id }
+                AgentRequestCard(
+                    model: model,
+                    record: activeModalCard,
+                    queueCount: pendingCards.count,
+                    isModal: true,
+                    onMinimize: { minimizedRequestID = activeModalCard.view.id }
+                )
+                .id(activeModalCard.view.id)
+                #if os(macOS)
+                .frame(maxWidth: 560, maxHeight: 580)
+                .padding(24)
+                #else
+                .frame(maxWidth: .infinity)
+                #endif
+            }
+            .transition(.opacity)
+        }
+        }
+        .animation(.easeOut(duration: 0.18), value: activeModalCard?.view.id)
+        .animation(.easeOut(duration: 0.18), value: modalMinimized)
 
         #if os(macOS)
         return GeometryReader { geo in
@@ -3318,17 +3369,81 @@ private enum AgentRequestType {
     #endif
 }
 
+struct AgentRequestMinimizedBar: View {
+    let record: CliRequestRecord
+    var queueCount = 1
+    let onExpand: () -> Void
+
+    private var summaryLabel: String {
+        let request = record.view
+        if request.kind == .question {
+            let count = request.questions?.count ?? 0
+            let prefix = count > 1 ? "Agent 提问 (\(count) 题)" : "Agent 提问"
+            let title = request.questions?.first?.question ?? request.summary
+            return title.isEmpty ? prefix : "\(prefix)：\(title)"
+        }
+        let verb = AgentToolKind.classify(request.tool).requestVerb
+        return request.summary.isEmpty
+            ? "待审批 · \(request.tool) \(verb)"
+            : "待审批 · \(request.tool) \(verb)：\(request.summary)"
+    }
+
+    var body: some View {
+        Button(action: onExpand) {
+            HStack(spacing: 9) {
+                Circle().fill(Theme.approval).frame(width: 8, height: 8)
+                Text(summaryLabel)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if queueCount > 1 {
+                    Text("待审 1 / \(queueCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Theme.nexAgentInset, in: Capsule())
+                }
+                Text("去处理")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Theme.nexAgentSolid, in: Capsule())
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.45)))
+            .shadow(color: Theme.shadowInk.opacity(0.06), radius: 8, y: 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开待处理请求：\(summaryLabel)")
+    }
+}
+
+private struct RequestDetailItem: Identifiable {
+    let id = UUID()
+    let title: String
+    let text: String
+    let description: String?
+    let mono: Bool
+    let pickLabel: String?
+}
+
 struct AgentRequestCard: View {
     let model: CliAgentsModel
     let record: CliRequestRecord
     /// Total pending requests currently queued in this session (shows `待审 1 / N` when > 1).
     var queueCount = 1
+    var isModal = false
+    var onMinimize: (() -> Void)? = nil
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
     @State private var step = 0
     @State private var busy: CliDecision?
     @State private var busyAlways = false
     @State private var error = ""
+    @State private var detailItem: RequestDetailItem?
 
     private static let optionLetters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
     private var request: CliRequest { record.view }
@@ -3352,7 +3467,88 @@ struct AgentRequestCard: View {
             selection = [:]
             other = [:]
             error = ""
+            detailItem = nil
         }
+        .sheet(item: $detailItem) { item in
+            requestDetailSheet(item)
+        }
+    }
+
+    private func requestDetailSheet(_ item: RequestDetailItem) -> some View {
+        let questions = request.questions ?? []
+        let multiQ = questions.count > 1
+        let currentStep = min(step, max(0, questions.count - 1))
+        let isLast = currentStep >= questions.count - 1
+        let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(item.title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button { detailItem = nil } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 28, height: 28)
+                        .background(Theme.nexAgentInset, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if item.mono {
+                        Text(item.text)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        Text(item.text)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .textSelection(.enabled)
+                        if let desc = item.description, !desc.isEmpty {
+                            Text(desc)
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
+
+            if let pickLabel = item.pickLabel, let entry {
+                Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+                HStack {
+                    Spacer()
+                    islandButton("选择此项", role: .primary) {
+                        selection = CliRequestStore.toggle(selection, index: currentStep, label: pickLabel, multi: entry.multiSelect)
+                        detailItem = nil
+                        if !entry.multiSelect && multiQ && !isLast {
+                            step = min(questions.count - 1, currentStep + 1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+        }
+        .background(Theme.nexAgentSurface)
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.hidden)
+        #else
+        .frame(minWidth: 380, idealWidth: 460, minHeight: 220, idealHeight: 340)
+        #endif
     }
 
     private func resolvedPill(_ state: CliCardState) -> some View {
@@ -3387,43 +3583,141 @@ struct AgentRequestCard: View {
     }
 
     private var permissionIsland: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(request.tool).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                        Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
-                        queueBadge
-                    }
-                    if !request.summary.isEmpty {
-                        Text(request.summary)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(Theme.nexAgentInk)
-                            .lineLimit(2)
-                            .textSelection(.enabled)
+        let showSummaryDetail = request.summary.count > 64
+        let bodyContent = VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 4) {
+                Text(request.tool).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                if !isModal { queueBadge }
+            }
+            if !request.summary.isEmpty {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(request.summary)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                    if showSummaryDetail {
+                        Button("详情") {
+                            detailItem = RequestDetailItem(title: "\(request.tool) 完整内容", text: request.summary, description: nil, mono: true, pickLabel: nil)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 11).padding(.vertical, 10)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                        .buttonStyle(.plain)
+                        .disabled(busy != nil)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 3) {
-                    islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
-                    if request.offersAlways {
-                        islandButton(busyAlways ? "处理中…" : "总是", role: .secondary) { submit(.allow, always: true) }
-                            .help("本会话总是允许")
-                            .accessibilityLabel("本会话总是允许")
-                    }
-                    islandButton(busy == .allow && !busyAlways ? "允许中…" : "允许", role: .primary) { submit(.allow) }
-                }
-                .padding(4)
-                .background(Theme.nexAgentInset, in: Capsule())
-                .disabled(busy != nil)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
-        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
+
+        let actionBar = HStack(spacing: 3) {
+            islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
+            if request.offersAlways {
+                islandButton(busyAlways ? "处理中…" : "总是", role: .secondary) { submit(.allow, always: true) }
+                    .help("本会话总是允许")
+                    .accessibilityLabel("本会话总是允许")
+            }
+            islandButton(busy == .allow && !busyAlways ? "允许中…" : "允许", role: .primary) { submit(.allow) }
+        }
+        .padding(4)
+        .background(Theme.nexAgentInset, in: Capsule())
+        .disabled(busy != nil)
+
+        return Group {
+            if isModal {
+                modalFrame(
+                    badge: "权限审批",
+                    title: "\(request.tool) · \(AgentToolKind.classify(request.tool).requestVerb)",
+                    body: { bodyContent },
+                    footer: {
+                        HStack {
+                            Text("授权前不会执行").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                            Spacer(minLength: 8)
+                            actionBar
+                        }
+                    }
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    bodyContent
+                    HStack { Spacer(); actionBar }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
+            }
+        }
+    }
+
+    private func modalFrame<BodyContent: View, FooterContent: View>(
+        badge: String?,
+        title: String,
+        @ViewBuilder body: () -> BodyContent,
+        @ViewBuilder footer: () -> FooterContent
+    ) -> some View {
+        #if os(iOS)
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
+        #else
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        #endif
+        return VStack(spacing: 0) {
+            #if os(iOS)
+            Capsule()
+                .fill(Theme.nexAgentBorderStrong)
+                .frame(width: 36, height: 4)
+                .padding(.top, 8)
+            #endif
+            HStack(spacing: 8) {
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(1)
+                queueBadge
+                Spacer(minLength: 4)
+                if let onMinimize {
+                    Button("收起", action: onMinimize)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+
+            ScrollView {
+                body()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+            }
+            #if os(iOS)
+            .frame(maxHeight: 420)
+            #endif
+
+            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+            footer()
+                .padding(.horizontal, 16).padding(.vertical, 11)
+        }
+        .background(Theme.nexAgentSurface, in: shape)
+        .overlay(shape.strokeBorder(Theme.nexAgentBorderStrong))
+        .shadow(color: Theme.shadowInk.opacity(0.18), radius: 24, y: 6)
     }
 
     private var questionIsland: some View {
@@ -3436,7 +3730,7 @@ struct AgentRequestCard: View {
         let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
         let canAdvance = currentAnswered || (entry?.optional ?? false)
         let complete = CliRequestStore.answersComplete(questions, selection, other: other)
-        return VStack(alignment: .leading, spacing: 12) {
+        let bodyContent = VStack(alignment: .leading, spacing: 12) {
             if let entry {
                 questionSection(
                     currentStep,
@@ -3451,35 +3745,50 @@ struct AgentRequestCard: View {
                 Text(request.summary).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Theme.nexAgentInk)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
-            HStack {
-                if multiQ && !isFirst {
-                    islandButton("上一题", role: .deny) { step = max(0, currentStep - 1) }
-                        .padding(4)
-                        .background(Theme.nexAgentInset, in: Capsule())
-                        .disabled(busy != nil)
-                }
-                Spacer()
-                HStack(spacing: 3) {
-                    islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
-                    if multiQ && !isLast {
-                        islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance) {
-                            step = min(questions.count - 1, currentStep + 1)
-                        }
-                        .disabled(!canAdvance)
-                    } else {
-                        islandButton(busy == .allow ? "提交中…" : "提交", role: .primary, disabled: !complete) { submit(.allow) }
-                            .disabled(!complete)
+        }
+        let footerBar = HStack {
+            if multiQ && !isFirst {
+                islandButton("上一题", role: .deny) { step = max(0, currentStep - 1) }
+                    .padding(4)
+                    .background(Theme.nexAgentInset, in: Capsule())
+                    .disabled(busy != nil)
+            }
+            Spacer()
+            HStack(spacing: 3) {
+                islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
+                if multiQ && !isLast {
+                    islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance) {
+                        step = min(questions.count - 1, currentStep + 1)
                     }
+                    .disabled(!canAdvance)
+                } else {
+                    islandButton(busy == .allow ? "提交中…" : "提交", role: .primary, disabled: !complete) { submit(.allow) }
+                        .disabled(!complete)
                 }
-                .padding(4)
-                .background(Theme.nexAgentInset, in: Capsule())
-                .disabled(busy != nil)
+            }
+            .padding(4)
+            .background(Theme.nexAgentInset, in: Capsule())
+            .disabled(busy != nil)
+        }
+        return Group {
+            if isModal {
+                modalFrame(
+                    badge: multiQ ? "\(currentStep + 1) / \(questions.count)" : entry?.header,
+                    title: "Agent 提问",
+                    body: { bodyContent },
+                    footer: { footerBar }
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    bodyContent
+                    footerBar
+                }
+                .padding(16)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
             }
         }
-        .padding(16)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
     }
 
     private func questionSection(
@@ -3504,14 +3813,14 @@ struct AgentRequestCard: View {
         }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                if multiQ {
+                if !isModal && multiQ {
                     Text("\(index + 1) / \(total)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                if let header = question.header, !header.isEmpty {
+                if (!isModal || multiQ), let header = question.header, !header.isEmpty {
                     Text(header)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentAccent)
@@ -3521,12 +3830,12 @@ struct AgentRequestCard: View {
                 Text(question.question)
                     .font(.system(size: AgentRequestType.question, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(AgentRequestType.questionLines)
+                    .lineLimit(isModal ? nil : AgentRequestType.questionLines)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if question.optional { Text("可选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                 if question.multiSelect { Text("可多选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
-                queueBadge
+                if !isModal { queueBadge }
             }
 
             if question.options.isEmpty {
@@ -3543,35 +3852,58 @@ struct AgentRequestCard: View {
                     ForEach(Array(question.options.enumerated()), id: \.element.label) { optIndex, option in
                         let on = chosen.contains(option.label)
                         let letter = optIndex < Self.optionLetters.count ? String(Self.optionLetters[optIndex]) : "\(optIndex + 1)"
-                        Button {
-                            selection = CliRequestStore.toggle(selection, index: index, label: option.label, multi: question.multiSelect)
-                            if !question.multiSelect && multiQ && !isLast {
-                                step = min(total - 1, index + 1)
-                            }
-                        } label: {
-                            HStack(alignment: .center, spacing: 10) {
-                                optionBadge(selected: on, multi: question.multiSelect, marker: letter)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(option.label)
-                                        .font(.system(size: AgentRequestType.option, weight: .medium))
-                                        .foregroundStyle(Theme.nexAgentInk)
-                                        .lineLimit(2)
-                                    if let description = option.description, !description.isEmpty {
-                                        Text(description)
-                                            .font(.system(size: AgentRequestType.optionDetail))
-                                            .foregroundStyle(Theme.nexAgentMuted)
-                                            .lineLimit(2)
-                                    }
+                        let needsDetail = option.label.count > 26 || (option.description?.count ?? 0) > 26
+                        HStack(alignment: .center, spacing: 8) {
+                            Button {
+                                selection = CliRequestStore.toggle(selection, index: index, label: option.label, multi: question.multiSelect)
+                                if !question.multiSelect && multiQ && !isLast {
+                                    step = min(total - 1, index + 1)
                                 }
-                                Spacer(minLength: 0)
+                            } label: {
+                                HStack(alignment: .center, spacing: 10) {
+                                    optionBadge(selected: on, multi: question.multiSelect, marker: letter)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(option.label)
+                                            .font(.system(size: AgentRequestType.option, weight: .medium))
+                                            .foregroundStyle(Theme.nexAgentInk)
+                                            .lineLimit(2)
+                                        if let description = option.description, !description.isEmpty {
+                                            Text(description)
+                                                .font(.system(size: AgentRequestType.optionDetail))
+                                                .foregroundStyle(Theme.nexAgentMuted)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
-                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .buttonStyle(.plain)
+                            .disabled(busy != nil)
+
+                            if needsDetail {
+                                Button("详情") {
+                                    detailItem = RequestDetailItem(
+                                        title: "选项 \(letter) 完整内容",
+                                        text: option.label,
+                                        description: option.description,
+                                        mono: false,
+                                        pickLabel: option.label
+                                    )
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 11).padding(.vertical, 10)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                                .buttonStyle(.plain)
+                                .disabled(busy != nil)
+                                .accessibilityLabel("查看选项 \(letter) 详情")
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .disabled(busy != nil)
                     }
 
                     if allowOther {

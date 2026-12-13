@@ -10,7 +10,7 @@ import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } 
 import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
-import { ModeSwitcher } from "../components/ModeSwitcher";
+import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
@@ -75,8 +75,8 @@ export interface CliAgentsWorkspaceProps {
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
-  /** the NexAgent brand above the phone list: straight back to NexBot */
-  onSwitchMode(): void;
+  /** Optional legacy callback; top-level switching now lives in WorkspaceTabs. */
+  onSwitchMode?(): void;
   onModelSettings?(): void;
   /** Opens usage statistics focused on a specific calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
@@ -106,7 +106,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
   const handleSkinChange = useCallback((next: NexAgentSkinId) => {
@@ -470,7 +470,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <ModeSwitcher mode="agent" waiting={0} onMode={onSwitchMode}/>
+            <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
           </header>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>

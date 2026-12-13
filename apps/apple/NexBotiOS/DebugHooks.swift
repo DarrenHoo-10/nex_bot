@@ -31,8 +31,15 @@ import NexClientKit
                 switch parts.first {
                 case "tab":
                     nav.showMenu = false
-                    nav.path = arg == "approvals" ? [.approvals] : arg == "settings" ? [.settings] : []
-                case "open": if let bot = workspace.bots.first(where: { $0.name == arg }) { nav.showMenu = false; nav.path = [.chat(bot.id)] }
+                    switch arg {
+                    case "bot": nav.selectTab(.bot)
+                    case "agent": nav.selectTab(.agent)
+                    case "me": nav.selectTab(.me)
+                    case "approvals": nav.rootTab = .bot; nav.path = [.approvals]
+                    case "settings": nav.rootTab = .me; nav.path = [.settings]
+                    default: nav.selectTab(.bot)
+                    }
+                case "open": if let bot = workspace.bots.first(where: { $0.name == arg }) { nav.showMenu = false; nav.rootTab = .bot; nav.path = [.chat(bot.id)] }
                 case "route":
                     switch arg {
                     case "connectors": nav.openConnectors()
@@ -44,7 +51,7 @@ import NexClientKit
                 case "detailtab": if let tab = AgentDetailTab.allCases.first(where: { ["work": "工作", "settings": "设置"][arg] == $0.rawValue }) { nav.detailTab = tab }
                 case "settingscat": if let c = ["account": SettingsCategory.account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg] { nav.openSettings(c) }
                 case "back": nav.showMenu = false; if !nav.path.isEmpty { nav.path.removeLast() }
-                case "menu": nav.showMenu = true
+                case "menu": nav.selectTab(.me)
                 case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppearanceMode.key)
                 case "send": if let id = nav.currentBotID { await workspace.conversation(for: id).send(text: arg) }
                 case "attach":

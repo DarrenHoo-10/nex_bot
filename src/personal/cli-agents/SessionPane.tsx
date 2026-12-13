@@ -180,6 +180,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
     : cards;
+  const isModalRequest = (record: RequestRecord) =>
+    cardState(record, now) === "pending" && record.view.kind !== "secret-fill" && record.view.kind !== "secret-reveal";
+  const activeModalCard = visibleCards.find(isModalRequest);
+  const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
+  const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
   const seenRequests = useRef(new Set<string>());
@@ -696,9 +701,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           </div>
         </div>
       ) : null}
-      {visibleCards.length && onAnswer ? (
+      {inlineCards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
-          {visibleCards.map((record) => (
+          {inlineCards.map((record) => (
             <RequestCard
               key={record.view.id}
               record={record}
@@ -708,6 +713,20 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
             />
           ))}
+        </div>
+      ) : null}
+      {activeModalCard && onAnswer ? (
+        <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
+          <RequestCard
+            key={activeModalCard.view.id}
+            record={activeModalCard}
+            now={now}
+            onAnswer={onAnswer}
+            queueCount={pendingCards.length}
+            minimized={minimizedRequestId === activeModalCard.view.id}
+            onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
+            onExpand={() => setMinimizedRequestId(null)}
+          />
         </div>
       ) : null}
       {/* measured against the conversation and the request cards together, so a request does not squeeze it */}

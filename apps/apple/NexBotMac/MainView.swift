@@ -8,8 +8,6 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage(AppearanceOverride.key) private var appearance = "system"
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
@@ -27,8 +25,16 @@ struct MainView: View {
         ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
+    private var totalBotUnread: Int {
+        workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) }
+    }
+
+    private var agentWaitingCount: Int {
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+    }
+
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library {
+        if ui.page != .library && ui.page != .me {
             let expandedWidth = min(ui.railWidth, widthLimit)
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
@@ -90,13 +96,27 @@ struct MainView: View {
     private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
-        let readerWidth = min(560, max(248, windowWidth * 0.32))
-        let allowsInspector = !reading || windowWidth >= 1380
+        let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
+        let contentWidth = max(320, windowWidth - navRailWidth)
+        let readerWidth = min(560, max(248, contentWidth * 0.32))
+        let allowsInspector = !reading || contentWidth >= 1380
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
         let reserved = ui.inspectorVisible ? inspectorWidth : 0
         let required = reading ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
-        let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, windowWidth - required))
+        let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
         return HStack(spacing: 0) {
+            if ui.navRailOpen {
+                WorkspaceNavRail(
+                    active: ui.rootTab,
+                    botUnread: totalBotUnread,
+                    agentWaiting: agentWaitingCount,
+                    initial: workspace.account?.initial ?? "N",
+                    connected: workspace.connection == .connected,
+                    onCollapse: { ui.navRailOpen = false },
+                    onSelect: { ui.selectTab($0) }
+                )
+                .padding(.top, topInset)
+            }
             contactRail(widthLimit: widthLimit, topInset: topInset)
             VStack(spacing: 0) {
                 Group {
@@ -108,6 +128,8 @@ struct MainView: View {
                             .background(Theme.card)
                     case .agents:
                         AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                    case .me:
+                        MacMeView(workspace: workspace)
                     case .conversation:
                         if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                             if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
@@ -160,6 +182,17 @@ struct MainView: View {
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
         .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
+        .overlay(alignment: .leading) {
+            if !ui.navRailOpen {
+                WorkspaceNavRailExpandHandle(
+                    agentSurface: ui.agentsVisible,
+                    botUnread: ui.rootTab != .bot ? totalBotUnread : 0,
+                    agentWaiting: ui.rootTab != .agent ? agentWaitingCount : 0,
+                    onExpand: { ui.navRailOpen = true }
+                )
+            }
+        }
+        .animation(motion, value: ui.navRailOpen)
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
@@ -169,8 +202,6 @@ struct MainView: View {
         .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
-        .overlay { if ui.accountMenuOpen { accountMenuLayer } }
-        .animation(motion, value: ui.accountMenuOpen)
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
@@ -244,21 +275,6 @@ struct MainView: View {
             }
         }
     }
-
-    /// Click-away layer plus the account menu card above the account button, as in the web sidebar.
-    private var accountMenuLayer: some View {
-        ZStack(alignment: .bottomLeading) {
-            Color.clear.contentShape(Rectangle()).onTapGesture { ui.accountMenuOpen = false }
-            AccountMenu(dark: scheme == .dark,
-                        openSettings: { ui.openSettings() },
-                        toggleDark: { appearance = scheme == .dark ? "light" : "dark"; ui.accountMenuOpen = false },
-                        logout: { ui.accountMenuOpen = false; ui.logoutConfirmOpen = true })
-                .frame(width: 236)
-                .padding(.leading, ui.railOpen ? 16 : 12).padding(.bottom, 68)
-                .transition(.opacity.combined(with: .offset(y: 6)))
-        }
-        .onExitCommand { ui.accountMenuOpen = false }
-    }
 }
 
 private struct EmptyChat: View {
@@ -329,7 +345,14 @@ func message(of error: Error) -> String {
                       let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
                       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { mbLog("snapshot ERR no image"); break }
                 do { try png.write(to: URL(fileURLWithPath: arg)); mbLog("snapshot \(arg) \(image.width)x\(image.height)") } catch { mbLog("snapshot ERR \(error)") }
-            case "accountmenu": ui.accountMenuOpen.toggle()
+            case "accountmenu": ui.selectTab(.me)
+            case "tab":
+                switch arg {
+                case "bot": ui.selectTab(.bot)
+                case "agent": ui.selectTab(.agent)
+                case "me": ui.selectTab(.me)
+                default: break
+                }
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
