@@ -313,7 +313,7 @@
   .rk-workspace .inspector.ds-drawer > * { min-width: 244px; }
 }
 @media (max-width: 1040px) {
-  .rk-workspace[data-page="agent"] > main > header { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .rk-workspace[data-page="agent"] > main > header { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr); }
   .app.rk-workspace, .app.rk-workspace[data-right="closed"], .app.rk-workspace[data-right="open"] { --rw: 0px; }
   .rk-workspace .inspector.ds-drawer { position: fixed; z-index: 40; top: 14px; right: 14px; bottom: 14px; width: min(320px, calc(100vw - 28px)); background: var(--drawer-surface); box-shadow: var(--shadow-float); }
   .rk-workspace .inspector.ds-drawer > * { min-width: 0; }

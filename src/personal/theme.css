@@ -377,15 +377,13 @@
   .workspace-frame[data-page="agent"] > main > header {
     height: var(--workspace-title-height);
     min-height: var(--workspace-title-height);
-    padding-inline-start: calc(var(--workspace-title-inset) - var(--gap));
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    column-gap: 0;
+    padding-inline: calc(var(--workspace-title-inset) - var(--gap));
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
+    column-gap: 10px;
   }
   .workspace-frame[data-page="agent"] > main > header .who {
-    justify-self: start;
-    /* Offset the capsule's border and padding to align text with a session title. */
-    margin-inline-start: -7px;
-    padding-inline: 6px;
+    justify-self: center;
+    margin-inline-start: 0;
   }
   @media (max-width: 720px) {
     .workspace-frame {

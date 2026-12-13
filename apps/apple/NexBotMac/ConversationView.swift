@@ -120,25 +120,7 @@ struct ConversationView: View {
 
     /// The floating capsule switches conversations. The inspector has its own toggle on the right.
     private var header: some View {
-        HStack(spacing: 8) {
-            Button { switchingAssistant.toggle() } label: {
-                HStack(spacing: 7) {
-                    Text(bot?.name ?? "NexBot").font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
-                }
-                .padding(.leading, 10).padding(.trailing, 5).padding(.vertical, 4)
-                .glass(Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("切换助手").accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
-            .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
-                AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                    switchingAssistant = false
-                    if id != botID { workspace.select(id) }
-                }
-            }
-
+        ZStack {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 if !memoryNotice.isEmpty {
@@ -154,8 +136,26 @@ struct ConversationView: View {
                     RoundGlassButton(symbol: "sidebar.right", label: ui.inspectorVisible ? "收起助手详情" : "助手详情", selected: ui.inspectorVisible, badgeDot: hasOpenJobs) { ui.inspectorVisible.toggle() }
                 }
             }
+
+            Button { switchingAssistant.toggle() } label: {
+                HStack(spacing: 7) {
+                    Text(bot?.name ?? "NexBot").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
+                }
+                .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
+                .glass(Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("切换助手").accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+            .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
+                AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
+                    switchingAssistant = false
+                    if id != botID { workspace.select(id) }
+                }
+            }
         }
-        .workspaceHeaderRow(leading: 8) // The capsule contributes the other 10 points.
+        .workspaceHeaderRow()
     }
 
     private var noModelBanner: some View {
