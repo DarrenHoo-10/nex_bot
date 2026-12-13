@@ -20,7 +20,11 @@ export async function startFakePersonalMemory() {
     if(req.url==='/v1/models'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'fixture-chat'},{id:'fixture-memory'}]}));return;}
     const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
     const body=JSON.parse(Buffer.concat(chunks).toString());requests.push(body);
-    if(override){const result=await override(body);if(result!==undefined){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));return;}}
+    if(override){
+      const result=await override(body);
+      if(result instanceof Response){res.statusCode=result.status;res.end(await result.text());return;}
+      if(result!==undefined){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));return;}
+    }
     const messages=body.messages as Array<{role:string;content:string}>;
     const instruction=messages.find(message=>message.role==='system')?.content??'';
     const input=messages.at(-1)?.content??'';

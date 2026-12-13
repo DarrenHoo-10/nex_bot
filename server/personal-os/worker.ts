@@ -1,17 +1,18 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent, WorkerReply } from "./contracts.ts";
-import { MODEL_CONNECTION_FAILURE, modelConnectionError } from "./model-errors.ts";
+import { MODEL_CONNECTION_FAILURE, compactionFailureReason, modelConnectionError } from "./model-errors.ts";
 import { modelInputBudget } from "./model-limits.ts";
 import { brokerDescription, brokerParameters } from "./broker-tool.ts";
 import { Check, Errors } from "typebox/value";
 import type { TSchema } from "typebox";
 import { toolFields } from "./tool-fields.ts";
 import { isImagePart, tokens } from './token-estimate.ts';
-import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, digestCandidates, dropStaleSystemEntries, editedTargets, entryPage, entryTarget, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, type SourceItem } from './context-tools.ts';
+import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, canReusePrefix, contextPressure, digestCandidates, dropStaleSystemEntries, editedTargets, entryPage, entryTarget, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, targetStart, type SourceItem } from './context-tools.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
+import { localContext, protectedResults, splitHistoryItems } from './context-relief.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
 import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from './pi-extensions/index.ts';
 
@@ -34,10 +35,20 @@ let maintenance: AbortController | undefined;
 // Set by a stop request or a disconnect: pending Core replies are rejected, which must not read as a failed summary.
 let stopped = false;
 type Folded = { summary: string; checkpoint: string; episode?: string };
+type Messages = ReturnType<SessionManager['buildSessionContext']>['messages'];
+let prefixSummary: ((messages: Messages, refs: string[], maxTokens: number, signal?: AbortSignal) => Promise<{ prefixHistory: string; invokeId: string } | undefined>) | undefined;
+let prefixUnavailable = false;
 // Reduction targets Core is backing off from: skipped in the background; a request that does not fit tries each once more.
 let retryable = new Set<string>();
-// Targets that failed in this process: never tried again by it, whatever the path.
-const failedHere = new Set<string>();
+// Remember failed targets across tool continuations, including the safe reason for the user.
+const failedHere = new Map<string, string>();
+let compressionOffline = false;
+function recordFailure(target: string, error: unknown) {
+  const reason = compactionFailureReason(error);
+  failedHere.set(target, reason);
+  // After all configured routes have failed, don't spend the turn repeating the same outage per tool.
+  if (/HTTP (?:429|5\d\d)|连接异常|服务超时/.test(reason)) compressionOffline = true;
+}
 function send(event: WorkerEvent) { process.send?.(event); }
 function snapshot(): FileEntry[] {
   const header = manager.getHeader();
@@ -105,16 +116,8 @@ function withExtensionPrompt(basePrompt: string): string {
   return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
 }
 /**
- * The reduction pipeline of one model boundary. A request is reduced only when it does not fit (its count reaches
- * the input budget H) or, for background maintenance, when the context is above the soft threshold S; at or
- * below S nothing is ever summarized or digested. A reduction runs down to the target T = 0.4 × S in this order,
- * and all its edits are made before the next model request, so the provider's cache is invalidated once:
- * 1. large tool results of turns older than the latest completed one get individual digests, largest first;
- * 2. if still above T, older history is folded into a summary (batched, carrying the previous summary);
- * 3. old images become text markers (only as part of a reduction that happens anyway);
- * 4. only for a request that still does not fit: results of earlier tool calls of the current turn.
- * Oversized single results are paged. A failed step is skipped and the original stays: nothing here fails the turn;
- * the caller refuses the request only if it still does not fit. Cancellation propagates.
+ * Decide once at each model boundary. A warm fold runs before any prefix-changing edits.
+ * Cold folds carry a running summary. Only the final local fallback is request-scoped.
  */
 async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   // Re-project at EVERY model boundary, including tool continuations. The
@@ -130,26 +133,34 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   const extraToolTokens=tokens(extraToolDeclarations);
   // The volatile block is injected at the request boundary but still takes window space.
   const volatileTokens=tokens(config.volatilePrompt),promptTokens=tokens(withExtensionPrompt(config.systemPrompt))+volatileTokens;
-  const count=()=>tokens(messages)+overhead+volatileTokens;
-  // Lines: hard (H) is the real "does not fit" limit, soft S the compaction threshold, target T = 0.4 × S.
-  const limits=reductionLimits(config),{hard,soft,target,calibration,ceiling}=limits;
+  let estimated=tokens(messages)+overhead+volatileTokens;
+  const count=()=>estimated;
+  const limits=reductionLimits(config),{hard,soft,calibration,ceiling}=limits;
+  const pressure = contextPressure(count(), config.contextWindow, limits);
+  const urgent = pressure === 'urgent' || pressure === 'overflow';
+  const target = maintain ? limits.target : Math.floor(config.contextWindow * (pressure === 'tidy' ? .6 : .35));
+  const liveInputs = new Set([...(config.taskInputIds ?? []), ...projected]);
   // Calibration scales the count compared with those lines. Capacity checks (summarizer windows, paging
   // budgets, the window check at fetch) stay on the raw count(). A skewed receipt must never strand a request
   // that only reduction could make sendable, so the raw count reaching 90% of the window counts as over H.
   const level=()=>count()*calibration;
-  const unfit=()=>level()>=hard||count()>=ceiling;
+  const unfit=()=>contextPressure(count(),config.contextWindow,limits)==='overflow';
   const aboveTarget=()=>level()>target||count()>=ceiling;
   const aboveSoft=()=>level()>soft||count()>=ceiling;
   const cancelled=()=>!!signal?.aborted||stopped;
-  // A target Core is backing off from waits for the background; a request that does not fit tries it once more.
-  const skip=(name:string)=>failedHere.has(name)||(maintain&&retryable.has(name));
-  const refresh=()=>{messages=clean(manager.buildSessionContext().messages);};
+  // Background work and light cleanup honor backoff. A foreground fold gets one fresh attempt.
+  const respectBackoff=maintain||pressure==='tidy';
+  const skip=(name:string)=>compressionOffline||failedHere.has(name)||(respectBackoff&&retryable.has(name));
+  const refresh=(next=manager.buildSessionContext().messages)=>{
+    messages=clean(next);
+    estimated=tokens(messages)+overhead+volatileTokens;
+  };
   const save=async()=>{await rpc({type:'snapshot',entries:snapshot()});refresh();};
   const guard=async(step:()=>Promise<void>)=>{try{await step();}catch(error){if(cancelled())throw error;}};
   // The summarizer shares this window and needs room for its instruction and
   // output. Every compact request targets half of it; the carried summary and
   // a single capped item can still exceed that softly without reaching the limit.
-  // Summarizer requests go to the tidy-up model, so its window, not the chat model's, sizes them.
+  // Batches must also fit when Core needs to retry with the current chat model.
   const tidyWindow=config.tidyWindow??config.contextWindow,summaryBudget=Math.floor(tidyWindow*.5),itemBudget=Math.floor(summaryBudget*.8);
   const page=(entry:FileEntry)=>{
     const limit=Math.max(1,Math.min(12000,Math.floor(hard*.1)));
@@ -173,22 +184,28 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
     return (toolCallId:string)=>{const call=calls.get(toolCallId),id=call?.action==='attachment.read'?call.attachmentId:undefined;return typeof id==='string'&&id?`[图片 attachment:${id}]`:'[图片]';};
   };
   const projectionOf=()=>new Map(manager.buildSessionProjection().entries.map(item=>[item.sourceEntry.id,item.messages]));
-  // Summarize in tidy-model-window-sized batches, carrying the running summary forward; an item too large
-  // for any batch is cut with its reference. The last request has the given kind (an episode archive is
+  // Summarize in tidy-model-window-sized batches, carrying the running summary forward; an oversized
+  // item is split into referenced pieces. The last request has the given kind (an episode archive is
   // produced by the final request, which reads the running summary instead of re-reading earlier batches).
   // A batch's output cap grows with its input; a batch whose summary hits the cap is split in half and retried once.
   // If that fails too the whole fold fails and the caller installs nothing: no partial compaction.
   const foldBatches=async(source:SourceItem[],finalKind:'history'|'episode',episode?:WorkerEvent['episode'])=>{
-    const items=source.map(item=>tokens(item)<=itemBudget?item:{...item,content:JSON.stringify(item.content).slice(0,Math.floor(itemBudget/1.5))+`…[已截断，原文 ${item.ref}]`});
+    const items=splitHistoryItems(source,itemBudget);
     const firstEntry=items[0]?.ref.slice(6);
     const carried=(done:Folded):SourceItem=>({ref:`checkpoint:${done.checkpoint}`,role:'summary',content:done.summary});
     // One request for the items [from,to) after the carried summary. The failure is remembered by its range.
     const request=async(carry:Folded|undefined,from:number,to:number,kind:'history'|'episode')=>{
       const batch:SourceItem[]=[...(carry?[carried(carry)]:[]),...items.slice(from,to)];
+      const target=rangeTarget(firstEntry!,items[to-1].ref.slice(6));
       try{
-        return await rpc({type:'compact',summaryKind:kind,...(kind==='episode'&&episode?{episode}:{}),entries:snapshot(),inputs:[...projected],text:JSON.stringify(batch),firstEntry,lastEntry:items[to-1].ref.slice(6),contextTokens:count(),summaryMaxTokens:Math.min(8192,Math.max(2048,Math.ceil(tokens(batch)*.1)))}) as Folded;
+        const folded=await rpc({type:'compact',summaryKind:kind,partialBatch:to<items.length,
+          ...(kind==='episode'&&episode?{episode}:{}),entries:snapshot(),inputs:[...projected],text:JSON.stringify(batch),
+          firstEntry,lastEntry:items[to-1].ref.slice(6),contextTokens:count(),
+          summaryMaxTokens:Math.min(8192,Math.max(2048,Math.ceil(tokens(batch)*.1)))}) as Folded;
+        failedHere.delete(target); // The second half of a split batch can recover the original range.
+        return folded;
       }catch(error){
-        if(!cancelled())failedHere.add(rangeTarget(firstEntry!,items[to-1].ref.slice(6)));
+        if(!cancelled())recordFailure(target,error);
         throw error;
       }
     };
@@ -226,7 +243,7 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
       if(index<=0||!foldable(earlier,projectionOf()))return;
       const source=historySource(earlier,projectionOf());
       // An archive is not held back by the backoff of a history fold that happens to start at the same entry.
-      if(!source.length||foldBlocked(source,failedHere))return;
+      if(!source.length||foldBlocked(source,failedHere.keys()))return;
       const time=(entry:FileEntry|undefined)=>{const value=entry&&entry.type!=='session'?Date.parse(entry.timestamp):NaN;return Number.isFinite(value)?value:Date.now();};
       const all=snapshot(),firstId=episodeStart(all,earlier[0]);
       const result=await foldBatches(source,'episode',{firstEntry:firstId,lastEntry:earlier.at(-1)!.id,startedAt:time(all.find(entry=>entry.type!=='session'&&entry.id===firstId)),endedAt:time(earlier.at(-1))});
@@ -250,8 +267,16 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   // 1. Individual digests of large results of turns older than the latest completed one (it and the current turn
   // stay complete: "continue comparing that list" needs the detail). A maintenance run has no input of its own
   // and keeps the latest completed turn, as the next turn will.
+  const olderScope = (items: ReturnType<typeof manager.buildSessionProjection>['entries']) => {
+    const older = hygieneScope(items,maintain);
+    if (older && !maintain) {
+      const current = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
+      for (const item of items.slice(current)) older.delete(item.sourceEntry.id);
+    }
+    return older;
+  };
   const digestOlder=async()=>{
-    const items=manager.buildSessionProjection().entries,older=hygieneScope(items,maintain);
+    const items=manager.buildSessionProjection().entries,older=olderScope(items);
     if(!older)return;
     const marker=imageMarkers(items);
     for(const item of digestCandidates(items,older,editedTargets(manager.getBranch()),skip)){
@@ -264,21 +289,47 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
         if(manager.getBranch().length!==before)await save();
       }catch(error){
         if(cancelled())throw error;
-        failedHere.add(entryTarget(entry.id));
+        recordFailure(entryTarget(entry.id),error);
       }
     }
   };
   // 2. Older history folded into a summary at a turn boundary.
-  const foldHistory=async()=>{
+  let folded = false;
+  const foldHistory=async(warm=false)=>{
     const entries=manager.buildContextEntries();
     // Use the same conservative estimator for both trigger and retained tail.
     // Cuts are only at user turns, never between a tool call and its result.
-    const index=tailCut(entries,tailBudgetFor(limits,promptTokens,extraToolTokens));
+    const projection=projectionOf();
+    const index=tailCut(entries,tailBudgetFor(limits,promptTokens,extraToolTokens),projection,liveInputs);
     const first=entries[index];
     const earlier=entries.slice(0,index);
     // A leading summary alone is not folded into a summary of itself.
-    if(!first||!foldable(earlier,projectionOf()))return;
-    if(foldBlocked(historySource(earlier,projectionOf()),maintain?[...retryable,...failedHere]:failedHere))return;
+    if(!first||!foldable(earlier,projection)||(!warm&&compressionOffline))return;
+    const original=historySource(earlier,projection);
+    if(!original.length||foldBlocked(original,respectBackoff?[...retryable,...failedHere.keys()]:failedHere.keys()))return;
+    const install = async (result: Folded) => {
+      if(cancelled())throw new Error('压缩已取消');
+      manager.appendCompaction(result.summary,first.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id});
+      folded=true;
+      config.cacheReceipt=undefined;
+      await save();
+    };
+    if (warm) {
+      if (!prefixSummary || prefixUnavailable || maintain) return;
+      const prefix=clean(earlier.flatMap(entry=>projection.get(entry.id)??[]));
+      const size=tokens(prefix);
+      const cap=Math.min(8192,config.maxOutputTokens,Math.max(2048,Math.ceil(size*.1)));
+      if (!canReusePrefix(config.cacheReceipt, size*calibration, Date.now()) ||
+          size+cap+overhead>=config.contextWindow || size>=ceiling) return;
+      const prepared=await prefixSummary(prefix,original.map(item=>item.ref),cap,signal);
+      if (cancelled()) throw new Error('压缩已取消');
+      if (!prepared) { prefixUnavailable=true; return; }
+      const result=await rpc({type:'compact',summaryKind:'history',entries:snapshot(),inputs:[...projected],
+        text:JSON.stringify(original),firstEntry:original[0].ref.slice(6),lastEntry:original.at(-1)!.ref.slice(6),
+        contextTokens:count(),...prepared}) as Folded;
+      await install(result);
+      return;
+    }
     // A backlog (for example, history accepted under earlier projection
     // rules) can far exceed the window. Dominant tool bodies get their own
     // summaries first so the turn summary keeps the rest of the history.
@@ -288,19 +339,18 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
       const message=projectedMessages[0];
       if(!before.has(sourceEntry.id)||sourceEntry.type!=='message'||message?.role!=='toolResult'||edited.has(sourceEntry.id)||tokens(message.content)<=summaryBudget/4||skip(entryTarget(sourceEntry.id)))continue;
       try{await summarizeResult(sourceEntry,message);await save();}
-      catch(error){if(cancelled())throw error;failedHere.add(entryTarget(sourceEntry.id));}
+      catch(error){if(cancelled())throw error;recordFailure(entryTarget(sourceEntry.id),error);}
     }
     const source=historySource(earlier,projectionOf());
     // Core persists source snapshot and checkpoint before the worker changes
     // projection. Failure leaves the preceding projection intact.
-    if(!source.length)return;
+    if(!source.length||compressionOffline)return;
     const result=await foldBatches(source,'history');
-    manager.appendCompaction(result.summary,first.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id});
-    await save();
+    await install(result);
   };
   // 3. Images of older turns become text markers; the original entries keep the bytes.
   const markOldImages=async()=>{
-    const items=manager.buildSessionProjection().entries,older=hygieneScope(items,maintain);
+    const items=manager.buildSessionProjection().entries,older=olderScope(items);
     if(!older)return;
     const marker=imageMarkers(items);
     let changed=false;
@@ -318,31 +368,36 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   // become useful summaries; their call/result metadata remains paired.
   const trimCurrentTurn=async()=>{
     const projectedEntries=manager.buildSessionProjection().entries;
-    const latestCall=projectedEntries.findLast(item=>item.messages.some(message=>message.role==='assistant'&&message.content.some(part=>part.type==='toolCall')));
-    const latestIndex=latestCall?projectedEntries.indexOf(latestCall):projectedEntries.length;
-    const turnStart=projectedEntries.findLastIndex(item=>item.sourceEntry.type==='custom_message'&&item.sourceEntry.customType==='nex.input'||item.messages.some(message=>message.role==='user'));
+    const start=tailCut(projectedEntries.map(item=>item.sourceEntry),0,undefined,liveInputs);
+    const keep=protectedResults(projectedEntries,start);
     const edited=editedTargets(manager.getBranch());
-    const retrieved=new Set(projectedEntries.slice(turnStart+1).flatMap(item=>item.messages.flatMap(message=>message.role==='assistant'?message.content.flatMap(part=>part.type==='toolCall'&&part.arguments.action==='memory.search'&&String(part.arguments.query).startsWith('entry:')?[part.id]:[]):[])));
-    for(const item of projectedEntries.slice(0,latestIndex)){
+    for(const [index,item] of projectedEntries.entries()){
       if(!aboveTarget())break;
       const entry=item.sourceEntry,message=item.messages[0];
-      if(entry.type!=='message'||message?.role!=='toolResult'||edited.has(entry.id)||retrieved.has(message.toolCallId)||tokens(message.content)<2048||skip(entryTarget(entry.id)))continue;
+      if(entry.type!=='message'||message?.role!=='toolResult'||edited.has(entry.id)||keep(index,message.toolCallId)||tokens(message.content)<2048||skip(entryTarget(entry.id)))continue;
       try{await summarizeResult(entry,message);await save();}
-      catch(error){if(cancelled())throw error;failedHere.add(entryTarget(entry.id));}
+      catch(error){if(cancelled())throw error;recordFailure(entryTarget(entry.id),error);}
     }
   };
   await closeEpisode();
-  // Decided once per call: a reduction that starts runs every stage down to the target.
-  // A request is reduced only when it does not fit; maintenance only when the context is above the soft threshold.
-  if(maintain?aboveSoft():unfit()){
-    await guard(pageOversized);
-    await guard(digestOlder);
-    if(aboveTarget())await guard(foldHistory);
-    await guard(markOldImages);
-    if(!maintain&&unfit())await guard(trimCurrentTurn);
+  const reduce = maintain ? aboveSoft() : pressure !== 'none' && aboveTarget();
+  if (reduce) {
+    const full = maintain || pressure !== 'tidy';
+    if (!maintain && full && config.cacheReceipt && !unfit()) await guard(() => foldHistory(true));
+    if (full && aboveTarget()) await guard(pageOversized);
+    if (aboveTarget()) await guard(digestOlder);
+    if (full && !folded && aboveTarget()) await guard(foldHistory);
+    if (full || aboveTarget()) await guard(markOldImages);
+    if (!maintain && urgent && aboveTarget()) await guard(trimCurrentTurn);
   }
   refresh();
-  return {messages,count,level,unfit,calibration,hard,ceiling,window:config.contextWindow};
+  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85)) {
+    const items=manager.buildSessionProjection().entries;
+    const start=tailCut(items.map(item=>item.sourceEntry),0,undefined,liveInputs);
+    const goal=Math.min(target/calibration, ceiling*.8);
+    refresh(localContext(items,start,count()-goal));
+  }
+  return {messages,count,level,unfit,calibration,hard:Math.min(hard,ceiling),ceiling,window:config.contextWindow};
 }
 // Background maintenance: the reduction a turn would start with, run ahead of the turn.
 async function runMaintenance(){
@@ -525,17 +580,24 @@ async function main(value: WorkerConfig) {
     if(state.unfit()){
       const wan=(value:number)=>`${(value/10_000).toFixed(1)} 万`;
       const detail=state.level()>=state.hard?`约 ${wan(state.level())} Token，上限 ${wan(state.hard)}`:`约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
+      // An earlier failed digest may already be covered by a successful history fold.
+      const live=new Set(manager.buildContextEntries().map(entry=>entry.id));
+      const failure=[...failedHere].findLast(([target])=>live.has(targetStart(target)));
+      if(failure){
+        const reason=failure[1]?`（${failure[1]}）`:'';
+        throw new Error(`上下文自动压缩失败${reason}，预估输入仍超限（${detail}）。原文已保留，请稍后重试或检查记忆模型设置。`);
+      }
       throw new Error(`资料太多，超过了模型一次能读的量（${detail}）。原文已保留，可分段读取或换用窗口更大的模型。`);
     }
     return transform?transform(state.messages,signal):state.messages;
   };
+  const extendedBudget = config.reasoning === "max" ? 32768 : config.reasoning === "xhigh" ? 24576 : undefined;
   // Anthropic prompt caching: ask for the 1 h tier (cache_control ttl "1h" on the system prompt, the history and the
   // tools) so a conversation that comes back within the idle window of background maintenance still hits the cache.
   // The SDK reads this from the request options (or, only as a fallback, from PI_CACHE_RETENTION); other protocols have no marker to set.
   if (config.provider === "anthropic") {
     const stream = session.agent.streamFunction;
     // The SDK's budget-based Anthropic requests use the high budget for both extended levels.
-    const extendedBudget = config.reasoning === "max" ? 32768 : config.reasoning === "xhigh" ? 24576 : undefined;
     session.agent.streamFunction = (requestModel, context, options) => stream(requestModel, context, {
       ...options, cacheRetention: "long",
       ...(extendedBudget && { thinkingBudgets: { ...options?.thinkingBudgets, high: extendedBudget } }),
@@ -557,6 +619,10 @@ async function main(value: WorkerConfig) {
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
       startsParagraph = streamedLength > 0;
+      const usage=event.message.usage;
+      if (event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') {
+        config.cacheReceipt={at:Date.now(),tokens:usage.cacheRead+usage.cacheWrite};
+      }
       send({ type: "snapshot", invokeId: activeInvoke, inputTokens: event.message.usage.input + event.message.usage.cacheRead + event.message.usage.cacheWrite, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
     }
     if (event.type === "tool_execution_start" && !event.parentToolCallId && event.toolName !== "broker" && !isBridgedExtensionTool(event.toolName)) {
@@ -597,24 +663,26 @@ async function main(value: WorkerConfig) {
       if (url.origin !== endpoint.origin || url.username || url.password || !url.pathname.startsWith(endpoint.pathname.replace(/\/$/, "") + "/")) throw new Error("Blocked model network destination");
       const permit = await rpc({ type: "request", entries: snapshot(), inputs: [...projected], purpose }) as ModelPermit;
       activeInvoke = permit.invokeId;
-      let body = init?.body;
-      if (purpose === "answer") {
-        if (typeof body !== "string") throw new Error("Unsupported model request body");
-        const payload = JSON.parse(body);
-        refreshExtensionState();
-        // Refresh at the final request boundary, including continuation after a
-        // tool/approval. Replacing old Core system messages also prevents SDK
-        // projections/compaction from restoring an obsolete contact identity.
-        applyRequestPrompt(config.provider, payload, { ...permit, systemPrompt: withExtensionPrompt(permit.systemPrompt) });
-        const estimated=tokens(payload);
-        requestEstimate=estimated;
-        const available=Math.floor(config.contextWindow-estimated-256);
-        if(available<256)throw new Error('当前请求超出上下文窗口，原文已保留');
-        if(config.provider==='anthropic')payload.max_tokens=Math.min(Number(payload.max_tokens??config.maxOutputTokens),available);
-        else if(payload.max_completion_tokens!==undefined)payload.max_completion_tokens=Math.min(Number(payload.max_completion_tokens),available);
-        else payload.max_tokens=Math.min(Number(payload.max_tokens??config.maxOutputTokens),available);
-        body=JSON.stringify(payload);
+      if (typeof init?.body !== "string") throw new Error("Unsupported model request body");
+      const payload = JSON.parse(init.body);
+      refreshExtensionState();
+      // Count the refreshed prompt and recalled memory on subsequent tool continuations.
+      config.systemPrompt = permit.systemPrompt;
+      if (purpose === 'answer') config.volatilePrompt = permit.volatilePrompt;
+      applyRequestPrompt(config.provider, payload, {
+        volatilePrompt: purpose === 'answer' ? permit.volatilePrompt : '',
+        systemPrompt: withExtensionPrompt(permit.systemPrompt),
+      });
+      const estimated = tokens(payload);
+      requestEstimate = estimated;
+      const available = Math.floor(config.contextWindow - estimated - 256);
+      const outputKey = config.provider !== 'anthropic' && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+      const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
+      if (available < 256 || (purpose === 'compact' && (estimated >= config.contextWindow * .9 || available < requested))) {
+        throw new Error('当前请求超出上下文窗口，原文已保留');
       }
+      payload[outputKey] = Math.min(requested, available);
+      const body = JSON.stringify(payload);
       sending = true;
       const response = await originalFetch(input, { ...init, body, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000) });
       if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
@@ -624,6 +692,45 @@ async function main(value: WorkerConfig) {
       // policy rejection) to "Connection error." Preserve the real boundary.
       requestFailure = sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
       throw error;
+    }
+  };
+  // Use the same SDK serializer and provider as chat, but never enter the Agent loop.
+  // Tool declarations remain part of the prefix. No proposal is dispatched or appended to the session.
+  prefixSummary = async (prefix, refs, maxTokens, signal) => {
+    const instruction = '仅整理以上历史，不执行工具，不回答旧请求，不推断授权。保留用户目标、有效约束、决定、工具结果与未完成事项。' +
+      '仅输出 JSON {"history":"分段历史摘要"}。下列引用按消息顺序排列，按需引用原文。\n' + refs.join(' ');
+    const messages = convertToLlm([...prefix, { role: 'user', content: instruction, timestamp: Date.now() }]);
+    if (tokens(messages) + maxTokens + CONTEXT_OVERHEAD >= config.contextWindow) return;
+    purpose = 'compact';
+    activeInvoke = undefined;
+    let receipt: WorkerEvent = { type: 'snapshot', purpose: 'compact', modelStatus: 'failed', inputTokens: 0, outputTokens: 0 };
+    try {
+      const result = await runtime.completeSimple(model, { messages }, {
+        signal, maxTokens, maxRetries: 0, fetch: globalThis.fetch,
+        reasoning: config.reasoning === 'off' ? undefined : config.reasoning,
+        ...(config.provider === 'anthropic' && { cacheRetention: 'long' as const,
+          ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }) }),
+      });
+      const usage = result.usage;
+      receipt = { ...receipt, inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
+        cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, outputTokens: usage.output };
+      if (!activeInvoke || result.stopReason !== 'stop' || result.content.some(part => part.type === 'toolCall')) return;
+      const text = result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('').trim();
+      const history = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''))?.history;
+      if (typeof history !== 'string' || !history.trim() || tokens(history) >= tokens(prefix.slice(1))) return;
+      receipt.modelStatus = 'succeeded';
+      return { prefixHistory: history, invokeId: activeInvoke };
+    } catch (error) {
+      if (stopped || signal?.aborted) throw error;
+      return;
+    } finally {
+      const invokeId = activeInvoke;
+      purpose = 'answer';
+      activeInvoke = undefined;
+      requestEstimate = undefined;
+      requestFailure = undefined;
+      httpFailure = undefined;
+      if (invokeId && !stopped) await rpc({ ...receipt, invokeId });
     }
   };
   try {

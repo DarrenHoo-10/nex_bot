@@ -13,44 +13,32 @@ struct SettingsModelPane: View {
     private var connection: ModelConnection? { connections.first { $0.id == selected } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 18) {
             paneHeader("模型")
-            HStack(alignment: .top, spacing: 0) {
-                providerList.frame(width: 196)
-                Hairline(vertical: true)
-                VStack(alignment: .leading, spacing: 0) {
-                    if let connection {
-                        ProviderForm(workspace: workspace, connection: connection, onCreated: { _ in }).id("form-\(connection.id)-\(connection.version)")
-                        if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: active).id("models-\(connection.id)") }
-                    } else {
-                        ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0 }).id("form-new")
+            ModelSettingsSections(workspace: workspace, active: active) { visible in
+                HStack(alignment: .top, spacing: 0) {
+                    providerList.frame(width: 196)
+                    Hairline(vertical: true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let connection {
+                            ProviderForm(workspace: workspace, connection: connection, onCreated: { _ in }).id("form-\(connection.id)-\(connection.version)")
+                            if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: visible).id("models-\(connection.id)") }
+                        } else {
+                            ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0 }).id("form-new")
+                        }
                     }
+                    .padding(20).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
             }
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
-            .padding(.top, 20)
-            MBCard {
-                ImageModelSection(workspace: workspace, active: active)
-                    .id("\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")")
-            }
-            .padding(.top, 20)
-            MBCard {
-                TranslationModelSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
-            MBCard {
-                SummaryModelSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
-            MBCard {
-                RetrievalSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
         }
-        .onAppear { if connection == nil { selected = connections.first?.id ?? "new" } }
-        .onChange(of: connections.map(\.id)) { if selected != "new" && connection == nil { selected = connections.first?.id ?? "new" } }
+        .onAppear { if connection == nil { selected = preferred } }
+        .onChange(of: connections.map(\.id)) { if selected != "new" && connection == nil { selected = preferred } }
+    }
+
+    private var preferred: String {
+        connections.first(where: \.isDefault)?.id ?? connections.first?.id ?? "new"
     }
 
     private var providerList: some View {

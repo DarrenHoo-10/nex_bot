@@ -501,8 +501,17 @@ export class TaskRuntime {
       for(const group of groups.values()){const size=tokens(group);if(size>remaining)break;remaining-=size;history.unshift(...group.reverse().map(row=>({ref:'message:'+row.id,role:String(row.role),content:String(row.content)})));}
     }
     const episode = this.episodes.boundary(taskId);
+    // Do not keep past request bodies. A recent receipt from this exact runtime and connection
+    // lets the worker reconstruct the reusable part from the authorized projection.
+    const receipt = this.store.get(`SELECT i.finished_at, i.cache_read, i.cache_write
+      FROM task_runs r JOIN model_invocations i ON i.run_id=r.id
+      WHERE r.conversation_id=? AND r.runtime_session_id=? AND r.model_connection_id=?
+        AND r.model_connection_version=? AND r.model_id=? AND i.purpose='answer' AND i.status='succeeded'
+      ORDER BY i.finished_at DESC LIMIT 1`, task.conversation_id, runtimeId, model.connectionId, model.version, model.model);
+    const cacheReceipt = receipt ? { at: Number(receipt.finished_at), tokens: Number(receipt.cache_read ?? 0) + Number(receipt.cache_write ?? 0) } : undefined;
+    const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
     const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
-    const config: WorkerConfig = { taskId, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).contextWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...this.promptParts(taskId) };
+    const config: WorkerConfig = { taskId, taskInputIds, cacheReceipt, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model, tidyWindow: this.tidyModel(String(task.bot_id),taskId).batchWindow, calibration: this.store.calibration.ratio(scope), blocked: [...this.failures.blocked(runtimeId)], entries,history, inputs: this.store.pending(taskId).map((r) => this.inputRecord(r)), ...(episode ? { episode } : {}), ...(extensionPaths.length ? { extensionPaths } : {}), ...this.promptParts(taskId) };
     child.send({ type: "start", config });
     // The recall of the user's input runs while the worker starts; the first model request waits for it (at most a
     // few seconds) and every later request of the task carries the same block.
@@ -518,7 +527,7 @@ export class TaskRuntime {
   /**
    * The tidy-up model: every summarizer request (tool result digests, turn summaries, background maintenance,
    * episode archives) goes to the assistant's memory model when one is set, else to the conversation's chat
-   * model, and is sized by that model's own limits, not the chat model's.
+   * model. Size batches for both the primary and the last-resort chat model.
    */
   tidyModel(botId: string, taskId?:string) {
     const chat = taskId?this.store.taskModelConfig(taskId):this.store.modelConfig(botId);
@@ -528,8 +537,14 @@ export class TaskRuntime {
     const connection = configured ? this.store.defaultConnection() : undefined;
     const provider = connection ? String(connection.provider_id) : chat.provider, endpoint = connection ? String(connection.endpoint) : chat.endpoint;
     const model = configured || chat.model, limits = this.store.modelLimitSettings({ provider, endpoint, model });
-    // The backup memory model takes a tidy-up request whose model failed; requests stay sized for the primary.
-    return { connectionId: connection ? String(connection.id) : chat.connectionId, model, ...(fallback ? { fallback } : {}), contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens };
+    const connectionId = connection ? String(connection.id) : chat.connectionId;
+    // Keep the selection bound to this turn, including a one-off provider override.
+    const chatFallback = connectionId === chat.connectionId && model === chat.model ? undefined : { connectionId: chat.connectionId, model: chat.model };
+    return {
+      connectionId, model, ...(fallback ? { fallback } : {}), ...(chatFallback ? { chatFallback } : {}),
+      contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens,
+      batchWindow: Math.min(limits.contextWindow, chat.contextWindow),
+    };
   }
   /**
    * Replaces the conversation's working note when it is still the version the summarizer was shown; a newer note
@@ -546,7 +561,7 @@ export class TaskRuntime {
    * when the compression fails or is still over the cap: the old note then stays (a cut note is never written).
    */
   private async compressNote(who: { botId: string; conversationId: string; taskId?: string; purpose: "compact" | "maintain"; signal: AbortSignal }, tidy: ReturnType<TaskRuntime["tidyModel"]>, note: string): Promise<string | undefined> {
-    const job = assistantCompletion(this.store, { signal: who.signal, botId: who.botId, taskId: who.taskId, conversationId: who.conversationId, purpose: who.purpose, connectionId: tidy.connectionId, model: tidy.model, fallback: tidy.fallback, maintainBudget: who.purpose === "maintain" ? MAINTAIN_DAILY_TOKENS : undefined, instruction: NOTE_INSTRUCTION, content: note, maxOutput: Math.min(4096, Math.floor(tidy.contextWindow * .1)) });
+    const job = assistantCompletion(this.store, { signal: who.signal, botId: who.botId, taskId: who.taskId, conversationId: who.conversationId, purpose: who.purpose, ...tidy, maintainBudget: who.purpose === "maintain" ? MAINTAIN_DAILY_TOKENS : undefined, instruction: NOTE_INSTRUCTION, content: note, maxOutput: Math.min(4096, Math.floor(tidy.batchWindow * .1)) });
     this.modelJobs.add(job);
     try {
       const value = (await job).trim();
@@ -584,12 +599,19 @@ export class TaskRuntime {
     if(kind==='episode'&&(maintain||!event.episode||!known.has(event.episode.firstEntry)||!known.has(event.episode.lastEntry)))throw new Error('段落范围无效');
     // The note the summarizer is shown is the version Core writes against: a note written meanwhile wins.
     const note=kind==='result'?undefined:this.store.get('SELECT content,version FROM conversation_working_notes WHERE conversation_id=?',who.conversationId);
-    const content=kind==='result'?source:JSON.stringify({现有工作笔记:note?String(note.content).slice(0,Math.floor(tidy.contextWindow*.1/1.5)):'',资料:JSON.parse(source)});
+    const content=kind==='result'?source:JSON.stringify({现有工作笔记:note?String(note.content).slice(0,Math.floor(tidy.batchWindow*.1/1.5)):'',资料:JSON.parse(source)});
     const target=kind==='result'?entryTarget(lastEntry):rangeTarget(firstEntry,lastEntry);
     let summary:string,workingNote:string|undefined,archive:ReturnType<typeof parseArchive>|undefined;
-    try{
+    if (event.prefixHistory !== undefined) {
+      if (maintain || kind !== 'history' || !event.invokeId || !known.has(firstEntry) || !known.has(lastEntry) ||
+          !event.prefixHistory.trim() || tokens(event.prefixHistory) >= tokens(source) ||
+          !this.store.get(`SELECT 1 FROM model_invocations i JOIN task_runs r ON r.id=i.run_id
+            WHERE i.id=? AND r.task_id=? AND r.runtime_session_id=? AND i.status='succeeded' AND i.purpose='compact'`,
+          event.invokeId, who.taskId!, who.runtimeId)) throw new Error('压缩回执无效');
+      summary = event.prefixHistory.trim();
+    } else try{
       // Whole-history batches get an output cap that grows with the batch (the worker sizes it); a digest stays small.
-      const job=assistantCompletion(this.store,{signal:who.signal,botId:who.botId,taskId:who.taskId,conversationId:who.conversationId,purpose:who.purpose,connectionId:tidy.connectionId,model:tidy.model,fallback:tidy.fallback,maintainBudget:maintain?MAINTAIN_DAILY_TOKENS:undefined,instruction:kind==='episode'?EPISODE_INSTRUCTION:kind==='result'?DIGEST_INSTRUCTION:HISTORY_INSTRUCTION,content,maxOutput:Math.min(event.summaryMaxTokens??4096,8192,Math.floor(tidy.contextWindow*.1)),allowTruncated:true});
+      const job=assistantCompletion(this.store,{signal:who.signal,botId:who.botId,taskId:who.taskId,conversationId:who.conversationId,purpose:who.purpose,...tidy,maintainBudget:maintain?MAINTAIN_DAILY_TOKENS:undefined,instruction:kind==='episode'?EPISODE_INSTRUCTION:kind==='result'?DIGEST_INSTRUCTION:HISTORY_INSTRUCTION,content,maxOutput:Math.min(event.summaryMaxTokens??4096,8192,Math.floor(tidy.batchWindow*.1)),allowTruncated:true});
       this.modelJobs.add(job);
       let done:{text:string;truncated:boolean};try{done=await job;}finally{this.modelJobs.delete(job);}
       summary=done.text;
@@ -618,6 +640,8 @@ export class TaskRuntime {
       // Only a history batch can be split; an episode archive or a digest is just a failure.
       throw error instanceof TruncatedOutput&&kind==='history'?new Error(OUTPUT_TRUNCATED):error;
     }
+    // Only the final batch has seen the entire range. A later outage must not leave a partial working note.
+    if (event.partialBatch) workingNote = undefined;
     // A note over the cap is compressed by the tidy-up model before it is written; if that fails the old note stays.
     if(workingNote&&tokens(workingNote)>WORKING_NOTE_TOKENS)workingNote=await this.compressNote(who,tidy,workingNote);
     const summaryMask = who.mask?.() ?? this.vaultMaskEntries();
@@ -733,7 +757,7 @@ export class TaskRuntime {
     child.once("close", () => this.maintenanceClosed(run));
     // The key stays in Core: summaries are requested through Core, the worker never calls a model.
     const { systemPrompt, volatilePrompt } = plan;
-    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).contextWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], systemPrompt, volatilePrompt };
+    const config: WorkerConfig = { mode: "maintain", conversationId, runtimeId: plan.runtimeId, generation: 1, dir: workerDir, ...plan.model, tidyWindow: this.tidyModel(plan.botId).batchWindow, apiKey: "", calibration: plan.calibration, blocked: plan.blocked, entries: plan.entries, inputs: [], systemPrompt, volatilePrompt };
     child.send({ type: "start", config });
     this.changed();
   }
