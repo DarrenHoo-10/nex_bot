@@ -342,7 +342,8 @@ public enum CliCompact {
     public static let command = "/compact"
 
     /// nil means ordinary text. A bare command has an empty focus, not a chat payload.
-    public static func instructions(in text: String) -> String? {
+    public static func instructions(in text: String, engine: CliEngine? = nil) -> String? {
+        if let engine, engine != .claude && engine != .codex { return nil }
         let input = text.drop(while: \.isWhitespace)
         guard input.first == "/", input.prefix(command.count).lowercased() == command else { return nil }
         let rest = input.dropFirst(command.count)
@@ -381,7 +382,8 @@ public struct CliConversationTurn: Identifiable, Sendable {
     public let localDetails: [CliItem]?
 
     public var conclusion: CliItem? {
-        items.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? items.last { $0.kind == .assistant }
+        let segment = items.suffix(from: (items.lastIndex { $0.kind == .user } ?? -1) + 1)
+        return segment.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? segment.last { $0.kind == .assistant }
     }
 
     public var showsProgress: Bool {

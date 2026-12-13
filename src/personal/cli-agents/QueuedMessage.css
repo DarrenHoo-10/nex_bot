@@ -12,17 +12,20 @@
 }
 [data-dark="1"] .na-queue-message { --queue-warning: #edb579; }
 .na-queue-message > .message-media { justify-content: flex-end; max-width: 100%; }
-.na-queue-text, .na-queue-editor {
+.na-queue-editor {
   box-sizing: border-box;
   width: fit-content;
   max-width: 88%;
-  min-width: 0;
+  min-width: min(7rem, 88%);
+  margin: 0;
 }
-.na-queue-text, .na-queue-surface {
+.na-queue-surface {
+  position: relative;
+  overflow: hidden;
   background: var(--na-inset, var(--secondary));
   border-radius: 15px;
 }
-.na-queue-text, .na-queue-surface > :is(span, textarea) {
+.na-queue-surface > :is(span, textarea) {
   box-sizing: border-box;
   margin: 0;
   padding: 9px 14px;
@@ -32,8 +35,6 @@
   font: inherit;
   letter-spacing: inherit;
 }
-.na-queue-editor { min-width: min(7rem, 88%); margin: 0; }
-.na-queue-surface { position: relative; overflow: hidden; }
 /* The inaccessible mirror sizes both axes, including an empty final line. */
 .na-queue-surface > span { display: block; max-height: 7.5rem; visibility: hidden; }
 .na-queue-surface > textarea {

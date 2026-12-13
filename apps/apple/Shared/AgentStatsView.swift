@@ -535,7 +535,7 @@ private struct StatsDashboard: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(p.accent)
                 Text(formatDatePill(date))
-                    .font(.system(size: compactLayout ? 12.5 : 11.5, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
@@ -578,7 +578,7 @@ private struct StatsDashboard: View {
                     range = item
                 } label: {
                     Text(item.label)
-                        .font(.system(size: compactLayout ? 13 : 11.5, weight: isSel ? .semibold : .medium))
+                        .font(.system(size: compactLayout ? 13 : 12, weight: isSel ? .semibold : .medium))
                         .foregroundStyle(isSel ? p.ink : p.muted)
                         .lineLimit(1).minimumScaleFactor(0.85)
                         .padding(.horizontal, compactLayout ? 2 : 8)
@@ -598,7 +598,7 @@ private struct StatsDashboard: View {
     private func filterMenuChip(_ p: NexAgentPalette, icon: String, label: String, active: Bool) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon).font(.system(size: 10.5)).foregroundStyle(active ? p.accent : p.muted)
-            Text(label).font(.system(size: 11.5, weight: active ? .semibold : .regular)).lineLimit(1)
+            Text(label).font(.caption.weight(active ? .semibold : .regular)).lineLimit(1)
             Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(p.muted)
         }
         .foregroundStyle(p.ink)
@@ -693,7 +693,7 @@ private struct StatsDashboard: View {
                 let selected = tab == item
                 Button { selectTab(item) } label: {
                     Text(compactLayout ? item.shortLabel : item.label)
-                    .font(.system(size: compactLayout ? 14 : 12.5, weight: selected ? .semibold : .medium)).lineLimit(1)
+                    .font(.system(size: compactLayout ? 14 : 13, weight: selected ? .semibold : .medium)).lineLimit(1)
                     .foregroundStyle(selected ? p.accent : p.muted)
                     .padding(.horizontal, compactLayout ? 2 : 10)
                     .frame(maxWidth: compactLayout ? .infinity : nil, minHeight: compactLayout ? 44 : 34)
@@ -821,11 +821,11 @@ private struct StatsDashboard: View {
         return LazyVGrid(columns: Array(repeating: column, count: columns), spacing: 10) {
             ForEach(items, id: \.label) { item in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(item.label).font(.caption).foregroundStyle(p.muted)
+                    Text(item.label).font(.footnote.weight(.medium)).foregroundStyle(p.muted)
                     Text(item.value).font(primary ? .title3.weight(.semibold) : .subheadline.weight(.medium))
                         .foregroundStyle(p.ink).lineLimit(2).minimumScaleFactor(0.75)
                     if !item.detail.isEmpty {
-                        Text(item.detail).font(.caption2).foregroundStyle(p.muted).fixedSize(horizontal: false, vertical: true)
+                        Text(item.detail).font(.caption).foregroundStyle(p.muted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .monospacedDigit().accessibilityElement(children: .combine)
@@ -881,7 +881,7 @@ private struct StatsDashboard: View {
 
         return sectionCard(p, title: "设备与同步", trailing: {
             Text(statusText)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.caption.weight(.medium))
                 .foregroundStyle(statusColor)
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .background(statusColor.opacity(0.14), in: Capsule())
@@ -904,17 +904,17 @@ private struct StatsDashboard: View {
                                     .foregroundStyle(p.muted)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(dev.deviceName?.isEmpty == false ? dev.deviceName! : "\(dev.osType) (\(dev.installationId.prefix(6)))")
-                                        .font(.system(size: 12, weight: .semibold))
+                                        .font(.footnote.weight(.semibold))
                                         .foregroundStyle(p.ink)
                                         .lineLimit(1)
                                     Text(meta.isEmpty ? "采集设备" : meta)
-                                        .font(.system(size: 10.5))
+                                        .font(.caption)
                                         .foregroundStyle(p.muted)
                                         .lineLimit(1)
                                 }
                                 Spacer()
                                 Text(relativeTime(dev.lastSeenAt))
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.caption).monospacedDigit()
                                     .foregroundStyle(p.muted)
                                 Circle()
                                     .fill(ok ? p.accent : p.warn)
@@ -931,9 +931,9 @@ private struct StatsDashboard: View {
 
     private func syncFactBox(_ p: NexAgentPalette, label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.system(size: 10.5)).foregroundStyle(p.muted)
+            Text(label).font(.caption).foregroundStyle(p.muted)
             Text(value)
-                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .font(.footnote.weight(.semibold)).monospacedDigit()
                 .foregroundStyle(p.ink)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -1019,17 +1019,21 @@ private struct StatsDashboard: View {
         let fresh = status == "ready" || status == "ok"
         let showProvider = agent.harnessId == "antigravity" || Set(agent.windows.compactMap(\.provider)).count > 1
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if let id = agent.accountId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     QuotaAliasButton(accountID: id, palette: p)
                 } else {
-                    Text("待识别账号").font(.subheadline).foregroundStyle(p.ink)
+                    Text("待识别账号").font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
                 }
                 Spacer(minLength: 0)
-                if let plan = agent.plan, !plan.isEmpty { Text(plan).font(.caption).foregroundStyle(p.muted) }
-            }
-            if !fresh || agent.windows.isEmpty {
-                Text(quotaStatusLabel(status)).font(.caption.weight(.medium)).foregroundStyle(p.muted)
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Circle().fill(fresh ? p.accent : p.muted).frame(width: 6, height: 6)
+                        Text(quotaStatusLabel(status))
+                    }
+                    if let plan = agent.plan, !plan.isEmpty { Text(plan).multilineTextAlignment(.trailing) }
+                }
+                .font(.caption).foregroundStyle(p.muted)
             }
             ForEach(agent.windows) { win in
                 quotaWindowRow(p, window: win, showProvider: showProvider, fresh: fresh)
@@ -1038,11 +1042,11 @@ private struct StatsDashboard: View {
             let sources = account.sources.map(\.name).joined(separator: "、")
             let metadata = [stamp.map { "采样于 \($0)" }, sources.isEmpty ? nil : "来源 \(sources)"]
                 .compactMap { $0 }.joined(separator: " · ")
-            if !metadata.isEmpty { Text(metadata).font(.caption2).foregroundStyle(p.muted) }
+            if !metadata.isEmpty { Text(metadata).font(.caption).monospacedDigit().foregroundStyle(p.muted) }
         }
-        .padding(12)
-        .background(p.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 6)
+        .overlay(alignment: .top) { Divider() }
     }
 
     private func quotaStatusLabel(_ status: String) -> String {
@@ -1075,15 +1079,15 @@ private struct StatsDashboard: View {
         }
 
         return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(label)
-                    .font(.system(size: 12))
-                    .foregroundStyle(p.ink)
-                Spacer()
-                Text(remainingText)
-                    .font(.subheadline.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle(exhausted ? p.danger : p.ink)
-                    .layoutPriority(1)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(label).font(.footnote).foregroundStyle(p.ink)
+                Spacer(minLength: 0)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("剩余").font(.caption).foregroundStyle(p.muted)
+                    Text("\(percent)%").font(.subheadline.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(!fresh ? p.muted : used >= 80 ? color : p.ink)
+                }
+                .layoutPriority(1)
             }
             .accessibilityElement(children: .combine)
             GeometryReader { proxy in
@@ -1094,10 +1098,15 @@ private struct StatsDashboard: View {
             }
             .frame(height: 7)
             .help("\(label) · \(remainingText)")
-            if let reset = formatQuotaTime(window.resetsAt) {
-                Text("\(reset) 重置").font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(p.ink)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if exhausted { Text("已用尽").fontWeight(.semibold).foregroundStyle(p.danger) }
+                else if fresh, let paceText { Text(paceText) }
+                if let reset = formatQuotaTime(window.resetsAt) {
+                    Spacer(minLength: 0)
+                    Text("\(reset) 重置").monospacedDigit().multilineTextAlignment(.trailing)
+                }
             }
-            if fresh, !exhausted, let paceText { Text(paceText).font(.caption2).foregroundStyle(p.muted) }
+            .font(.caption).foregroundStyle(p.muted)
         }
     }
 
@@ -1130,7 +1139,7 @@ private struct StatsDashboard: View {
                         }
                         .frame(minWidth: 28, maxWidth: 110, minHeight: 4, maxHeight: 4).background(p.inset, in: Capsule())
                         if !details.isEmpty {
-                            Text(details).font(.caption2).foregroundStyle(p.muted).layoutPriority(1)
+                            Text(details).font(.caption).foregroundStyle(p.muted).layoutPriority(1)
                         }
                     }
                 }
@@ -1169,7 +1178,7 @@ private struct StatsDashboard: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(p.ink)
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
                 Spacer()
                 trailing()
             }
@@ -1183,7 +1192,7 @@ private struct StatsDashboard: View {
 
     private func badgePill(_ p: NexAgentPalette, text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
+            .font(.caption)
             .monospacedDigit()
             .foregroundStyle(p.muted)
             .padding(.horizontal, 8)
@@ -1194,7 +1203,7 @@ private struct StatsDashboard: View {
 
     private func emptyCard(_ p: NexAgentPalette, title: String, subtitle: String?) -> some View {
         VStack(spacing: 8) {
-            Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(p.ink)
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
             if let subtitle {
                 Text(subtitle).font(.system(size: 12)).foregroundStyle(p.muted)
             }
@@ -1343,14 +1352,15 @@ private struct QuotaAliasButton: View {
             draft = alias
             editing = true
         } label: {
-            HStack(spacing: 6) {
-                if !alias.isEmpty {
-                    Text(alias).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(palette.ink)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(alias.isEmpty ? "账号 \(shortID)" : alias)
+                        .font(.subheadline.weight(.semibold)).lineLimit(1).foregroundStyle(palette.ink)
+                    Image(systemName: "pencil").font(.caption).foregroundStyle(palette.muted).accessibilityHidden(true)
                 }
-                Text(shortID).font(.caption.monospaced()).fixedSize().foregroundStyle(palette.muted)
-                Image(systemName: "pencil").font(.caption).foregroundStyle(palette.muted)
+                if !alias.isEmpty { Text(shortID).font(.caption).monospacedDigit().foregroundStyle(palette.muted) }
             }
-            .frame(minHeight: 30).contentShape(Rectangle())
+            .frame(minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("本机账号备注").accessibilityHint("编辑本机账号备注")
         .alert("本机账号备注", isPresented: $editing) {

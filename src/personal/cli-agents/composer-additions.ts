@@ -176,30 +176,3 @@ export function extractRestoredAttachments(rawText: string): { body: string; att
   const body = remaining.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "").replace(/\n{3,}/g, "\n\n");
   return { body: body.trim() ? body : "", attachments };
 }
-
-/** Files of messages sent from this page, so edit-and-resend puts them back in the box. */
-const sentFiles: { key: string; body: string; files: PickedFile[]; restored: RestoredAttachment[] }[] = [];
-const plain = (text: string) => text.replace(/\s+/g, " ").trim();
-export function rememberSent(key: string, body: string, files: PickedFile[], restored: RestoredAttachment[] = []) {
-  if (!files.length && !restored.length) return;
-  sentFiles.push({ key, body, files, restored });
-  if (sentFiles.length > 40) sentFiles.shift();
-}
-/** The typed words and files of a message this page sent, found by its recorded text. */
-export function recallSent(key: string, text: string): { body: string; files: PickedFile[]; restored: RestoredAttachment[] } | null {
-  const recorded = plain(text);
-  for (let i = sentFiles.length - 1; i >= 0; i--) {
-    const entry = sentFiles[i];
-    if (entry.key !== key) continue;
-    const filesMatch = entry.files.every((picked) => {
-      const ref = deliveredFiles.get(picked.file)?.reference;
-      return recorded.includes(picked.file.name) || (ref ? recorded.includes(plain(ref)) : false);
-    });
-    const restoredMatch = entry.restored.every((att) => recorded.includes(att.name) || recorded.includes(plain(att.reference)));
-    if (!filesMatch || !restoredMatch) continue;
-    if (!entry.body || recorded.startsWith(plain(entry.body))) {
-      return { body: entry.body, files: entry.files, restored: entry.restored };
-    }
-  }
-  return null;
-}

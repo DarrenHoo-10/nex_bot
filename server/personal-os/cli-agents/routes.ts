@@ -200,6 +200,10 @@ export class CliAgentRoutes {
         case "/api/cli-agents/translate": return await this.translate(data);
         case "/api/cli-agents/start": return await this.start(request, data);
         case "/api/cli-agents/continue": return await this.continueSession(request, data);
+        case "/api/cli-agents/regenerate":
+          // Old Core must reject this request instead of delivering it as an ordinary send.
+          if (!this.extras.workbench || data.delivery !== "send" || !data.revisesMessageId) return cliErrorResult("invalid");
+          return await this.send(request, data, undefined, true);
         case "/api/cli-agents/send": return await this.send(request, data);
         case "/api/cli-agents/compact": return this.compact(request, data);
         case "/api/cli-agents/steer-waiting": return await this.steerWaiting(request, data);
@@ -896,7 +900,7 @@ export class CliAgentRoutes {
     return this.send(request, { ...data, delivery: "steer" }, waitingSteer);
   }
 
-  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer): Promise<CliRouteResult> {
+  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer, regenerate = false): Promise<CliRouteResult> {
     const key = this.key(data.key);
     const text = data.text;
     if (!key || typeof text !== "string" || text.length < 1) return cliErrorResult("invalid");
@@ -923,6 +927,7 @@ export class CliAgentRoutes {
         clientMessageId,
         requestId,
         ...waitingSteer,
+        regenerate,
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
       });
@@ -1092,6 +1097,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/start",
   "/api/cli-agents/continue",
   "/api/cli-agents/send",
+  "/api/cli-agents/regenerate",
   "/api/cli-agents/compact",
   "/api/cli-agents/steer-waiting",
   "/api/cli-agents/interrupt",

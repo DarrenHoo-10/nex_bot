@@ -257,6 +257,8 @@ export interface CliSessionView extends CliSessionWire {
   deviceId: string;
   hidden: boolean;
   online: boolean;
+  /** Commands supported by the current session transport, available before device discovery completes. */
+  commands?: SkillOption[];
   /** Last permission mode Core started or continued this session with, when known. */
   permissions?: CliPermissionMode;
 }
@@ -302,6 +304,27 @@ export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
   | { kind: "notice"; id: string; ts: number; seq?: number; level: CliNoticeLevel; text: string; taskEnd?: CliTaskEnd }
   | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase }
 );
+
+/** Only the newest delivered prompt of the live turn may be regenerated. A
+ * projected turn can finish before discovery observes the idle transition. */
+export function cliRegenerationTarget(items: readonly CliItem[], active: boolean): Extract<CliItem, { kind: "user" }> | undefined {
+  if (!active) return;
+  const turn = items.at(-1)?.turnId;
+  let target: Extract<CliItem, { kind: "user" }> | undefined;
+  for (let i = items.length - 1; i >= 0; --i) {
+    const item = items[i];
+    if (item.turnId !== turn) break;
+    if (item.turnInfo && item.turnInfo.state !== "running") return;
+    if (item.kind === "turn") return item.phase === "started" ? target : undefined;
+    if (item.kind === "assistant" && item.replyPhase === "final") return;
+    if (item.kind === "notice" && item.level === "error") return;
+    if (item.kind !== "user" || item.queued || target) continue;
+    if (isInterruptRecord(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
+    target = item;
+    if (!turn) break;
+  }
+  return target;
+}
 
 export function cliTaskEnd(id: unknown, status: unknown): CliTaskEnd | undefined {
   if (typeof id !== "string" || typeof status !== "string" || !/^[\w./:-]{1,128}$/.test(id)) return undefined;
@@ -720,10 +743,10 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"];
 
 export function canCompactSession(session: CliSessionView, features?: readonly string[]): boolean {
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
@@ -1070,7 +1093,7 @@ export interface CliOpArgs {
   };
   /** `permissions` absent: the CLI keeps its own settings */
   continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode };
-  send: { ref: CliSessionRef; text: string };
+  send: { ref: CliSessionRef; text: string; regenerateFrom?: string };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -1673,7 +1696,8 @@ function sessionView(value: unknown): CliSessionView {
   const expected = `${deviceId}:${wire.engine}:${wire.nativeId}` as CliSessionKey;
   if (o.key !== expected) fail();
   const permissions = present(o, "permissions") ? guard(() => oneOf(o.permissions, CLI_PERMISSION_MODES)) ?? undefined : undefined;
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), permissions });
+  const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), permissions, commands });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {
@@ -2142,7 +2166,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return { ref: ref(o.ref), text };
+    return pick({ ref: ref(o.ref), text, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1) });
   },
   compact: (o) => {
     const session = ref(o.ref);
@@ -2262,16 +2286,20 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
 };
 
 export interface SkillOption { name: string; description: string }
-export interface SkillCatalog { skills: SkillOption[] }
+/** Keep commands separate on the wire. Older clients would otherwise send them as skills. */
+export interface SkillCatalog { skills: SkillOption[]; commands?: SkillOption[] }
 export const SKILL_LIMIT = 512;
 export const skillCommandName = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,127}$/u;
 
-function skillCatalog(o: Rec): SkillCatalog {
-  return { skills: arr(o.skills, SKILL_LIMIT).map(item => {
+function skillRows(value: unknown): SkillOption[] {
+  return arr(value, SKILL_LIMIT).map(item => {
     const row = rec(item), name = str(row.name, 128, 1);
     if (!skillCommandName.test(name)) fail();
     return { name, description: str(row.description, 300) };
-  }) };
+  });
+}
+function skillCatalog(o: Rec): SkillCatalog {
+  return { skills: skillRows(o.skills), ...(present(o, "commands") && { commands: skillRows(o.commands) }) };
 }
 export function parseSkillCatalog(value: unknown): SkillCatalog | null {
   return guard(() => skillCatalog(rec(value)));

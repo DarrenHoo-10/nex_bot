@@ -77,34 +77,57 @@ it.each(["codex", "claude"] as const)("finds a %s skill by partial name and desc
   expect(onSend).toHaveBeenCalledWith(invocation + "\n\n分析这个项目");
 });
 
-it.each(["claude", "codex"] as const)("picks /compact before skills load and submits it separately on %s", async engine => {
-  const onCompact = vi.fn(async () => true);
+it("lists only discovered rows, ranks commands like skills and never submits a selection", async () => {
   const onSend = vi.fn(async () => ({}));
-  if (engine === "claude") fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  const onCompact = vi.fn(async () => true);
+  const command = { name: "compare", description: "比较改动", kind: "command" };
+  fetchSkills.mockResolvedValueOnce([{ name: "agent", description: "比较" }, command]);
   await act(async () => root.render(createElement(Composer, {
-    session: session({ engine, nativeId: "compact-picker" }), features: engine === "claude" ? ["compact", "skills"] : ["compact"],
+    session: session({ nativeId: "command-picker" }), features: ["compact", "skills"],
     onCompact, onSend, onInterrupt: async () => ({}),
   })));
-  const first = () => container.querySelector<HTMLButtonElement>("[data-skill-result]")!;
-  for (const query of ["/", "/comp", "/压缩", "/上下文"]) {
-    await type(query);
-    expect(first().textContent).toContain("/compact");
-    expect(first().textContent).toContain("压缩上下文");
-  }
-  await act(async () => first().click());
-  expect(area().value).toBe("");
-  expect(container.querySelector(".na-skill-chip")?.textContent).toBe("压缩上下文 ×");
-  if (engine === "claude") expect(area().placeholder).toBe("希望保留什么？（选填）");
-  await act(async () => container.querySelector<HTMLButtonElement>(".na-skill-chip")!.click());
-  await type(engine === "claude" ? "/压缩" : "/comp");
+  await type("/");
+  expect([...container.querySelectorAll("[data-skill-result] strong")].map(row => row.textContent)).toEqual(["agent", "compare"]);
+  expect(container.textContent).not.toContain("终端");
+  await type("/com");
   await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-  expect(container.querySelector(".na-skill-chip")).not.toBeNull();
+  expect(area().value).toBe("/compare ");
   expect(onCompact).not.toHaveBeenCalled();
-  if (engine === "claude") await type("保留接口约定");
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("selects a session command immediately while skills load without switching panes or sending", async () => {
+  const onSend = vi.fn(async () => ({}));
+  const onCompact = vi.fn(async () => true);
+  const commands = [{ name: "compact", description: "压缩上下文" }, { name: "model", description: "切换模型" }];
+  fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "immediate-commands", commands }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/com");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  expect(container.querySelector(".skill-picker")?.textContent).not.toContain("终端");
+  await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+  expect(area().value).toBe("/compact ");
+  expect(onCompact).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
   await submit();
-  expect(onCompact).toHaveBeenCalledWith(engine === "claude" ? "保留接口约定" : undefined);
-  expect(container.querySelector(".na-skill-chip")).toBeNull();
-  expect(area().value).toBe("");
+  expect(onCompact).toHaveBeenCalledWith(undefined);
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it.each(["claude", "codex"] as const)("retains the protected transport for explicitly typed /compact on %s", async engine => {
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ engine, nativeId: "compact-explicit", commands: [{ name: "compact", description: "压缩上下文" }] }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/compact");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  await submit();
+  expect(onCompact).toHaveBeenCalledWith(undefined);
   await type("/compact 保留接口约定");
   await submit();
   expect(onCompact).toHaveBeenCalledTimes(engine === "claude" ? 2 : 1);

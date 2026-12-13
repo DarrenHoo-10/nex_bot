@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
+import { revisedUserText } from "./regeneration.ts";
 import { claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
@@ -412,7 +413,7 @@ function userText(record: Rec): string | undefined {
   }
   const kept = parts.filter((p) => p.trim() !== "" && !NOISE.test(p));
   if (kept.length === 0) return undefined;
-  return summarizeUserMessage(stripLocalCliMediaHints(kept.join("\n"))) || undefined;
+  return summarizeUserMessage(stripLocalCliMediaHints(revisedUserText(kept.join("\n")))) || undefined;
 }
 
 function shortTitle(raw: string): string {

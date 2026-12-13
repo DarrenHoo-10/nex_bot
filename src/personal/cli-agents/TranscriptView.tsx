@@ -6,13 +6,13 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, normalizeCliTaskItem, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { MessageImages } from "../components/MessageImages";
-import { parseMessageMedia, type MessageImage } from "../message-media";
+import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, MessageSquareText, Quote, X } from "lucide-react";
+import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -29,16 +29,15 @@ import { parseTeamCard } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
-import { CliFileOpenContext, FileRefInline, SessionFileContext, useSessionFileOpener } from "./file-open";
-import { FILE_ATTACHMENT_BLOCK } from "./composer-additions";
+import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { UserMessageContent } from "./UserMessageContent";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
+import { RegenerationEditor, SentMessageActions, type MessageSelection, type Regenerate } from "./SentMessageActions";
 import { PageCards } from "./PageCard";
 
 type MessageEcho = { text: string; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
-const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
-const NO_HIDDEN: ReadonlySet<string> = new Set();
 const NO_NOTES: Note[] = [];
 const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
 
@@ -48,21 +47,6 @@ function readingPosition(scroller: HTMLElement): ReadingPosition | undefined {
     const rect = row.getBoundingClientRect();
     if (rect.bottom > top && row.dataset.findId) return { id: row.dataset.findId, offset: rect.top - top };
   }
-}
-
-/** Leaves out messages being edited or already resent, and the "interrupted" line their resend caused. */
-export function withoutHidden(blocks: readonly Block[], hidden: ReadonlySet<string>): Block[] {
-  if (!hidden.size) return blocks as Block[];
-  const out: Block[] = [];
-  let afterHidden = false;
-  for (const block of blocks) {
-    if (hidden.has(block.id)) { afterHidden = true; continue; }
-    const interrupted = (block.kind === "user" && isInterruptRecord(block.item.text)) || (block.kind === "notice" && block.text === "已中断");
-    if (afterHidden && interrupted) continue;
-    afterHidden = false;
-    out.push(block);
-  }
-  return out;
 }
 
 /** Scrolling this close to the top loads the next older page. */
@@ -160,7 +144,9 @@ interface BlockViewProps {
   block: Block;
   engine?: CliEngine;
   translations?: Record<string, string>;
-  onEdit?: (messageId: string, text: string) => void;
+  editableEpoch?: number;
+  selected?: boolean;
+  selectMessage?(selection: MessageSelection | null): void;
   onSelectSession?: (key: CliSessionKey) => void;
   guideStatus?: string;
   byline?: boolean;
@@ -189,7 +175,9 @@ const BlockView = memo(function BlockView({
   block,
   engine,
   translations,
-  onEdit,
+  editableEpoch,
+  selected,
+  selectMessage,
   onSelectSession,
   guideStatus,
   byline = true,
@@ -221,7 +209,6 @@ const BlockView = memo(function BlockView({
     () => (onBranch ? () => onBranch(block.id) : undefined),
     [onBranch, block.id],
   );
-  // onEdit is passed only for a message that may still be revised
   const findAttrs = {
     "data-find-id": block.id,
     "data-find-hit": findHit ? "1" : undefined,
@@ -238,10 +225,19 @@ const BlockView = memo(function BlockView({
       const teamCard = parseTeamCard(block.item.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
+      const toggle = selectMessage && !block.item.queued ? () => {
+        if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
+      } : undefined;
       return wrapAnnotated(
-        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs} data-timeline-flash={flash ? "1" : undefined}>
-          <UserMessageContent text={fullUserText}/>
-          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={() => onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
+        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
+          data-message-selected={selected ? "1" : undefined} data-timeline-flash={flash ? "1" : undefined}
+          onClick={event => {
+            // Image-only prompts have no text bubble. Keep preview as the primary action.
+            if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
+          }}>
+          <UserMessageContent text={fullUserText} toggle={toggle} expanded={!!selected}/>
+          {selected && <SentMessageActions text={fullUserText} onEdit={editableEpoch === undefined ? undefined : () =>
+            selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } })}/>}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>,
@@ -424,181 +420,6 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
   );
 }
 
-/** How long after sending a message may still be edited and resent once the turn is no longer active. */
-export const EDIT_WINDOW_MS = 20_000;
-
-/** The latest user message may be edited while the session is active (even after the model begins answering)
- * or within EDIT_WINDOW_MS of sending. `next` is when the time window expires while idle. */
-export function editableMessages(blocks: readonly Block[], now: number, active = false): { ids: Set<string>; next: number | null } {
-  const ids = new Set<string>();
-  let next: number | null = null;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (block.kind !== "user" || block.item.queued || isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
-    const until = block.item.ts + EDIT_WINDOW_MS;
-    if (active || (block.item.ts > 0 && until > now)) {
-      ids.add(block.id);
-      if (!active && block.item.ts > 0 && until > now) next = until;
-    }
-    break;
-  }
-  return { ids, next };
-}
-
-function UserQuoteCard({ text }: { text: string }) {
-  const long = text.length > 120 || text.split("\n").length > 3;
-  const [expanded, setExpanded] = useState(false);
-  const toggle = () => {
-    if (!long) return;
-    if (window.getSelection?.()?.toString()) return;
-    setExpanded((value) => !value);
-  };
-  return (
-    <blockquote
-      className="na-user-quote"
-      data-collapsible={long ? "1" : undefined}
-      data-expanded={expanded ? "1" : undefined}
-      title={long ? (expanded ? "点击收起引用" : "点击展开完整引用") : undefined}
-      onClick={toggle}
-    >
-      <span className="na-user-quote-body">{text}</span>
-    </blockquote>
-  );
-}
-
-function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnnotation[] }) {
-  const [open, setOpen] = useState(false);
-  const [placement, setPlacement] = useState<"top" | "bottom">("top");
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: Event) => {
-      const target = event.target as Node;
-      const wrap = wrapRef.current;
-      if (wrap?.querySelector(".na-sent-notes-pill")?.contains(target) || wrap?.querySelector(".na-sent-notes-popover")?.contains(target)) return;
-      setOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("click", outside, true);
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("click", outside, true);
-      document.removeEventListener("keydown", escape);
-    };
-  }, [open]);
-
-  const toggle = () => {
-    if (open) {
-      setOpen(false);
-      return;
-    }
-    const el = wrapRef.current;
-    if (el) {
-      const rect = el.getBoundingClientRect();
-      const scrollHost = el.closest(".cli-transcript");
-      const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
-      setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
-    }
-    setOpen(true);
-  };
-
-  return (
-    <div ref={wrapRef} className="na-sent-annotations" data-open={open ? "1" : undefined}>
-      {open ? (
-        <div
-          className="na-sent-notes-popover"
-          data-placement={placement}
-          role="dialog"
-          aria-label="已发送注释"
-        >
-          <div className="na-notes-list is-readonly" role="list">
-            {annotations.map((ann, index) => (
-              <div key={`${index}-${ann.quote.slice(0, 24)}`} className="na-note-row" role="listitem">
-                <span className="na-note-index">{index + 1}.</span>
-                <div className="na-note-content">
-                  <div className="na-note-label">所选文本:</div>
-                  <div className="na-note-quote">{ann.quote}</div>
-                  <div className="na-note-label is-comment">用户评论:</div>
-                  <div className="na-note-comment">{ann.body}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      <button
-        type="button"
-        className="na-sent-notes-pill"
-        aria-expanded={open}
-        onClick={toggle}
-      >
-        <MessageSquareText size={14} aria-hidden="true"/>
-        <span>{annotations.length} 条注释</span>
-      </button>
-    </div>
-  );
-}
-
-function userAttachmentLinks(text: string): ReactNode {
-  if (!text.includes("附件：")) return text;
-  const nodes: ReactNode[] = [];
-  let start = 0;
-  for (const match of text.matchAll(FILE_ATTACHMENT_BLOCK)) {
-    const ref = parseFileRef(match[2].trim(), { loose: true });
-    if (!ref || !/^(?:[A-Za-z]:[\\/]|\/)/.test(ref.path)) continue;
-    const offset = match.index + (match[0].startsWith("\n") ? 1 : 0);
-    nodes.push(text.slice(start, offset), <FileRefInline key={offset} fileRef={ref}>附件：{match[1]}</FileRefInline>);
-    start = match.index + match[0].length;
-  }
-  return nodes.length ? [...nodes, text.slice(start)] : text;
-}
-
-function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text: string; localImages?: readonly MessageImage[] }) {
-  const openFile = useSessionFileOpener();
-  const text = unwrapPastedContent(raw);
-  const media = useMemo(() => parseMessageMedia(text, true), [text]);
-  const caption = media.images.length ? media.text : text;
-  const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
-  const bodyText = parsedAnn.annotations.length ? parsedAnn.text : caption;
-  const parts = useMemo(() => (bodyText ? parseUserMessageParts(bodyText) : []), [bodyText]);
-  const images = localImages.length ? [...localImages, ...media.images] : media.images;
-  const hasMedia = images.length > 0;
-  // the pictures sit in the message's top-left corner, outside the bubble so they never inflate it;
-  // without words they stand on their own
-  const plain = parts.length === 0 || isPlainUserMessageParts(parts);
-  return <>
-    {hasMedia ? <MessageImages images={images} fitImage/> : null}
-    {bodyText ? (
-      <div className="cli-bubble" data-media={hasMedia ? true : undefined}>
-        {plain ? (openFile ? userAttachmentLinks(bodyText) : bodyText) : (
-          <div className="na-user-parts">
-            {parts.map((part, index) => (
-              part.kind === "quote"
-                ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
-                : <div key={`t-${index}`} className="na-user-text">
-                    {part.segments.map((seg, segIndex) => (
-                      seg.kind === "quoteChip"
-                        ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
-                            <Quote size={10} aria-hidden="true"/>
-                            <span>引用</span>
-                          </span>
-                        : <span key={`s-${segIndex}`}>{openFile ? userAttachmentLinks(seg.text) : seg.text}</span>
-                    ))}
-                  </div>
-            ))}
-          </div>
-        )}
-      </div>
-    ) : null}
-    {parsedAnn.annotations.length ? <SentAnnotationsPill annotations={parsedAnn.annotations}/> : null}
-  </>;
-}
-
 /** A message the user sent that the session's records do not hold yet. */
 export function EchoMessage({ text, images }: MessageEcho) {
   const local = images?.map((file, index) => ({
@@ -611,7 +432,7 @@ export function EchoMessage({ text, images }: MessageEcho) {
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -979,10 +800,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [stream, sessionKey, transcript.epoch]);
   useEffect(() => {
     if (loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
-    if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current, hidden)) return;
+    if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current)) return;
     autoLoads.current++;
     void loadOlder();
-  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder, hidden]);
+  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const { itemsWithPending, tailPending } = useMemo(() => {
@@ -1008,7 +829,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
   const guidedIds = useMemo(() => new Set(guides?.map(guide => guide.id)), [guides]);
   const outbox = useQueueTranscript(sessionKey, queueEntries, timeline, guidedIds);
-  const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
+  const blocks = useMemo(() => groupItems(timeline), [timeline]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
   useEffect(() => {
     if (compact) return;
@@ -1017,7 +838,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
   const dock = useContext(ExecutionDock);
   const turns = useMemo(() => conversationTurns(outbox.timeline, active), [outbox.timeline, active]);
-  const visibleRows = useMemo(() => withoutHidden(turns.flatMap(turn => turn.blocks), hidden), [turns, hidden]);
+  const visibleRows = useMemo(() => turns.flatMap(turn => turn.blocks), [turns]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
     ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
@@ -1025,28 +846,55 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
   const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
   const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
-  // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
-  const [now, setNow] = useState(() => Date.now());
-  const latestUserId = useMemo(() => {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      if (blocks[i]!.kind === "user") return blocks[i]!.id;
-    }
-    return null;
-  }, [blocks]);
+  const [selected, setSelected] = useState<MessageSelection | null>(null);
+  const selectMessage = useCallback((next: MessageSelection | null) => {
+    if (next?.edit) scroll.detach();
+    setSelected(current => current?.edit && next ? current : next);
+  }, [scroll.detach]);
+  const [lastSubmitted, setLastSubmitted] = useState<MessageSelection | null>(null);
+  const currentPrompt = useMemo(() => cliRegenerationTarget(items, active), [items, active]);
+  const alreadySent = lastSubmitted?.edit && lastSubmitted.edit.epoch === transcript.epoch && lastSubmitted.id === currentPrompt?.id &&
+    lastSubmitted.edit.ts === currentPrompt.ts && lastSubmitted.edit.turnId === currentPrompt.turnId;
+  const target = regenerate && !alreadySent && !echoShown && !settledPending.length && preview === null ? currentPrompt : undefined;
+  useEffect(() => { setSelected(null); setLastSubmitted(null); }, [sessionKey]);
+  useEffect(() => { setSelected(current => current?.edit ? current : null); }, [transcript.epoch]);
   useEffect(() => {
-    if (!active) setNow(Date.now());
-  }, [active, latestUserId]);
-  const editable = useMemo(() => onEdit ? editableMessages(blocks, now, active) : { ids: new Set<string>(), next: null }, [blocks, now, active, onEdit]);
-  useEffect(() => {
-    if (editable.next === null) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
-    return () => clearTimeout(timer);
-  }, [editable.next]);
+    if (!selected) return;
+    const dismiss = () => {
+      const row = listRef.current?.querySelector<HTMLElement>("[data-message-selected]");
+      if (row?.querySelector('.na-regenerate[aria-busy="true"]')) return true;
+      const bubble = row?.querySelector<HTMLElement>(".cli-bubble");
+      setSelected(null);
+      bubble?.focus({ preventScroll: true });
+      return true;
+    };
+    const outside = (event: MouseEvent) => {
+      if (selected.edit || !(event.target instanceof Element) || event.target.closest(".image-lightbox")) return;
+      const inside = event.target.closest(".cli-bubble, .na-sent-actions, .message-media");
+      if (!inside || !listRef.current?.querySelector("[data-message-selected]")?.contains(inside)) setSelected(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }
+    };
+    if (dismissMessage) dismissMessage.current = dismiss;
+    document.addEventListener("click", outside, true);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      if (dismissMessage) dismissMessage.current = null;
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [selected, dismissMessage]);
   const latestTurn = turns.at(-1);
   const liveTurn = latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
-  const awaitingNext = working?.awaiting && (echoShown || settledPending.length > 0 || latestTurn?.legacyDetails !== undefined);
-  const showWorking = working && !hasFinal && (liveTurn || !latestTurn || awaitingNext || preview !== null);
+  // Recording the prompt removes its optimistic bubble before the device may
+  // report a live turn. Keep the same indicator mounted across that handoff.
+  const showWorking = working && !hasFinal && (working.awaiting || liveTurn || !latestTurn || preview !== null);
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
   const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
   function executionLink(turn: ConversationTurn) {
@@ -1216,7 +1064,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         coreDebounce={hasCore ? (!settled && running) : undefined}
         coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
         local={translationEnabled === null && settled}
-        onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined}
+        selected={block.kind === "user" && !selected?.edit && selected?.id === block.id}
+        selectMessage={block.kind === "user" && !selected?.edit ? selectMessage : undefined}
+        editableEpoch={!localOnly && target?.id === block.id && turn.info.state === "running" ? transcript.epoch : undefined}
         onSelectSession={onSelectSession}
         actions={conclusion}
         onBranch={conclusion ? onBranch : undefined}
@@ -1235,13 +1085,24 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       />
     );
   }
+  // Keep the keyed editor mounted even if a stream reset removes the original
+  // message. A recycled id must neither receive the draft nor become editable.
+  const edit = selected?.edit;
+  const matchesEdit = (item: CliItem) => edit && edit.epoch === transcript.epoch && item.id === selected?.id &&
+    item.ts === edit.ts && item.turnId === edit.turnId;
+  const editRow = selected && edit && <div key={`revision:${selected.id}`} className="cli-msg is-user" data-message-selected="1">
+    <RegenerationEditor id={selected.id} text={edit.text} current={!!currentPrompt && !!matchesEdit(currentPrompt)} close={() => setSelected(null)}
+      regenerate={regenerate && target && matchesEdit(target) ? async (...args) => {
+        await regenerate(...args);
+        setLastSubmitted(selected);
+      } : undefined}/>
+  </div>;
   const renderedRows: ReactNode[] = [];
+  let placedEditor = false;
   let seenAssistant = false;
-  const visible = new Set(visibleRows);
   for (const turn of turns) {
     seenAssistant = false;
     for (const row of turn.blocks) {
-      if (!visible.has(row)) continue;
       const queued = outbox.bubbles.get(row.id);
       if (queued) {
         renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
@@ -1249,11 +1110,16 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         continue;
       }
       if (row.kind === "user") seenAssistant = false;
+      if (editRow && row.kind === "user" && matchesEdit(row.item)) {
+        renderedRows.push(editRow);
+        placedEditor = true;
+        continue;
+      }
       renderedRows.push(renderBlock(row, turn, row.kind === "assistant" && !seenAssistant));
       if (row.kind === "assistant") seenAssistant = true;
     }
     // Tool-only or interrupted turns have no reply footer to host their files or detail link.
-    if (!turn.conclusion && preview === null && (!turn.blocks.length || turn.blocks.some(row => visible.has(row)))) {
+    if (!turn.conclusion && preview === null) {
       const pages = turn.info.pages;
       const link = turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
       if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
@@ -1262,6 +1128,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       </div>);
     }
   }
+  if (editRow && !placedEditor) renderedRows.push(editRow);
   return (
     <SessionFileContext.Provider value={openFile}>
       {dock?.host && selectedDetail && createPortal(selectedTurn ? (

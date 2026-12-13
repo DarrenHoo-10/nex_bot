@@ -30,6 +30,7 @@ import { formatCompactTokens } from "../../../shared/token-count.ts";
 import { claudeCompactUsage } from "./context-usage.ts";
 import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-compact.ts";
 import { unwrapInboxWords } from "./inbox.ts";
+import { revisedUserText } from "./regeneration.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
 import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
 
@@ -185,6 +186,10 @@ function fallbackId(ctx: ItemContext, suffix?: string | number): string {
   return clipId(suffix === undefined ? base : `${base}:${suffix}`);
 }
 
+function cleanUserText(text: string): string {
+  return stripLocalCliMediaHints(revisedUserText(text));
+}
+
 function itemText(text: string): string {
   return truncateUtf8(text, ITEM_TEXT_MAX);
 }
@@ -298,7 +303,7 @@ export function buildUserItem(input: {
     kind: "user",
     id: clipId(input.id),
     ts: input.ts,
-    text: itemText(input.text),
+    text: itemText(revisedUserText(input.text)),
     ...(images?.length ? { images } : {}),
     ...(input.queued ? { queued: true } : {}),
     ...(input.queuedByUser ? { queuedByUser: true } : {}),
@@ -425,7 +430,7 @@ function extractImagePaths(text: string): { text: string; images: string[] } {
 function remoteInboxItem(remote: { text: string } | { stop: true }, baseId: string, ts: number): CliItem {
   return "stop" in remote
     ? notice(baseId, ts, "info", REMOTE_STOP_TEXT)
-    : { kind: "user", id: baseId, ts, text: itemText(stripLocalCliMediaHints(remote.text)) };
+    : { kind: "user", id: baseId, ts, text: itemText(cleanUserText(remote.text)) };
 }
 
 function claudePeerItem(origin: Rec, fallbackText: string, baseId: string, ts: number): CliItem | null {
@@ -530,7 +535,7 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     const peer = parseCliAgentMessage(text);
     if (peer) return { items: [cliAgentMessageItem(baseId, ts, peer)] };
     if (attachment.isMeta === true) return none;
-    const cleaned = stripLocalCliMediaHints(text);
+    const cleaned = cleanUserText(text);
     if (!cleaned.trim()) return none;
     return { items: [{ kind: "user", id: baseId, ts, text: itemText(cleaned), queued: true, ...(attachment.commandMode === "prompt" ? { queuedByUser: true } : {}) }] };
   }
@@ -624,7 +629,7 @@ function claudeUser(record: Rec, message: Rec | undefined, ctx: ItemContext, bas
     return out;
   }
   if (remote) text = remote.text;
-  text = stripLocalCliMediaHints(text);
+  text = cleanUserText(text);
   const extracted = extractImagePaths(text);
   text = extracted.text;
   // Claude may include both the pasted bytes and a textual source marker for the same image.
@@ -860,7 +865,7 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
       return generatedImage(item, ctx, id, ts);
     case "usermessage": {
       const { text: rawText, images } = codexUserText(item, ctx);
-      const text = stripLocalCliMediaHints(rawText);
+      const text = cleanUserText(rawText);
       if (text.trimStart().startsWith("<subagent_notification>")) {
         const task = codexSubagentNotification(text);
         return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
@@ -955,7 +960,7 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
       }
       const text = texts.join("\n\n");
       if (role === "user") {
-        const userBody = stripLocalCliMediaHints(text);
+        const userBody = cleanUserText(text);
         if (userBody.trimStart().startsWith("<subagent_notification>")) {
           const task = codexSubagentNotification(userBody);
           return task ? { items: [cliTaskNotice(id, ts, task)] } : none;

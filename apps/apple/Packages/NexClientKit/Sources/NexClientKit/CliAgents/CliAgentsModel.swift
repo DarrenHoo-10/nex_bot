@@ -867,11 +867,11 @@ public final class CliAgentsModel {
 
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
 
-    @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil) async throws -> CliSendResult? {
+    @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard trimmed.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
-        return try await clientProvider().cliSend(key: key, text: trimmed, revisesMessageId: revisesMessageId)
+        return try await clientProvider().cliSend(key: key, text: trimmed, revisesMessageId: revisesMessageId, requestId: requestId)
     }
 
     public func steer(_ key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
@@ -1256,7 +1256,7 @@ public final class CliAgentsModel {
         var query = [("deviceId", deviceId), ("engine", engine.rawValue), ("cwd", cwd)]
         if let key { query.append(("key", key)) }
         let catalog: ChatSkillCatalog = try await clientProvider().get("/api/cli-agents/skills", query: query)
-        return catalog.skills
+        return catalog.skills + (catalog.commands ?? []).map { $0.asCommand() }
     }
 
     /// The rows of the CLI's own `/model` picker on a computer: read from it when its executor can list them (once a minute),

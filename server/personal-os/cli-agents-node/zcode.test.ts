@@ -494,6 +494,19 @@ describe("ZcodeRuntime app-server lifecycle", () => {
     expect(await runtime.interrupt(id)).toEqual({ outcome: "sent" });
     await waitUntil(() => ended.length >= 3);
     expect(ended[2]).toMatchObject({ id, turn: 3, reason: "interrupted" });
+
+    await runtime.send(id, "wait forever");
+    const revised = await runtime.send(id, "updated request", false, {
+      current: () => true,
+      interrupt: async () => {
+        await runtime.interrupt(id);
+        await waitUntil(() => ended.length >= 4);
+      },
+    });
+    expect(ended[3]).toMatchObject({ id, turn: 4, reason: "interrupted" });
+    expect(revised).toMatchObject({ turn: 5, started: true });
+    await waitUntil(() => ended.length >= 5);
+    expect(ended[4]).toMatchObject({ id, turn: 5, reason: "end" });
   });
 
   it("deduplicates re-announced permissions, hashes long arguments, maps plan approval values, and handles restoreWarning", async () => {

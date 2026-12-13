@@ -8,20 +8,11 @@ import UIKit
 #endif
 
 /// Drafts survive switching between sessions.
-struct AgentRestoredAttachment: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let reference: String
-    let imagePath: String?
-    let isVideo: Bool
-}
-
 @MainActor
 enum AgentDrafts {
     static var texts: [CliSessionKey: String] = [:]
     static var images: [CliSessionKey: [CliImageUpload]] = [:]
     static var files: [CliSessionKey: [CliFileUpload]] = [:]
-    static var restored: [CliSessionKey: [AgentRestoredAttachment]] = [:]
     static var goals: [CliSessionKey: String] = [:]
     static var models: [CliSessionKey: String] = [:]
     static var appliedModels: [CliSessionKey: String] = [:]
@@ -36,127 +27,9 @@ enum AgentDrafts {
         func move<Value>(_ drafts: inout [CliSessionKey: Value]) {
             if let value = drafts.removeValue(forKey: launch), drafts[key] == nil { drafts[key] = value }
         }
-        move(&texts); move(&images); move(&files); move(&restored)
+        move(&texts); move(&images); move(&files)
         move(&goals); move(&models); move(&efforts); move(&permissions)
     }
-
-    struct SentRecord {
-        let key: CliSessionKey
-        let body: String
-        let images: [CliImageUpload]
-        let files: [CliFileUpload]
-        let restored: [AgentRestoredAttachment]
-    }
-    private static var sentRecords: [SentRecord] = []
-
-    private static func plain(_ text: String) -> String {
-        text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-    }
-
-    static func rememberSent(key: CliSessionKey, body: String, images: [CliImageUpload], files: [CliFileUpload], restored: [AgentRestoredAttachment]) {
-        guard !images.isEmpty || !files.isEmpty || !restored.isEmpty else { return }
-        sentRecords.append(SentRecord(key: key, body: body, images: images, files: files, restored: restored))
-        if sentRecords.count > 40 { sentRecords.removeFirst() }
-    }
-
-    static func recallSent(key: CliSessionKey, text: String) -> SentRecord? {
-        let recorded = plain(text)
-        for entry in sentRecords.reversed() {
-            guard entry.key == key else { continue }
-            let imagesMatch = entry.images.allSatisfy { recorded.contains($0.name) || recorded.contains("/api/cli-agents/images/") }
-            let filesMatch = entry.files.allSatisfy { recorded.contains($0.name) }
-            let restoredMatch = entry.restored.allSatisfy { recorded.contains($0.name) || recorded.contains(plain($0.reference)) }
-            guard imagesMatch && filesMatch && restoredMatch else { continue }
-            if entry.body.isEmpty || recorded.hasPrefix(plain(entry.body)) {
-                return entry
-            }
-        }
-        return nil
-    }
-}
-
-private func extractAgentRestoredAttachments(from rawText: String) -> (body: String, attachments: [AgentRestoredAttachment]) {
-    var attachments: [AgentRestoredAttachment] = []
-    var seenPaths = Set<String>()
-    let mediaRegex = try! NSRegularExpression(
-        pattern: #"!\[([^\]\n]*)\]\(\s*(?:https?://[^/\s()]+)?(/api/cli-agents/images/[0-9a-f-]+)(?:\?[^)\s]*)?\s*\)"#,
-        options: [.caseInsensitive]
-    )
-    let standaloneMediaRegex = try! NSRegularExpression(
-        pattern: #"^\s*(?:https?://[^/\s()]+)?(/api/cli-agents/images/[0-9a-f-]+)(?:\?[^\s)]+)?\s*$"#,
-        options: [.caseInsensitive]
-    )
-    let fileBlockRegex = try! NSRegularExpression(
-        pattern: #"(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)"#
-    )
-    let videoExtensions = Set(["mp4", "m4v", "webm", "mov"])
-    var keptLines: [String] = []
-    for rawLine in rawText.replacingOccurrences(of: "\r\n", with: "\n").split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-        let line = String(rawLine)
-        let fullRange = NSRange(line.startIndex..., in: line)
-        if let match = standaloneMediaRegex.firstMatch(in: line, range: fullRange),
-           let pathRange = Range(match.range(at: 1), in: line) {
-            let path = String(line[pathRange])
-            if seenPaths.insert(path).inserted {
-                attachments.append(AgentRestoredAttachment(
-                    id: "restored-media-\(attachments.count)-\(path)",
-                    name: "图片.png",
-                    reference: "![图片.png](\(path))",
-                    imagePath: path,
-                    isVideo: false
-                ))
-            }
-            continue
-        }
-        let matches = mediaRegex.matches(in: line, range: fullRange)
-        if !matches.isEmpty {
-            var mutable = line
-            for match in matches.reversed() {
-                let alt = Range(match.range(at: 1), in: line).map { String(line[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
-                let path = Range(match.range(at: 2), in: line).map { String(line[$0]) } ?? ""
-                if !path.isEmpty && seenPaths.insert(path).inserted {
-                    let ext = (alt as NSString).pathExtension.lowercased()
-                    let isVideo = videoExtensions.contains(ext)
-                    let name = alt.isEmpty ? (isVideo ? "视频.mp4" : "图片.png") : alt
-                    attachments.append(AgentRestoredAttachment(
-                        id: "restored-media-\(attachments.count)-\(path)",
-                        name: name,
-                        reference: "![\(name)](\(path))",
-                        imagePath: path,
-                        isVideo: isVideo
-                    ))
-                }
-                if let r = Range(match.range, in: mutable) {
-                    mutable.replaceSubrange(r, with: "")
-                }
-            }
-            keptLines.append(mutable)
-        } else {
-            keptLines.append(line)
-        }
-    }
-    var remaining = keptLines.joined(separator: "\n")
-    let fileMatches = fileBlockRegex.matches(in: remaining, range: NSRange(remaining.startIndex..., in: remaining))
-    for match in fileMatches.reversed() {
-        let name = Range(match.range(at: 1), in: remaining).map { String(remaining[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
-        let path = Range(match.range(at: 2), in: remaining).map { String(remaining[$0]).trimmingCharacters(in: .whitespaces) } ?? ""
-        if !name.isEmpty && !path.isEmpty {
-            attachments.append(AgentRestoredAttachment(
-                id: "restored-file-\(attachments.count)-\(name)",
-                name: name,
-                reference: "附件：\(name)\n\(path)",
-                imagePath: nil,
-                isVideo: false
-            ))
-            if let r = Range(match.range, in: remaining) {
-                remaining.replaceSubrange(r, with: "")
-            }
-        }
-    }
-    let body = remaining
-        .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    return (body, attachments)
 }
 
 private enum AgentSidePaneMode: Hashable {
@@ -171,6 +44,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     var localImages: [CliImageUpload] = []
     var uploading = false
     var queueSubmission = false
+    var waitCancelled = false
     var outboxID: String?
     var knownQueueIDs: Set<String> = []
     var at: Int = Int(Date().timeIntervalSince1970 * 1000)
@@ -203,7 +77,16 @@ struct AgentPendingSend: Identifiable, Equatable {
     }
 
     func awaitingAgent(in items: [CliItem]) -> Bool {
-        !tailSlice(in: items).contains { isFreshItem($0) && Self.isAgentRecord($0) }
+        !waitCancelled && !tailSlice(in: items).contains { isFreshItem($0) && Self.endsLocalWait($0) }
+    }
+
+    // A user-only turn may read as ended until discovery reports the running CLI.
+    fileprivate static func endsLocalWait(_ item: CliItem) -> Bool {
+        if isAgentRecord(item) { return true }
+        if item.kind == .turn && item.phase != .started { return true }
+        if item.kind == .user && CliTranscript.isInterruptRecord(item.text) { return true }
+        guard let info = item.turnInfo else { return false }
+        return info.state != .ended || info.hasDetails
     }
 
     /// Answered before any new user record appeared: show inline right before the new agent items.
@@ -236,9 +119,94 @@ struct AgentPendingSend: Identifiable, Equatable {
     }
 }
 
-private struct AgentRevision: Equatable {
-    let messageId: String
-    let text: String
+/// A stream revision changes with every token. Only a different turn or transcript epoch
+/// invalidates the identity of a live prompt.
+private struct AgentRevisionTarget: Equatable {
+    let key: CliSessionKey
+    let epoch: Int
+    let turnID: String
+    let messageID: String
+
+    init?(session: CliSession, transcript: CliAgentsModel.Transcript, last: CliConversationTurn?) {
+        guard transcript.loaded, session.state == .running || session.state == .waiting,
+              let last, last.showsProgress,
+              !last.items.contains(where: { $0.kind == .notice && $0.level == .error }),
+              let user = last.items.last(where: { $0.kind == .user && !$0.queued }),
+              !user.id.isEmpty, !user.id.hasPrefix("guide:"), !user.id.hasPrefix("pending:") else { return nil }
+        key = session.key
+        epoch = transcript.epoch
+        turnID = last.id
+        messageID = user.id
+    }
+}
+
+private extension CliSession {
+    var managedProtocol: Bool {
+        (engine == .agy && sendVia == "acp") || (engine == .zcode && sendVia == "host" && liveIn == .background)
+    }
+}
+
+private extension CliItem {
+    var userMessageText: String {
+        let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !text.contains($0) }
+        return ([text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+}
+
+/// Owned above the lazy rows so a queue reconciliation or a stream reset cannot lose the edit.
+@MainActor @Observable private final class AgentRevision {
+    let target: AgentRevisionTarget
+    let original: CliItem
+    let attachments: String
+    private let initialDraft: String
+    var draft: String
+    var expired = false
+    var issue = ""
+    private var attempt: (text: String, id: String)?
+
+    init(target: AgentRevisionTarget, original: CliItem) {
+        self.target = target
+        self.original = original
+        // Devices without file upload append inline text files after the prompt.
+        let text = original.userMessageText
+        let split = text.range(of: #"(?:^|\n\n)文件：[^\r\n]+\r?\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
+        let inlineFiles = String(text[split...]).trimmingCharacters(in: .newlines)
+        let (caption, images) = AgentImageMessage.contents(of: String(text[..<split]))
+        let files = CliFileRefs.sentFiles(in: caption)
+        var body = caption
+        for file in files.reversed() { body.removeSubrange(file.range) }
+        initialDraft = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = initialDraft
+        let media = images.map { "![\($0.name)](\($0.path))" }
+        let references = media + files.map { String(caption[$0.range]) } + [inlineFiles]
+        attachments = references.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    var message: String {
+        if draft == initialDraft { return original.userMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return [draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    var validation: String? {
+        if message.utf8.count > CoreClient.cliMaxSendBytes { return "内容太长" }
+        if message.firstMatch(of: /^\/[\w-]+(?:\s|$)/) != nil { return "不能将消息改为命令" }
+        return nil
+    }
+
+    func rejected(_ error: Error) {
+        let failure = CoreError.wrap(error)
+        if failure.code == "turn_changed" { expired = true; return }
+        // A lost HTTP response can still mean the prompt was delivered. Reuse its ID on retry.
+        if let status = failure.status, (400..<500).contains(status), failure.code != "unknown" { attempt = nil }
+        issue = CliErrorText.text(for: failure, fallback: "重新生成失败")
+    }
+
+    func requestID(for message: String) -> String {
+        if let attempt, attempt.text == message { return attempt.id }
+        let id = UUID().uuidString
+        attempt = (message, id)
+        return id
+    }
 }
 
 /// One session: Conversation on the left (default open, composer strictly inside conversation),
@@ -270,7 +238,6 @@ struct AgentSessionDetail: View {
     @State private var guides: [AgentGuide] = []
     @State private var pending: [AgentPendingSend] = []
     @State private var revision: AgentRevision?
-    @State private var hiddenMessageIds: Set<String> = []
     @State private var branchingSession = false
     @State private var branchError: String?
     @State private var executionTarget: CliAgentsModel.ExecutionTarget?
@@ -283,6 +250,10 @@ struct AgentSessionDetail: View {
     @State private var inspectorTab: AgentWorkbenchTab = .git
     @State private var noteDraft: AgentNoteDraft?
     @State private var notes: [CliNote] = []
+    @State private var noteFocusRequest = 0
+    #if os(iOS)
+    @State private var focusAfterInspector = false
+    #endif
     @State private var teamPanelOpen = false
 
     /// A session being started shows as itself at once; the computer starts it in the background.
@@ -344,7 +315,6 @@ struct AgentSessionDetail: View {
             pending = []
             editingQueue = nil
             revision = nil
-            hiddenMessageIds = []
             terminalMounted = false
             executionTarget = nil
             if inspectorTab == .execution { inspectorTab = .git }
@@ -428,6 +398,7 @@ struct AgentSessionDetail: View {
             return reason
         }()
         let cards = model.shownCards(launch?.target ?? key)
+        let pendingCards = cards.filter { model.cardState($0) == .pending }
         let teamRuns = model.teamIndex.runsByLead[key] ?? []
         let workerBinding = model.teamIndex.workerBySession[key]
         let leadTitle: String = workerBinding.flatMap { b in
@@ -448,6 +419,9 @@ struct AgentSessionDetail: View {
             return true
         }()
 
+        #if os(iOS)
+        let hideComposer = horizontalSizeClass == .compact && (editingQueue != nil || revision != nil)
+        #endif
         let conversationColumn = VStack(spacing: 0) {
             #if os(macOS)
             macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
@@ -473,18 +447,10 @@ struct AgentSessionDetail: View {
                 active: session.state == .running || session.state == .waiting,
                 running: session.state == .running,
                 working: launchFailure == nil && session.online && session.state == .running ? "执行中" : nil,
-                suppressWaiting: launchFailure != nil,
+                suppressWaiting: launchFailure != nil || !pendingCards.isEmpty,
                 pending: $pending,
-                hiddenIds: hiddenMessageIds,
+                revision: $revision,
                 onSelectSession: { onKeyChange($0) },
-                onEdit: { messageId, text in
-                    if let prev = revision, prev.messageId != messageId { hiddenMessageIds.remove(prev.messageId) }
-                    hiddenMessageIds.insert(messageId)
-                    revision = AgentRevision(messageId: messageId, text: text)
-                    if session.state == .running || session.state == .waiting {
-                        Task { try? await model.interrupt(session.key, requestId: nil) }
-                    }
-                },
                 branching: branchingSession,
                 branch: canForkCliSession ? { _ in
                     guard !branchingSession else { return }
@@ -512,7 +478,6 @@ struct AgentSessionDetail: View {
             }
 
             if !cards.isEmpty {
-                let pendingCards = cards.filter { model.cardState($0) == .pending }
                 let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
                     ? cards
                     : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
@@ -564,19 +529,17 @@ struct AgentSessionDetail: View {
                 pending: $pending,
                 sending: $sending,
                 notes: $notes,
-                revision: $revision,
-                onCancelRevision: {
-                    if let rev = revision { hiddenMessageIds.remove(rev.messageId) }
-                    revision = nil
-                },
+                noteFocusRequest: noteFocusRequest,
+                editingRevision: revision != nil,
                 onOpenNotes: { openInspector(.notes) },
                 onKeyChange: { next in onKeyChange(next) }
             )
+            .disabled(revision != nil)
             #if os(iOS)
-            .frame(height: editingQueue != nil && horizontalSizeClass == .compact ? 0 : nil)
-            .allowsHitTesting(editingQueue == nil || horizontalSizeClass != .compact)
-            .opacity(editingQueue != nil && horizontalSizeClass == .compact ? 0 : 1)
-            .accessibilityHidden(editingQueue != nil && horizontalSizeClass == .compact)
+            .frame(height: hideComposer ? 0 : nil)
+            .allowsHitTesting(!hideComposer)
+            .opacity(hideComposer ? 0 : 1)
+            .accessibilityHidden(hideComposer)
             #endif
         }
         .background(Theme.nexAgentCanvas)
@@ -608,7 +571,7 @@ struct AgentSessionDetail: View {
                 }
 
                 // Single structural slot keeps AgentTerminalPane mounted across wide/narrow resizes and open/close toggles so PTY never drops.
-                sidePaneContent(session, attach: attach)
+                sidePaneContent(session, attach: attach, overlay: !wide)
                     .frame(width: paneWidth, height: geo.size.height)
                     .shadow(color: showOverlay ? .black.opacity(0.18) : .clear, radius: showOverlay ? 16 : 0, x: showOverlay ? -4 : 0)
                     .opacity(sidePaneOpen ? 1 : 0)
@@ -699,13 +662,16 @@ struct AgentSessionDetail: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } })) {
+        .sheet(isPresented: Binding(get: { sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } }), onDismiss: {
+            if focusAfterInspector { focusAfterInspector = false; noteFocusRequest += 1 }
+        }) {
             AgentWorkbenchInspector(
                 model: model,
                 session: session,
                 tab: $inspectorTab,
                 noteDraft: $noteDraft,
                 notes: $notes,
+                onNoteSaved: { focusAfterInspector = true },
                 onOpenTerminal: attach ? { openTerminalPane() } : nil,
                 onClose: { sidePaneOpen = false }
             )
@@ -731,7 +697,7 @@ struct AgentSessionDetail: View {
     }
 
     #if os(macOS)
-    private func sidePaneContent(_ session: CliSession, attach: Bool) -> some View {
+    private func sidePaneContent(_ session: CliSession, attach: Bool, overlay: Bool) -> some View {
         ZStack {
             if attach && terminalMounted {
                 VStack(spacing: 0) {
@@ -764,6 +730,10 @@ struct AgentSessionDetail: View {
                     tab: $inspectorTab,
                     noteDraft: $noteDraft,
                     notes: $notes,
+                    onNoteSaved: {
+                        if overlay { sidePaneOpen = false }
+                        noteFocusRequest += 1
+                    },
                     executionTarget: executionTarget,
                     onOpenTerminal: attach ? { openTerminalPane() } : nil,
                     onClose: { sidePaneOpen = false }
@@ -1461,7 +1431,6 @@ private struct AgentGuide {
     var text: String { entry.text }
     let at: Int
     let known: Set<String>
-    let after: String?
     let tail: CliItem?
     var continued: CliItem?
     var deliveryStatus = "claimed"
@@ -1477,7 +1446,8 @@ private struct AgentGuide {
 
     static func capture(_ turn: CliConversationTurn?, id: String, at: Int, guides: [Self]) -> CliItem? {
         guard let turn, turn.showsProgress else { return nil }
-        if let reply = turn.items.last(where: { $0.kind == .assistant && $0.replyPhase != "artifact" }) {
+        let segment = turn.items.suffix(from: (turn.items.lastIndex { $0.kind == .user } ?? -1) + 1)
+        if let reply = segment.last(where: { $0.kind == .assistant && $0.replyPhase != "artifact" }) {
             return reply.replyPhase == nil ? reply : nil
         }
         guard turn.localDetails == nil, let text = preview(turn, guides) else { return nil }
@@ -1488,11 +1458,19 @@ private struct AgentGuide {
         guard let first = guides.first else { return items }
         // A later operation can move the provisional reply into execution details.
         // Restore the longest captured prefix once, then split it at each guide below.
+        let firstUser = items.firstIndex { $0.kind == .user && first.known.contains($0.id) } ?? 0
+        let history = Set(items.prefix(firstUser).map(\.id))
         var sources = items
         for guide in guides.reversed() {
             guard var tail = guide.continued ?? guide.tail, !sources.contains(where: { $0.id == tail.id }),
                   let turn = turns.first(where: { $0.id == tail.turnId }) else { continue }
-            if turn.items.contains(where: { $0.kind == .assistant && $0.replyPhase != "artifact" && $0.text == tail.text }) { continue }
+            if let recorded = sources.firstIndex(where: {
+                $0.turnId == turn.id && $0.kind == .assistant && $0.replyPhase != "artifact"
+                    && $0.text == tail.text && !guide.known.contains($0.id)
+            }) {
+                if sources[recorded].replyPhase == nil { sources[recorded].id = tail.id }
+                continue
+            }
             let index = sources.lastIndex { guide.known.contains($0.id) } ?? -1
             tail.turnInfo = nil
             sources.insert(tail, at: index + 1)
@@ -1500,8 +1478,9 @@ private struct AgentGuide {
         var echoes = Set<String>()
         var rows: [(item: CliItem, rank: Int)] = []
         for (index, guide) in guides.enumerated() {
-            let boundary = guide.after.flatMap { id in items.firstIndex { $0.id == id } } ?? -1
-            let echo = items.dropFirst(boundary + 1).first { $0.kind == .user && $0.text == guide.text && !guide.known.contains($0.id) && !echoes.contains($0.id) }
+            let text = CliQueuedEntry.echoText(guide.text)
+            let echo = items.first { $0.kind == .user && !history.contains($0.id) && !guide.known.contains($0.id) && !echoes.contains($0.id)
+                && !$0.id.hasPrefix("pending:") && CliQueuedEntry.echoText($0.text) == text }
             if let echo { echoes.insert(echo.id) }
             var row = echo ?? CliItem(id: "guide:" + guide.id, ts: guide.at, kind: .user, text: guide.text)
             row.id = "guide:" + guide.id
@@ -1510,38 +1489,36 @@ private struct AgentGuide {
             rows.append((row, 2 * index + 1))
         }
         for item in sources where !echoes.contains(item.id) {
-            var rank = 2 * (guides.firstIndex { $0.known.contains(item.id) || $0.tail?.id == item.id } ?? guides.count)
+            var rank = history.contains(item.id) ? 0 : 2 * (guides.firstIndex { $0.known.contains(item.id) || $0.tail?.id == item.id } ?? guides.count)
             guard item.kind == .assistant else { rows.append((item, rank)); continue }
-            var part = item
-            var offset = item.text.startIndex
+            var prefix = ""
+            var id = item.id
             var startAt = Int.min
             for (index, guide) in guides.enumerated() {
-                guard let tail = guide.tail, tail.id == item.id, item.text.hasPrefix(tail.text) else { continue }
-                let cut = item.text.index(item.text.startIndex, offsetBy: tail.text.count)
-                guard cut >= offset else { continue }
-                if cut > offset {
+                guard let tail = guide.tail, tail.id == item.id else { continue }
+                var part = tail
+                if tail.text.hasPrefix(prefix) { part.text = String(tail.text.dropFirst(prefix.count)) }
+                if !part.text.isEmpty {
+                    part.id = id
                     part.ts = min(guide.at, max(startAt, tail.ts))
-                    part.text = String(item.text[offset..<cut])
                     rows.append((part, rank))
                 }
-                offset = cut
-                part.id = "after-guide:" + guide.id
+                prefix = tail.text
+                id = "after-guide:" + guide.id
                 startAt = guide.at
-                part.ts = max(item.ts, guide.at)
                 rank = 2 * index + 2
             }
-            if offset < item.text.endIndex {
-                part.text = String(item.text[offset...])
+            if prefix.isEmpty { rows.append((item, rank)) }
+            else if !prefix.hasPrefix(item.text) {
+                var part = item
+                part.id = id
+                part.ts = max(item.ts, startAt)
+                if item.text.hasPrefix(prefix) { part.text = String(item.text.dropFirst(prefix.count)) }
                 rows.append((part, rank))
             }
         }
-        var before: [CliItem] = []
-        var after: [(item: CliItem, rank: Int)] = []
-        for row in rows {
-            if row.item.ts < first.at || first.known.contains(row.item.id) { before.append(row.item) }
-            else { after.append(row) }
-        }
-        return before + after.sorted { ($0.item.ts, $0.rank) < ($1.item.ts, $1.rank) }.map(\.item)
+        // Keep native order between guide clicks, independently of the device clock.
+        return rows.sorted { $0.rank < $1.rank }.map(\.item)
     }
 }
 
@@ -1569,14 +1546,17 @@ private struct AgentTranscript: View {
     var working: String?
     var suppressWaiting = false
     @Binding var pending: [AgentPendingSend]
-    var hiddenIds: Set<String> = []
+    @Binding var revision: AgentRevision?
+    @State private var selectedMessageID: String?
+    @State private var settledWaitID: String?
+    @State private var lastRegenerated: AgentRevisionTarget?
     var onSelectSession: ((CliSessionKey) -> Void)?
-    var onEdit: ((String, String) -> Void)?
     var branching = false
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var following = true
+    private var shouldFollow: Bool { following && editing == nil && revision == nil && selectedMessageID == nil }
     @State private var visibleTurns = AgentVisibleTurnsBox()
     @State private var activeTurnID: String?
     @State private var flashTurnID: String?
@@ -1614,6 +1594,7 @@ private struct AgentTranscript: View {
 
     private func presentation(_ t: CliAgentsModel.Transcript, direct: [AgentPendingSend]) -> Presentation {
         let turns = CliTranscript.conversation(t.items, active: active)
+        let target = AgentRevisionTarget(session: session, transcript: t, last: turns.last)
         var timeline: [CliItem] = []
         var footers: [String: AgentTurnFooter] = [:]
         var conclusions = Set<String>()
@@ -1637,8 +1618,7 @@ private struct AgentTranscript: View {
             let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
             timeline.insert(synthetic, at: entry.insertIndex(in: timeline) ?? timeline.count)
         }
-        timeline = AgentGuide.timeline(timeline, guides, turns: turns).filter { !hiddenIds.contains($0.id) }
-        let lastUserId = t.loaded ? timeline.last(where: { $0.kind == .user && !$0.queued })?.id : nil
+        timeline = AgentGuide.timeline(timeline, guides, turns: turns)
         var rows: [DisplayRow] = []
         var seenAssistant = false
         var currentTurn: String?
@@ -1657,14 +1637,14 @@ private struct AgentTranscript: View {
             rows.append(DisplayRow(id: block.id, byline: byline, ts: item.ts > 0 ? item.ts : nil,
                                    block: block, footer: footer))
         }
-        return Presentation(rows: rows, turns: AgentTimelineBuilder.turns(from: userBlocks), lastUserId: lastUserId,
+        return Presentation(rows: rows, turns: AgentTimelineBuilder.turns(from: userBlocks), target: target,
                             conclusions: conclusions, seenAssistant: seenAssistant && currentTurn == turns.last?.id, last: turns.last)
     }
 
     private struct Presentation {
         let rows: [DisplayRow]
         let turns: [AgentTimelineTurn]
-        let lastUserId: String?
+        let target: AgentRevisionTarget?
         let conclusions: Set<String>
         let seenAssistant: Bool
         let last: CliConversationTurn?
@@ -1681,18 +1661,28 @@ private struct AgentTranscript: View {
             return recorded ? nil : launch
         }
         let uploading = sent.contains(where: \.uploading)
-        let awaitingCodexReply = engine == .codex && !active && direct.last?.awaitingAgent(in: t.items) == true
         let display = presentation(t, direct: direct)
-        let chatEntries = queue?.entries.filter { !$0.isCompact } ?? []
-        let displayList = rowsWithQueue(display.rows, entries: chatEntries)
+        let chatEntries = queue?.entries.filter {
+            !$0.isCompact && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
+        } ?? []
+        let displayList = displayRows(display.rows, entries: chatEntries, epoch: t.epoch)
+        let revisable = sent.isEmpty && echo == nil ? availableTarget(display.target, for: session) : nil
         let timelineTurns = display.turns
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: running) : Set<String>()
         let live = t.loaded && display.last?.showsProgress == true ? display.last : nil
-        let awaiting = !sent.isEmpty || echo != nil || (awaitingCodexReply && live == nil)
+        // The message bubble settles before the first live projection. Remember
+        // the handoff even if a provisional reply later moves into the tool log.
+        let waitID = direct.last?.id.uuidString ?? (model.echoes[key] == nil ? nil : key)
+        let suspended = suppressWaiting || !session.online || session.state == .waiting || !pendingRequests.isEmpty
+            || (session.state == .stopped && !sending && echo == nil)
+        let waitingForReply = direct.last?.awaitingAgent(in: t.items)
+            ?? (waitID != nil && !t.items.contains(where: AgentPendingSend.endsLocalWait))
+        let settledID = suspended || !waitingForReply ? waitID : nil
+        let awaiting = waitID != nil && waitID != settledWaitID && settledID == nil && live == nil
         let working: String? = {
-            guard !suppressWaiting, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
+            guard !suspended, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
             if awaiting { return engine == .codex ? "输出中" : "等待回复" }
-            guard session.online, session.state != .waiting, session.state != .stopped else { return nil }
+            guard session.state != .stopped else { return nil }
             if let live {
                 if let activity = live.info.activity, !activity.isEmpty { return activity }
                 // Never use the raw command, tool arguments, stdout or thinking as a status label.
@@ -1769,11 +1759,8 @@ private struct AgentTranscript: View {
                                     VStack(alignment: .leading, spacing: 8) {
                                         if let message = entry.queuedMessage { queuedBubble(message) }
                                         if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
-                                        if let block = entry.block {
-                                            rendered(block, conclusions: display.conclusions, translatable: translatable,
-                                                     translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), lastUserId: display.lastUserId, footer: entry.footer)
-                                                .id(block.id == entry.id ? "content:" + block.id : block.id)
-                                        } else if let footer = entry.footer { footer }
+                                        rendered(entry, conclusions: display.conclusions, translatable: translatable,
+                                                 translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), target: revisable)
                                     }
                                     .id(entry.id)
                                     .overlay {
@@ -1820,7 +1807,7 @@ private struct AgentTranscript: View {
                                                     })
                                 }
                                 if let queue, queue.paused,
-                                   chatEntries.contains(where: Self.isLive) || queue.compactEntry?.status == "pending",
+                                   queue.entries.contains(where: { !$0.isCompact && Self.isLive($0) }) || queue.compactEntry?.status == "pending",
                                    queue.compactEntry == nil || queue.compactEntry?.status != queue.pauseReason { pausedQueue(queue) }
                                 if !queueError.isEmpty {
                                     Text(queueError).font(.caption).foregroundStyle(Theme.danger)
@@ -1835,23 +1822,45 @@ private struct AgentTranscript: View {
                             .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
                         }
                         .defaultScrollAnchor(.bottom)
+                        .onTapGesture { selectedMessageID = nil }
+                        .onKeyPress(.escape) {
+                            guard selectedMessageID != nil else { return .ignored }
+                            selectedMessageID = nil
+                            return .handled
+                        }
                         #if os(iOS)
                         .scrollDismissesKeyboard(.interactively)
                         #endif
                         .onAppear { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
+                        .onChange(of: lastRegenerated) { _, _ in
+                            selectedMessageID = nil
+                            following = true
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                        .onChange(of: selectedMessageID) { _, id in
+                            if let id, let row = displayList.first(where: { $0.block?.id == id }) { proxy.scrollTo(row.id) }
+                        }
+                        .onChange(of: revision?.target) { _, target in
+                            if target != nil { proxy.scrollTo("revision-editor", anchor: .center) }
+                        }
                         .onChange(of: editing?.id) { _, id in
                             if let id, let row = displayList.first(where: { $0.queuedMessage?.entry?.id == id }) {
+                                selectedMessageID = nil
                                 proxy.scrollTo(row.id, anchor: .center)
                             }
                         }
-                        .onChange(of: displayList.last?.id) { _, _ in if following && editing == nil { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .onChange(of: working) { _, _ in if following && editing == nil { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .onChange(of: live?.preview) { _, _ in if following && editing == nil { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .onChange(of: displayList.last?.id) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .onChange(of: working) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .onChange(of: live?.preview) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
                         .onChange(of: pending.last?.id) { _, id in
-                            if id != nil && editing == nil { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
+                            if id != nil && editing == nil && revision == nil {
+                                selectedMessageID = nil
+                                following = true
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
-                        .onChange(of: t.items.last) { _, item in trackGuideStream(item) }
-                        .onChange(of: t.items.last?.text.count) { _, _ in if following && editing == nil { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .onChange(of: t.items.last(where: { $0.kind == .assistant })) { _, item in trackGuideStream(item) }
+                        .onChange(of: t.items.last?.text.count) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
                         #if os(macOS)
                         .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
                             guard findOpen, let hit = activeFindMatch else { return }
@@ -1923,6 +1932,13 @@ private struct AgentTranscript: View {
                 }
             }
         }
+        .onChange(of: settledID, initial: true) { _, id in
+            if let id { settledWaitID = id }
+        }
+        .onChange(of: display.target) { _, target in
+            if let revision, revision.target != target { revision.expired = true }
+        }
+        .onChange(of: t.epoch) { _, _ in selectedMessageID = nil }
         .onChange(of: queue, initial: true) { _, snapshot in
             let entries = snapshot?.entries ?? []
             settleSubmissions(entries)
@@ -1950,7 +1966,6 @@ private struct AgentTranscript: View {
     }
 
     private var claudeInbox: Bool { session.engine == .claude && session.sendVia == "inbox" && model.device(session.deviceId)?.cliAgents?.features.contains("inboxSteer") == true }
-    private var managedProtocol: Bool { (session.engine == .agy && session.sendVia == "acp") || (session.engine == .zcode && session.sendVia == "host" && session.liveIn == .background) }
     private var canSetOnSend: Bool { session.engine == .claude && session.liveIn == .nexbot && session.terminal != nil }
     private var pendingRequests: [CliRequestRecord] { model.cards(session.key).filter { model.cardState($0) == .pending } }
     private var steerQuestionId: String? {
@@ -1966,7 +1981,7 @@ private struct AgentTranscript: View {
         if steerQuestionId != nil || interruptWaiting { return true }
         guard pendingRequests.isEmpty else { return false }
         guard session.state == .running else { return false }
-        return (session.liveIn == .nexbot && session.terminal != nil) || managedProtocol || claudeInbox
+        return (session.liveIn == .nexbot && session.terminal != nil) || session.managedProtocol || claudeInbox
     }
     private var steerLabel: String { steerQuestionId != nil ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导本轮" }
 
@@ -1974,7 +1989,7 @@ private struct AgentTranscript: View {
         guard let item, item.kind == .assistant, item.replyPhase == nil,
               let index = sessionGuides.lastIndex(where: { $0.key == key }),
               let last = sessionGuides[index].continued ?? sessionGuides[index].tail,
-              item.id == last.id, item.text != last.text, item.text.hasPrefix(last.text) else { return }
+              item.id == last.id, !last.text.hasPrefix(item.text) else { return }
         sessionGuides[index].continued = item
     }
 
@@ -1984,7 +1999,7 @@ private struct AgentTranscript: View {
         let at = Int(Date().timeIntervalSince1970 * 1000)
         let turn = CliTranscript.conversation(items, active: active).last
         let guide = AgentGuide(key: session.key, entry: entry, at: at, known: Set(items.map(\.id)),
-                               after: items.last?.id, tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
+                               tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
         let questionId = steerQuestionId
         let interrupt = interruptWaiting
         sessionGuides.append(guide)
@@ -2041,6 +2056,64 @@ private struct AgentTranscript: View {
         let block: CliBlock?
         var footer: AgentTurnFooter? = nil
         var queuedMessage: AgentQueuedMessage? = nil
+        var edit: AgentRevision? = nil
+    }
+
+    private func displayRows(_ rows: [DisplayRow], entries: [CliQueuedEntry], epoch: Int) -> [DisplayRow] {
+        var result = rowsWithQueue(rows, entries: entries)
+        guard let revision, revision.target.key == key else { return result }
+        let original = revision.original
+        if epoch == revision.target.epoch, let index = result.firstIndex(where: { row in
+            guard case .user(let item) = row.block else { return false }
+            return item.id == original.id && item.turnId == original.turnId
+        }) {
+            result[index].edit = revision
+        } else {
+            // The stream can replace the page or even reuse an ID in a new epoch.
+            // Keep the expired draft copyable without covering the new message.
+            let index = result.firstIndex { ($0.ts ?? 0) > original.ts } ?? result.endIndex
+            result.insert(DisplayRow(id: "edit:" + original.id, byline: false, ts: original.ts, block: nil, edit: revision), at: index)
+        }
+        return result
+    }
+
+    private func availableTarget(_ target: AgentRevisionTarget?, for session: CliSession) -> AgentRevisionTarget? {
+        guard let target, target.key == key, target != lastRegenerated, editing == nil,
+              model.connected, model.isSessionOpen(key), session.online, !model.hasCompact(key),
+              model.queues[key]?.paused != true,
+              model.device(session.deviceId)?.cliAgents?.features.contains("regenerate") == true,
+              (session.liveIn == .nexbot && session.terminal?.isEmpty == false) || session.sendVia == "daemon" ||
+                  (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol,
+              model.queues[key]?.entries.contains(where: {
+                  $0.revisesMessageId == target.messageID && ["pending", "claimed", "uncertain"].contains($0.status)
+              }) != true else { return nil }
+        return target
+    }
+
+    private func regenerate(_ edit: AgentRevision) {
+        guard revision === edit, !sending, !edit.expired else { return }
+        let message = edit.message
+        guard !message.isEmpty, edit.validation == nil else { return }
+        sending = true
+        edit.issue = ""
+        Task {
+            defer { sending = false }
+            // Re-read the live model, not the SwiftUI snapshot that rendered the button.
+            guard revision === edit, !edit.expired, let current = model.sessions.first(where: { $0.key == key }) else { return }
+            let transcript = model.transcript(key)
+            let last = CliTranscript.conversation(transcript.items, active: current.state == .running || current.state == .waiting).last
+            let target = AgentRevisionTarget(session: current, transcript: transcript, last: last)
+            guard target == edit.target else { edit.expired = true; return }
+            guard availableTarget(target, for: current) != nil else { edit.issue = "暂时无法重新生成"; return }
+            do {
+                try await model.send(key, text: message, revisesMessageId: edit.target.messageID,
+                                     requestId: edit.requestID(for: message))
+                guard revision === edit else { return }
+                // The original turn and any work already done remain in native history.
+                lastRegenerated = edit.target
+                revision = nil
+            } catch { edit.rejected(error) }
+        }
     }
 
     private static func isLive(_ entry: CliQueuedEntry) -> Bool {
@@ -2070,12 +2143,9 @@ private struct AgentTranscript: View {
         // A confirmed or withdrawn entry drops out of the snapshot. Keep the open edit copyable.
         if let editing, !candidates.contains(where: { $0.id == editing.id }) { candidates.append(editing) }
         candidates.sort { ($0.seq ?? Int.max, $0.createdAt ?? Int.max) < ($1.seq ?? Int.max, $1.createdAt ?? Int.max) }
-        var users = rows.compactMap { row -> CliItem? in
+        let users = rows.compactMap { row -> CliItem? in
             guard case .user(let item) = row.block, !item.id.hasPrefix("guide:"), !item.id.hasPrefix("pending:") else { return nil }
             return item
-        }
-        if !hiddenIds.isEmpty {
-            users += model.transcript(key).items.filter { $0.kind == .user && hiddenIds.contains($0.id) }
         }
         let nativeUsers = Dictionary(grouping: users) { CliQueuedEntry.echoText($0.text) }
         for entry in candidates {
@@ -2103,7 +2173,6 @@ private struct AgentTranscript: View {
                    return item.ts >= at
                }) {
                 matchedEchoes.insert(echo.id)
-                if hiddenIds.contains(echo.id) { continue }
                 replacedRows.insert(echo.id)
                 if delivered && !isEditing {
                     echo.queued = false
@@ -2112,15 +2181,8 @@ private struct AgentTranscript: View {
             }
             messages.append(message)
         }
-        // Steering splits the active reply at the moment of guidance, but the outgoing bubble
-        // still occupies the position where the user enqueued it.
-        for guide in guides {
-            guard let row = rows.first(where: { $0.id == "guide:" + guide.id }), let block = row.block else { continue }
-            let message = AgentQueuedMessage(guide.entry)
-            messages.append(message)
-            deliveredBlocks[message.id] = block
-            replacedRows.insert(row.id)
-        }
+        // AgentGuide already positioned each guide at the stream boundary. Only
+        // ordinary queued messages should use their original enqueue time.
         messages += localQueue.filter { !matchedLocal.contains($0.id) }.map(AgentQueuedMessage.init)
         guard !messages.isEmpty else { return rows }
         messages.sort { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
@@ -2154,15 +2216,15 @@ private struct AgentTranscript: View {
         else if let entry { status = model.queueAnchors[key]?[entry.id] == nil ? nil : "confirmed" }
         else { status = "pending" }
         return AgentQueuedBubble(message: message, model: model, status: status, codex: engine == .codex,
-                                 editing: editingThis, writable: writable, text: $editedText,
-                                 steerLabel: status == "pending" && current != nil && model.queues[key]?.paused != true && canSteer ? steerLabel : nil,
+                                 editing: editingThis, writable: writable && revision == nil, text: $editedText,
+                                 steerLabel: revision == nil && status == "pending" && current != nil && model.queues[key]?.paused != true && canSteer ? steerLabel : nil,
                                  steer: { if let current { steerQueuedEntry(current) } },
                                  edit: { editing = current; editedText = message.text; queueError = "" },
                                  save: {
                                      guard let original = editing, writable else { return }
                                      let value = editedText.trimmingCharacters(in: .whitespacesAndNewlines)
                                      guard !value.isEmpty else { return }
-                                     guard CliCompact.instructions(in: value) == nil else { queueError = "请在输入框单独发送压缩命令"; return }
+                                     guard CliCompact.instructions(in: value, engine: session.engine) == nil else { queueError = "请在输入框单独发送压缩命令"; return }
                                      queueAction { try await model.editQueued(original, text: value); editing = nil }
                                  }, cancel: { editing = nil; queueError = "" }, withdraw: {
                                      guard let original = editing, writable else { return }
@@ -2183,7 +2245,7 @@ private struct AgentTranscript: View {
             Text(reason).foregroundStyle(Theme.approval)
             Button("继续队列") { queueAction { try await model.resumeQueue(key) } }
                 .buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
-                .disabled(sending || !session.online)
+                .disabled(sending || revision != nil || !session.online)
         }
         .font(.caption).frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -2203,8 +2265,20 @@ private struct AgentTranscript: View {
     }
     #endif
 
-    private func rendered(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                          lastUserId: String?, footer: AgentTurnFooter?) -> some View {
+    @ViewBuilder
+    private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
+                          target: AgentRevisionTarget?) -> some View {
+        if let edit = row.edit {
+            AgentRevisionEditor(edit: edit, model: model, available: target == edit.target, sending: sending,
+                                cancel: { if !sending { revision = nil } }, submit: { regenerate(edit) })
+        } else if let block = row.block {
+            messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, target: target, footer: row.footer)
+                .id(block.id == row.id ? "content:" + block.id : block.id)
+        } else if let footer = row.footer { footer }
+    }
+
+    private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
+                              target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let guideStatus: String? = guide.map { guide in
             let state = model.queues[key]?.entries.first { $0.id == guide.id }?.status
@@ -2212,13 +2286,15 @@ private struct AgentTranscript: View {
             if state == "uncertain" || guide.deliveryStatus == "uncertain" { return "待确认" }
             return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : "投递中"
         }
-        let canEditUser: Bool = {
-            guard case .user(let item) = block, let onEdit, item.id == lastUserId, !item.queued,
-                  !model.hasCompact(key), !item.id.hasPrefix("guide:"), !item.id.hasPrefix("pending:") else { return false }
-            _ = onEdit
-            let ageMs = model.now - item.ts
-            return active || (item.ts > 0 && ageMs >= 0 && ageMs <= 20_000)
-        }()
+        let startRevision: (() -> Void)?
+        if let target, case .user(let item) = block, !item.queued, item.id == target.messageID,
+           revision == nil, !sending {
+            startRevision = {
+                guard !sending, editing == nil, revision == nil else { return }
+                selectedMessageID = nil
+                revision = AgentRevision(target: target, original: item)
+            }
+        } else { startRevision = nil }
         let canTranslate = translate && !block.id.hasPrefix("after-guide:") && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
         return AgentBlockView(
@@ -2235,14 +2311,128 @@ private struct AgentTranscript: View {
             autoTranslate: settled,
             debounceTranslate: !settled && running,
             actions: conclusions.contains(block.id),
-            canEditUser: canEditUser,
-            onEditUser: onEdit,
+            selectedMessageID: $selectedMessageID,
+            startRevision: startRevision,
             onSelectSession: onSelectSession,
             branching: branching,
             branch: conclusions.contains(block.id) ? branch : nil,
             onNote: conclusions.contains(block.id) ? onNote : nil,
             footer: footer
         )
+    }
+}
+
+@MainActor private func copyAgentText(_ text: String) {
+    #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #else
+    UIPasteboard.general.string = text
+    #endif
+}
+
+private struct AgentMessageActions: View {
+    let text: String
+    let startRevision: (() -> Void)?
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            icon(copied ? "已复制" : "复制", copied ? "checkmark" : "doc.on.doc") {
+                copyAgentText(text)
+                copied = true
+            }
+            if let startRevision { icon("编辑并重新生成", "arrow.counterclockwise", startRevision) }
+        }
+        .foregroundStyle(Theme.nexAgentMuted)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .milliseconds(1500))
+            if !Task.isCancelled { copied = false }
+        }
+    }
+
+    private func icon(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 15))
+                #if os(iOS)
+                .frame(width: 30, height: 44)
+                #else
+                .frame(width: 28, height: 36)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(title).accessibilityLabel(title)
+    }
+}
+
+private struct AgentRevisionEditor: View {
+    @Bindable var edit: AgentRevision
+    let model: CliAgentsModel
+    let available: Bool
+    let sending: Bool
+    let cancel: () -> Void
+    let submit: () -> Void
+    @FocusState private var focused: Bool
+    @State private var copied = false
+
+    var body: some View {
+        let validation = edit.validation
+        let unavailable = edit.expired || !available
+        let showOriginal = !sending && (unavailable || !edit.issue.isEmpty)
+        VStack(alignment: .trailing, spacing: 8) {
+            if showOriginal || !edit.attachments.isEmpty {
+                AgentImageMessage(text: showOriginal ? edit.original.userMessageText : edit.attachments, linkSentFiles: true,
+                                  load: model.downloadImage, loadOriginal: model.downloadOriginalImage, loadVideo: model.downloadVideo)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                TextEditor(text: $edit.draft)
+                    .font(.system(size: 15)).foregroundStyle(Theme.nexAgentInk)
+                    .scrollContentBackground(.hidden).frame(height: 82)
+                    .focused($focused).accessibilityLabel("编辑消息")
+                    .disabled(sending || edit.expired)
+                    .onAppear { if !unavailable && !sending { focused = true } }
+                    .onChange(of: edit.draft) { _, _ in copied = false; edit.issue = "" }
+                if !sending {
+                    Group {
+                        if edit.expired { Text("回复已结束或已换轮，仍可复制草稿。") }
+                        else if !edit.issue.isEmpty { Text(edit.issue).foregroundStyle(Theme.danger) }
+                        else if !available { Text("暂时无法重新生成，仍可复制草稿。") }
+                        else if let validation { Text(validation).foregroundStyle(Theme.danger) }
+                    }
+                    .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                }
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    if showOriginal {
+                        Button(copied ? "已复制" : "复制草稿") {
+                            copyAgentText(edit.draft.isEmpty ? edit.attachments : edit.draft)
+                            copied = true
+                        }
+                        .buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                    }
+                    Button("取消", action: cancel).buttonStyle(.plain).keyboardShortcut(.cancelAction).disabled(sending)
+                    Button(action: submit) {
+                        HStack(spacing: 4) {
+                            if sending { ProgressView().controlSize(.mini) }
+                            Text("重新生成")
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundStyle(Theme.nexAgentSurface)
+                        .background(Theme.nexAgentInk, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending || unavailable || edit.message.isEmpty || validation != nil)
+                }
+                .font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+            }
+            .padding(12)
+            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.nexAgentAccent).allowsHitTesting(false))
+            .frame(maxWidth: 420)
+            .id("revision-editor")
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
 
@@ -2310,8 +2500,8 @@ private struct AgentBlockView: View {
     var autoTranslate = true
     var debounceTranslate = false
     var actions = true
-    var canEditUser = false
-    var onEditUser: ((String, String) -> Void)?
+    @Binding var selectedMessageID: String?
+    var startRevision: (() -> Void)?
     var onSelectSession: ((CliSessionKey) -> Void)?
     var branching = false
     var branch: ((String) -> Void)?
@@ -2324,23 +2514,30 @@ private struct AgentBlockView: View {
             if let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
             } else {
-                let fullUserText = ([item.text] + item.images.filter { $0.hasPrefix("/api/cli-agents/images/") && !item.text.contains($0) }).filter { !$0.isEmpty }.joined(separator: "\n")
+                let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
+                let text = item.userMessageText
+                let bubble = AgentImageMessage(text: text, linkSentFiles: sent, load: loadImage,
+                                               loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                 HStack {
                     Spacer(minLength: 40)
-                    VStack(alignment: .trailing, spacing: 3) {
-                        AgentImageMessage(text: fullUserText, linkSentFiles: !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:"),
-                                          load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
-                        HStack(spacing: 8) {
-                            if canEditUser, let onEditUser {
-                                Button { onEditUser(item.id, fullUserText) } label: {
-                                    Label("编辑重发", systemImage: "pencil").font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Theme.nexAgentMuted)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if sent {
+                            let selected = selectedMessageID == item.id
+                            let toggle = { selectedMessageID = selected ? nil : item.id }
+                            // Keep preview links, media buttons and text selection inside the bubble interactive.
+                            bubble
+                                .chatActionTrigger(item.id, active: $selectedMessageID)
+                                .focusable()
+                                .onKeyPress(.return) { toggle(); return .handled }
+                                .onKeyPress(.space) { toggle(); return .handled }
+                            if selected {
+                                AgentMessageActions(text: text, startRevision: startRevision)
                             }
-                            if let guideStatus { Text(guideStatus).font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
-                            if item.queued { Text("排队中").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
+                        } else {
+                            bubble
                         }
+                        if let guideStatus { Text(guideStatus).font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
+                        if item.queued { Text("排队中").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                     }
                 }
             }
@@ -2455,12 +2652,7 @@ private struct AgentReplyText: View {
     @ViewBuilder
     private var conclusionActions: some View {
         Button {
-            #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(displayedText, forType: .string)
-            #else
-            UIPasteboard.general.string = displayedText
-            #endif
+            copyAgentText(displayedText)
             copied = true
             Task {
                 try? await Task.sleep(for: .milliseconds(1500))
@@ -3320,7 +3512,7 @@ struct AgentRequestCard: View {
     }
 }
 
-// MARK: Composer (Direct stopped typing, Inset Queue + Withdraw, Goal Mode, Files, Notes, Edit-Resend, Slash Skills)
+// MARK: Composer (Direct stopped typing, Inset Queue + Withdraw, Goal Mode, Files, Notes, Slash Skills)
 
 struct AgentCompactStatus: View {
     let model: CliAgentsModel
@@ -3385,8 +3577,8 @@ private struct AgentComposer: View {
     @Binding var pending: [AgentPendingSend]
     @Binding var sending: Bool
     @Binding var notes: [CliNote]
-    @Binding var revision: AgentRevision?
-    let onCancelRevision: () -> Void
+    let noteFocusRequest: Int
+    let editingRevision: Bool
     let onOpenNotes: () -> Void
     let onKeyChange: (CliSessionKey) -> Void
 
@@ -3398,13 +3590,13 @@ private struct AgentComposer: View {
     @State private var error = ""
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
-    @State private var restoredAttachments: [AgentRestoredAttachment] = []
     @State private var goal: String? = nil
     @State private var showingEffort = false
     @State private var effort: String?
     @State private var chosenModel = ""
     @State private var showingSkills = false
     @State private var skillQuery = ""
+    @State private var slashSearch = false
     @State private var showingModels = false
     @State private var showingNotesPopover = false
     @State private var editingNoteId: String?
@@ -3417,36 +3609,20 @@ private struct AgentComposer: View {
 
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
     private var canSetOnResume: Bool { features.contains("launchOptions") }
-    private var canListSkills: Bool { features.contains("skills") && (session.engine == .claude || session.engine == .codex || session.engine == .zcode) }
+    private var canListSkills: Bool { features.contains("skills") && (session.engine != .agy || session.sendVia == "acp") }
     private var supportsCompact: Bool { model.supportsCompact(session) }
-    private var canOpenSkills: Bool { canListSkills || supportsCompact }
-    private var compactInstructions: String? { CliCompact.instructions(in: draft) }
+    private var compactInstructions: String? {
+        CliCompact.instructions(in: draft, engine: session.engine)
+    }
     private var compactDisabled: Bool { sending || takingOver || model.hasCompact(session.key) }
-    // Keep the command in the stored draft so its focus can never be restored as an ordinary prompt.
-    private var compactPrefix: String { CliCompact.command + " " }
-    private var showsCompactChip: Bool { supportsCompact && draft.hasPrefix(compactPrefix) }
-    private var compactFocus: Binding<String> {
-        Binding(get: { String(draft.dropFirst(compactPrefix.count)) },
-                set: { if showsCompactChip { draft = compactPrefix + $0 } })
-    }
-    private var compactCommand: ChatSkillPicker.SessionCommand? {
-        // The add menu can also open this sheet over an existing draft. Never replace that draft.
-        guard supportsCompact, draft.isEmpty || (draft.hasPrefix("/") && !draft.contains(where: \.isWhitespace)) else { return nil }
-        return .init(name: CliCompact.command, title: "压缩上下文", enabled: !compactDisabled) {
-            draft = compactPrefix
-            skillQuery = ""
-            composerFocused = session.engine == .claude
-        }
-    }
     private var compactIssue: String? {
         guard let instructions = compactInstructions else { return nil }
-        if !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty || goal != nil || revision != nil {
+        if !images.isEmpty || !files.isEmpty || !notes.isEmpty || goal != nil {
             return "请单独发送压缩命令"
         }
         return model.compactBlocker(session, instructions: instructions)
     }
-    private var managedProtocol: Bool { (session.engine == .agy && session.sendVia == "acp") || (session.engine == .zcode && session.sendVia == "host" && session.liveIn == .background) }
-    private var canConfigureProtocol: Bool { managedProtocol && session.state == .idle && canSetOnResume }
+    private var canConfigureProtocol: Bool { session.managedProtocol && session.state == .idle && canSetOnResume }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
     private var blockedTakeoverHint: String? {
         guard case .blocked(let hint) = composerMode,
@@ -3491,7 +3667,7 @@ private struct AgentComposer: View {
     private var permissionChoice: AgentPermissionChoice? {
         let modes = CliPermissions.modes(engine: session.engine, features: features)
         guard !modes.isEmpty else { return nil }
-        let takesNow = session.state == .stopped || managedProtocol
+        let takesNow = session.state == .stopped || session.managedProtocol
         return AgentPermissionChoice(engine: session.engine, modes: modes, value: effectivePermission,
                                      pending: permission?.pending == true ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : nil) { mode in
             let matchesActive: Bool
@@ -3525,10 +3701,11 @@ private struct AgentComposer: View {
 
     private var tooLong: Bool { composedText.utf8.count > CoreClient.cliMaxSendBytes }
     private var goalBlocked: Bool { goal != nil && (goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-    private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty }
+    private var hasPayload: Bool { !composedText.isEmpty || !images.isEmpty || !files.isEmpty }
     private var canSend: Bool {
-        !dictating && hasPayload && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
-            && (revision == nil || !model.hasCompact(session.key))
+        !dictating && hasPayload && draft.trimmingCharacters(in: .whitespacesAndNewlines) != "/"
+            && !goalBlocked && !tooLong && !sending && !takingOver && compactIssue == nil
+            && !editingRevision
     }
 
     var body: some View {
@@ -3552,12 +3729,12 @@ private struct AgentComposer: View {
             chosenModel = AgentDrafts.models[session.key] ?? ""
             images = AgentDrafts.images[session.key] ?? []
             files = AgentDrafts.files[session.key] ?? []
-            restoredAttachments = AgentDrafts.restored[session.key] ?? []
             goal = AgentDrafts.goals[session.key]
             permission = AgentDrafts.permissions[session.key]
             if autoFocus { composerFocused = true }
         }
         .onChange(of: session.key) { _, nextKey in
+            showingSkills = false
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             permission = AgentDrafts.permissions[nextKey]
         }
@@ -3566,36 +3743,23 @@ private struct AgentComposer: View {
                 tookPermission(session.key, active)
             }
         }
-        .onChange(of: revision) { _, next in
-            guard let next else { return }
-            if let recalled = AgentDrafts.recallSent(key: session.key, text: next.text) {
-                draft = recalled.body
-                images = recalled.images
-                files = recalled.files
-                restoredAttachments = recalled.restored
-            } else {
-                let extracted = extractAgentRestoredAttachments(from: next.text)
-                draft = extracted.body
-                images = []
-                files = []
-                restoredAttachments = extracted.attachments
-            }
-            composerFocused = true
+        .onChange(of: noteFocusRequest) { _, _ in
+            if !editingRevision && !notes.isEmpty { composerFocused = true }
+        }
+        .onChange(of: editingRevision) { _, editing in
+            if editing { composerFocused = false }
         }
         .onChange(of: draft) { previous, text in
             AgentDrafts.texts[session.key] = text
-            if text.isEmpty && revision != nil && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
-                onCancelRevision()
-            }
-            if canOpenSkills && text.hasPrefix("/") && !text.contains(where: \.isWhitespace) && text.count <= 24 {
+            if (canListSkills || !session.commands.isEmpty) && previous.isEmpty && text.hasPrefix("/") &&
+                !text.contains(where: \.isWhitespace) && text.count <= 129 && !showingSkills && composerFocused {
+                slashSearch = true
                 skillQuery = String(text.dropFirst())
-                let pastedQuery = previous.isEmpty && compactInstructions == nil && compactCommand?.matches(skillQuery.lowercased()) == true
-                if !showingSkills && (text.count == 1 || pastedQuery) { showingSkills = true }
+                showingSkills = true
             }
         }
         .onChange(of: images) { _, value in AgentDrafts.images[session.key] = value.isEmpty ? nil : value }
         .onChange(of: files) { _, value in AgentDrafts.files[session.key] = value.isEmpty ? nil : value }
-        .onChange(of: restoredAttachments) { _, value in AgentDrafts.restored[session.key] = value.isEmpty ? nil : value }
         .onChange(of: goal) { _, value in AgentDrafts.goals[session.key] = value }
         .onChange(of: chosenModel) { _, name in AgentDrafts.models[session.key] = name }
         .onChange(of: notes.isEmpty) { _, empty in
@@ -3608,13 +3772,15 @@ private struct AgentComposer: View {
             ChatSkillPicker(
                 load: {
                     guard canListSkills else { return [] }
-                    return try await model.skills(deviceId: session.deviceId, engine: session.engine, cwd: session.cwd, key: session.key)
+                    let rows = try await model.skills(deviceId: session.deviceId, engine: session.engine, cwd: session.cwd, key: session.key)
+                    return slashSearch ? rows : rows.filter { !$0.isCommand }
                 },
                 initialQuery: skillQuery,
-                command: compactCommand
+                slash: slashSearch,
+                commands: session.commands
             ) { skill in
-                let baseDraft = draft.hasPrefix("/") && !draft.contains(" ") ? "" : draft
-                draft = session.engine == .claude && session.sendVia == "inbox"
+                let baseDraft = slashSearch ? "" : draft
+                draft = !skill.isCommand && session.engine == .claude && session.sendVia == "inbox"
                     ? "请调用 Skill 工具使用「\(skill.name)」技能。\n" + baseDraft
                     : skill.adding(to: baseDraft, engine: session.engine)
                 skillQuery = ""
@@ -3631,28 +3797,6 @@ private struct AgentComposer: View {
             AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort, chooseEffort: setEffort)
         }
         #endif
-    }
-
-    private var compactEditor: some View {
-        HStack(spacing: 8) {
-            Button {
-                draft = ""; error = ""; composerFocused = true
-            } label: {
-                Text("压缩上下文 ×")
-                    .font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentInk)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Theme.nexAgentInset, in: Capsule())
-                    .frame(minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).accessibilityLabel("移除压缩上下文命令")
-            if session.engine == .claude || compactInstructions?.isEmpty == false {
-                TextField(session.engine == .claude ? "希望保留什么？（选填）" : "", text: compactFocus, axis: .vertical)
-                    .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(1...6)
-                    .focused($composerFocused)
-                    .onSubmit { if canSend { Task { await send() } } }
-            } else { Spacer() }
-        }
-        .padding(.horizontal, 14).padding(.top, 4)
     }
 
     private func composerCard(running: Bool, stopped: Bool) -> some View {
@@ -3689,19 +3833,7 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            // 2. Edit-and-resend banner
-            if revision != nil {
-                HStack(spacing: 6) {
-                    Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("正在编辑并重发消息").font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentAccent)
-                    Spacer()
-                    Button("取消") { draft = ""; images = []; files = []; restoredAttachments = []; onCancelRevision() }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                }
-                .padding(.horizontal, 12).padding(.top, 8)
-            }
-
-            // 3. Goal Mode inset bar
+            // Goal Mode inset bar
             if let currentGoal = goal {
                 HStack(spacing: 8) {
                     Image(systemName: "target").font(.system(size: 13)).foregroundStyle(Theme.nexAgentAccent)
@@ -3720,32 +3852,13 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            // 4. Draft images & files + restored attachments + notes chip
-            if !images.isEmpty || !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty {
+            // Draft images & files + notes chip
+            if !images.isEmpty || !files.isEmpty || !notes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     AgentImageDrafts(images: $images)
-                    if !files.isEmpty || !restoredAttachments.isEmpty || !notes.isEmpty {
+                    if !files.isEmpty || !notes.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(restoredAttachments) { att in
-                                    HStack(spacing: 5) {
-                                        Image(systemName: att.isVideo ? "film" : (att.imagePath != nil ? "photo" : "paperclip"))
-                                            .font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                        Text(att.name).font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                                        Button {
-                                            restoredAttachments.removeAll { $0.id == att.id }
-                                            if draft.isEmpty && revision != nil && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
-                                                onCancelRevision()
-                                            }
-                                        } label: {
-                                            Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(Theme.nexAgentInset, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
-                                }
                                 ForEach(files) { file in
                                     HStack(spacing: 5) {
                                         Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
@@ -3791,41 +3904,45 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 12).padding(.top, 8)
             }
 
-            // 5. Text input + 6. Action bar (morphs inline during voice dictation)
+            // Text input + action bar (morphs inline during voice dictation)
             DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !clearingNotes && !tooLong) {
                 VStack(spacing: 0) {
-                    if showsCompactChip {
-                        compactEditor
-                    } else {
-                        TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 使用技能", text: $draft, axis: .vertical)
-                            .lineLimit(2...6)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14))
-                            .focused($composerFocused)
-                            .frame(minHeight: 34, alignment: .topLeading)
-                            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
-                            .onSubmit { if canSend { Task { await send() } } }
-                            .dictationHoldField(
-                                controller: dictation,
-                                client: client,
-                                draft: $draft,
-                                focused: composerFocused,
-                                disabled: sending || compactInstructions != nil,
-                                onTapToType: { composerFocused = true },
-                                onSend: { Task { await send() } },
-                                onError: { error = $0 }
-                            )
-                            #if os(macOS)
-                            .agentImagePaste(active: composerFocused, images: $images, error: $error)
-                            #endif
-                    }
+                    TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能", text: $draft, axis: .vertical)
+                        .lineLimit(2...6)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .focused($composerFocused)
+                        .frame(minHeight: 34, alignment: .topLeading)
+                        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+                        .onSubmit { if canSend && !clearingNotes { Task { await send() } } }
+                        #if os(macOS)
+                        .onKeyPress(.return, phases: .down) { press in
+                            guard !notes.isEmpty, press.modifiers.isEmpty, canSend, !clearingNotes,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                            Task { await send() }
+                            return .handled
+                        }
+                        #endif
+                        .dictationHoldField(
+                            controller: dictation,
+                            client: client,
+                            draft: $draft,
+                            focused: composerFocused,
+                            disabled: sending || compactInstructions != nil,
+                            onTapToType: { composerFocused = true },
+                            onSend: { Task { await send() } },
+                            onError: { error = $0 }
+                        )
+                        #if os(macOS)
+                        .agentImagePaste(active: composerFocused, images: $images, error: $error)
+                        #endif
 
                     HStack(spacing: 8) {
                         AgentComposerAdd(
                             images: $images,
                             files: $files,
                             error: $error,
-                            openSkills: canOpenSkills ? { skillQuery = ""; showingSkills = true } : nil,
+                            openSkills: canListSkills && session.engine != .agy ? { slashSearch = false; skillQuery = ""; showingSkills = true } : nil,
                             goalActive: goal != nil,
                             onToggleGoal: { goal = (goal == nil ? "" : nil) },
                             permissions: permissionChoice
@@ -3850,7 +3967,7 @@ private struct AgentComposer: View {
                         )
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
                                         onSend: { Task { await send() } }) { error = $0 }
-                            .id([session.key, revision?.messageId ?? ""])
+                            .id(session.key)
                         if running && !sending && !hasPayload {
                             Button { Task { await interrupt() } } label: {
                                 Image(systemName: "stop.circle.fill").font(.system(size: 26))
@@ -3871,7 +3988,7 @@ private struct AgentComposer: View {
             .padding(.vertical, dictating ? 8 : 0)
         }
         .messageComposerSurface(focused: composerFocused, dictation: dictation)
-        .onChange(of: [session.key, revision?.messageId ?? ""]) { dictation.cancel() }
+        .onChange(of: session.key) { dictation.cancel() }
         .overlay(alignment: .topTrailing) {
             if companionsEnabled {
                 AgentPixelCompanions(running: running, celebrateNonce: celebrateNonce + localCelebrate)
@@ -4006,6 +4123,8 @@ private struct AgentComposer: View {
             let updated = try await model.updateNote(id: note.id, expectedVersion: note.version, body: trimmed)
             if let idx = notes.firstIndex(where: { $0.id == note.id }) { notes[idx] = updated }
             editingNoteId = nil
+            showingNotesPopover = false
+            composerFocused = true
         } catch {
             let wrapped = CoreError.wrap(error)
             if wrapped.status == 409 || wrapped.code == "conflict",
@@ -4169,7 +4288,6 @@ private struct AgentComposer: View {
         let submittedBody = composedText
         let submittedImages = images
         let submittedFiles = files
-        let submittedRestored = restoredAttachments
         let submittedNotes = notes
         let hasDraftPayload = hasPayload
 
@@ -4193,17 +4311,15 @@ private struct AgentComposer: View {
             if hasDraftPayload {
                 let withImages = try await model.imageMessage(targetKey, text: submittedBody, images: submittedImages)
                 let fileRefs = try await uploadFiles(submittedFiles, to: targetKey)
-                let message = ([withImages] + submittedRestored.map(\.reference) + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                let message = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
                 guard message.utf8.count <= CoreClient.cliMaxSendBytes else {
                     throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
                 }
-                AgentDrafts.rememberSent(key: targetKey, body: submittedBody, images: submittedImages, files: submittedFiles, restored: submittedRestored)
                 _ = try await model.send(targetKey, text: message)
-                draft = ""; images = []; files = []; restoredAttachments = []; notes = []
+                draft = ""; images = []; files = []; notes = []
                 AgentDrafts.texts[session.key] = nil
                 AgentDrafts.images[session.key] = nil
                 AgentDrafts.files[session.key] = nil
-                AgentDrafts.restored[session.key] = nil
                 for note in submittedNotes {
                     try? await model.deleteNote(id: note.id, expectedVersion: note.version)
                 }
@@ -4215,8 +4331,7 @@ private struct AgentComposer: View {
                     AgentDrafts.texts[forkedKey] = rawDraft
                     AgentDrafts.images[forkedKey] = submittedImages.isEmpty ? nil : submittedImages
                     AgentDrafts.files[forkedKey] = submittedFiles.isEmpty ? nil : submittedFiles
-                    AgentDrafts.restored[forkedKey] = submittedRestored.isEmpty ? nil : submittedRestored
-                    draft = ""; images = []; files = []; restoredAttachments = []
+                    draft = ""; images = []; files = []
                     AgentDrafts.texts[session.key] = nil
                 }
                 onKeyChange(forkedKey)
@@ -4252,18 +4367,15 @@ private struct AgentComposer: View {
         let submittedBody = composedText
         let submittedImages = images
         let submittedFiles = files
-        let submittedRestored = restoredAttachments
         let submittedNotes = notes
-        let currentRevision = revision
         let wasStopped = session.state == .stopped
         let canDispatchQueued = showsQueue
         let compactPending = model.hasCompact(session.key)
-        let queued = canDispatchQueued && currentRevision == nil && !wasStopped
+        let queued = canDispatchQueued && !wasStopped
             && (compactPending || session.state == .running || session.state == .waiting)
-            && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || managedProtocol)
+            && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]
-            + submittedRestored.map(\.reference)
             + submittedFiles.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
         let entry = AgentPendingSend(
@@ -4275,7 +4387,7 @@ private struct AgentComposer: View {
             known: Set(model.transcript(session.key).items.map(\.id))
         )
         pending.append(entry)
-        draft = ""; images = []; files = []; restoredAttachments = []; notes = []
+        draft = ""; images = []; files = []; notes = []
         if keepKeyboard { composerFocused = true }
         sending = true; error = ""
         defer { sending = false }
@@ -4298,11 +4410,10 @@ private struct AgentComposer: View {
 
             let withImages = try await model.imageMessage(targetKey, text: submittedBody, images: submittedImages)
             let fileRefs = try await uploadFiles(submittedFiles, to: targetKey)
-            let message = ([withImages] + submittedRestored.map(\.reference) + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let message = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
             guard message.utf8.count <= CoreClient.cliMaxSendBytes else {
                 throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
             }
-            AgentDrafts.rememberSent(key: targetKey, body: submittedBody, images: submittedImages, files: submittedFiles, restored: submittedRestored)
 
             if canDispatchQueued && !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
@@ -4331,17 +4442,11 @@ private struct AgentComposer: View {
             }
             // Another client may have requested compaction while these files were uploaded.
             let compactNow = model.hasCompact(targetKey)
-            if compactNow && currentRevision != nil { throw CoreError(kind: .unsupported, message: "压缩期间不能编辑重发") }
             if let index = pending.firstIndex(where: { $0.id == entry.id }) {
                 pending[index].text = message
                 pending[index].localImages = []
                 pending[index].uploading = false
                 pending[index].queueSubmission = queued || compactNow
-            }
-
-            // Edit-and-resend interrupts a running turn without pausing the existing queue (requestId: nil).
-            if canDispatchQueued && currentRevision != nil && session.state == .running {
-                try? await model.interrupt(targetKey, requestId: nil)
             }
 
             if queued || compactNow {
@@ -4351,13 +4456,15 @@ private struct AgentComposer: View {
                     if receipt.messageId == nil { pending[index].queueSubmission = false }
                 }
             } else {
-                let sent = try await model.send(targetKey, text: message, revisesMessageId: canDispatchQueued || wasStopped ? currentRevision?.messageId : nil)
+                let sent = try await model.send(targetKey, text: message)
                 if session.engine == .codex && sent?.dispatched == false {
                     pending.removeAll { $0.id == entry.id }
                 }
-                if sent?.held == true { self.error = CliSendResult.heldNote }
+                if sent?.held == true {
+                    if let index = pending.firstIndex(where: { $0.id == entry.id }) { pending[index].waitCancelled = true }
+                    self.error = CliSendResult.heldNote
+                }
             }
-            if currentRevision != nil { revision = nil }
             // Delete notes that were consumed in this send (best-effort)
             for note in submittedNotes {
                 try? await model.deleteNote(id: note.id, expectedVersion: note.version)
@@ -4365,8 +4472,8 @@ private struct AgentComposer: View {
             if targetKey != session.key { onKeyChange(targetKey) }
         } catch {
             pending.removeAll { $0.id == entry.id }
-            if draft.isEmpty && images.isEmpty && files.isEmpty && restoredAttachments.isEmpty {
-                draft = rawDraft; images = submittedImages; files = submittedFiles; restoredAttachments = submittedRestored; notes = submittedNotes
+            if draft.isEmpty && images.isEmpty && files.isEmpty {
+                draft = rawDraft; images = submittedImages; files = submittedFiles; notes = submittedNotes
             }
             self.error = CliErrorText.text(for: error, fallback: "没能发送")
         }
@@ -4374,7 +4481,13 @@ private struct AgentComposer: View {
 
     private func interrupt() async {
         error = ""
-        do { try await model.interrupt(session.key) } catch { self.error = CliErrorText.text(for: error) }
+        let interrupted = pending.last(where: { !$0.queueSubmission })?.id
+        do {
+            try await model.interrupt(session.key)
+            if let interrupted, let index = pending.firstIndex(where: { $0.id == interrupted }) {
+                pending[index].waitCancelled = true
+            }
+        } catch { self.error = CliErrorText.text(for: error) }
     }
 }
 

@@ -31,6 +31,7 @@ struct AgentWorkbenchInspector: View {
     @Binding var tab: AgentWorkbenchTab
     @Binding var noteDraft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    var onNoteSaved: () -> Void = {}
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
     let onClose: () -> Void
@@ -72,7 +73,7 @@ struct AgentWorkbenchInspector: View {
                 case .git:
                     AgentGitInfoPane(model: model, session: session, onOpenTerminal: onOpenTerminal)
                 case .notes:
-                    AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes)
+                    AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes, onSaved: onNoteSaved)
                 case .sideChats:
                     AgentSideChatsPane(model: model, session: session)
                 case .execution:
@@ -425,6 +426,7 @@ private struct AgentNotesPane: View {
     let session: CliSession
     @Binding var draft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    let onSaved: () -> Void
 
     @State private var loading = false
     @State private var error = ""
@@ -495,6 +497,7 @@ private struct AgentNotesPane: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .lineLimit(2...5)
+                    .onSubmit { if canSaveNew { Task { await saveNew() } } }
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.nexAgentBorder))
@@ -600,7 +603,7 @@ private struct AgentNotesPane: View {
         let quote = rawQuote.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let msgId = effectiveMessageId
-        guard !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
+        guard !saving, !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
         saving = true; error = ""
         let noteId: String
         if let existing = pendingNote, existing.messageId == msgId, existing.quote == quote, existing.body == body {
@@ -616,8 +619,10 @@ private struct AgentNotesPane: View {
             if let idx = notes.firstIndex(where: { $0.id == saved.id }) { notes[idx] = saved } else { notes.append(saved) }
             pendingNote = nil
             if saved.quote == quote && saved.body == body {
+                let unchanged = newBody == rawBody && newQuote == rawQuote
                 if newBody == rawBody { newBody = "" }
                 if newQuote == rawQuote { newQuote = ""; newMessageId = "" }
+                if unchanged { onSaved() }
             }
         } catch {
             self.error = CliErrorText.text(for: error, fallback: "笔记保存失败")
@@ -805,7 +810,7 @@ private struct AgentSideChatsPane: View {
         guard !text.isEmpty, sendingKey == nil else { return }
         sendingKey = targetKey; error = ""
         defer { sendingKey = nil }
-        if let instructions = CliCompact.instructions(in: text) {
+        if let instructions = CliCompact.instructions(in: text, engine: side.engine) {
             do {
                 try await model.compact(side, instructions: instructions)
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
@@ -847,7 +852,7 @@ private struct AgentSideChatBody: View {
     let onSend: () -> Void
 
     var body: some View {
-        let issue = CliCompact.instructions(in: draft).flatMap { model.compactBlocker(side, instructions: $0) }
+        let issue = CliCompact.instructions(in: draft, engine: side.engine).flatMap { model.compactBlocker(side, instructions: $0) }
         let canSend = !sending && issue == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let transcript = model.transcript(side.key)
         let turns = CliTranscript.conversation(transcript.items, active: side.state == .running || side.state == .waiting)

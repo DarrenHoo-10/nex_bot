@@ -262,10 +262,18 @@ extension CoreClient {
         try await post(Self.cliBase + "/queue/resume", body: CliKeyBody(key: key))
     }
 
-    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil) async throws -> CliSendResult {
-        if let revisesMessageId, !revisesMessageId.isEmpty {
-            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, revisesMessageId: revisesMessageId)
-            return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+        if let revisesMessageId {
+            // Never fall back to /send: an older Core would append a second prompt.
+            let id = requestId ?? UUID().uuidString
+            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId)
+            let result: CliSendResult = try await post(Self.cliBase + "/regenerate", body: body, timeout: 90)
+            if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
+            if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
+            guard result.status == "sent" || result.status == "confirmed", result.held != true, result.delivery != "unconfirmed" else {
+                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "投递结果待确认", code: "unknown")
+            }
+            return result
         }
         return try await post(Self.cliBase + "/send", body: CliSendBody(key: key, text: text), timeout: 90)
     }

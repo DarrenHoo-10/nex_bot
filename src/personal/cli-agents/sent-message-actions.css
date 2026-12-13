@@ -1,0 +1,30 @@
+.cli-app .cli-bubble[data-selectable],
+.cli-app .na-sent-actions button { -webkit-tap-highlight-color: transparent; }
+.cli-app .cli-bubble[data-selectable] { cursor: pointer; user-select: text; }
+.cli-app .cli-bubble[data-selectable]:focus:not(:focus-visible) { outline: none; }
+.cli-app .cli-bubble[data-selectable]:focus-visible,
+.cli-app .na-sent-actions button:focus-visible { outline: 2px solid var(--foreground); outline-offset: 2px; }
+.cli-app .na-sent-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0; color: var(--muted-foreground); }
+.cli-app .na-sent-actions button {
+  display: grid; place-items: center; border: 0; border-radius: 8px; background: transparent; color: inherit;
+  padding: 4px 10px; min-height: 36px; font: inherit; font-size: 13px; cursor: pointer;
+}
+.cli-app .na-sent-actions .na-sent-icon { width: 28px; padding: 0; }
+.cli-app .na-sent-actions button:hover:enabled { background: var(--secondary); color: var(--foreground); }
+.cli-app .na-sent-actions button:disabled { opacity: .5; cursor: default; }
+.cli-app .na-regenerate {
+  display: grid; width: min(100%, 420px); min-width: 0; gap: 6px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 14px; color: var(--foreground); overflow-wrap: anywhere;
+}
+.cli-app .na-regenerate:focus-within { border-color: var(--muted-foreground); }
+.cli-app .na-regenerate textarea {
+  min-width: 0; width: 100%; max-height: 38dvh; resize: vertical; border: 0; outline: none; padding: 0;
+  background: transparent; color: inherit; font: inherit; line-height: 1.6; field-sizing: content; min-height: 4.8em;
+}
+.cli-app .na-regenerate .na-sent-actions { gap: 6px; }
+.cli-app .na-regenerate button[type=submit] { background: var(--foreground); color: var(--background); }
+@media (pointer: coarse) {
+  .cli-app .na-sent-actions button { min-height: 44px; }
+  .cli-app .na-sent-actions .na-sent-icon { width: 30px; }
+  .cli-app .na-regenerate textarea { font-size: 16px; }
+}

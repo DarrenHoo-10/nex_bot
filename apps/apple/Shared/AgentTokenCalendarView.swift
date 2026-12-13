@@ -246,7 +246,7 @@ struct AgentTokenCalendarView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Color(hex: 0xF8FAFC))
             Text(usageText)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .font(compact ? .system(size: 10.5, weight: .medium, design: .monospaced) : .caption)
                 .monospacedDigit()
                 .foregroundStyle(Color(hex: 0xE2E8F0).opacity(0.82))
         }
@@ -302,7 +302,7 @@ struct AgentTokenCalendarView: View {
                 }
                 if !label.isEmpty || (!compact && rec != nil) {
                     Text(label.isEmpty ? "0" : label)
-                        .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: compact ? .monospaced : .default))
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -378,7 +378,7 @@ struct AgentTokenCalendarView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(p.accent)
                     Text("Token 活跃热力图")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(compact ? .system(size: 13.5, weight: .semibold) : .subheadline.weight(.semibold))
                         .foregroundStyle(p.ink)
                     if compact && streak > 0 {
                         HStack(spacing: 4) {

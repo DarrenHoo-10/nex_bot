@@ -24,6 +24,23 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testCommandCatalogKeepsCommandAndSkillInvocationSeparate() throws {
+        let old = try JSONDecoder().decode(ChatSkillCatalog.self, from: Data(#"{"skills":[]}"#.utf8))
+        XCTAssertNil(old.commands)
+        var session = cliSessionJSON()
+        session["commands"] = [["name": "compact", "description": "压缩上下文"]]
+        let decoded = try JSONDecoder().decode(CliSession.self, from: JSONSerialization.data(withJSONObject: session))
+        XCTAssertEqual(decoded.commands.first?.isCommand, true)
+        XCTAssertEqual(decoded.commands.first?.adding(to: "", engine: .codex), "/compact ")
+        let json = #"{"skills":[{"name":"review","description":""}],"commands":[{"name":"review","description":"Review changes"}]}"#
+        let catalog = try JSONDecoder().decode(ChatSkillCatalog.self, from: Data(json.utf8))
+        let command = try XCTUnwrap(catalog.commands?.first).asCommand()
+        let skill = try XCTUnwrap(catalog.skills.first)
+        XCTAssertNotEqual(command.id, skill.id)
+        XCTAssertEqual(command.adding(to: "diff", engine: .codex), "/review diff")
+        XCTAssertEqual(skill.adding(to: "diff", engine: .codex), "$review diff")
+    }
+
     func testBackgroundTaskUsesShortTitle() {
         let output = "Command running in background with ID: task-1"
         var item = CliItem(id: "job", ts: 1, kind: .tool, name: "Bash",
@@ -210,6 +227,25 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(turns.last?.info.activity, "正在读取文件")
         XCTAssertTrue(turns.allSatisfy { $0.localDetails == nil })
         XCTAssertFalse(CliTranscript.shouldLoadEarlierTurns(page.items, pages: 0))
+    }
+
+    func testGuidedProgressStaysAboveTheAnnotationAndIsNotTheConclusion() throws {
+        let page = try decode(CliItemsPage.self, [
+            "view": "conversation", "epoch": 1, "more": false,
+            "items": [
+                ["id": "u", "kind": "user", "ts": 1, "text": "检查", "turnId": "t",
+                 "turnInfo": ["state": "running", "startedAt": 1, "hasDetails": true, "revision": "r"]],
+                ["id": "a", "kind": "assistant", "ts": 3, "text": "正在检查", "turnId": "t"],
+                ["id": "g", "kind": "user", "ts": 2, "text": "引用「检查」\n注释：换个方向", "turnId": "t"],
+                ["id": "b", "kind": "assistant", "ts": 4, "text": "调整后的回答", "turnId": "t", "replyPhase": "final"]
+            ]
+        ])
+        let partial = CliTranscript.conversation(Array(page.items.prefix(3)), active: true).first
+        XCTAssertNil(partial?.conclusion)
+        let turn = try XCTUnwrap(CliTranscript.conversation(page.items, active: true).first)
+        XCTAssertEqual(turn.items.map(\.id), ["u", "a", "g", "b"])
+        XCTAssertEqual(turn.conclusion?.id, "b")
+        XCTAssertEqual(CliTranscript.parseSentAnnotations(turn.items[2].text).annotations.first?.body, "换个方向")
     }
 
     func testClassicRunningTurnPromotesOneReplyOrMovesItOutOfChat() {

@@ -1,0 +1,177 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { MessageSquareText, Quote } from "lucide-react";
+import { isPlainUserMessageParts, parseSentAnnotations, parseUserMessageParts, unwrapPastedContent, type CliSentAnnotation } from "../../../shared/cli-agents";
+import { parseFileRef } from "../../../shared/cli-files";
+import { MessageImages } from "../components/MessageImages";
+import { parseMessageMedia, type MessageImage } from "../message-media";
+import { FILE_ATTACHMENT_BLOCK } from "./composer-additions";
+import { FileRefInline, useSessionFileOpener } from "./file-open";
+
+const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
+
+function UserQuoteCard({ text }: { text: string }) {
+  const long = text.length > 120 || text.split("\n").length > 3;
+  const [expanded, setExpanded] = useState(false);
+  const toggle = () => {
+    if (!long) return;
+    if (window.getSelection?.()?.toString()) return;
+    setExpanded((value) => !value);
+  };
+  return (
+    <blockquote
+      className="na-user-quote"
+      data-collapsible={long ? "1" : undefined}
+      data-expanded={expanded ? "1" : undefined}
+      title={long ? (expanded ? "点击收起引用" : "点击展开完整引用") : undefined}
+      onClick={toggle}
+    >
+      <span className="na-user-quote-body">{text}</span>
+    </blockquote>
+  );
+}
+
+function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnnotation[] }) {
+  const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<"top" | "bottom">("top");
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      const target = event.target as Node;
+      const wrap = wrapRef.current;
+      if (wrap?.querySelector(".na-sent-notes-pill")?.contains(target) || wrap?.querySelector(".na-sent-notes-popover")?.contains(target)) return;
+      setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("click", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const el = wrapRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const scrollHost = el.closest(".cli-transcript");
+      const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
+      setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
+    }
+    setOpen(true);
+  };
+
+  return (
+    <div ref={wrapRef} className="na-sent-annotations" data-open={open ? "1" : undefined}>
+      {open ? (
+        <div
+          className="na-sent-notes-popover"
+          data-placement={placement}
+          role="dialog"
+          aria-label="已发送注释"
+        >
+          <div className="na-notes-list is-readonly" role="list">
+            {annotations.map((ann, index) => (
+              <div key={`${index}-${ann.quote.slice(0, 24)}`} className="na-note-row" role="listitem">
+                <span className="na-note-index">{index + 1}.</span>
+                <div className="na-note-content">
+                  <div className="na-note-label">所选文本:</div>
+                  <div className="na-note-quote">{ann.quote}</div>
+                  <div className="na-note-label is-comment">用户评论:</div>
+                  <div className="na-note-comment">{ann.body}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <button
+        type="button"
+        className="na-sent-notes-pill"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <MessageSquareText size={14} aria-hidden="true"/>
+        <span>{annotations.length} 条注释</span>
+      </button>
+    </div>
+  );
+}
+
+function userAttachmentLinks(text: string): ReactNode {
+  if (!text.includes("附件：")) return text;
+  const nodes: ReactNode[] = [];
+  let start = 0;
+  for (const match of text.matchAll(FILE_ATTACHMENT_BLOCK)) {
+    const ref = parseFileRef(match[2].trim(), { loose: true });
+    if (!ref || !/^(?:[A-Za-z]:[\\/]|\/)/.test(ref.path)) continue;
+    const offset = match.index + (match[0].startsWith("\n") ? 1 : 0);
+    nodes.push(text.slice(start, offset), <FileRefInline key={offset} fileRef={ref}>附件：{match[1]}</FileRefInline>);
+    start = match.index + match[0].length;
+  }
+  return nodes.length ? [...nodes, text.slice(start)] : text;
+}
+
+export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, toggle, expanded }: {
+  text: string; localImages?: readonly MessageImage[]; toggle?(): void; expanded?: boolean;
+}) {
+  const openFile = useSessionFileOpener();
+  const text = unwrapPastedContent(raw);
+  const media = useMemo(() => parseMessageMedia(text, true), [text]);
+  const caption = media.images.length ? media.text : text;
+  const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
+  const bodyText = parsedAnn.annotations.length ? parsedAnn.text : caption;
+  const parts = useMemo(() => (bodyText ? parseUserMessageParts(bodyText) : []), [bodyText]);
+  const images = localImages.length ? [...localImages, ...media.images] : media.images;
+  const hasMedia = images.length > 0;
+  // the pictures sit in the message's top-left corner, outside the bubble so they never inflate it;
+  // without words they stand on their own
+  const plain = parts.length === 0 || isPlainUserMessageParts(parts);
+  return <>
+    {hasMedia ? <MessageImages images={images} fitImage/> : null}
+    {bodyText ? (
+      <div className="cli-bubble" data-media={hasMedia ? true : undefined} data-selectable={toggle ? "" : undefined}
+        tabIndex={toggle ? 0 : undefined} role={toggle ? "button" : undefined} aria-expanded={toggle && expanded}
+        onClick={event => {
+          if (event.target instanceof Element && event.target !== event.currentTarget && event.target.closest("a, button, [data-collapsible='1']")) return;
+          toggle?.();
+        }}
+        onKeyDown={event => {
+          if (toggle && event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            if (!event.repeat) toggle();
+          }
+        }}>
+        {plain ? (openFile ? userAttachmentLinks(bodyText) : bodyText) : (
+          <div className="na-user-parts">
+            {parts.map((part, index) => (
+              part.kind === "quote"
+                ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
+                : <div key={`t-${index}`} className="na-user-text">
+                    {part.segments.map((seg, segIndex) => (
+                      seg.kind === "quoteChip"
+                        ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
+                            <Quote size={10} aria-hidden="true"/>
+                            <span>引用</span>
+                          </span>
+                        : <span key={`s-${segIndex}`}>{openFile ? userAttachmentLinks(seg.text) : seg.text}</span>
+                    ))}
+                  </div>
+            ))}
+          </div>
+        )}
+      </div>
+    ) : null}
+    {parsedAnn.annotations.length ? <SentAnnotationsPill annotations={parsedAnn.annotations}/> : null}
+  </>;
+}

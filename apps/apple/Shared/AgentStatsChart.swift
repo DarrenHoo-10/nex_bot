@@ -214,7 +214,7 @@ struct AgentStatsChart: View {
                             Text(shortDate(plot.buckets[plot.buckets.count - 1]))
                         }
                     }
-                    .font(.caption2).monospacedDigit().foregroundStyle(p.muted).lineLimit(1).minimumScaleFactor(0.75)
+                    .font(.caption).monospacedDigit().foregroundStyle(p.muted).lineLimit(1).minimumScaleFactor(0.75)
                     readout(index, colors: inks)
                 }
             }
@@ -250,7 +250,7 @@ struct AgentStatsChart: View {
                             Text(trace.label).foregroundStyle(palette.muted).lineLimit(2).truncationMode(.middle)
                                 .help(trace.label)
                             Spacer(minLength: 0)
-                            Text(plot.text(trace.values[index])).fixedSize()
+                            Text(plot.text(trace.values[index])).fontWeight(.semibold).fixedSize()
                         }
                         .accessibilityElement(children: .combine)
                     }

@@ -1,8 +1,6 @@
 // Approval dialogs read off the screen of a nex_bot terminal: the fallback for
-// a prompt no hook or daemon reported. A Claude terminal whose hook could not
-// run, a Claude session taken over from the computer, and a Codex TUI (which
-// has no hook at all) still show the dialog in the terminal; this turns it into
-// the same `cli.request` card and answers it by pressing the dialog's key.
+// a prompt no hook or daemon reported. This includes Codex startup dialogs
+// that appear before any turn starts. Surface them as `cli.request` cards.
 //
 // The dialogs it knows (captured from the real CLIs on Windows 11, Claude Code
 // 2.1.331; the Codex wording follows its TUI and is matched loosely):
@@ -20,8 +18,8 @@
 //      2. Yes, and don't ask again for this command (p)
 //      3. No, and tell Codex what to do differently (esc)
 //
-// Only a dialog whose first option says yes and one option says no counts, and
-// an answer is only typed while the same dialog is still on the screen.
+// A menu without a yes/no pair needs a selection cursor and confirmation footer.
+// Only send keys while the same dialog is still on the screen.
 import { createHash, randomUUID } from "node:crypto";
 import { CLI_LIMITS, SUMMARY_MAX, type CliEngine, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
@@ -70,6 +68,8 @@ const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
 const CONFIRM_FOOTER_RE = /press enter to (?:continue|confirm)|enter to confirm|enter continue/iu;
+const CONFIRM_SKIP_RE = /^enter\s+confirm\s*·\s*esc\s+skip$/iu;
+const HOOKS_REVIEW_RE = /^hooks need review$/iu;
 const CURSOR_OPTION_RE = /^\s*[❯›>▶►→]\s*(?:\d{1,2}[.)]\s+)?/u;
 const NOISE_RE = /^(tip:|esc to cancel|enter to confirm|tab to amend|press enter|↑\/↓|ctrl\+)/iu;
 /** How far above the bottom of the screen the last option may sit (a footer and blank lines follow it). */
@@ -157,8 +157,20 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
   }
   const below = lines.slice(last + 1).map((line) => line.trim()).filter(Boolean);
-  const confirmFooter = below.some((line) => CONFIRM_FOOTER_RE.test(line));
   const cursorIndex = found.findIndex((entry) => entry.selected);
+  const footer = below.at(-1) ?? "";
+  const confirmSkip = CONFIRM_SKIP_RE.test(footer);
+  const reviewHooks = /^review hooks$/iu.test(found[0]!.label);
+  if (reviewHooks) {
+    // A partially painted menu must never offer just Review and Trust all. Narrow
+    // terminals may wrap the last option over several lines before the footer.
+    if (!numbered || found.length !== 3 || found.filter((entry) => entry.selected).length !== 1) return null;
+    if (!confirmSkip && !CONFIRM_FOOTER_RE.test(footer)) return null;
+    const lastLabel = [found[2]!.label, ...below.slice(0, -1)].join(" ");
+    if (!/^continue without trusting(?: \([^()]+\))?$/iu.test(lastLabel)) return null;
+    found[2]!.label = lastLabel;
+  }
+  const confirmFooter = (confirmSkip && (reviewHooks || below.length === 1)) || below.some((line) => CONFIRM_FOOTER_RE.test(line));
   const hasStartupOption = found.some((entry) => STARTUP_OPTION_RE.test(entry.label));
   const hasHotkey = (label: string) => /\((esc|[a-z])\)\s*$/iu.test(label);
   const useCursorNav = cursorIndex >= 0 && (!numbered || hasStartupOption || confirmFooter);
@@ -174,7 +186,7 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     : NO_RE.test(options[0]!.label)
       ? options.find((option) => isYes(option.label))
       : undefined;
-  const deny = options.find((option) => option !== allow && NO_RE.test(option.label));
+  const deny = reviewHooks ? options.at(-1) : options.find((option) => option !== allow && NO_RE.test(option.label));
   const hasYesNo = Boolean(allow && deny);
   // A non-Yes/No menu only qualifies when it has both a TUI selection cursor and an Enter-to-confirm footer.
   if (!hasYesNo && !(cursorIndex >= 0 && confirmFooter)) return null;
@@ -197,8 +209,12 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   // Claude asks right above the options; Codex asks first and shows the command below the question.
   // Workspace trust / bypass-permissions startup dialogs may wrap a question mid-line or show a
   // WARNING banner without a trailing `?`, paired with explicit trust/accept/exit options and a cursor or footer.
+  // Codex's hooks warning has no question mark. Keep the count and sandbox
+  // warning in screen order, excluding any previous conversation above it.
   let q = meaningful.length - 1;
-  while (q >= 0 && !QUESTION_RE.test(meaningful[q]!)) q -= 1;
+  const heading = reviewHooks ? HOOKS_REVIEW_RE : QUESTION_RE;
+  while (q >= 0 && !heading.test(meaningful[q]!)) q -= 1;
+  if (reviewHooks && (q < 0 || !/outside the sandbox/iu.test(meaningful.slice(q + 1).join(" ")))) return null;
   if (q < 0) {
     let inline = meaningful.length - 1;
     while (inline >= 0 && !INLINE_QUESTION_RE.test(meaningful[inline]!)) inline -= 1;
@@ -222,7 +238,7 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   const title = after.length ? question : (before[0] ?? "");
   const body = after.length ? after : before.slice(1);
   const allText = [title, ...body, question].join("\n");
-  const trust = TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label));
+  const trust = !reviewHooks && (TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label)));
   const mode: ScreenPrompt["mode"] = !hasYesNo || trust ? "choice" : "permission";
   const fingerprint = createHash("sha256")
     .update(JSON.stringify([mode, title, body, question, options.map((option) => option.label)]))
@@ -285,6 +301,12 @@ export interface ScreenTerminal {
   ref: CliSessionRef;
   engine: CliEngine;
   address: string;
+  /** The terminal may restart at the same address with the same startup menu. */
+  instance?: string;
+}
+
+function sameTerminal(a: ScreenTerminal, b: ScreenTerminal): boolean {
+  return a.ref === b.ref && a.address === b.address && a.instance === b.instance;
 }
 
 export interface ScreenPromptsOptions {
@@ -294,7 +316,7 @@ export interface ScreenPromptsOptions {
   reported: (ref: CliSessionRef) => boolean;
   /** whether the session may be waiting on a dialog (herdr says blocked, or the CLI's status says waiting) */
   maybeWaiting: (terminal: ScreenTerminal) => Promise<boolean>;
-  read: (address: string) => Promise<string>;
+  read: (terminal: ScreenTerminal) => Promise<string>;
   press: (address: string, keys: string[]) => Promise<void>;
   emit: (message: DeviceCliMessage) => boolean;
   linked: () => boolean;
@@ -309,6 +331,7 @@ interface Open {
   id: string;
   terminal: ScreenTerminal;
   prompt: ScreenPrompt;
+  answering?: boolean;
   message: Extract<DeviceCliMessage, { type: "cli.request" }>;
 }
 
@@ -326,7 +349,7 @@ export class ScreenPrompts {
   /** closes Core did not hear because the link was down; sent by relink() */
   private readonly unsent: Array<{ id: string; by: "terminal" | "gone" | "timeout" }> = [];
   /** when each dialog was first seen, by session */
-  private readonly seen = new Map<CliSessionRef, { fingerprint: string; at: number }>();
+  private readonly seen = new Map<CliSessionRef, { terminal: ScreenTerminal; fingerprint: string; at: number }>();
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
   private readonly cooldownUntil = new Map<CliSessionRef, number>();
   private scanning = false;
@@ -378,6 +401,7 @@ export class ScreenPrompts {
 
   private async look(terminal: ScreenTerminal): Promise<void> {
     const open = this.open.get(terminal.ref);
+    if (open?.answering) return;
     if (this.options.reported(terminal.ref)) {
       // the hook or daemon has the prompt: its card is the one to answer
       if (open) this.close(open, "terminal");
@@ -394,8 +418,10 @@ export class ScreenPrompts {
       this.cooldownUntil.delete(terminal.ref);
     }
     const waiting = await this.options.maybeWaiting(terminal);
-    const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal.address)) : null;
-    if (open && (!prompt || prompt.fingerprint !== open.prompt.fingerprint)) this.close(open, "terminal");
+    const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal)) : null;
+    if (open !== this.open.get(terminal.ref) || open?.answering) return;
+    if (open && !sameTerminal(terminal, open.terminal)) this.close(open, "gone");
+    else if (open && (!prompt || prompt.fingerprint !== open.prompt.fingerprint)) this.close(open, "terminal");
     if (!prompt) {
       this.seen.delete(terminal.ref);
       return;
@@ -404,8 +430,8 @@ export class ScreenPrompts {
     const now = this.now();
     const grace = this.options.graceMs?.(terminal.engine, terminal.ref) ?? (terminal.engine === "claude" ? 4000 : 1000);
     const seen = this.seen.get(terminal.ref);
-    if (!seen || seen.fingerprint !== prompt.fingerprint) {
-      this.seen.set(terminal.ref, { fingerprint: prompt.fingerprint, at: now });
+    if (!seen || !sameTerminal(terminal, seen.terminal) || seen.fingerprint !== prompt.fingerprint) {
+      this.seen.set(terminal.ref, { terminal, fingerprint: prompt.fingerprint, at: now });
       if (grace > 0) return;
     } else if (now - seen.at < grace) {
       return;
@@ -450,11 +476,15 @@ export class ScreenPrompts {
   }
 
   /** Presses the dialog's key(s), but only while the same dialog is on the screen. */
-  async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean; answers?: Record<string, string> }): Promise<string> {
+  async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean; answers?: Record<string, string> }, deadline = Infinity): Promise<string> {
     const open = [...this.open.values()].find((entry) => entry.id === args.id);
-    if (!open) throw new ScreenPromptError("not_found", "request is closed");
-    const current = parsePromptScreen(await this.options.read(open.terminal.address));
-    if (!current || current.fingerprint !== open.prompt.fingerprint) {
+    if (!open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
+    const { terminal } = open;
+    const current = parsePromptScreen(await this.options.read(terminal));
+    if (this.open.get(terminal.ref) !== open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
+    if (!current || current.fingerprint !== open.prompt.fingerprint || this.options.reported(terminal.ref) ||
+        !this.options.linked() || this.now() >= Math.min(open.message.expiresAt, deadline) ||
+        !this.options.terminals().some((live) => sameTerminal(live, terminal))) {
       this.close(open, "terminal");
       throw new ScreenPromptError("not_found", "request is closed");
     }
@@ -464,7 +494,7 @@ export class ScreenPrompts {
         keys = current.deny ? current.deny.keys : ["esc"];
       } else {
         const questionKey = open.message.questions?.[0]?.question;
-        const picked = (questionKey ? args.answers?.[questionKey] : undefined) ?? Object.values(args.answers ?? {})[0];
+        const picked = questionKey ? args.answers?.[questionKey] : undefined;
         const chosen = picked
           ? current.options.find((option) => option.label === picked || clipUnits(option.label, CLI_LIMITS.requestOption) === picked)
           : undefined;
@@ -476,15 +506,17 @@ export class ScreenPrompts {
       if (!option) throw new ScreenPromptError("invalid", "选项不可用");
       keys = option.keys;
     }
-    // Core closes its copy when this answer succeeds; while the key is on its way no scan may take the dialog again
-    this.open.delete(open.terminal.ref);
+    // The key RPC can take longer than a scan. Keep the card claimed until it settles.
+    open.answering = true;
     try {
-      await this.options.press(open.terminal.address, keys);
-    } catch (error) {
-      if (!this.open.has(open.terminal.ref)) this.open.set(open.terminal.ref, open);
-      throw error;
+      await this.options.press(terminal.address, keys);
+      if (this.open.get(terminal.ref) === open) {
+        this.open.delete(terminal.ref);
+        this.seen.delete(terminal.ref);
+      }
+    } finally {
+      open.answering = false;
     }
-    this.seen.delete(open.terminal.ref);
     return "ok";
   }
 

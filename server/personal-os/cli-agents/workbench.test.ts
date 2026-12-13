@@ -128,6 +128,62 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
+describe("regenerate a live prompt", () => {
+  it("binds one device operation to the original item and deduplicates a lost HTTP reply", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "regenerate");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "更新后的问题", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const reply = await f.call("cli-agents/regenerate", input);
+    expect(reply.data).toMatchObject({ status: "sent", queued: false });
+    expect((await f.call("cli-agents/regenerate", input)).data.messageId).toBe(reply.data.messageId);
+    const otherClient = { ...input, clientMessageId: ids.client(), requestId: ids.request() };
+    expect((await f.call("cli-agents/regenerate", otherClient)).data.code).toBe("turn_changed");
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1" }]);
+    expect(device.ops("interrupt")).toHaveLength(0);
+  });
+
+  it.each([true, false])("replays an unconfirmed receipt without another interruption (held=%s)", async held => {
+    const f = await fixture();
+    const device = await connectDevice(f, "held-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const receipt = { delivery: "unconfirmed", ...(held ? { held: true } : {}) };
+    device.onOp = () => ({ ok: true, result: { turn: 0, started: false, ...receipt } });
+    for (let i = 0; i < 2; i++) {
+      expect((await f.call("cli-agents/regenerate", input)).data).toMatchObject({ status: "sent", ...receipt });
+    }
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("withdraws a late rejection instead of offering an ordinary queue retry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "late-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const { data } = await f.call("cli-agents/regenerate", input);
+    expect(data.status).toBe("uncertain");
+    f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ok: false, error: { code: "turn_changed" } });
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.some(entry => entry.id === data.messageId)).toBe(false);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("does not enqueue a stale prompt even when the device is busy", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "expired");
+    const key = await sessionOn(f, device, "other");
+    const input = { key, delivery: "send", text: "不要排队", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "old" };
+    const handle = device.onOp;
+    device.onOp = message => message.op === "send" ? { ok: false, error: { code: "busy" } } : handle(message);
+    expect((await f.call("cli-agents/regenerate", input)).data.code).toBe("busy");
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(device.ops("send")).toHaveLength(1);
+    expect((await f.call("cli-agents/regenerate", { ...input, delivery: "queue" })).status).toBe(400);
+  });
+});
+
 describe("native context compaction", () => {
   it("orders one compact before queued text, waits for a native receipt and never steers it", async () => {
     const f = await fixture({ graceMs: 0, opTimeoutMs: 4000 });
