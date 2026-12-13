@@ -234,6 +234,11 @@
   backdrop-filter: none;
 }
 
+.na-stage .na-directory-footer:has(.workspace-tabs-bottom) {
+  padding: 0;
+  background: transparent;
+}
+
 .workspace-tabs-bottom .workspace-tab {
   position: relative;
   display: flex;
@@ -422,7 +427,23 @@
 }
 
 .na-stage .cli-app .na-directory-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
   cursor: default;
+}
+
+.na-stage .cli-app .na-directory-brand svg {
+  flex: none;
+}
+
+.na-stage .cli-app .na-directory-brand strong {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .na-stage .cli-app .na-directory-brand:hover {
