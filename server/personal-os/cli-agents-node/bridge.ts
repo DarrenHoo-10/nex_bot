@@ -118,7 +118,7 @@ import { SessionStreamDiff } from "./session-ledger.ts";
 import { searchSessions, type SearchSource } from "./search.ts";
 import { cliModels } from "./models.ts";
 import { ensureDir, listDirs } from "./dirs.ts";
-import { refreshWindowsPath } from "./windows-path.ts";
+import { refreshWindowsPath, windowsCodexShellPath } from "./windows-path.ts";
 import { FileReadError, readDeviceFile } from "./file-read.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
 import { StreamObserver } from "./stream-observer.ts";
@@ -2553,7 +2553,11 @@ export class CliAgentBridge {
       ...(version ? { "nexbot.codex-version": version } : {}),
       ...(plan.env.CODEX_HOME ? { "nexbot.codex-home": plan.env.CODEX_HOME } : {}),
     } : plan.labels;
-    const params: HcRunParams = { argv: plan.argv, cwd: plan.cwd, env: plan.env, name: plan.name, labels, size, keep: false };
+    // Apply after the team CLI has prefixed PATH, for new, resumed and forked terminals alike.
+    const env = engine === "codex" && this.platform === "win32"
+      ? { ...plan.env, ...await windowsCodexShellPath(this.options.env ?? process.env, plan.env) }
+      : plan.env;
+    const params: HcRunParams = { argv: plan.argv, cwd: plan.cwd, env, name: plan.name, labels, size, keep: false };
     try {
       return await hc.run(params);
     } catch (error) {

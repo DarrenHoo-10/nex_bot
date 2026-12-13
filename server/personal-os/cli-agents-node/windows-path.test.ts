@@ -1,5 +1,39 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { expandWindowsVars, mergeWindowsPath, refreshWindowsPath, registryPathValue } from "./windows-path.ts";
+import { expandWindowsVars, mergeWindowsPath, refreshWindowsPath, registryPathValue, windowsCodexShellPath } from "./windows-path.ts";
+
+describe("PowerShell discovery for Windows Codex hooks", () => {
+  const runtime = "C:\\Users\\Example User\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\native\\powershell";
+  const system = "C:\\Program Files\\PowerShell\\7";
+  const base = { Path: "C:\\Tools;C:\\Windows", UserProfile: "C:\\Users\\Example User", ProgramFiles: "C:\\Program Files" };
+
+  it("adds only the bundled PowerShell folder after the terminal shim and preserves both input environments", async () => {
+    const launch = Object.freeze({ Path: "D:\\nex-bin;C:\\Tools;C:\\Windows", CODEX_HOME: "D:\\alternate" });
+    const onlyBundled = async (file: string) => file === runtime + "\\pwsh.exe";
+    expect(await windowsCodexShellPath(base, launch, onlyBundled)).toEqual({ Path: launch.Path + ";" + runtime });
+    expect(await windowsCodexShellPath(base, {}, onlyBundled)).toEqual({ Path: base.Path + ";" + runtime });
+    expect(base.Path).toBe("C:\\Tools;C:\\Windows");
+  });
+
+  it("prefers installed PowerShell over the bundle without displacing an existing PATH choice", async () => {
+    const env = { ...base, PROGRAMW6432: base.ProgramFiles };
+    const allPresent = async () => true;
+    expect(await windowsCodexShellPath(env, { PATH: "D:\\custom-pwsh" }, allPresent))
+      .toEqual({ PATH: "D:\\custom-pwsh;" + system });
+    expect(await windowsCodexShellPath(env, { Path: '"c:\\PROGRAM FILES\\PowerShell\\7\\";C:\\Tools' }, allPresent))
+      .toEqual({});
+  });
+
+  it("leaves the existing shell alone when candidates are missing, unreadable or not trusted install paths", async () => {
+    expect(await windowsCodexShellPath(base, {}, async () => false)).toEqual({});
+    const attempted: string[] = [];
+    const env = { ...base, USERPROFILE: undefined, UserProfile: "..\\project", LOCALAPPDATA: "D:\\app;D:\\other" };
+    expect(await windowsCodexShellPath(env, { CODEX_HOME: "D:\\project" }, async file => {
+      attempted.push(file);
+      throw new Error("unreadable");
+    })).toEqual({});
+    expect(attempted).toEqual([system + "\\pwsh.exe"]);
+  });
+});
 
 describe("the PATH an installer wrote to the registry", () => {
   const env = { USERPROFILE: "C:\\Users\\me", LocalAppData: "C:\\Users\\me\\AppData\\Local" };

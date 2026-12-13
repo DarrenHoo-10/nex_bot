@@ -21,6 +21,7 @@ import { clipUnits } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { parseCodexAsyncQuestions, type CodexQuestionEntry } from "./codex-questions.ts";
+import { windowsCodexShellPath } from "./windows-path.ts";
 
 const CONTROL_DIR = "app-server-control";
 const RPC_TIMEOUT_MS = 15_000;
@@ -216,6 +217,7 @@ async function connectCodexProcess(
   const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
   if (platform === "win32") {
     for (const key of Object.keys(env)) if (key.toUpperCase() === "CODEX_HOME") delete env[key];
+    Object.assign(env, await windowsCodexShellPath(env));
   }
   env.CODEX_HOME = home;
   let command = file;
