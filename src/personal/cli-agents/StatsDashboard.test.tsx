@@ -296,12 +296,13 @@ it("invalidates other cached tabs on loss of access", async () => {
 it("keeps loading the filter catalogue when switching to Skill during the first overview request", async () => {
   const finish = deferOverview();
   vi.mocked(fetchStatsSkills).mockResolvedValue({ configured: true, period: "today", items: [] });
-  const { host, dispose } = await mount();
+  const { host, click, dispose } = await mount();
   try {
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][aria-label="Skill"]')!.click());
     expect(vi.mocked(fetchStatsOverview).mock.calls[0][1]?.aborted).toBe(false);
     await act(async () => finish(overview));
-    expect(host.querySelector('[aria-label="按 Agent 筛选"] option[value="agent-a"]')).not.toBeNull();
+    await click('[aria-label="按 Agent 筛选"]');
+    expect(document.body.querySelector('[role="option"][data-value="agent-a"]')).not.toBeNull();
     expect(host.textContent).toContain("暂无 Skill 调用记录");
   } finally { await dispose(); }
 });

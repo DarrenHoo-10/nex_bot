@@ -4,11 +4,13 @@ import {
   ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
+  Box,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
   Cpu,
   Gauge,
+  Monitor,
   Pencil,
   Check,
   SlidersHorizontal,
@@ -36,6 +38,7 @@ import { HarnessMark } from "./tokendance/HarnessMark";
 import { formatQuotaTime, quotaAlias, quotaAliasKey, QUOTA_STATUS_LABELS } from "./quota-display";
 import { AGENT_LABEL } from "./session-model";
 import { TokenActivityCalendar, useStatsToday } from "./TokenActivityCalendar";
+import { StatsFilterSelect, type StatsFilterOption } from "./StatsFilterSelect";
 import {
   AgentShareCard,
   DeviceSyncCard,
@@ -380,30 +383,60 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
               <SlidersHorizontal size={15} aria-hidden="true"/><span>筛选</span>{filterCount > 0 && <b>{filterCount}</b>}
             </button>
             <div id={`${id}-filters`} className="na-stats-filter-fields" data-open={filtersOpen} role="group" aria-label="筛选条件">
-              {showDevice && <label>
-                <span>设备</span>
-                <select className="na-stats-device-select" aria-label="按设备筛选" value={deviceFilter} onChange={(event) => setDeviceFilter(event.target.value)}>
-                  <option value="">全部设备</option>
-                  {deviceFilter && !deviceOptions.some((dev) => (dev.deviceId || dev.installationId) === deviceFilter) && <option value={deviceFilter}>{deviceFilter}</option>}
-                  {deviceOptions.map((dev) => <option key={dev.installationId} value={dev.deviceId || dev.installationId}>{deviceLabel(dev)}</option>)}
-                </select>
-              </label>}
-              {showAgent && <label>
-                <span>Agent</span>
-                <select className="na-stats-device-select" aria-label="按 Agent 筛选" value={agentFilter} onChange={(event) => setAgentFilter(event.target.value)}>
-                  <option value="">全部 Agent</option>
-                  {agentFilter && !availableAgents.includes(agentFilter) && <option value={agentFilter}>{agentFilter}</option>}
-                  {availableAgents.map((agent) => <option key={agent} value={agent}>{agent}</option>)}
-                </select>
-              </label>}
-              {showModel && <label>
-                <span>模型</span>
-                <select className="na-stats-device-select" aria-label="按模型筛选" value={modelFilter} onChange={(event) => setModelFilter(event.target.value)}>
-                  <option value="">全部模型</option>
-                  {modelFilter && !availableModels.includes(modelFilter) && <option value={modelFilter}>{modelFilter}</option>}
-                  {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
-                </select>
-              </label>}
+              {showDevice && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">设备</span>
+                <StatsFilterSelect
+                  title="设备"
+                  ariaLabel="按设备筛选"
+                  value={deviceFilter}
+                  icon={<Monitor size={12} />}
+                  options={[
+                    { value: "", label: "全部设备" },
+                    ...(deviceFilter && !deviceOptions.some((dev) => (dev.deviceId || dev.installationId) === deviceFilter)
+                      ? [{ value: deviceFilter, label: deviceFilter }]
+                      : []),
+                    ...deviceOptions.map((dev): StatsFilterOption => ({
+                      value: dev.deviceId || dev.installationId,
+                      label: deviceLabel(dev),
+                    })),
+                  ]}
+                  onChange={setDeviceFilter}
+                />
+              </div>}
+              {showAgent && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">Agent</span>
+                <StatsFilterSelect
+                  title="Agent"
+                  ariaLabel="按 Agent 筛选"
+                  value={agentFilter}
+                  icon={<Cpu size={12} />}
+                  options={[
+                    { value: "", label: "全部 Agent" },
+                    ...(agentFilter && !availableAgents.includes(agentFilter)
+                      ? [{ value: agentFilter, label: agentFilter }]
+                      : []),
+                    ...availableAgents.map((agent): StatsFilterOption => ({ value: agent, label: agent })),
+                  ]}
+                  onChange={setAgentFilter}
+                />
+              </div>}
+              {showModel && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">模型</span>
+                <StatsFilterSelect
+                  title="模型"
+                  ariaLabel="按模型筛选"
+                  value={modelFilter}
+                  icon={<Box size={12} />}
+                  options={[
+                    { value: "", label: "全部模型" },
+                    ...(modelFilter && !availableModels.includes(modelFilter)
+                      ? [{ value: modelFilter, label: modelFilter }]
+                      : []),
+                    ...availableModels.map((model): StatsFilterOption => ({ value: model, label: model })),
+                  ]}
+                  onChange={setModelFilter}
+                />
+              </div>}
               {filterCount > 0 && <button type="button" className="na-stats-reset" onClick={resetFilters} aria-label="清除筛选"><X size={12}/>重置</button>}
             </div>
           </>}
