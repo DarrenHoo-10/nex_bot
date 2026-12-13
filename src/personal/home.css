@@ -55,17 +55,14 @@
 .home-skip:not(:focus) { transform: translateY(-160%); }
 
 .home-nav { position: sticky; top: 0; background: var(--home-sky); z-index: 1; }
-.home-bar { height: var(--home-nav-height); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; font-size: 15px; font-weight: 550; }
-.home-logo, .home-bar nav, .home-nav-actions, .home-cta, .home-footer nav, .home-footer > span { display: flex; align-items: center; }
-.home-logo { justify-self: start; margin-left: -5px; gap: 6px; }
+.home-bar { height: var(--home-nav-height); display: flex; justify-content: space-between; align-items: center; font-size: 15px; font-weight: 550; }
+.home-logo, .home-nav-actions, .home-cta, .home-footer nav, .home-footer > span { display: flex; align-items: center; }
+.home-logo { margin-left: -5px; gap: 6px; }
 /* Outlined wordmark: its cap height matches the former 25px bold text on every platform. */
 .home-wordmark { display: block; height: 18px; width: auto; }
-.home-bar nav { gap: clamp(26px, 3.2vw, 54px); color: var(--home-text); }
-.home-nav-actions { justify-self: end; gap: 26px; }
-.home-bar nav a, .home-nav-actions > a:not(.home-button) { padding-block: 10px; }
-.home-bar nav a:hover, .home-nav-actions > a:not(.home-button):hover, .home-link:hover, .home-footer a:hover,
-.home:has(#features:target) .home-bar a[href="#features"],
-.home:has(#platforms:target) .home-bar a[href="#platforms"] { color: var(--home-blue); }
+.home-nav-actions { gap: 26px; }
+.home-nav-actions > a:not(.home-button) { padding-block: 10px; }
+.home-nav-actions > a:not(.home-button):hover, .home-link:hover, .home-footer a:hover { color: var(--home-blue); }
 .home-button, .home-link {
   display: inline-flex;
   align-items: center;
@@ -217,16 +214,15 @@
 .home-screen { position: relative; display: block; width: 100%; height: auto; border-radius: 20px; box-shadow: 0 28px 58px -20px #04123773, 0 4px 10px #0412371a; }
 
 .home-downloads { padding-block: clamp(52px, 5vw, 84px) 46px; }
-.home-download-head, .home-regions a { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.home-download-head { margin-bottom: 32px; }
-.home-web, .home-file, .home-install summary, .home-signature {
+.home-downloads > h2 { margin-bottom: 32px; }
+.home-regions a { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.home-file, .home-install summary, .home-signature {
   display: inline-flex;
   align-items: center;
   gap: 7px;
 }
-.home-web, .home-file, .home-install summary { min-height: 44px; font-weight: 600; white-space: nowrap; }
-.home-web { border: 1px solid var(--home-line); border-radius: 100px; padding-inline: 18px; font-size: 15px; background: var(--home-surface); }
-.home-web:hover, .home-install summary:hover, .home-releases a:hover { color: var(--home-blue); }
+.home-file, .home-install summary { min-height: 44px; font-weight: 600; white-space: nowrap; }
+.home-install summary:hover, .home-releases a:hover { color: var(--home-blue); }
 .home-platforms { font-variant-numeric: tabular-nums; }
 .home-primary {
   position: relative;
@@ -387,9 +383,7 @@ html:has(.home-auth[open]) { overflow: hidden; }
   .home h3 { font-size: 17px; }
   .home-features li { gap: 14px; }
   .home-downloads { max-width: 550px; padding-block: 34px 28px; }
-  .home-download-head { margin-bottom: 24px; gap: 6px; }
-  .home-web { min-height: 40px; font-size: 13px; padding-inline: 11px; gap: 5px; }
-  .home-web svg { width: 16px; }
+  .home-downloads > h2 { margin-bottom: 24px; }
   .home-primary { display: block; padding: 24px 16px 16px; border-radius: 24px; }
   .home-primary .home-client { padding: 0; }
   .home-primary .home-client-info { min-height: 68px; margin-bottom: 12px; padding-right: 35%; font-size: 14px; }
@@ -423,8 +417,6 @@ html:has(.home-auth[open]) { overflow: hidden; }
   .home-footer { font-size: 13px; }
 }
 @media (max-width: 549px) {
-  .home-bar { display: flex; justify-content: space-between; }
-  .home-bar nav { display: none; }
   .home-footer { flex-direction: column; align-items: start; }
 }
 @media (prefers-reduced-motion: no-preference) {

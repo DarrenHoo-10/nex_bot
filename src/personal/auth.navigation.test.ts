@@ -31,6 +31,9 @@ it("returns home without logout and restores the same draft when reentering the 
   expect(draft.parentElement!.style.display).toBe("none");
   expect(host.querySelector(".login-form")).toBeNull();
   expect(host.querySelector('.home-nav-actions a')?.getAttribute("href")).toBe("#workspace");
+  expect(host.querySelector('.home-nav a[href="#features"], .home-nav a[href="#platforms"]')).toBeNull();
+  expect(host.querySelector('.home-cta a[href="#platforms"]')).not.toBeNull();
+  expect(host.querySelector('.home-cta a[href="#workspace"]')).not.toBeNull();
   await navigate("#platforms");
   expect(host.querySelector(".home")).not.toBeNull();
   await navigate("#workspace");
@@ -114,7 +117,7 @@ it("uses manifest downloads for all four clients and keeps source links out of t
   }
   expect(host.querySelectorAll(".home-primary [data-platform]")).toHaveLength(1);
   expect(host.querySelectorAll(".home-others [data-platform]")).toHaveLength(3);
-  expect(host.querySelector('.home-downloads a[href="#workspace"]')).not.toBeNull();
+  expect(host.querySelector('.home-downloads a[href="#workspace"]')).toBeNull();
   expect(host.textContent).not.toContain("需从源码构建");
   expect(host.querySelector('a[href*="tree/main/apps/apple"]')).toBeNull();
 });
@@ -136,7 +139,7 @@ it("lands a scanned iPhone link on both regional stores without promoting the un
   expect(host.querySelector('.home-phone,a[href="/unsigned.ipa"]')).toBeNull();
 });
 
-it("features the Windows installer with its manifest size, an independent mobile QR and a web login", async () => {
+it("keeps web login in the header and hero, separate from the installer and mobile QR", async () => {
   vi.stubGlobal("navigator", { userAgent: "Windows NT 10.0", platform: "Win32", maxTouchPoints: 0 });
   fixture.api.mockResolvedValue({ authenticated: false, initialized: true });
   const windows = { version: "1.2.3", name: "NexBot-1.2.3-x64-Client-Setup.exe", size: 154183014, url: "https://downloads.example.test/setup?signature=temporary" };
@@ -147,6 +150,8 @@ it("features the Windows installer with its manifest size, an independent mobile
   expect(card?.querySelector("a")?.getAttribute("href")).toBe(windows.url);
   expect(card?.querySelector("details")?.open).toBe(false);
   expect(host.querySelector(".home-phone svg title")?.textContent).toBe("手机端下载二维码");
-  expect(host.querySelector('.home-downloads a[href="#login"]')).not.toBeNull();
+  expect(host.querySelector('.home-nav-actions a[href="#login"]')).not.toBeNull();
+  expect(host.querySelector('.home-cta a[href="#login"]')).not.toBeNull();
+  expect(host.querySelector('.home-downloads a[href="#login"]')).toBeNull();
   expect(host.querySelectorAll('.home-others a[href$="/releases"]')).toHaveLength(3);
 });

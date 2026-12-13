@@ -60,10 +60,12 @@ try {
   await click('.workspace-home-link');
   await until(() => evaluate("!!document.querySelector('.home')"), "homepage after brand click");
   if (!await evaluate("document.querySelector('.app').getClientRects().length===0 && !document.querySelector('.login-form')")) throw new Error('Workspace not hidden or login lost');
-  await click('a[href="#platforms"]');
+  if (await evaluate(`!!document.querySelector('.home-nav a[href="#features"], .home-nav a[href="#platforms"]')`)) throw new Error('Unexpected header section links');
+  await click('.home-cta a[href="#platforms"]');
   await until(() => evaluate(`location.hash==='#platforms' && !!document.querySelector('.home-platforms[aria-busy="false"]')`), 'download manifest or release fallback');
   if (!await evaluate(`['windows','mac','android','ios'].every(id => document.querySelector('.home-platforms [data-platform="'+id+'"] a[href]'))
-    && document.querySelector('.home-downloads a[href="#workspace"]') && !document.body.innerText.includes('需从源码构建')`)) throw new Error('Missing client download or web entry');
+    && document.querySelector('.home-cta a[href="#workspace"]') && !document.querySelector('.home-downloads a[href="#workspace"]')
+    && !document.body.innerText.includes('需从源码构建')`)) throw new Error('Unexpected download or workspace links');
   await screenshot('homepage-downloads');
   await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   if (!await evaluate("document.documentElement.scrollWidth<=innerWidth")) throw new Error('Mobile homepage overflows');

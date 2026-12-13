@@ -1,5 +1,5 @@
 import {
-  ArrowDownToLine, ChevronDown, FolderOpen, FolderSearch, Globe, Info,
+  ArrowDownToLine, ChevronDown, FolderOpen, FolderSearch, Info,
   MessagesSquare, Network, PanelsTopLeft, UsersRound, X,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
@@ -234,7 +234,6 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     <header className="home-nav">
       <div className="home-width home-bar">
         <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><NexBotWordmark className="home-wordmark"/></a>
-        <nav aria-label="主导航"><a href="#features">功能</a><a href="#platforms">下载</a></nav>
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
             <a {...webLink}>登录</a>
@@ -258,10 +257,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
       </section>
       <ProductFeatures/>
       <section id="platforms" className="home-width home-downloads">
-        <div className="home-download-head">
-          <h2>下载客户端</h2>
-          <a className="home-web" {...webLink}><Globe size={18} aria-hidden="true"/>{signedIn ? "进入工作台" : "登录网页版"}</a>
-        </div>
+        <h2>下载客户端</h2>
         <ClientPlatforms downloads={downloads}/>
         <div className="home-releases">
           {published && <span>预览版更新于 {published}</span>}
