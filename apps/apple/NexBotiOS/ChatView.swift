@@ -246,11 +246,14 @@ struct ChatView: View {
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
                 let msgID = msg.id
                 let ws = workspace
-                let loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = isClicked ? nil : {
-                    let bytes = try await ws.attachmentImage(id: itemLink.id)
-                    guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
-                    let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
-                    return (image: loaded, animationData: anim)
+                var loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = nil
+                if !isClicked {
+                    loadAction = { @MainActor in
+                        let bytes = try await ws.attachmentImage(id: itemLink.id)
+                        guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                        let anim: Data? = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                        return (image: loaded, animationData: anim)
+                    }
                 }
                 galleryItems.append(ImagePreviewItem(
                     id: "\(msgID):\(itemLink.id)",

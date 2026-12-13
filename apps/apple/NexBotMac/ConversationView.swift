@@ -609,10 +609,13 @@ private struct MessageList: View {
                 let itemName = itemLink.name.contains(".") ? itemLink.name : itemLink.name + ".png"
                 let conv = conversation
                 let msgID = msg.id
-                let loadAction: (@MainActor () async throws -> (image: NSImage, animationData: Data?))? = isClicked ? nil : {
-                    let bytes = try await conv.image(itemLink)
-                    guard let loaded = NSImage(data: bytes) else { throw ImageViewerError.unreadable }
-                    return (image: loaded, animationData: bytes)
+                var loadAction: (@MainActor () async throws -> (image: NSImage, animationData: Data?))? = nil
+                if !isClicked {
+                    loadAction = { @MainActor in
+                        let bytes = try await conv.image(itemLink)
+                        guard let loaded = NSImage(data: bytes) else { throw ImageViewerError.unreadable }
+                        return (image: loaded, animationData: bytes as Data?)
+                    }
                 }
                 galleryItems.append(ChatImagePreviewItem(
                     id: "\(msgID):\(itemLink.id)",

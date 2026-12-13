@@ -120,31 +120,35 @@ struct AttachmentCards: View {
 
     private func openLocalGallery(clickedLink: AttachmentLink, clickedImage: UIImage, clickedData: Data?) {
         let imageLinks = links.filter { $0.isImage && !failedMedia.contains($0.id) }
-        let items: [ImagePreviewItem] = imageLinks.map { itemLink in
+        var items: [ImagePreviewItem] = []
+        for itemLink in imageLinks {
             let isClicked = itemLink.id == clickedLink.id
-            let loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = isClicked ? nil : {
-                let bytes = try await workspace.attachmentImage(id: itemLink.id)
-                guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
-                let anim = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
-                return (image: loaded, animationData: anim)
+            var loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = nil
+            if !isClicked {
+                loadAction = { @MainActor in
+                    let bytes = try await workspace.attachmentImage(id: itemLink.id)
+                    guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                    let anim: Data? = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                    return (image: loaded, animationData: anim)
+                }
             }
-            return ImagePreviewItem(
+            items.append(ImagePreviewItem(
                 id: "\(messageID):\(itemLink.id)",
                 initialImage: isClicked ? clickedImage : nil,
                 initialAnimationData: isClicked ? clickedData : nil,
                 load: loadAction,
-                copyData: {
+                copyData: { @MainActor in
                     if let file = try? await workspace.downloadAttachment(id: itemLink.id) { return file.data }
                     if isClicked { return clickedData }
                     return try? await workspace.attachmentImage(id: itemLink.id)
                 },
-                prepareSave: {
+                prepareSave: { @MainActor in
                     try await prepareShareURL(itemLink)
                 },
-                onDelete: {
+                onDelete: { @MainActor in
                     try await conversation.deleteImage(itemLink, messageID: messageID)
                 }
-            )
+            ))
         }
         let idx = imageLinks.firstIndex { $0.id == clickedLink.id } ?? 0
         imagePreview = items.isEmpty

@@ -1797,6 +1797,16 @@ private struct AgentTranscript: View {
         let findMatchedScrollIDs = Set(findMatches.map(\.scrollID))
         #endif
 
+        let lastAssistantItem: CliItem? = t.items.last(where: { $0.kind == .assistant })
+        let lastItemCount: Int? = t.items.last?.text.count
+        #if os(macOS)
+        let activeFindScrollID: String? = findOpen ? activeFindMatch?.scrollID : nil
+        let findScrollHits: Set<String> = findOpen ? findMatchedScrollIDs : []
+        #else
+        let activeFindScrollID: String? = nil
+        let findScrollHits: Set<String> = []
+        #endif
+
         Group {
             if let error = t.error, displayList.isEmpty, t.items.isEmpty && echo == nil && sent.isEmpty {
                 VStack(spacing: 8) {
@@ -1811,156 +1821,26 @@ private struct AgentTranscript: View {
             } else {
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottomTrailing) {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
-                                if t.more {
-                                    Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
-                                        let anchor = displayList.first?.id
-                                        Task {
-                                            await model.loadOlder(key)
-                                            let next = model.transcript(key)
-                                            if let anchor, next.epoch == t.epoch, next.items.first?.id != t.items.first?.id {
-                                                following = false
-                                                proxy.scrollTo(anchor, anchor: .top)
-                                            }
-                                        }
-                                    }
-                                        .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent).disabled(t.loadingOlder)
-                                        .frame(maxWidth: .infinity)
-                                        .onAppear {
-                                            if t.view == nil && t.olderError == nil { Task { await model.loadOlder(key) } }
-                                        }
-                                    if let error = t.olderError {
-                                        Text(error).font(.caption).foregroundStyle(Theme.danger)
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                }
-                                ForEach(displayList) { entry in
-                                    let userTurnID: String? = {
-                                        if case .user(let item) = entry.block { return item.id }
-                                        return nil
-                                    }()
-                                    #if os(macOS)
-                                    let isFindActive = findOpen && activeFindMatch?.scrollID == entry.id
-                                    let isFindHit = findOpen && !isFindActive && findMatchedScrollIDs.contains(entry.id)
-                                    #endif
-                                    // Keep a single unconditional container so closing a live turn never
-                                    // swaps view branches and destroys AgentReplyText translation state.
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        if entry.id == progressBefore { progress }
-                                        if let message = entry.queuedMessage { queuedBubble(message) }
-                                        if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
-                                        rendered(entry, conclusions: display.conclusions, translatable: translatable,
-                                                 translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), target: revisable)
-                                    }
-                                    .id(entry.id)
-                                    .overlay {
-                                        if let userTurnID, flashTurnID == userTurnID {
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .strokeBorder(Theme.nexAgentAccent.opacity(0.65), lineWidth: 2)
-                                                .padding(-4)
-                                                .allowsHitTesting(false)
-                                        }
-                                        #if os(macOS)
-                                        if isFindActive {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
-                                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                                .padding(-5)
-                                                .allowsHitTesting(false)
-                                        } else if isFindHit {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-                                                .padding(-4)
-                                                .allowsHitTesting(false)
-                                        }
-                                        #endif
-                                    }
-                                    .onAppear {
-                                        if let userTurnID {
-                                            visibleTurns.ids.insert(userTurnID)
-                                            updateActiveTurn(from: timelineTurns)
-                                        }
-                                    }
-                                    .onDisappear {
-                                        if let userTurnID {
-                                            visibleTurns.ids.remove(userTurnID)
-                                            updateActiveTurn(from: timelineTurns)
-                                        }
-                                    }
-                                }
-                                if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-                                if progressBefore == nil { progress }
-                                if let queue, queue.paused,
-                                   queue.entries.contains(where: { !$0.isCompact && Self.isLive($0) }) || queue.compactEntry?.status == "pending",
-                                   queue.compactEntry == nil || queue.compactEntry?.status != queue.pauseReason { pausedQueue(queue) }
-                                if !queueError.isEmpty {
-                                    Text(queueError).font(.caption).foregroundStyle(Theme.danger)
-                                        .frame(maxWidth: .infinity, alignment: .trailing)
-                                }
-                                Color.clear.frame(height: 1).id("bottom")
-                                    .onAppear { following = true }
-                                    .onDisappear { following = false }
-                            }
-                            .frame(maxWidth: 820)
-                            .frame(maxWidth: .infinity)
-                            .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
-                        }
-                        .defaultScrollAnchor(.bottom)
-                        .onTapGesture { selectedMessageID = nil }
-                        .onKeyPress(.escape) {
-                            guard selectedMessageID != nil else { return .ignored }
-                            selectedMessageID = nil
-                            return .handled
-                        }
-                        #if os(iOS)
-                        .scrollDismissesKeyboard(.interactively)
-                        #endif
-                        .onAppear { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
-                        .onChange(of: lastRegenerated) { _, _ in
-                            selectedMessageID = nil
-                            following = true
-                            proxy.scrollTo("bottom", anchor: .bottom)
-                        }
-                        .onChange(of: selectedMessageID) { _, id in
-                            if let id, let row = displayList.first(where: { $0.block?.id == id }) { proxy.scrollTo(row.id) }
-                        }
-                        .onChange(of: revision?.target) { _, target in
-                            if target != nil { proxy.scrollTo("revision-editor", anchor: .center) }
-                        }
-                        .onChange(of: editing?.id) { _, id in
-                            if let id, let row = displayList.first(where: { $0.queuedMessage?.entry?.id == id }) {
-                                selectedMessageID = nil
-                                proxy.scrollTo(row.id, anchor: .center)
-                            }
-                        }
-                        .onChange(of: displayList.last?.id) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .onChange(of: working) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .onChange(of: live?.preview) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .onChange(of: pending.last?.id) { _, id in
-                            if id != nil && editing == nil && revision == nil {
-                                selectedMessageID = nil
-                                following = true
-                                proxy.scrollTo("bottom", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: t.items.last(where: { $0.kind == .assistant })) { _, item in trackGuideStream(item) }
-                        .onChange(of: t.items.last?.text.count) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .environment(\.openAgentImageGallery, AgentOpenImageGalleryAction { msgID, clickedPath, clickedData, clickedThumb in
-                            openSessionImageGallery(
-                                displayList: displayList,
-                                echo: echo,
-                                sent: sent,
-                                clickedMessageID: msgID,
-                                clickedPath: clickedPath,
-                                clickedData: clickedData,
-                                clickedThumbnail: clickedThumb
-                            )
-                        })
-                        .sheet(item: $imageGallery) { selection in
-                            AgentImageViewer(items: selection.items, initialIndex: selection.initialIndex)
-                        }
+                        transcriptObservedScroll(
+                            t: t,
+                            display: display,
+                            displayList: displayList,
+                            echo: echo,
+                            sent: sent,
+                            queue: queue,
+                            progress: progress,
+                            progressBefore: progressBefore,
+                            translatable: translatable,
+                            revisable: revisable,
+                            timelineTurns: timelineTurns,
+                            working: working,
+                            livePreview: live?.preview,
+                            lastAssistantItem: lastAssistantItem,
+                            lastItemCount: lastItemCount,
+                            activeFindScrollID: activeFindScrollID,
+                            findMatchedScrollIDs: findScrollHits,
+                            proxy: proxy
+                        )
                         #if os(macOS)
                         .onChange(of: "\(activeFindMatch?.id ?? "")|\(findNavTick)") { _, _ in
                             guard findOpen, let hit = activeFindMatch else { return }
@@ -2063,6 +1943,247 @@ private struct AgentTranscript: View {
         }
         #endif
         .onDisappear { flashTask?.cancel() }
+    }
+
+    @ViewBuilder
+    private func transcriptObservedScroll(
+        t: CliAgentsModel.Transcript,
+        display: Presentation,
+        displayList: [DisplayRow],
+        echo: CliLaunchEcho?,
+        sent: [AgentPendingSend],
+        queue: CliSessionQueue?,
+        progress: AgentWorkingRow?,
+        progressBefore: String?,
+        translatable: Set<String>,
+        revisable: AgentRevisionTarget?,
+        timelineTurns: [AgentTimelineTurn],
+        working: String?,
+        livePreview: String?,
+        lastAssistantItem: CliItem?,
+        lastItemCount: Int?,
+        activeFindScrollID: String?,
+        findMatchedScrollIDs: Set<String>,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        transcriptScrollBase(
+            t: t,
+            display: display,
+            displayList: displayList,
+            echo: echo,
+            sent: sent,
+            queue: queue,
+            progress: progress,
+            progressBefore: progressBefore,
+            translatable: translatable,
+            revisable: revisable,
+            timelineTurns: timelineTurns,
+            activeFindScrollID: activeFindScrollID,
+            findMatchedScrollIDs: findMatchedScrollIDs,
+            proxy: proxy
+        )
+        .onChange(of: displayList.last?.id) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+        .onChange(of: working) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+        .onChange(of: livePreview) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+        .onChange(of: pending.last?.id) { _, id in
+            if id != nil && editing == nil && revision == nil {
+                selectedMessageID = nil
+                following = true
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+        .onChange(of: lastAssistantItem) { _, item in trackGuideStream(item) }
+        .onChange(of: lastItemCount) { _, _ in if shouldFollow { proxy.scrollTo("bottom", anchor: .bottom) } }
+        .environment(\.openAgentImageGallery, AgentOpenImageGalleryAction { msgID, clickedPath, clickedData, clickedThumb in
+            openSessionImageGallery(
+                displayList: displayList,
+                echo: echo,
+                sent: sent,
+                clickedMessageID: msgID,
+                clickedPath: clickedPath,
+                clickedData: clickedData,
+                clickedThumbnail: clickedThumb
+            )
+        })
+        .sheet(item: $imageGallery) { selection in
+            AgentImageViewer(items: selection.items, initialIndex: selection.initialIndex)
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptScrollBase(
+        t: CliAgentsModel.Transcript,
+        display: Presentation,
+        displayList: [DisplayRow],
+        echo: CliLaunchEcho?,
+        sent: [AgentPendingSend],
+        queue: CliSessionQueue?,
+        progress: AgentWorkingRow?,
+        progressBefore: String?,
+        translatable: Set<String>,
+        revisable: AgentRevisionTarget?,
+        timelineTurns: [AgentTimelineTurn],
+        activeFindScrollID: String?,
+        findMatchedScrollIDs: Set<String>,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        ScrollView {
+            transcriptStack(
+                t: t,
+                display: display,
+                displayList: displayList,
+                echo: echo,
+                sent: sent,
+                queue: queue,
+                progress: progress,
+                progressBefore: progressBefore,
+                translatable: translatable,
+                revisable: revisable,
+                timelineTurns: timelineTurns,
+                activeFindScrollID: activeFindScrollID,
+                findMatchedScrollIDs: findMatchedScrollIDs,
+                proxy: proxy
+            )
+        }
+        .defaultScrollAnchor(.bottom)
+        .onTapGesture { selectedMessageID = nil }
+        .onKeyPress(.escape) {
+            guard selectedMessageID != nil else { return .ignored }
+            selectedMessageID = nil
+            return .handled
+        }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
+        .onAppear { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
+        .onChange(of: lastRegenerated) { _, _ in
+            selectedMessageID = nil
+            following = true
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+        .onChange(of: selectedMessageID) { _, id in
+            if let id, let row = displayList.first(where: { $0.block?.id == id }) { proxy.scrollTo(row.id) }
+        }
+        .onChange(of: revision?.target) { _, target in
+            if target != nil { proxy.scrollTo("revision-editor", anchor: .center) }
+        }
+        .onChange(of: editing?.id) { _, id in
+            if let id, let row = displayList.first(where: { $0.queuedMessage?.entry?.id == id }) {
+                selectedMessageID = nil
+                proxy.scrollTo(row.id, anchor: .center)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptStack(
+        t: CliAgentsModel.Transcript,
+        display: Presentation,
+        displayList: [DisplayRow],
+        echo: CliLaunchEcho?,
+        sent: [AgentPendingSend],
+        queue: CliSessionQueue?,
+        progress: AgentWorkingRow?,
+        progressBefore: String?,
+        translatable: Set<String>,
+        revisable: AgentRevisionTarget?,
+        timelineTurns: [AgentTimelineTurn],
+        activeFindScrollID: String?,
+        findMatchedScrollIDs: Set<String>,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
+            if t.more {
+                Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
+                    let anchor = displayList.first?.id
+                    Task {
+                        await model.loadOlder(key)
+                        let next = model.transcript(key)
+                        if let anchor, next.epoch == t.epoch, next.items.first?.id != t.items.first?.id {
+                            following = false
+                            proxy.scrollTo(anchor, anchor: .top)
+                        }
+                    }
+                }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent).disabled(t.loadingOlder)
+                    .frame(maxWidth: .infinity)
+                    .onAppear {
+                        if t.view == nil && t.olderError == nil { Task { await model.loadOlder(key) } }
+                    }
+                if let error = t.olderError {
+                    Text(error).font(.caption).foregroundStyle(Theme.danger)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            ForEach(displayList) { entry in
+                let userTurnID: String? = {
+                    if case .user(let item) = entry.block { return item.id }
+                    return nil
+                }()
+                let isFindActive = activeFindScrollID == entry.id
+                let isFindHit = !isFindActive && findMatchedScrollIDs.contains(entry.id)
+                // Keep a single unconditional container so closing a live turn never
+                // swaps view branches and destroys AgentReplyText translation state.
+                VStack(alignment: .leading, spacing: 8) {
+                    if entry.id == progressBefore { progress }
+                    if let message = entry.queuedMessage { queuedBubble(message) }
+                    if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
+                    rendered(entry, conclusions: display.conclusions, translatable: translatable,
+                             translate: t.loaded && t.translationEnabled && model.isSessionOpen(key), target: revisable)
+                }
+                .id(entry.id)
+                .overlay {
+                    if let userTurnID, flashTurnID == userTurnID {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Theme.nexAgentAccent.opacity(0.65), lineWidth: 2)
+                            .padding(-4)
+                            .allowsHitTesting(false)
+                    }
+                    #if os(macOS)
+                    if isFindActive {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.85), lineWidth: 2)
+                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(-5)
+                            .allowsHitTesting(false)
+                    } else if isFindHit {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                            .padding(-4)
+                            .allowsHitTesting(false)
+                    }
+                    #endif
+                }
+                .onAppear {
+                    if let userTurnID {
+                        visibleTurns.ids.insert(userTurnID)
+                        updateActiveTurn(from: timelineTurns)
+                    }
+                }
+                .onDisappear {
+                    if let userTurnID {
+                        visibleTurns.ids.remove(userTurnID)
+                        updateActiveTurn(from: timelineTurns)
+                    }
+                }
+            }
+            if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            if progressBefore == nil { progress }
+            if let queue, queue.paused,
+               queue.entries.contains(where: { !$0.isCompact && Self.isLive($0) }) || queue.compactEntry?.status == "pending",
+               queue.compactEntry == nil || queue.compactEntry?.status != queue.pauseReason { pausedQueue(queue) }
+            if !queueError.isEmpty {
+                Text(queueError).font(.caption).foregroundStyle(Theme.danger)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            Color.clear.frame(height: 1).id("bottom")
+                .onAppear { following = true }
+                .onDisappear { following = false }
+        }
+        .frame(maxWidth: 820)
+        .frame(maxWidth: .infinity)
+        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
     }
 
     private var claudeInbox: Bool { session.engine == .claude && session.sendVia == "inbox" && model.device(session.deviceId)?.cliAgents?.features.contains("inboxSteer") == true }
@@ -2369,7 +2490,7 @@ private struct AgentTranscript: View {
 
     private func openSessionImageGallery(
         displayList: [DisplayRow],
-        echo: AgentPendingSend?,
+        echo: CliLaunchEcho?,
         sent: [AgentPendingSend],
         clickedMessageID: String?,
         clickedPath: String,
