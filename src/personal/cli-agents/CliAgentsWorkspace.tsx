@@ -10,7 +10,8 @@ import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } 
 import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
-import { BrandMark } from "../components/BrandMark";
+import { ModeSwitcher } from "../components/ModeSwitcher";
+import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
@@ -107,7 +108,6 @@ export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAge
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
 function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onSwitchMode, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
-  const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
   const handleSkinChange = useCallback((next: NexAgentSkinId) => {
     setSkin(next);
@@ -322,10 +322,6 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     const target=selected || sessions.find(s=>s.key===review.initial);
     if(target){didSelect.current=true;select(target.key)}
   },[review,loaded,selected,sessions,select]);
-  function resize(value:number){
-    const width=Math.round(Math.max(220,Math.min(value,Math.min(520,innerWidth*.47))));
-    setRailWidth(width);try{localStorage.setItem("nexagent.railWidth",String(width))}catch{}
-  }
 
   const pending = useMemo(() => {
     const counts = pendingCounts(requests.store, requests.now);
@@ -428,13 +424,12 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
 
   if (!active) return null;
 
+  const reading = !loaded && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
-    <>
-      {!loaded ? <div className="cli-empty" role="status">正在读取…</div> : null}
-      {loaded && !groups.length ? <div className="cli-empty">还没有电脑接入</div> : null}
       <SessionList
         back={listBack}
         groups={groups}
+        emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
@@ -462,34 +457,21 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         companionsEnabled={companionsEnabled}
         onCompanionsChange={handleCompanionsChange}
       />
-    </>
   );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
   const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
-  const linkText = status === "closed" ? "连接已断开" : status === "connecting" && !loaded ? "正在连接" : "";
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   return (
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
-      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page={showingSettings ? "settings" : "cli"} data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
-        {sidebarNode}
-        {!collapsed&&slotted?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(e.clientX)}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();resize(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
+      <WorkspaceFrame className="cli-app" data-dark={dark ? "1" : "0"} data-theme="studio"
+        sidebar={sidebarNode} collapsed={collapsed} resizable={slotted} data-right="closed" data-page={showingSettings ? "settings" : "cli"}
+        data-mobile={mobileView} data-list={slotted ? "sidebar" : undefined}>
         <main className="cli-main">
           {showingSettings ? settingsView : <>
-          {(showDirectoryHeader || linkText) && <header className="na-workspace-status">
-            {showDirectoryHeader && <button type="button" className="na-directory-brand" aria-label="切换到 NexBot" title="切换到 NexBot" onClick={onSwitchMode}><BrandMark agent size={23}/><strong>NexAgent</strong></button>}
-            {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
+          {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
+            <ModeSwitcher mode="agent" waiting={0} onMode={onSwitchMode}/>
           </header>}
-          {actionError && <div role="alert" className="cli-banner">
-            {actionError}
-            <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
-          </div>}
-          {error ? (
-            <div role="alert" className="cli-banner">
-              {error}
-              <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
-            </div>
-          ) : null}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
           <div className="cli-body" ref={bodyRef} data-side={sideChats.selected?(sideFile?"file":"open"):undefined}
@@ -572,7 +554,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 />
                 );
               })() : (
-                <div className="cli-placeholder">选择一个会话</div>
+                <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
             {sideChats.selected && selected && !creating && <aside className="na-side" data-execution={mobileExecution ? "page" : sideChats.execution ? "tab" : undefined} aria-label={mobileExecution ? "执行详情" : "右侧工作区"}>
@@ -631,10 +613,19 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
           </div>
           </ExecutionDock.Provider>
           </CliFileOpenContext.Provider>
+          {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
+          {actionError && <div role="alert" className="cli-banner">
+            {actionError}
+            <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
+          </div>}
+          {error && <div role="alert" className="cli-banner">
+            {error}
+            <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
+          </div>}
           {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
           </>}
         </main>
-      </div>
+      </WorkspaceFrame>
       {!showingSettings && forking && bots && onOpenTopic ? (
         <ForkDialog
           session={forking.session}

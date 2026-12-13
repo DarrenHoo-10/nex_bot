@@ -110,6 +110,8 @@ final class Navigation {
                 AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
                 AgentDirectoryAccountButton(workspace: workspace)
             }
+            .navigationTitle("NexAgent")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
         case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)

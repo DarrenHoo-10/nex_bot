@@ -37,6 +37,8 @@ export interface WorkbenchActions {
 
 export interface SessionListProps {
   groups: readonly DeviceGroup[];
+  /** Directory feedback belongs below the navigation and search controls. */
+  emptyMessage?: string;
   selectedKey: CliSessionKey | null;
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
@@ -89,7 +91,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -481,7 +483,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         </div>;
       })}
     </section>:null}
-    {byTime?<div className="na-flat">{flat.map(s=>{
+    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{flat.map(s=>{
       const binding=workerBinding(s.key);
       const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):undefined;
       return <div key={s.key} className="na-node">{row(s,false,ctx)}</div>;
@@ -525,7 +527,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         </div>:null}</div>
       })}</section>
     })}
-    {archived && !groups.some(({agents})=>agents.some(a=>a.sessions.some(s=>isArchived(s)&&!meta(s.key)?.deleted&&meta(s.key)?.kind!=="side"&&!s.sideOf))) ? <p className="cli-empty">没有已归档的会话</p> : null}
+    {archived && !emptyMessage && !groups.some(({agents})=>agents.some(a=>a.sessions.some(s=>isArchived(s)&&!meta(s.key)?.deleted&&meta(s.key)?.kind!=="side"&&!s.sideOf))) ? <p className="cli-empty">没有已归档的会话</p> : null}
     {review && !archived && !filter && <details className="na-harness-samples" open>
       <summary><ChevronRight size={13}/>Harness 图标示例<small>{Object.keys(HARNESS_SAMPLES).length}</small></summary>
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>

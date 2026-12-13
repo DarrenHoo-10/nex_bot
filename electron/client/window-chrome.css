@@ -34,7 +34,7 @@
 }
 .rk-workspace > main > header {
   height: var(--window-bar-height);
-  padding-left: 16px;
+  padding-left: var(--workspace-title-inset, 16px);
 }
 
 /* Only the outermost header shares its row with the caption buttons. */
@@ -109,7 +109,7 @@
   .rk-workspace.cli-app[data-left="open"] { --lw: min(var(--na-width, 272px), 47vw); }
 }
 @media (max-width: 1040px) {
-  .rk-workspace .cli-content .cli-pane-head { gap: 5px; padding-left: 10px; }
+  .rk-workspace .cli-content .cli-pane-head { gap: 5px; }
   .rk-workspace .cli-pane-head .cli-chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rk-workspace .inspector.ds-drawer { inset: 0 0 0 auto; border-radius: 0; }
 }

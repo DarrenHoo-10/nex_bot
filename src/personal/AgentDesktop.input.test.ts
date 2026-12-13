@@ -1150,6 +1150,19 @@ it("scrolls to the latest message by default when there are no unread messages, 
   }
 });
 
+it("fits a saved wide sidebar to a narrow window without losing its preferred width", async () => {
+  localStorage.setItem("nexagent.railWidth", "510");
+  vi.stubGlobal("innerWidth", 760);
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "narrow-workspace" })); });
+  const handle = container.querySelector<HTMLElement>('.na-resize[role="separator"]')!;
+  expect(handle.getAttribute("aria-valuenow")).toBe("300");
+  expect(handle.getAttribute("aria-valuemax")).toBe("300");
+  vi.stubGlobal("innerWidth", 1440);
+  await act(async () => { window.dispatchEvent(new Event("resize")); });
+  expect(handle.getAttribute("aria-valuenow")).toBe("510");
+  expect(localStorage.getItem("nexagent.railWidth")).toBe("510");
+});
+
 it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
   class FakeWebSocket {
     static OPEN = 1;
@@ -1196,6 +1209,14 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "nexagent-settings-return" })); });
 
+    const rail = () => container.querySelector<HTMLElement>('.na-resize[role="separator"]')!;
+    const width = () => container.querySelector<HTMLElement>(".rk-workspace")!.style.getPropertyValue("--lw");
+    const resize = async (key: string) => act(async () => {
+      rail().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    });
+    expect(width()).toBe("252px");
+    await resize("ArrowRight");
+    expect(width()).toBe("264px");
     // Switch into NexAgent mode and let the session snapshot populate the left sidebar.
     await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
@@ -1204,8 +1225,12 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
 
     const directoryReads = () => fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents").length;
     expect(directoryReads()).toBe(1);
+    expect(width()).toBe("264px");
+    await resize("ArrowLeft");
+    expect(rail().getAttribute("aria-valuenow")).toBe("252");
     await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
     expect(container.querySelector('[data-page="cli"]')).toBeNull();
+    expect(width()).toBe("252px");
     await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);

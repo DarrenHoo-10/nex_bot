@@ -1,5 +1,32 @@
 import SwiftUI
 
+/// Shared alignment for the NexBot and NexAgent directories.
+enum WorkspaceDirectory {
+    #if os(macOS)
+    static let inset: CGFloat = 10
+    static let actionHeight: CGFloat = 36
+    static let navigationHeight: CGFloat = 40
+    #else
+    static let inset: CGFloat = 16
+    static let actionHeight: CGFloat = 44
+    static let navigationHeight: CGFloat = 48
+    #endif
+    static let gap: CGFloat = 6
+    static let labelHeight: CGFloat = 32
+    static let labelInset: CGFloat = 10
+}
+
+#if os(macOS)
+extension View {
+    /// MainView reserves the window title bar once, outside each page's header.
+    func workspaceHeaderRow(leading: CGFloat = 18, trailing: CGFloat = 18) -> some View {
+        frame(minHeight: 40)
+            .padding(.leading, leading).padding(.trailing, trailing)
+            .padding(.vertical, 8)
+    }
+}
+#endif
+
 /// The cool-sapphire sky behind NexBot (`stage`), opaque Emerald-Teal Studio (`nexAgent`),
 /// and the flat surfaces of sheets and settings.
 struct WorkspaceSurface: View {

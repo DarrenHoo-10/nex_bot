@@ -391,10 +391,10 @@ struct FinanceTopicsView: View {
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
+                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 if let bot {
                     AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
                 }
-                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold))
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
@@ -420,7 +420,11 @@ struct FinanceTopicsView: View {
                 .disabled(sending || pending != nil)
             }
         }
+        #if os(macOS)
+        .workspaceHeaderRow()
+        #else
         .padding(.horizontal, 16).padding(.vertical, 11)
+        #endif
         .background(Theme.card)
     }
 

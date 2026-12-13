@@ -236,6 +236,27 @@ describe("session list", () => {
     expect(text()).not.toContain("旧标题");
   });
 
+  it("keeps directory controls in place while connecting, reading and receiving the first session", async () => {
+    fixture.fetchSnapshot.mockReturnValueOnce(new Promise(() => {}));
+    const row = session();
+    await mount({ devices: [], sessions: [] }, row.key, { canViewTimeline: true });
+    const main = container.querySelector(".cli-main")!;
+    const list = container.querySelector(".cli-list")!;
+    const create = list.querySelector(".na-new-session");
+    expect(create).not.toBeNull();
+    expect(list.firstElementChild).toBe(create);
+    expect(create?.nextElementSibling?.classList.contains("na-timeline-entry")).toBe(true);
+    expect(list.querySelector('[role="status"]')?.textContent).toBe("正在连接");
+    expect(main.querySelector(":scope > header")).toBeNull();
+    await act(async () => socket.open());
+    expect(list.querySelector('[role="status"]')?.textContent).toBe("正在读取…");
+    await act(async () => socket.push({ type: "list", devices: [device()], sessions: [row] }));
+    expect(list.firstElementChild).toBe(create);
+    expect(list.querySelector(".cli-empty")).toBeNull();
+    expect(main.querySelector(".cli-pane-head")).not.toBeNull();
+    expect(main.querySelector(":scope > header")).toBeNull();
+  });
+
   it("keeps automatic reconnects out of the conversation header", async () => {
     await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1", { sidebarList: false, onSwitchMode: () => {} });
     await act(async () => socket.open());
@@ -263,7 +284,8 @@ describe("session list", () => {
     await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
-    const brand = () => container.querySelector(".na-workspace-status button");
+    const brand = () => container.querySelector(".na-workspace-status .mode-switcher-button");
+    expect(brand()?.getAttribute("aria-label")).toBe("切换到 NexBot");
     expect(brand()?.textContent).toBe("NexAgent");
     expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
     await click(brand());

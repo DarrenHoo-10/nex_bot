@@ -132,7 +132,6 @@ struct AgentSessionsView: View {
     private var layout: some View {
         let canViewTimeline = workspace.state?.workspaceAdmin == true
         return VStack(spacing: 0) {
-            banner
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target, onOpenStatsDate: openStatsDate) { _ in composing = nil }.id(target.id)
@@ -171,14 +170,15 @@ struct AgentSessionsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            banner
         }
         .background(Theme.nexAgentCanvas)
     }
     #else
     private var layout: some View {
         VStack(spacing: 0) {
-            banner
             list { key in autoFocusKey = nil; model.select(key); pushed = key }
+            banner
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .navigationDestination(isPresented: $timelineOpen) {
@@ -192,6 +192,7 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .navigationTitle("时间线")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $pushed) { key in
@@ -644,7 +645,19 @@ struct AgentSessionList: View {
 
         ScrollView {
             let _ = nexAgentSkinRaw
-            LazyVStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
+                if !archivedMode {
+                    Button(action: onCreate) {
+                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .leading)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
+                    .disabled(model.devices.isEmpty)
+                }
                 if let onTimeline {
                     let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
                     Button(action: onTimeline) {
@@ -658,29 +671,20 @@ struct AgentSessionList: View {
                                     .accessibilityLabel("\(waiting) 个等你处理")
                             }
                         }
-                        .padding(.horizontal, 8).frame(height: 34)
+                        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
                         .background(timelineSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                if !archivedMode {
-                    Button(action: onCreate) {
-                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
-                            .frame(maxWidth: .infinity).frame(height: 36)
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
-                    .disabled(model.devices.isEmpty)
-                }
 
-                // Toolbar: title + skin picker + timeline toggle + notification bell + search toggle
+                // Directory title, appearance, sorting, projects, notifications and search.
                 HStack(spacing: 4) {
                     Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
                         .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.8)
                         .foregroundStyle(Theme.nexAgentMuted)
-                    Spacer()
+                    Spacer(minLength: 0)
                     Menu {
                         ForEach(NexAgentSkin.allCases) { skin in
                             Button {
@@ -736,7 +740,8 @@ struct AgentSessionList: View {
                         else { searchOpen = true; searchFocused = true }
                     }
                 }
-                .padding(.horizontal, 4)
+                .padding(.leading, WorkspaceDirectory.labelInset)
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
 
                 if searchOpen {
                     HStack(spacing: 6) {
@@ -810,7 +815,10 @@ struct AgentSessionList: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(10)
+            #if os(iOS)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            #endif
+            .padding(.bottom, 10)
         }
         .scrollIndicators(.never)
         .onChange(of: projectSignature, initial: true) { _, _ in

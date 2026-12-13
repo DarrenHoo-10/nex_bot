@@ -161,7 +161,7 @@ final class AppUpdater {
     }
 }
 
-/// "新版本 x 已就绪 [立即更新]" above the conversation once a verified update is downloaded.
+/// "新版本 x 已就绪 [立即更新]" below the workspace once a verified update is downloaded.
 struct UpdateBanner: View {
     @State private var updater = AppUpdater.shared
     @State private var error: String?

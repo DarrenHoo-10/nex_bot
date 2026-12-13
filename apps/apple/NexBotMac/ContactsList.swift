@@ -40,15 +40,17 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
-                                    summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    .disabled(workspace.state == nil)
-                if !ui.agentsVisible {
-                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                        ui.page = .library
+                let navigation = collapsed ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 2))
+                navigation {
+                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
+                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
+                    if !ui.agentsVisible {
+                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                            ui.page = .library
+                        }
                     }
-                    .disabled(workspace.state == nil)
                 }
+                .disabled(workspace.state == nil)
                 if !collapsed {
                     HStack {
                         Text("对话")
@@ -56,7 +58,9 @@ struct ContactsList: View {
                         Text("\(workspace.bots.count)")
                     }
                     .font(.system(size: 11)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 6)
+                    .padding(.horizontal, WorkspaceDirectory.labelInset)
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
+                    .padding(.top, WorkspaceDirectory.gap)
                 }
 
                 if workspace.state == nil {
@@ -95,7 +99,7 @@ struct ContactsList: View {
             Spacer(minLength: 0)
             accountCard
         }
-        .padding(.horizontal, collapsed ? 11 : 10).padding(.bottom, 10)
+        .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
@@ -103,6 +107,7 @@ struct ContactsList: View {
             guard ui.railOpen, focusSearchOnOpen else { return }
             focusSearchOnOpen = false
             try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, !ui.agentsVisible else { return }
             searchFocused = true
         }
         #if DEBUG
@@ -125,8 +130,7 @@ struct ContactsList: View {
                 .accessibilityIdentifier("rail-toggle")
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-        .padding(.leading, collapsed ? 0 : 4).padding(.top, 44).padding(.bottom, 8)
-        .frame(height: 92)
+        .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
     /// Single-brand one-click mode switcher aligned with Windows/Web (`ModeSwitcher.tsx`).
@@ -141,18 +145,19 @@ struct ContactsList: View {
         return Button { ui.toggleMode() } label: {
             HStack(spacing: 8) {
                 BrandMark(size: 28, agent: isAgent)
+                    .overlay(alignment: .topTrailing) {
+                        if waiting > 0 {
+                            Text(waiting > 99 ? "99+" : "\(waiting)")
+                                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                                .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
+                                .background(Theme.brand, in: Capsule())
+                                .fixedSize().offset(x: 5, y: -6)
+                        }
+                    }
                 Text(isAgent ? "NexAgent" : "NexBot")
                     .font(.system(size: 15.5, weight: .bold))
                     .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                    .lineLimit(1)
-                if waiting > 0 {
-                    Text(waiting > 99 ? "99+" : "\(waiting)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 18, minHeight: 18)
-                        .padding(.horizontal, waiting > 9 ? 5 : 4)
-                        .background(Theme.brand, in: Capsule())
-                }
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             .padding(.horizontal, 6).padding(.vertical, 4)
             .contentShape(Rectangle())
@@ -194,7 +199,7 @@ struct ContactsList: View {
 
     @ViewBuilder private var searchField: some View {
         if collapsed {
-            Button { focusSearchOnOpen = true; ui.railOpen = true } label: {
+            Button { focusSearchOnOpen = !ui.agentsVisible; ui.railOpen = true } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 36).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous)).contentShape(Rectangle())
             }
@@ -214,11 +219,11 @@ struct ContactsList: View {
                     .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 12).frame(height: 36)
+            .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
             .background(searchFocused ? Theme.card : Theme.wash, in: shape)
             .overlay(shape.strokeBorder(searchFocused ? Theme.brand : .clear, lineWidth: 1))
             .overlay(shape.stroke(searchFocused ? Theme.brandSoft : .clear, lineWidth: 3))
-            .padding(.horizontal, 2).padding(.bottom, 6)
+            .padding(.bottom, WorkspaceDirectory.gap)
         }
     }
 
@@ -315,7 +320,7 @@ private struct WorkspaceRailButton: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let count = summary?.total ?? 0
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 16, weight: .medium)).frame(width: 20)
                     .overlay(alignment: .topTrailing) {
                         if collapsed, let summary, summary.attention {
@@ -324,13 +329,14 @@ private struct WorkspaceRailButton: View {
                         }
                     }
                 if !collapsed {
-                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium))
-                    Spacer()
-                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention) }
+                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention).fixedSize() }
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-            .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(height: 40)
+            .padding(.horizontal, collapsed ? 0 : 6)
+            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {
                     if scheme == .dark {
