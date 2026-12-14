@@ -41,11 +41,11 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 | --- | --- | --- |
 | Windows x64 · 0.9.93 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.93-preview.1/NexBot-0.9.93-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
 | Android 8.0+ · 0.2.92 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.93-preview.1/nexbot-0.2.92-debug.apk) | 可覆盖安装同签名的 0.2.91 |
-| Mac（Apple 芯片）· 0.2.85 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.92-preview.1/NexBot-0.2.85-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.85 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.92-preview.1/NexBot-0.2.85-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
-| 校验文件 | [下载 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.93-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对本次 Windows / Android 安装包（Mac / iPhone 见 0.9.92 校验文件） |
+| Mac（Apple 芯片）· 0.2.86 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-apple-v0.2.86-preview.1/NexBot-0.2.86-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.86 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-apple-v0.2.86-preview.1/NexBot-0.2.86-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
+| 校验文件 | [Windows / Android SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.93-preview.1/SHA256SUMS.txt) · [Mac / iPhone SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-apple-v0.2.86-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-当前最新预览版：[0.9.93 发布说明（Core / Windows / Android）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.93-preview.1)（Mac / iPhone 沿用最新已验证的 [0.9.92 发布](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.92-preview.1)；Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
+当前最新预览版：[Apple 0.2.86 发布说明（Mac / iPhone）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-apple-v0.2.86-preview.1) · [0.9.93 发布说明（Core / Windows / Android）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.93-preview.1)（Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
 
 ### Windows
 1. 下载并运行 `NexBot-<版本>-x64-Client-Setup.exe`（从便携版迁移前先退出旧进程）。
@@ -60,7 +60,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 ### iPhone
 - **App Store（非中国大陆区）**：在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装。
 - **TestFlight（中国大陆区与预览版）**：安装 Apple 官方 **TestFlight** 后打开 [NexBot TestFlight 邀请链接](https://testflight.apple.com/join/HZTgGRER)。
-- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.92-preview.1/NexBot-0.2.85-ios-unsigned.ipa) 自行重签安装。
+- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-apple-v0.2.86-preview.1/NexBot-0.2.86-ios-unsigned.ipa) 自行重签安装。
 
 ### Android
 1. 下载 `nexbot-<版本>-debug.apk`，在浏览器下载列表或文件管理器中打开并允许「安装未知应用」。
