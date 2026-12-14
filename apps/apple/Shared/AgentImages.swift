@@ -1043,9 +1043,7 @@ struct AgentImageViewer: View {
     @State private var loadedImages: [String: CGImage] = [:]
     @State private var failedIDs: Set<String> = []
     @State private var copying = false
-    @State private var copiedNotice = false
     @State private var saving = false
-    @State private var savedNotice = false
     @State private var noticeText = ""
     @State private var saveError = ""
     @Environment(\.dismiss) private var dismiss
@@ -1082,6 +1080,12 @@ struct AgentImageViewer: View {
     private var hasPrev: Bool { hasMultiple && safeIndex > 0 }
     private var hasNext: Bool { hasMultiple && safeIndex < items.count - 1 }
 
+    private var statusText: String {
+        if saving { return "正在保存…" }
+        if copying { return "正在复制…" }
+        return noticeText
+    }
+
     private func renderedImage(for item: AgentGalleryImage) -> CGImage? {
         loadedImages[item.id] ?? item.initialThumbnail
     }
@@ -1093,6 +1097,7 @@ struct AgentImageViewer: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+                .onTapGesture { dismiss() }
             #if os(iOS)
             if hasMultiple {
                 TabView(selection: $currentIndex) {
@@ -1113,69 +1118,38 @@ struct AgentImageViewer: View {
             VStack {
                 HStack {
                     Spacer()
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await copyCurrent() }
-                        } label: {
-                            Group {
-                                if copying {
-                                    ProgressView().tint(.white).controlSize(.small)
-                                } else {
-                                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 14, weight: .semibold))
-                                }
-                            }
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
                             .frame(width: 38, height: 38)
                             .foregroundStyle(.white)
                             .background(.black.opacity(0.65), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(copying || current == nil || (current.flatMap(rawData(for:)) == nil && current?.loadOriginal == nil))
-                        .help(copiedNotice ? "已复制" : "复制图片")
-                        .accessibilityLabel("复制图片")
-
-                        Button {
-                            Task { await save() }
-                        } label: {
-                            Group {
-                                if saving {
-                                    ProgressView().tint(.white).controlSize(.small)
-                                } else {
-                                    Image(systemName: savedNotice ? "checkmark" : "square.and.arrow.down")
-                                        .font(.system(size: 14, weight: .semibold))
-                                }
-                            }
-                            .frame(width: 38, height: 38)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.65), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(saving || current == nil)
-                        .help("下载图片")
-                        .accessibilityLabel("下载图片")
-
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
-                                .frame(width: 38, height: 38)
-                                .foregroundStyle(.white)
-                                .background(.black.opacity(0.65), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭图片预览")
-                        .keyboardShortcut(.cancelAction)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭图片预览")
+                    .keyboardShortcut(.cancelAction)
                     .padding(12)
                 }
                 Spacer()
             }
 
+            #if os(macOS)
+            if current != nil {
+                Button("") {
+                    Task { await copyCurrent() }
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+            #endif
+
             if hasMultiple {
-                HStack {
+                HStack(spacing: 4) {
                     Button { step(-1) } label: {
-                        Image(systemName: "chevron.left").font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasPrev ? 0.6 : 0.24), in: Circle())
+                        Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasPrev)
@@ -1185,13 +1159,15 @@ struct AgentImageViewer: View {
                     #endif
                     .accessibilityLabel("上一张")
 
-                    Spacer()
+                    Text("\(safeIndex + 1) / \(items.count)")
+                        .font(.footnote.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 46)
 
                     Button { step(1) } label: {
-                        Image(systemName: "chevron.right").font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasNext ? 0.6 : 0.24), in: Circle())
+                        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasNext)
@@ -1201,15 +1177,10 @@ struct AgentImageViewer: View {
                     #endif
                     .accessibilityLabel("下一张")
                 }
-                .padding(.horizontal, 14)
-
-                Text("\(safeIndex + 1) / \(items.count)")
-                    .font(.footnote.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 5)
-                    .background(.black.opacity(0.65), in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, 16)
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.62), in: Capsule())
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 16)
             }
         }
         .overlay(alignment: .bottom) {
@@ -1219,22 +1190,20 @@ struct AgentImageViewer: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Theme.danger.opacity(0.92), in: Capsule())
-                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 54 : 20)
-            } else if !noticeText.isEmpty {
-                Text(noticeText)
+                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)
+            } else if !statusText.isEmpty {
+                Text(statusText)
                     .font(.footnote)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(.black.opacity(0.8), in: Capsule())
-                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 54 : 20)
+                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)
             }
         }
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 420)
         #endif
         .onChange(of: currentIndex) { _, _ in
-            copiedNotice = false
-            savedNotice = false
             saveError = ""
         }
     }
@@ -1244,7 +1213,9 @@ struct AgentImageViewer: View {
         Group {
             if let cg = renderedImage(for: item) {
                 Image(cg, scale: 1, label: Text(item.name)).resizable().scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 56)
                     .contextMenu {
                         Button {
                             Task { await copyItem(item) }
@@ -1309,17 +1280,18 @@ struct AgentImageViewer: View {
         }
     }
 
+    #if os(macOS)
     @MainActor
     private func copyCurrent() async {
         guard let current else { return }
         await copyItem(current)
     }
+    #endif
 
     @MainActor
     private func copyItem(_ item: AgentGalleryImage) async {
         guard !copying else { return }
         copying = true
-        copiedNotice = false
         saveError = ""
         defer { copying = false }
         var raw: Data?
@@ -1331,10 +1303,8 @@ struct AgentImageViewer: View {
             raw = try? await item.load(item.path)
         }
         if let raw, ImageClipboard.copy(data: raw) {
-            copiedNotice = true
             noticeText = "已复制图片"
             try? await Task.sleep(for: .seconds(1.8))
-            copiedNotice = false
             if noticeText == "已复制图片" { noticeText = "" }
         } else {
             saveError = "复制图片失败"
@@ -1342,16 +1312,9 @@ struct AgentImageViewer: View {
     }
 
     @MainActor
-    private func save() async {
-        guard let current else { return }
-        await saveItem(current)
-    }
-
-    @MainActor
     private func saveItem(_ item: AgentGalleryImage) async {
         guard !saving else { return }
         saving = true
-        savedNotice = false
         saveError = ""
         defer { saving = false }
         do {
@@ -1365,10 +1328,8 @@ struct AgentImageViewer: View {
             }
             let saved = try await saveAgentImage(data: raw, name: item.name, contentType: contentType)
             if saved {
-                savedNotice = true
                 noticeText = "已保存图片"
                 try? await Task.sleep(for: .seconds(1.8))
-                savedNotice = false
                 if noticeText == "已保存图片" { noticeText = "" }
             }
         } catch {

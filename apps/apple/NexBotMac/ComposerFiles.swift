@@ -534,7 +534,6 @@ struct ChatImageViewer: View {
     @State private var deleting = false
     @State private var saving = false
     @State private var copying = false
-    @State private var copied = false
     @State private var notice = ""
     @State private var error = ""
 
@@ -551,6 +550,13 @@ struct ChatImageViewer: View {
     private var hasPrev: Bool { hasMultiple && safeIndex > 0 }
     private var hasNext: Bool { hasMultiple && safeIndex < items.count - 1 }
 
+    private var statusText: String {
+        if deleting { return "正在删除…" }
+        if saving { return "正在下载…" }
+        if copying { return "正在复制…" }
+        return notice
+    }
+
     private var currentMedia: (image: NSImage, data: Data?)? {
         guard let current else { return nil }
         if let loaded = loadedImages[current.id] { return loaded }
@@ -566,11 +572,16 @@ struct ChatImageViewer: View {
                 if let media = currentMedia {
                     ChatAnimatedImage(still: Image(nsImage: media.image), data: media.data, contentMode: .fit, maxPixels: 1280)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(32)
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 56)
                         .contextMenu {
                             Button { copyCurrent() } label: { Label("复制图片", systemImage: "doc.on.doc") }
                             if let saveAction = current?.save {
                                 Button { saveOriginal(saveAction) } label: { Label("下载图片…", systemImage: "arrow.down.to.line") }
+                            }
+                            if current?.delete != nil {
+                                Divider()
+                                Button(role: .destructive, action: remove) { Label("删除图片", systemImage: "trash") }
                             }
                         }
                 } else if let current, failedIDs.contains(current.id) {
@@ -583,102 +594,65 @@ struct ChatImageViewer: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                HStack(spacing: 8) {
-                    Button { copyCurrent() } label: {
-                        Group {
-                            if copying { ProgressView().controlSize(.small) }
-                            else { Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 13, weight: .semibold)) }
-                        }
+                Button { onClose() } label: {
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
                         .frame(width: 34, height: 34)
                         .foregroundStyle(.white)
                         .background(.black.opacity(0.55), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(copying || deleting || currentMedia == nil)
-                    .help(copied ? "已复制" : "复制图片").accessibilityLabel("复制图片")
-
-                    if let saveAction = current?.save {
-                        Button { saveOriginal(saveAction) } label: {
-                            Group {
-                                if saving { ProgressView().controlSize(.small) }
-                                else { Image(systemName: "arrow.down.to.line").font(.system(size: 13, weight: .semibold)) }
-                            }
-                            .frame(width: 34, height: 34)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.55), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(saving || deleting)
-                        .help("下载图片…").accessibilityLabel("下载图片")
-                    }
-                    if current?.delete != nil {
-                        Button(action: remove) {
-                            Group {
-                                if deleting { ProgressView().controlSize(.small) }
-                                else { Image(systemName: "trash").font(.system(size: 13, weight: .semibold)) }
-                            }
-                            .frame(width: 34, height: 34)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.55), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(deleting)
-                        .help("删除图片").accessibilityLabel("删除图片")
-                    }
-                    Button { onClose() } label: {
-                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                            .frame(width: 34, height: 34)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.55), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭图片预览")
                 }
+                .buttonStyle(.plain)
+                .disabled(deleting)
+                .accessibilityLabel("关闭图片预览")
                 .padding(.top, 16).padding(.trailing, 16)
             }
+            if currentMedia != nil {
+                Button("", action: copyCurrent)
+                    .keyboardShortcut("c", modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
             if hasMultiple {
-                HStack {
+                HStack(spacing: 4) {
                     Button { step(-1) } label: {
-                        Image(systemName: "chevron.left").font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasPrev ? 0.55 : 0.22), in: Circle())
+                        Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasPrev || deleting)
                     .keyboardShortcut(.leftArrow, modifiers: [])
                     .help("上一张").accessibilityLabel("上一张")
-                    Spacer()
+
+                    Text("\(safeIndex + 1) / \(items.count)")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 46)
+
                     Button { step(1) } label: {
-                        Image(systemName: "chevron.right").font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasNext ? 0.55 : 0.22), in: Circle())
+                        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasNext || deleting)
                     .keyboardShortcut(.rightArrow, modifiers: [])
                     .help("下一张").accessibilityLabel("下一张")
                 }
-                .padding(.horizontal, 16)
-
-                Text("\(safeIndex + 1) / \(items.count)")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 5)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 16)
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.58), in: Capsule())
+                .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 16)
             }
             if !error.isEmpty {
                 Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Theme.card, in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 52 : 28)
-            } else if !notice.isEmpty {
-                Text(notice).font(.system(size: 12)).foregroundStyle(.white)
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
+            } else if !statusText.isEmpty {
+                Text(statusText).font(.system(size: 12)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(.black.opacity(0.75), in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 52 : 28)
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
             }
         }
         .onExitCommand(perform: onClose)
@@ -692,7 +666,6 @@ struct ChatImageViewer: View {
         let next = max(0, min(safeIndex + delta, items.count - 1))
         guard next != safeIndex else { return }
         error = ""
-        copied = false
         currentIndex = next
     }
 
@@ -725,10 +698,8 @@ struct ChatImageViewer: View {
                 copiedOK = ImageClipboard.copy(image: media.image, data: media.data)
             }
             if copiedOK {
-                copied = true
                 notice = "已复制图片"
                 try? await Task.sleep(for: .seconds(1.8))
-                copied = false
                 if notice == "已复制图片" { notice = "" }
             } else {
                 error = "复制图片失败"

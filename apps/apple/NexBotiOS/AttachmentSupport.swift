@@ -357,7 +357,6 @@ struct NativeImageViewer: View {
     @State private var deleting = false
     @State private var saving = false
     @State private var copying = false
-    @State private var copied = false
     @State private var shareFile: SharedFile?
     @State private var noticeText = ""
     @State private var errorText = ""
@@ -373,6 +372,13 @@ struct NativeImageViewer: View {
     private var hasMultiple: Bool { items.count > 1 }
     private var hasPrev: Bool { hasMultiple && safeIndex > 0 }
     private var hasNext: Bool { hasMultiple && safeIndex < items.count - 1 }
+
+    private var statusText: String {
+        if deleting { return "正在删除…" }
+        if saving { return "正在准备下载…" }
+        if copying { return "正在复制…" }
+        return noticeText
+    }
 
     private func media(for item: ImagePreviewItem) -> (image: UIImage, data: Data?)? {
         if let loaded = loadedImages[item.id] { return loaded }
@@ -400,110 +406,65 @@ struct NativeImageViewer: View {
             VStack {
                 HStack {
                     Spacer()
-                    HStack(spacing: 8) {
-                        Button { copyCurrent() } label: {
-                            Group {
-                                if copying { ProgressView().tint(.white) }
-                                else { Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 13, weight: .semibold)) }
-                            }
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
                             .frame(width: 34, height: 34)
                             .foregroundStyle(.white)
                             .background(.black.opacity(0.55), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(copying || deleting || current.flatMap(media(for:)) == nil)
-                        .accessibilityLabel("复制图片")
-
-                        if let prepareSave = current?.prepareSave {
-                            Button { save(prepareSave) } label: {
-                                Group {
-                                    if saving { ProgressView().tint(.white) }
-                                    else { Image(systemName: "square.and.arrow.down").font(.system(size: 13, weight: .semibold)) }
-                                }
-                                .frame(width: 34, height: 34)
-                                .foregroundStyle(.white)
-                                .background(.black.opacity(0.55), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(saving || deleting)
-                            .accessibilityLabel("下载图片")
-                        }
-                        if current?.onDelete != nil {
-                            Button { remove() } label: {
-                                Group {
-                                    if deleting { ProgressView().tint(.white) }
-                                    else { Image(systemName: "trash").font(.system(size: 13, weight: .semibold)) }
-                                }
-                                .frame(width: 34, height: 34)
-                                .foregroundStyle(.white)
-                                .background(.black.opacity(0.55), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(deleting)
-                            .accessibilityLabel("删除图片")
-                        }
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                                .frame(width: 34, height: 34)
-                                .foregroundStyle(.white)
-                                .background(.black.opacity(0.55), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭图片预览")
                     }
+                    .buttonStyle(.plain)
+                    .disabled(deleting)
+                    .accessibilityLabel("关闭图片预览")
                     .padding(.top, 14).padding(.trailing, 16)
                 }
                 Spacer()
             }
 
             if hasMultiple {
-                HStack {
+                HStack(spacing: 4) {
                     Button { step(-1) } label: {
-                        Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
-                            .frame(width: 38, height: 38)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasPrev ? 0.52 : 0.2), in: Circle())
+                        Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasPrev || deleting)
                     .accessibilityLabel("上一张")
-                    Spacer()
+
+                    Text("\(safeIndex + 1) / \(items.count)")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 46)
+
                     Button { step(1) } label: {
-                        Image(systemName: "chevron.right").font(.system(size: 15, weight: .semibold))
-                            .frame(width: 38, height: 38)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(hasNext ? 0.52 : 0.2), in: Circle())
+                        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasNext || deleting)
                     .accessibilityLabel("下一张")
                 }
-                .padding(.horizontal, 12)
-
-                Text("\(safeIndex + 1) / \(items.count)")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 5)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 18)
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.58), in: Capsule())
+                .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 18)
             }
 
             if !errorText.isEmpty {
                 Text(errorText).font(.caption).foregroundStyle(Theme.danger)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Theme.card, in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 56 : 28)
-            } else if !noticeText.isEmpty {
-                Text(noticeText).font(.caption).foregroundStyle(.white)
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
+            } else if !statusText.isEmpty {
+                Text(statusText).font(.caption).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(.black.opacity(0.75), in: Capsule())
-                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 56 : 28)
+                    .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
             }
         }
         .statusBarHidden()
         .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
         .onChange(of: currentIndex) { _, _ in
-            copied = false
             errorText = ""
         }
     }
@@ -513,11 +474,16 @@ struct NativeImageViewer: View {
         Group {
             if let media = media(for: item) {
                 ChatAnimatedImage(still: Image(uiImage: media.image), data: media.data, contentMode: .fit, maxPixels: 1280)
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 56)
                     .contextMenu {
                         Button { copyItem(item) } label: { Label("复制图片", systemImage: "doc.on.doc") }
                         if let prepareSave = item.prepareSave {
                             Button { save(prepareSave) } label: { Label("下载图片", systemImage: "square.and.arrow.down") }
+                        }
+                        if item.onDelete != nil {
+                            Divider()
+                            Button(role: .destructive) { remove(item) } label: { Label("删除图片", systemImage: "trash") }
                         }
                     }
             } else if failedIDs.contains(item.id) {
@@ -555,11 +521,6 @@ struct NativeImageViewer: View {
         }
     }
 
-    private func copyCurrent() {
-        guard let current else { return }
-        copyItem(current)
-    }
-
     private func copyItem(_ item: ImagePreviewItem) {
         guard !copying, !deleting else { return }
         copying = true; errorText = ""
@@ -573,10 +534,8 @@ struct NativeImageViewer: View {
                 copiedOK = ImageClipboard.copy(image: media.image, data: media.data)
             }
             if copiedOK {
-                copied = true
                 noticeText = "已复制图片"
                 try? await Task.sleep(for: .seconds(1.8))
-                copied = false
                 if noticeText == "已复制图片" { noticeText = "" }
             } else {
                 errorText = "复制图片失败"
@@ -594,9 +553,9 @@ struct NativeImageViewer: View {
         }
     }
 
-    private func remove() {
-        guard !deleting, let onDelete = current?.onDelete else { return }
-        let removingIndex = safeIndex
+    private func remove(_ item: ImagePreviewItem) {
+        guard !deleting, let onDelete = item.onDelete else { return }
+        guard items.contains(where: { $0.id == item.id }) else { return }
         deleting = true; errorText = ""
         Task { @MainActor in
             do {
@@ -605,8 +564,10 @@ struct NativeImageViewer: View {
                     dismiss()
                     return
                 }
-                items.remove(at: removingIndex)
-                currentIndex = max(0, min(removingIndex, items.count - 1))
+                if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                    items.remove(at: idx)
+                    currentIndex = max(0, min(idx, items.count - 1))
+                }
                 deleting = false
             } catch {
                 errorText = coreMessage(error)
