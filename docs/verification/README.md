@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [图片预览交互优化、「我的」去顶标题与 0.9.93 发布验收（Core / Windows / Android · 2026-12-14）](lightbox-me-header-0993-release-20261214.md)
 - [三 Tab 主导航、NexAgent 审批独立弹窗与 0.9.92 四端发布验收（2026-12-13）](three-tab-modal-0992-release-20261213.md)
 - [NexAgent 消息修订、命令选择与 Hooks 审核 · 0.9.91 四端发布（2026-12-13）](nexagent-message-hooks-0991-release-20261213.md)
 - [今日用量统计、异步缓存与知识库 · 0.9.90 四端发布（2026-12-13）](stats-cache-0990-release-20261213.md)
