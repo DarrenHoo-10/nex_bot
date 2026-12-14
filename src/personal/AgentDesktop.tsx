@@ -1934,11 +1934,7 @@ export function AgentDesktop() {
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("memory")}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
-          <header>
-            <div className="header-side"/>
-            <div className="contact-heading who"><strong>我的</strong></div>
-            <div className="header-actions"/>
-          </header>
+          {desktop?.mode === "client" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
           <MePage userName={userDisplayName} connected={connected} dark={dark} onSettings={() => openSettings()} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>
           {bottomTabs}

@@ -468,11 +468,16 @@
 }
 
 /* ---------- Me page (我的) ---------- */
+.rk-workspace[data-page="me"] > main > header.me-window-bar {
+  border-bottom: 0;
+  background: transparent;
+}
+
 .rk-workspace .me-page {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 24px 16px 32px;
+  padding: 28px 16px 32px;
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -631,6 +636,6 @@
   }
 
   .rk-workspace .me-page {
-    padding: 16px 14px 24px;
+    padding: calc(env(safe-area-inset-top, 0px) + 20px) 14px 24px;
   }
 }
